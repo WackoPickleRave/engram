@@ -1,0 +1,148 @@
+services:
+  engram-ml-worker:
+    build:
+      context: ./services/ml-worker
+      dockerfile: Dockerfile
+    container_name: engram-ml-worker
+    restart: unless-stopped
+    environment:
+      ENGRAM_CONFIG: "/etc/engram/engram.yaml"
+      ML_WORKER_HOST: "0.0.0.0"
+      ML_WORKER_PORT: "8093"
+      ENGRAM_MODELS_DIR: "/var/lib/engram/models"
+      HF_HOME: "/var/lib/engram/models/hf"
+    volumes:
+      - ${ENGRAM_CONFIG_FILE:-./engram.yaml}:/etc/engram/engram.yaml:ro
+      - engram_models:/var/lib/engram/models
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8093/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  engram-core:
+    build:
+      context: .
+      dockerfile: core/Dockerfile
+    container_name: engram-core
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      # Public LAN TTS delivery ONLY (/tts/{clip_id}.wav + /healthz)
+      - "${ENGRAM_PUBLIC_PORT:-18095}:8095"
+      # Unified Web UI, Backend API, and Bark phone-notifications proxy (/bark/* & optional public_hosts)
+      - "${ENGRAM_ADMIN_BIND_HOST:-0.0.0.0}:${ENGRAM_ADMIN_PUBLIC_PORT:-18099}:8099"
+    environment:
+      # All application config & secrets live in /etc/engram/engram.yaml;
+      # only container-internal bind/path wiring stays here.
+      ENGRAM_CONFIG: "/etc/engram/engram.yaml"
+      ENGRAM_HOST: "0.0.0.0"
+      ENGRAM_TTS_HTTP_PORT: "8095"
+      ENGRAM_ADMIN_HOST: "0.0.0.0"
+      ENGRAM_ADMIN_HTTP_PORT: "8099"
+      ENGRAM_CORE_INTERNAL_URL: "http://127.0.0.1:8099"
+      CODEX_WORKDIR: "/workspace"
+      CODEX_HOME: "/var/lib/engram/codex"
+      HF_HOME: "/var/lib/engram/models/hf"
+      XDG_CACHE_HOME: "/var/lib/engram/models/xdg"
+      ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL: "http://browser-audio-bridge:8098/stream.flac"
+    volumes:
+      - ${ENGRAM_CONFIG_FILE:-./engram.yaml}:/etc/engram/engram.yaml:ro
+      - codex_home:/var/lib/engram/codex
+      - engram_data:/var/lib/engram/data
+      - engram_models:/var/lib/engram/models
+      - engram_workspace:/workspace
+      - ${OBSIDIAN_VAULT_VOLUME:-engram_vault}:/var/lib/engram/vault
+      - ${ENGRAM_SKILLS_DIR:-./data/skills}:/var/lib/engram/skills
+    depends_on:
+      engram-ml-worker:
+        condition: service_healthy
+      music-assistant:
+        condition: service_started
+      browser-audio-bridge:
+        condition: service_healthy
+      engram-qdrant:
+        condition: service_started
+      engram-bark:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  music-assistant:
+    image: ghcr.io/music-assistant/server:stable
+    container_name: engram-music-assistant
+    restart: unless-stopped
+    ports:
+      - "${MUSIC_ASSISTANT_HOST_PORT:-8096}:8095"
+    volumes:
+      - music_assistant_data:/data
+    environment:
+      LOG_LEVEL: "${MUSIC_ASSISTANT_LOG_LEVEL:-info}"
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8095', timeout=3)\""]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  browser-audio-bridge:
+    build:
+      context: ./services/browser-audio-bridge
+      dockerfile: Dockerfile
+    container_name: engram-browser-audio-bridge
+    restart: unless-stopped
+    security_opt:
+      - seccomp:unconfined
+    shm_size: "512m"
+    volumes:
+      - ${ENGRAM_CONFIG_FILE:-./engram.yaml}:/etc/engram/engram.yaml:ro
+      - browser_profiles:/var/lib/engram/browser-profiles
+    ports:
+      # Loopback-only HTTP control & stream (CDP port 9222 stays strictly on internal Docker network)
+      - "127.0.0.1:${BROWSER_BRIDGE_HOST_PORT:-18098}:8098"
+    environment:
+      ENGRAM_CONFIG: "/etc/engram/engram.yaml"
+      BRIDGE_HOST: "0.0.0.0"
+      BRIDGE_PORT: "8098"
+      BROWSER_CDP_PORT: "9222"
+      PULSE_SINK: "engram_browser"
+      BROWSER_PROFILES_DIR: "/var/lib/engram/browser-profiles"
+      DISPLAY: ":99"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8098/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  engram-qdrant:
+    image: qdrant/qdrant:v1.20.3
+    container_name: engram-qdrant
+    restart: unless-stopped
+    volumes:
+      - engram_qdrant:/qdrant/storage
+
+  engram-bark:
+    image: finab/bark-server:latest
+    container_name: engram-bark
+    restart: unless-stopped
+    # Internal-only on Docker network; reached via engram-core unified web port at /bark (or notifications.bark.public_hosts)
+    volumes:
+      - bark_data:/data
+
+volumes:
+  bark_data:
+  codex_home:
+  engram_data:
+  engram_models:
+  engram_qdrant:
+  engram_vault:
+  engram_workspace:
+  music_assistant_data:
+  browser_profiles:

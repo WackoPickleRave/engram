@@ -1,0 +1,1706 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize, Serializer};
+use url::Url;
+
+const PLACEHOLDER_HOSTS: &[&str] = &[
+    "",
+    "192.168.x.x",
+    "192.168.0.x",
+    "0.0.0.0",
+    "placeholder",
+    "mock",
+    "none",
+    "unset",
+];
+
+const LOOPBACK_HOSTS: &[&str] = &["127.0.0.1", "localhost", "::1"];
+
+/// Secret string wrapper that always redacts itself during `Serialize` and `Debug`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretString {
+    raw: String,
+    redacted_label: &'static str,
+}
+
+impl SecretString {
+    pub fn new(raw: impl Into<String>, redacted_label: &'static str) -> Self {
+        Self {
+            raw: raw.into(),
+            redacted_label,
+        }
+    }
+
+    pub fn secret(raw: impl Into<String>) -> Self {
+        Self::new(raw, "***")
+    }
+
+    pub fn configured(raw: impl Into<String>) -> Self {
+        Self::new(raw, "<configured>")
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.raw
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.raw.trim().is_empty()
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.raw.is_empty() {
+            f.write_str("\"\"")
+        } else {
+            write!(f, "{:?}", self.redacted_label)
+        }
+    }
+}
+
+impl Serialize for SecretString {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.raw.is_empty() {
+            serializer.serialize_str("")
+        } else {
+            serializer.serialize_str(self.redacted_label)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StationConfig {
+    pub ip: SecretString,
+    pub mac: SecretString,
+    pub esphome_port: u16,
+    pub noise_psk: SecretString,
+    pub reconnect_min_sec: f64,
+    pub reconnect_max_sec: f64,
+    pub mock_mode: bool,
+    pub room_correction_url: String,
+    pub room_correction_timeout_secs: u64,
+}
+
+impl Default for StationConfig {
+    fn default() -> Self {
+        Self {
+            ip: SecretString::configured(""),
+            mac: SecretString::configured(""),
+            esphome_port: 6053,
+            noise_psk: SecretString::secret(""),
+            reconnect_min_sec: 1.0,
+            reconnect_max_sec: 30.0,
+            mock_mode: false,
+            room_correction_url: String::new(),
+            room_correction_timeout_secs: 90,
+        }
+    }
+}
+
+impl StationConfig {
+    pub fn is_configured(&self) -> bool {
+        if self.mock_mode {
+            return false;
+        }
+        let normalized = self.ip.expose().trim().to_ascii_lowercase();
+        !PLACEHOLDER_HOSTS.contains(&normalized.as_str()) && !normalized.contains("x.x")
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub public_port: u16,
+    pub admin_host: String,
+    pub admin_port: u16,
+    pub admin_public_port: u16,
+    pub admin_public_url: String,
+    pub admin_token: SecretString,
+    pub announce_public_base_url: String,
+    pub announce_public_host: String,
+    pub announce_public_port: u16,
+    pub tts_clip_ttl_sec: f64,
+    pub log_level: String,
+    pub demo_mode: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "0.0.0.0".to_string(),
+            port: 8095,
+            public_port: 18095,
+            admin_host: "127.0.0.1".to_string(),
+            admin_port: 8099,
+            admin_public_port: 18099,
+            admin_public_url: String::new(),
+            admin_token: SecretString::secret(""),
+            announce_public_base_url: String::new(),
+            announce_public_host: String::new(),
+            announce_public_port: 18095,
+            tts_clip_ttl_sec: 60.0,
+            log_level: "INFO".to_string(),
+            demo_mode: false,
+        }
+    }
+}
+
+impl ServerConfig {
+    pub fn is_valid_lan_host(host: &str) -> bool {
+        let normalized = host.trim().to_ascii_lowercase();
+        if normalized.is_empty()
+            || PLACEHOLDER_HOSTS.contains(&normalized.as_str())
+            || LOOPBACK_HOSTS.contains(&normalized.as_str())
+        {
+            return false;
+        }
+        !normalized.contains("x.x")
+    }
+
+    pub fn is_announce_host_configured(&self) -> bool {
+        let base = self.announce_public_base_url.trim();
+        if !base.is_empty() {
+            if let Ok(parsed) = Url::parse(base) {
+                if (parsed.scheme() == "http" || parsed.scheme() == "https")
+                    && parsed.host_str().is_some()
+                {
+                    return Self::is_valid_lan_host(parsed.host_str().unwrap_or(""));
+                }
+            }
+            return false;
+        }
+        Self::is_valid_lan_host(&self.announce_public_host)
+    }
+
+    pub fn announce_base_url(&self) -> Result<String, String> {
+        let base = self.announce_public_base_url.trim();
+        if !base.is_empty() {
+            if let Ok(parsed) = Url::parse(base) {
+                if (parsed.scheme() == "http" || parsed.scheme() == "https")
+                    && parsed
+                        .host_str()
+                        .map(Self::is_valid_lan_host)
+                        .unwrap_or(false)
+                {
+                    return Ok(base.trim_end_matches('/').to_string());
+                }
+            }
+            return Err(
+                "ANNOUNCE_PUBLIC_BASE_URL must be an http/https URL with a reachable LAN host (not localhost or 127.0.0.1)"
+                    .to_string(),
+            );
+        }
+        let host = self.announce_public_host.trim();
+        if Self::is_valid_lan_host(host) {
+            return Ok(format!("http://{host}:{}", self.announce_public_port));
+        }
+        Err(
+            "ANNOUNCE_PUBLIC_HOST / ANNOUNCE_PUBLIC_BASE_URL is not configured; Chromecast requires a LAN host/IP (not 127.0.0.1 or localhost)"
+                .to_string(),
+        )
+    }
+
+    pub fn cast_stream_url_for(&self, session_token: &str, transport: &str) -> Result<String, String> {
+        let base = self.announce_base_url()?;
+        if transport == "hls" {
+            Ok(format!("{base}/cast/{session_token}/hls/index.m3u8"))
+        } else {
+            Ok(format!("{base}/cast/{session_token}/stream.mp4"))
+        }
+    }
+
+    pub fn announce_url_for(&self, clip_id: &str) -> String {
+        let base = self.announce_public_base_url.trim();
+        if !base.is_empty() {
+            return format!("{}/tts/{clip_id}.wav", base.trim_end_matches('/'));
+        }
+        let host = self.announce_public_host.trim();
+        if Self::is_valid_lan_host(host) {
+            return format!("http://{host}:{}/tts/{clip_id}.wav", self.announce_public_port);
+        }
+        format!("http://127.0.0.1:{}/tts/{clip_id}.wav", self.port)
+    }
+
+    pub fn admin_ui_public_url(&self) -> Option<String> {
+        let explicit = self.admin_public_url.trim();
+        if !explicit.is_empty() {
+            if let Ok(parsed) = Url::parse(explicit) {
+                if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+                    return Some(explicit.to_string());
+                }
+            }
+        }
+        let host = self.announce_public_host.trim();
+        if Self::is_valid_lan_host(host) {
+            if self.admin_public_port == 80 {
+                return Some(format!("http://{host}/"));
+            }
+            return Some(format!("http://{host}:{}/", self.admin_public_port));
+        }
+        None
+    }
+}
+
+pub const DEFAULT_CODEX_WORKING_MODEL: &str = "gpt-6.3-astra";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CodexConfig {
+    pub transport: String,
+    pub bin_path: String,
+    pub workdir: PathBuf,
+    pub codex_home: PathBuf,
+    pub skills_dir: PathBuf,
+    pub ws_url: String,
+    pub ws_bearer_token: SecretString,
+    /// Working/agentic Codex model for interactive thread (`thread/start` & `turn/start`),
+    /// realtime delegation, and background tasks. Defaults to `"gpt-6.3-astra"`.
+    pub working_model: String,
+    /// Optional Codex service tier for interactive voice turns (e.g. `"fast"`).
+    /// Empty string inherits the server default.
+    pub voice_service_tier: String,
+    pub interactive_effort: String,
+    pub approval_policy: String,
+    pub sandbox_mode: String,
+    pub tool_progress_feedback_sec: f64,
+    pub approval_timeout_sec: f64,
+    pub mock_mode: bool,
+    /// Trigger `thread/compact/start` when last turn input tokens >= threshold (0 = disabled).
+    pub voice_thread_compact_tokens: u64,
+    /// Trigger `thread/compact/start` after N turns since thread start/last compact (0 = disabled).
+    pub voice_thread_compact_turns: u32,
+    /// Rotate to a fresh voice thread when last turn input tokens >= threshold (0 = disabled).
+    pub voice_thread_rotate_max_tokens: u64,
+    /// Rotate to a fresh voice thread after N total turns (0 = disabled).
+    pub voice_thread_rotate_max_turns: u32,
+    /// Rotate to a fresh voice thread once thread age reaches N hours (0 = disabled).
+    pub voice_thread_rotate_max_age_hours: u64,
+    /// Idle delay (seconds) after returning to Idle before running background thread maintenance.
+    pub voice_thread_maintenance_idle_sec: f64,
+}
+
+impl Default for CodexConfig {
+    fn default() -> Self {
+        Self {
+            transport: "stdio".to_string(),
+            bin_path: "codex".to_string(),
+            workdir: PathBuf::from("/workspace"),
+            codex_home: PathBuf::from("/var/lib/engram/codex"),
+            skills_dir: PathBuf::from("/var/lib/engram/skills"),
+            ws_url: String::new(),
+            ws_bearer_token: SecretString::secret(""),
+            working_model: DEFAULT_CODEX_WORKING_MODEL.to_string(),
+            voice_service_tier: String::new(),
+            interactive_effort: "low".to_string(),
+            approval_policy: "never".to_string(),
+            sandbox_mode: "danger-full-access".to_string(),
+            tool_progress_feedback_sec: 3.0,
+            approval_timeout_sec: 30.0,
+            mock_mode: false,
+            voice_thread_compact_tokens: 35_000,
+            voice_thread_compact_turns: 12,
+            voice_thread_rotate_max_tokens: 75_000,
+            voice_thread_rotate_max_turns: 35,
+            voice_thread_rotate_max_age_hours: 24,
+            voice_thread_maintenance_idle_sec: 15.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoicePipelineMode {
+    #[default]
+    Local,
+    CodexRealtime,
+}
+
+impl VoicePipelineMode {
+    pub fn from_env_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "codex_realtime" | "codex-realtime" | "realtime" => Self::CodexRealtime,
+            _ => Self::Local,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::CodexRealtime => "codex_realtime",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceConfig {
+    pub models_dir: PathBuf,
+    pub vad_threshold: f64,
+    pub vad_min_speech_ms: u32,
+    pub vad_silence_end_ms: u32,
+    pub vad_no_speech_timeout_sec: f64,
+    pub vad_max_utterance_sec: f64,
+    pub stt_engine: String,
+    pub stt_model: String,
+    pub tts_engine: String,
+    pub tts_speaker: String,
+    pub tts_sample_rate: u32,
+    pub tts_streaming_single_http: bool,
+    pub pipeline_mode: VoicePipelineMode,
+    pub codex_realtime_voice: String,
+    pub codex_realtime_fallback_local: bool,
+    pub codex_realtime_prompt: String,
+    pub codex_realtime_idle_timeout_sec: f64,
+    pub codex_realtime_input_gain: f32,
+    pub codex_realtime_agc_max_gain: f32,
+    pub codex_realtime_noise_gate_peak: u16,
+    pub codex_realtime_output_gain: f32,
+    pub voice_settings_file: PathBuf,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            models_dir: PathBuf::from("/var/lib/engram/models"),
+            vad_threshold: 0.5,
+            vad_min_speech_ms: 150,
+            vad_silence_end_ms: 700,
+            vad_no_speech_timeout_sec: 6.0,
+            vad_max_utterance_sec: 45.0,
+            stt_engine: "gigaam_onnx".to_string(),
+            stt_model: "v2_ctc".to_string(),
+            tts_engine: "silero".to_string(),
+            tts_speaker: "baya".to_string(),
+            tts_sample_rate: 24000,
+            tts_streaming_single_http: true,
+            pipeline_mode: VoicePipelineMode::Local,
+            codex_realtime_voice: "marin".to_string(),
+            codex_realtime_fallback_local: true,
+            codex_realtime_prompt: "Ты голосовой ассистент ENGRAM для умного дома. Отвечай кратко, естественно и по делу на русском языке, без markdown-разметки.".to_string(),
+            codex_realtime_idle_timeout_sec: 600.0,
+            codex_realtime_input_gain: 3.0,
+            codex_realtime_agc_max_gain: 48.0,
+            codex_realtime_noise_gate_peak: crate::codex::realtime_webrtc::DEFAULT_NOISE_GATE_PEAK,
+            codex_realtime_output_gain: 2.5,
+            voice_settings_file: PathBuf::from("/var/lib/engram/data/voice_settings.json"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MlWorkerConfig {
+    pub url: String,
+    pub timeout_sec: f64,
+    pub vad_timeout_sec: f64,
+    pub mock_mode: bool,
+}
+
+impl Default for MlWorkerConfig {
+    fn default() -> Self {
+        Self {
+            url: "http://engram-ml-worker:8093".to_string(),
+            timeout_sec: 60.0,
+            vad_timeout_sec: 5.0,
+            mock_mode: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaPlaybackMode {
+    #[default]
+    Link,
+    Browser,
+}
+
+impl MediaPlaybackMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Link => "link",
+            Self::Browser => "browser",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "link" => Some(Self::Link),
+            "browser" => Some(Self::Browser),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserMusicService {
+    #[default]
+    YoutubeMusic,
+    YandexMusic,
+    VkMusic,
+    Youtube,
+    Auto,
+}
+
+impl BrowserMusicService {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::YoutubeMusic => "youtube_music",
+            Self::YandexMusic => "yandex_music",
+            Self::VkMusic => "vk_music",
+            Self::Youtube => "youtube",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub fn service_url(self) -> Option<&'static str> {
+        match self {
+            Self::YoutubeMusic => Some("https://music.youtube.com"),
+            Self::YandexMusic => Some("https://music.yandex.ru"),
+            Self::VkMusic => Some("https://vk.com/audio"),
+            Self::Youtube => Some("https://www.youtube.com"),
+            Self::Auto => None,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "youtube_music" => Some(Self::YoutubeMusic),
+            "yandex_music" => Some(Self::YandexMusic),
+            "vk_music" => Some(Self::VkMusic),
+            "youtube" => Some(Self::Youtube),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaPlaybackSettings {
+    pub mode: MediaPlaybackMode,
+    pub browser_music_service: BrowserMusicService,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceSettings {
+    pub pipeline_mode: VoicePipelineMode,
+}
+
+fn load_json_settings<T: serde::de::DeserializeOwned>(path: &Path, defaults: T, label: &str) -> T {
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return defaults,
+        Err(err) => {
+            tracing::warn!(
+                "Failed to read {label} from {}: {err}; using defaults",
+                path.display()
+            );
+            return defaults;
+        }
+    };
+    match serde_json::from_str::<T>(&raw) {
+        Ok(settings) => settings,
+        Err(err) => {
+            tracing::warn!(
+                "Failed to parse {label} from {}: {err}; using defaults",
+                path.display()
+            );
+            defaults
+        }
+    }
+}
+
+fn save_json_settings<T: Serialize>(path: &Path, settings: &T, tmp_prefix: &str) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let content = serde_json::to_string_pretty(settings)?;
+    let tmp_path = parent.join(format!(
+        ".{tmp_prefix}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(content.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+pub fn load_media_playback_settings(
+    path: &Path,
+    defaults: MediaPlaybackSettings,
+) -> MediaPlaybackSettings {
+    load_json_settings(path, defaults, "media settings")
+}
+
+pub fn save_media_playback_settings(
+    path: &Path,
+    settings: &MediaPlaybackSettings,
+) -> anyhow::Result<()> {
+    save_json_settings(path, settings, "media_settings")
+}
+
+pub fn load_voice_settings(path: &Path, defaults: VoiceSettings) -> VoiceSettings {
+    load_json_settings(path, defaults, "voice settings")
+}
+
+pub fn save_voice_settings(path: &Path, settings: &VoiceSettings) -> anyhow::Result<()> {
+    save_json_settings(path, settings, "voice_settings")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DialogueRuntimeSettings {
+    pub mode: crate::dialogue::policy::DialogueMode,
+    pub follow_up_min_sec: f32,
+    pub follow_up_base_sec: f32,
+    pub follow_up_ask_bonus_sec: f32,
+    pub follow_up_max_sec: f32,
+    pub follow_up_vad_threshold: f32,
+    pub follow_up_vad_min_speech_ms: u32,
+    pub closing_ack_mode: crate::dialogue::policy::ClosingAckMode,
+}
+
+impl Default for DialogueRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            mode: crate::dialogue::policy::DialogueMode::Continuous,
+            follow_up_min_sec: 3.0,
+            follow_up_base_sec: 4.0,
+            follow_up_ask_bonus_sec: 3.0,
+            follow_up_max_sec: 8.0,
+            follow_up_vad_threshold: 0.55,
+            follow_up_vad_min_speech_ms: 220,
+            closing_ack_mode: crate::dialogue::policy::ClosingAckMode::Brief,
+        }
+    }
+}
+
+impl DialogueRuntimeSettings {
+    pub fn from_dialogue_config(cfg: &DialogueConfig) -> Self {
+        let mut s = Self::default();
+        let base = cfg.follow_up_timeout_sec as f32;
+        if base.is_finite() && base > 0.0 {
+            if base < s.follow_up_min_sec {
+                s.follow_up_min_sec = base;
+                s.follow_up_base_sec = base;
+                s.follow_up_max_sec = base;
+                s.follow_up_ask_bonus_sec = 0.0;
+            } else {
+                s.follow_up_base_sec = base.clamp(s.follow_up_min_sec, s.follow_up_max_sec);
+            }
+        }
+        s
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.follow_up_min_sec.is_finite()
+            || !self.follow_up_base_sec.is_finite()
+            || !self.follow_up_ask_bonus_sec.is_finite()
+            || !self.follow_up_max_sec.is_finite()
+            || !self.follow_up_vad_threshold.is_finite()
+        {
+            return Err("non_finite_value".to_string());
+        }
+        if !(1.0..=30.0).contains(&self.follow_up_min_sec) {
+            return Err("follow_up_min_sec_out_of_range".to_string());
+        }
+        if !(1.0..=30.0).contains(&self.follow_up_base_sec) {
+            return Err("follow_up_base_sec_out_of_range".to_string());
+        }
+        if !(2.0..=60.0).contains(&self.follow_up_max_sec) {
+            return Err("follow_up_max_sec_out_of_range".to_string());
+        }
+        if self.follow_up_min_sec > self.follow_up_base_sec
+            || self.follow_up_base_sec > self.follow_up_max_sec
+        {
+            return Err("follow_up_bounds_invalid".to_string());
+        }
+        if !(0.0..=20.0).contains(&self.follow_up_ask_bonus_sec) {
+            return Err("follow_up_ask_bonus_sec_out_of_range".to_string());
+        }
+        if !(0.1..=0.95).contains(&self.follow_up_vad_threshold) {
+            return Err("follow_up_vad_threshold_out_of_range".to_string());
+        }
+        if !(32..=2000).contains(&self.follow_up_vad_min_speech_ms) {
+            return Err("follow_up_vad_min_speech_ms_out_of_range".to_string());
+        }
+        Ok(())
+    }
+}
+
+pub fn load_dialogue_settings(
+    path: &Path,
+    defaults: DialogueRuntimeSettings,
+) -> DialogueRuntimeSettings {
+    let loaded = load_json_settings(path, defaults, "dialogue settings");
+    if loaded.validate().is_ok() {
+        loaded
+    } else {
+        defaults
+    }
+}
+
+pub fn save_dialogue_settings(
+    path: &Path,
+    settings: &DialogueRuntimeSettings,
+) -> anyhow::Result<()> {
+    save_json_settings(path, settings, "dialogue_settings")
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaConfig {
+    pub music_assistant_url: String,
+    pub music_assistant_token: SecretString,
+    pub music_assistant_auth_file: PathBuf,
+    pub music_assistant_player_name: String,
+    pub browser_bridge_url: String,
+    pub browser_bridge_stream_url: String,
+    pub duck_volume_level: u8,
+    pub media_cache_dir: PathBuf,
+    pub media_cache_max_bytes: u64,
+    pub media_cache_base_url: String,
+    pub media_settings_file: PathBuf,
+    pub browser_cast_file: PathBuf,
+    pub default_playback_mode: MediaPlaybackMode,
+    pub default_browser_music_service: BrowserMusicService,
+    pub sendspin_preferred_format: String,
+    pub browser_audio_idle_stop_sec: u64,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            music_assistant_url: "http://music-assistant:8095".to_string(),
+            music_assistant_token: SecretString::secret(""),
+            music_assistant_auth_file: PathBuf::from("/var/lib/engram/data/ma_auth.json"),
+            music_assistant_player_name: "Яндекс Станция 2".to_string(),
+            browser_bridge_url: "http://browser-audio-bridge:8098".to_string(),
+            browser_bridge_stream_url: String::new(),
+            duck_volume_level: 20,
+            media_cache_dir: PathBuf::from("/var/lib/engram/data/media_cache"),
+            media_cache_max_bytes: 1_073_741_824,
+            media_cache_base_url: "http://engram-core:8095".to_string(),
+            media_settings_file: PathBuf::from("/var/lib/engram/data/media_settings.json"),
+            browser_cast_file: PathBuf::from("/var/lib/engram/data/browser_cast.json"),
+            default_playback_mode: MediaPlaybackMode::default(),
+            default_browser_music_service: BrowserMusicService::default(),
+            sendspin_preferred_format: "opus:48000:16:2".to_string(),
+            browser_audio_idle_stop_sec: 180,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DialogueConfig {
+    pub follow_up_timeout_sec: f64,
+    pub approval_timeout_sec: f64,
+    pub notify_idle_silence_sec: f64,
+    pub notify_coalesce_window_sec: f64,
+    pub notify_max_queue_size: usize,
+    pub dialogue_settings_file: PathBuf,
+}
+
+impl Default for DialogueConfig {
+    fn default() -> Self {
+        Self {
+            follow_up_timeout_sec: 4.0,
+            approval_timeout_sec: 15.0,
+            notify_idle_silence_sec: 1.5,
+            notify_coalesce_window_sec: 12.0,
+            notify_max_queue_size: 32,
+            dialogue_settings_file: PathBuf::from("/var/lib/engram/data/dialogue_settings.json"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AppConfig {
+    pub station: StationConfig,
+    pub server: ServerConfig,
+    pub codex: CodexConfig,
+    pub voice: VoiceConfig,
+    pub ml_worker: MlWorkerConfig,
+    pub media: MediaConfig,
+    pub dialogue: DialogueConfig,
+    pub memory: MemoryConfig,
+    pub t3: T3Config,
+    pub bark: BarkConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BarkConfig {
+    pub server_url: String,
+    pub public_hosts: Vec<String>,
+    pub device_key: SecretString,
+    pub default_group: String,
+    pub default_sound: String,
+    pub notify_background_tasks: bool,
+    pub timeout_sec: f64,
+}
+
+impl Default for BarkConfig {
+    fn default() -> Self {
+        Self {
+            server_url: "http://engram-bark:8080".to_string(),
+            public_hosts: Vec::new(),
+            device_key: SecretString::secret(""),
+            default_group: "ENGRAM".to_string(),
+            default_sound: String::new(),
+            notify_background_tasks: true,
+            timeout_sec: 10.0,
+        }
+    }
+}
+
+pub fn normalize_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host_part = if trimmed.contains("://") {
+        Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(ToString::to_string))?
+    } else {
+        let without_path = trimmed.split('/').next().unwrap_or(trimmed).trim();
+        if let Some(rest) = without_path.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("").to_string()
+        } else {
+            without_path.split(':').next().unwrap_or("").to_string()
+        }
+    };
+    let normalized = host_part.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+impl BarkConfig {
+    pub fn is_configured(&self) -> bool {
+        let url = self.server_url.trim();
+        !url.is_empty() && !self.device_key.is_empty()
+    }
+
+    pub fn parse_public_hosts(raw: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for token in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            if let Some(host) = normalize_hostname(token) {
+                if !out.contains(&host) {
+                    out.push(host);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn matches_public_host(&self, raw_host_header: &str) -> bool {
+        if self.public_hosts.is_empty() {
+            return false;
+        }
+        let Some(host) = normalize_hostname(raw_host_header) else {
+            return false;
+        };
+        self.public_hosts.iter().any(|h| h == &host)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct T3Config {
+    pub bridge_url: String,
+    pub bridge_token: SecretString,
+    pub connect_timeout_ms: u64,
+    pub request_timeout_ms: u64,
+    pub watch_poll_interval_sec: u64,
+}
+
+impl Default for T3Config {
+    fn default() -> Self {
+        Self {
+            bridge_url: "http://host.docker.internal:18100".to_string(),
+            bridge_token: SecretString::secret(String::new()),
+            connect_timeout_ms: 2500,
+            request_timeout_ms: 30_000,
+            watch_poll_interval_sec: 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryConfig {
+    pub obsidian_vault_path: PathBuf,
+    pub local_embedding_model: String,
+    pub hf_home: PathBuf,
+    pub xdg_cache_home: PathBuf,
+    pub voice_thread_file: PathBuf,
+    pub qdrant_url: String,
+    pub qdrant_collection: String,
+    pub qdrant_api_key: SecretString,
+    pub qdrant_mock: bool,
+    pub consolidate_idle_sec: f64,
+    pub consolidate_max_turns: usize,
+    pub semantic_cache_file: PathBuf,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            obsidian_vault_path: PathBuf::from("/var/lib/engram/vault"),
+            local_embedding_model: "Xenova/multilingual-e5-small".to_string(),
+            hf_home: PathBuf::from("/var/lib/engram/models/hf"),
+            xdg_cache_home: PathBuf::from("/var/lib/engram/models/xdg"),
+            voice_thread_file: PathBuf::from("/var/lib/engram/data/voice_thread.json"),
+            qdrant_url: "http://engram-qdrant:6333".to_string(),
+            qdrant_collection: "engram_memory".to_string(),
+            qdrant_api_key: SecretString::secret(""),
+            qdrant_mock: false,
+            consolidate_idle_sec: 35.0,
+            consolidate_max_turns: 8,
+            semantic_cache_file: PathBuf::from("/var/lib/engram/data/semantic_memory_cache.json"),
+        }
+    }
+}
+
+/// Sanitize `CODEX_REALTIME_INPUT_GAIN` into `0.5..=8.0`, falling back to `3.0` on non-finite values.
+pub fn sanitize_realtime_input_gain(raw: f64) -> f32 {
+    if raw.is_finite() {
+        (raw as f32).clamp(0.5, 8.0)
+    } else {
+        3.0
+    }
+}
+
+/// Sanitize `CODEX_REALTIME_AGC_MAX_GAIN` into `1.0..=64.0`, falling back to `48.0` on non-finite values.
+pub fn sanitize_realtime_agc_max_gain(raw: f64) -> f32 {
+    if raw.is_finite() {
+        (raw as f32).clamp(1.0, 64.0)
+    } else {
+        48.0
+    }
+}
+
+/// Sanitize `CODEX_REALTIME_NOISE_GATE_PEAK` into `1..=4000`, falling back to
+/// `DEFAULT_NOISE_GATE_PEAK` (55) when `0`.
+pub fn sanitize_realtime_noise_gate_peak(raw: u16) -> u16 {
+    if raw == 0 {
+        crate::codex::realtime_webrtc::DEFAULT_NOISE_GATE_PEAK
+    } else {
+        raw.clamp(1, 4000)
+    }
+}
+
+impl AppConfig {
+    pub fn load() -> Self {
+        match Self::load_with_env() {
+            Ok((cfg, _, _)) => cfg,
+            Err(err) => {
+                eprintln!("Configuration error: {err}");
+                let merged: HashMap<String, String> = std::env::vars().collect();
+                Self::load_from_map(&merged)
+            }
+        }
+    }
+
+    /// Load configuration using the full precedence chain:
+    /// built-in defaults -> compose `ENGRAM_DEFAULT_*` -> `engram.yaml` -> explicit OS env.
+    /// Returns the parsed `AppConfig`, the resolved env map (for templates & child processes),
+    /// and the loaded YAML config path (if any).
+    pub fn load_with_env() -> anyhow::Result<(Self, HashMap<String, String>, Option<PathBuf>)> {
+        let os_env: HashMap<String, String> = std::env::vars().collect();
+        let (merged, yaml_path) = crate::yaml_config::build_merged_env_map(&os_env)?;
+        let cfg = Self::load_from_map(&merged);
+        Ok((cfg, merged, yaml_path))
+    }
+
+    pub fn load_from_map(env: &HashMap<String, String>) -> Self {
+        let get = |key: &str| -> Option<&str> {
+            env.get(key)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+        };
+        let get_str = |key: &str, default: &str| -> String {
+            get(key).map(ToString::to_string).unwrap_or_else(|| default.to_string())
+        };
+        let get_bool = |key: &str, default: bool| -> bool {
+            get(key).map(parse_bool).unwrap_or(default)
+        };
+        let get_u16 = |key: &str, default: u16| -> u16 {
+            get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let get_u32 = |key: &str, default: u32| -> u32 {
+            get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let get_u8 = |key: &str, default: u8| -> u8 {
+            get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let get_u64 = |key: &str, default: u64| -> u64 {
+            get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let get_usize = |key: &str, default: usize| -> usize {
+            get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+        let get_f64 = |key: &str, default: f64| -> f64 {
+            get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
+        };
+
+        let public_port = get_u16("ENGRAM_PUBLIC_PORT", 18095);
+        let announce_public_port = get("ANNOUNCE_PUBLIC_PORT")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(public_port);
+        let admin_port = get_u16("ENGRAM_ADMIN_HTTP_PORT", 8099);
+        let admin_public_port = get("ENGRAM_ADMIN_PUBLIC_PORT")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(admin_port);
+
+        Self {
+            station: StationConfig {
+                ip: SecretString::configured(get_str("STATION_IP", "")),
+                mac: SecretString::configured(get_str("STATION_MAC", "")),
+                esphome_port: get_u16("STATION_ESPHOME_PORT", 6053),
+                noise_psk: SecretString::secret(get_str("STATION_ESPHOME_NOISE_PSK", "")),
+                reconnect_min_sec: get_f64("STATION_RECONNECT_MIN_SEC", 1.0),
+                reconnect_max_sec: get_f64("STATION_RECONNECT_MAX_SEC", 30.0),
+                mock_mode: get_bool("ENGRAM_STATION_MOCK", false),
+                room_correction_url: get_str("STATION_ROOM_CORRECTION_URL", ""),
+                room_correction_timeout_secs: get_u64("STATION_ROOM_CORRECTION_TIMEOUT_SECS", 90),
+            },
+            server: ServerConfig {
+                host: get_str("ENGRAM_HOST", "0.0.0.0"),
+                port: get_u16("ENGRAM_TTS_HTTP_PORT", 8095),
+                public_port,
+                admin_host: get_str("ENGRAM_ADMIN_HOST", "127.0.0.1"),
+                admin_port,
+                admin_public_port,
+                admin_public_url: get_str("ENGRAM_ADMIN_PUBLIC_URL", ""),
+                admin_token: SecretString::secret(get_str("ENGRAM_ADMIN_TOKEN", "")),
+                announce_public_base_url: get_str("ANNOUNCE_PUBLIC_BASE_URL", ""),
+                announce_public_host: get_str("ANNOUNCE_PUBLIC_HOST", ""),
+                announce_public_port,
+                tts_clip_ttl_sec: get_f64("ENGRAM_TTS_CLIP_TTL_SEC", 60.0),
+                log_level: get_str("ENGRAM_LOG_LEVEL", "INFO"),
+                demo_mode: get_bool("ENGRAM_DEMO_MODE", false),
+            },
+            codex: CodexConfig {
+                transport: get_str("CODEX_TRANSPORT", "stdio"),
+                bin_path: get_str("CODEX_BIN", "codex"),
+                workdir: PathBuf::from(get_str("CODEX_WORKDIR", "/workspace")),
+                codex_home: PathBuf::from(get_str("CODEX_HOME", "/var/lib/engram/codex")),
+                skills_dir: PathBuf::from(get_str("ENGRAM_SKILLS_DIR", "/var/lib/engram/skills")),
+                ws_url: get_str("CODEX_WS_URL", ""),
+                ws_bearer_token: SecretString::secret(get_str("CODEX_WS_BEARER_TOKEN", "")),
+                working_model: get("CODEX_WORKING_MODEL")
+                    .or_else(|| get("CODEX_VOICE_MODEL"))
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| DEFAULT_CODEX_WORKING_MODEL.to_string()),
+                voice_service_tier: get_str("CODEX_VOICE_SERVICE_TIER", ""),
+                interactive_effort: get_str("CODEX_INTERACTIVE_EFFORT", "low"),
+                approval_policy: get_str("CODEX_APPROVAL_POLICY", "never"),
+                sandbox_mode: get_str("CODEX_SANDBOX_MODE", "danger-full-access"),
+                tool_progress_feedback_sec: get_f64("CODEX_TOOL_PROGRESS_SEC", 3.0),
+                approval_timeout_sec: get_f64("CODEX_APPROVAL_TIMEOUT_SEC", 30.0),
+                mock_mode: get_bool("ENGRAM_CODEX_MOCK", false),
+                voice_thread_compact_tokens: get_u64("CODEX_VOICE_THREAD_COMPACT_TOKENS", 35_000),
+                voice_thread_compact_turns: get_u32("CODEX_VOICE_THREAD_COMPACT_TURNS", 12),
+                voice_thread_rotate_max_tokens: get_u64(
+                    "CODEX_VOICE_THREAD_ROTATE_MAX_TOKENS",
+                    75_000,
+                ),
+                voice_thread_rotate_max_turns: get_u32("CODEX_VOICE_THREAD_ROTATE_MAX_TURNS", 35),
+                voice_thread_rotate_max_age_hours: get_u64(
+                    "CODEX_VOICE_THREAD_ROTATE_MAX_AGE_HOURS",
+                    24,
+                ),
+                voice_thread_maintenance_idle_sec: get_f64(
+                    "CODEX_VOICE_THREAD_MAINTENANCE_IDLE_SEC",
+                    15.0,
+                )
+                .clamp(0.0, 600.0),
+            },
+            voice: VoiceConfig {
+                models_dir: PathBuf::from(get_str("ENGRAM_MODELS_DIR", "/var/lib/engram/models")),
+                vad_threshold: get_f64("VAD_THRESHOLD", 0.5),
+                vad_min_speech_ms: get_u32("VAD_MIN_SPEECH_MS", 150),
+                vad_silence_end_ms: get_u32("VAD_SILENCE_END_MS", 700),
+                vad_no_speech_timeout_sec: get_f64("VAD_NO_SPEECH_TIMEOUT_SEC", 6.0),
+                vad_max_utterance_sec: get_f64("VAD_MAX_UTTERANCE_SEC", 45.0),
+                stt_engine: get_str("STT_ENGINE", "gigaam_onnx"),
+                stt_model: get_str("STT_MODEL", "v2_ctc"),
+                tts_engine: get_str("TTS_ENGINE", "silero"),
+                tts_speaker: get_str("TTS_SPEAKER", "baya"),
+                tts_sample_rate: get_u32("TTS_SAMPLE_RATE", 24000),
+                tts_streaming_single_http: get_bool("TTS_STREAMING_SINGLE_HTTP", true),
+                pipeline_mode: VoicePipelineMode::from_env_str(&get_str(
+                    "VOICE_PIPELINE_MODE",
+                    "local",
+                )),
+                codex_realtime_voice: get_str("CODEX_REALTIME_VOICE", "marin"),
+                codex_realtime_fallback_local: get_bool("CODEX_REALTIME_FALLBACK_LOCAL", true),
+                codex_realtime_prompt: get_str(
+                    "CODEX_REALTIME_PROMPT",
+                    "Ты голосовой ассистент ENGRAM для умного дома. Отвечай кратко, естественно и по делу на русском языке, без markdown-разметки.",
+                ),
+                codex_realtime_idle_timeout_sec: get_f64("CODEX_REALTIME_IDLE_TIMEOUT_SEC", 600.0),
+                codex_realtime_input_gain: sanitize_realtime_input_gain(get_f64(
+                    "CODEX_REALTIME_INPUT_GAIN",
+                    3.0,
+                )),
+                codex_realtime_agc_max_gain: sanitize_realtime_agc_max_gain(get_f64(
+                    "CODEX_REALTIME_AGC_MAX_GAIN",
+                    48.0,
+                )),
+                codex_realtime_noise_gate_peak: sanitize_realtime_noise_gate_peak(get_u16(
+                    "CODEX_REALTIME_NOISE_GATE_PEAK",
+                    crate::codex::realtime_webrtc::DEFAULT_NOISE_GATE_PEAK,
+                )),
+                codex_realtime_output_gain: get_f64("CODEX_REALTIME_OUTPUT_GAIN", 2.5)
+                    .clamp(0.5, 6.0) as f32,
+                voice_settings_file: PathBuf::from(get_str(
+                    "VOICE_SETTINGS_FILE",
+                    "/var/lib/engram/data/voice_settings.json",
+                )),
+            },
+            ml_worker: MlWorkerConfig {
+                url: get_str("ML_WORKER_URL", "http://engram-ml-worker:8093"),
+                timeout_sec: get_f64("ML_WORKER_TIMEOUT_SEC", 60.0),
+                vad_timeout_sec: get_f64("ML_WORKER_VAD_TIMEOUT_SEC", 5.0),
+                mock_mode: get_bool("ENGRAM_ML_MOCK", false),
+            },
+            media: MediaConfig {
+                music_assistant_url: get_str("MUSIC_ASSISTANT_URL", "http://music-assistant:8095"),
+                music_assistant_token: SecretString::secret(get_str("MUSIC_ASSISTANT_TOKEN", "")),
+                music_assistant_auth_file: PathBuf::from(get_str(
+                    "MUSIC_ASSISTANT_AUTH_FILE",
+                    "/var/lib/engram/data/ma_auth.json",
+                )),
+                music_assistant_player_name: get_str(
+                    "MUSIC_ASSISTANT_PLAYER_NAME",
+                    "Яндекс Станция 2",
+                ),
+                browser_bridge_url: get_str(
+                    "BROWSER_AUDIO_BRIDGE_URL",
+                    "http://browser-audio-bridge:8098",
+                ),
+                browser_bridge_stream_url: get_str("BROWSER_AUDIO_STREAM_URL", ""),
+                duck_volume_level: get_u8("MEDIA_DUCK_VOLUME", 20),
+                media_cache_dir: PathBuf::from(get_str(
+                    "MEDIA_CACHE_DIR",
+                    "/var/lib/engram/data/media_cache",
+                )),
+                media_cache_max_bytes: get_u64("MEDIA_CACHE_MAX_BYTES", 1_073_741_824),
+                media_cache_base_url: get_str("MEDIA_CACHE_BASE_URL", "http://engram-core:8095"),
+                media_settings_file: PathBuf::from(get_str(
+                    "MEDIA_SETTINGS_FILE",
+                    "/var/lib/engram/data/media_settings.json",
+                )),
+                browser_cast_file: PathBuf::from(get_str(
+                    "BROWSER_CAST_FILE",
+                    "/var/lib/engram/data/browser_cast.json",
+                )),
+                default_playback_mode: {
+                    let raw = get_str("MEDIA_PLAYBACK_MODE", "link");
+                    MediaPlaybackMode::parse(&raw).unwrap_or_else(|| {
+                        tracing::warn!("Invalid MEDIA_PLAYBACK_MODE={raw:?}; defaulting to 'link'");
+                        MediaPlaybackMode::Link
+                    })
+                },
+                default_browser_music_service: {
+                    let raw = get_str("BROWSER_MUSIC_SERVICE", "youtube_music");
+                    BrowserMusicService::parse(&raw).unwrap_or_else(|| {
+                        tracing::warn!(
+                            "Invalid BROWSER_MUSIC_SERVICE={raw:?}; defaulting to 'youtube_music'"
+                        );
+                        BrowserMusicService::YoutubeMusic
+                    })
+                },
+                sendspin_preferred_format: match env.get("SENDSPIN_PREFERRED_FORMAT") {
+                    Some(raw) => raw.trim().to_string(),
+                    None => "opus:48000:16:2".to_string(),
+                },
+                browser_audio_idle_stop_sec: get_u64("BROWSER_AUDIO_IDLE_STOP_SEC", 180),
+            },
+            dialogue: DialogueConfig {
+                follow_up_timeout_sec: get_f64("FOLLOW_UP_TIMEOUT_SEC", 4.0),
+                approval_timeout_sec: get_f64("APPROVAL_TIMEOUT_SEC", 15.0),
+                notify_idle_silence_sec: get_f64("NOTIFY_IDLE_SILENCE_SEC", 1.5),
+                notify_coalesce_window_sec: get_f64("NOTIFY_COALESCE_WINDOW_SEC", 12.0),
+                notify_max_queue_size: get_usize("NOTIFY_MAX_QUEUE_SIZE", 32),
+                dialogue_settings_file: PathBuf::from(get_str(
+                    "DIALOGUE_SETTINGS_FILE",
+                    "/var/lib/engram/data/dialogue_settings.json",
+                )),
+            },
+            memory: MemoryConfig {
+                obsidian_vault_path: PathBuf::from(get_str(
+                    "OBSIDIAN_VAULT_PATH",
+                    "/var/lib/engram/vault",
+                )),
+                local_embedding_model: get_str(
+                    "LOCAL_EMBEDDING_MODEL",
+                    "Xenova/multilingual-e5-small",
+                ),
+                hf_home: PathBuf::from(get_str("HF_HOME", "/var/lib/engram/models/hf")),
+                xdg_cache_home: PathBuf::from(get_str(
+                    "XDG_CACHE_HOME",
+                    "/var/lib/engram/models/xdg",
+                )),
+                voice_thread_file: PathBuf::from(get_str(
+                    "CODEX_VOICE_THREAD_FILE",
+                    "/var/lib/engram/data/voice_thread.json",
+                )),
+                qdrant_url: get_str("QDRANT_URL", "http://engram-qdrant:6333"),
+                qdrant_collection: get_str("QDRANT_COLLECTION", "engram_memory"),
+                qdrant_api_key: SecretString::secret(get_str("QDRANT_API_KEY", "")),
+                qdrant_mock: get_bool("QDRANT_MOCK", false),
+                consolidate_idle_sec: get_f64("MEMORY_CONSOLIDATE_IDLE_SEC", 35.0).clamp(1.0, 600.0),
+                consolidate_max_turns: get_usize("MEMORY_CONSOLIDATE_MAX_TURNS", 8).clamp(1, 50),
+                semantic_cache_file: PathBuf::from(get_str(
+                    "MEMORY_SEMANTIC_CACHE_FILE",
+                    "/var/lib/engram/data/semantic_memory_cache.json",
+                )),
+            },
+            t3: T3Config {
+                bridge_url: get_str("T3_BRIDGE_URL", "http://host.docker.internal:18100"),
+                bridge_token: SecretString::secret(get_str("T3_BRIDGE_TOKEN", "")),
+                connect_timeout_ms: get_u64("T3_BRIDGE_CONNECT_TIMEOUT_MS", 2500),
+                request_timeout_ms: get_u64("T3_BRIDGE_REQUEST_TIMEOUT_MS", 30_000),
+                watch_poll_interval_sec: get_u64("T3_WATCH_POLL_INTERVAL_SEC", 5),
+            },
+            bark: BarkConfig {
+                server_url: get_str("BARK_SERVER_URL", "http://engram-bark:8080"),
+                public_hosts: BarkConfig::parse_public_hosts(&get_str("BARK_PUBLIC_HOST", "")),
+                device_key: SecretString::secret(get_str("BARK_DEVICE_KEY", "")),
+                default_group: get_str("BARK_DEFAULT_GROUP", "ENGRAM"),
+                default_sound: get_str("BARK_DEFAULT_SOUND", ""),
+                notify_background_tasks: get_bool("BARK_NOTIFY_BACKGROUND_TASKS", true),
+                timeout_sec: get_f64("BARK_TIMEOUT_SEC", 10.0).clamp(1.0, 60.0),
+            },
+        }
+    }
+
+    pub fn validate_runtime(&self) -> Result<(), String> {
+        validate_codex_approval_policy(&self.codex.approval_policy)?;
+        validate_codex_sandbox_mode(&self.codex.sandbox_mode)?;
+        if !self.server.demo_mode
+            && self.station.is_configured()
+            && !self.server.is_announce_host_configured()
+        {
+            return Err(
+                "ANNOUNCE_PUBLIC_HOST (or ANNOUNCE_PUBLIC_BASE_URL) must be set to a \
+                 non-placeholder LAN address outside demo mode when STATION_IP is configured."
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn to_public_value(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or_else(|_| serde_json::json!({}))
+    }
+}
+
+pub fn parse_bool(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+pub const VALID_CODEX_APPROVAL_POLICIES: &[&str] = &["never", "on-request", "untrusted"];
+pub const VALID_CODEX_SANDBOX_MODES: &[&str] =
+    &["danger-full-access", "workspace-write", "read-only"];
+
+pub fn validate_codex_approval_policy(policy: &str) -> Result<(), String> {
+    if VALID_CODEX_APPROVAL_POLICIES.contains(&policy) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invalid CODEX_APPROVAL_POLICY {:?}; expected one of: {}",
+            policy,
+            VALID_CODEX_APPROVAL_POLICIES.join(", ")
+        ))
+    }
+}
+
+pub fn validate_codex_sandbox_mode(mode: &str) -> Result<(), String> {
+    if VALID_CODEX_SANDBOX_MODES.contains(&mode) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invalid CODEX_SANDBOX_MODE {:?}; expected one of: {}",
+            mode,
+            VALID_CODEX_SANDBOX_MODES.join(", ")
+        ))
+    }
+}
+
+/// Atomically render `core/config/codex_config.toml.template` to `$CODEX_HOME/config.toml`
+/// without ever touching `auth.json` or writing secret token values into TOML.
+pub fn render_codex_config_toml(
+    template_path: &Path,
+    output_path: &Path,
+    env: &HashMap<String, String>,
+) -> anyhow::Result<bool> {
+    if !template_path.is_file() {
+        return Ok(false);
+    }
+    let mut text = fs::read_to_string(template_path)?;
+
+    let env_or = |key: &str, default: &str| -> String {
+        env.get(key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default.to_string())
+    };
+    let toml_str = |val: &str| -> String {
+        serde_json::to_string(val).unwrap_or_else(|_| "\"\"".to_string())
+    };
+
+    let approval_policy = env_or("CODEX_APPROVAL_POLICY", "never");
+    validate_codex_approval_policy(&approval_policy).map_err(anyhow::Error::msg)?;
+    let sandbox_mode = env_or("CODEX_SANDBOX_MODE", "danger-full-access");
+    validate_codex_sandbox_mode(&sandbox_mode).map_err(anyhow::Error::msg)?;
+
+    let admin_port = env_or("ENGRAM_ADMIN_HTTP_PORT", "8099");
+    let core_url = env_or(
+        "ENGRAM_CORE_INTERNAL_URL",
+        &format!("http://127.0.0.1:{admin_port}"),
+    );
+    let ma_url = env_or("MUSIC_ASSISTANT_URL", "http://music-assistant:8095");
+    let ma_player = env_or("MUSIC_ASSISTANT_PLAYER_NAME", "Яндекс Станция 2");
+    let duck_vol = env_or("MEDIA_DUCK_VOLUME", "20");
+    let bridge_url = env_or("BROWSER_AUDIO_BRIDGE_URL", "http://browser-audio-bridge:8098");
+    let stream_url = env_or(
+        "BROWSER_AUDIO_STREAM_URL",
+        &format!("{}/stream.flac", bridge_url.trim_end_matches('/')),
+    );
+    let cache_dir = env_or("MEDIA_CACHE_DIR", "/var/lib/engram/data/media_cache");
+    let cache_max_bytes = env_or("MEDIA_CACHE_MAX_BYTES", "1073741824");
+    let cache_base_url = env_or("MEDIA_CACHE_BASE_URL", "http://engram-core:8095");
+    let musicbrainz_base_url = env_or("MUSICBRAINZ_BASE_URL", "https://musicbrainz.org/ws/2");
+    let listenbrainz_api_url = env_or("LISTENBRAINZ_API_URL", "https://api.listenbrainz.org/1");
+    let listenbrainz_labs_url = env_or("LISTENBRAINZ_LABS_URL", "https://labs.api.listenbrainz.org");
+    let music_knowledge_cache_dir = env_or(
+        "MUSIC_KNOWLEDGE_CACHE_DIR",
+        "/var/lib/engram/data/music_knowledge_cache",
+    );
+    let music_knowledge_user_agent = env_or(
+        "MUSIC_KNOWLEDGE_USER_AGENT",
+        "ENGRAM-Media-MCP/0.1.0 (https://github.com/engram)",
+    );
+    let obsidian_vault_path = env_or("OBSIDIAN_VAULT_PATH", "/var/lib/engram/vault");
+    let local_embedding_model = env_or("LOCAL_EMBEDDING_MODEL", "Xenova/multilingual-e5-small");
+    let hf_home = env_or("HF_HOME", "/var/lib/engram/models/hf");
+    let xdg_cache_home = env_or("XDG_CACHE_HOME", "/var/lib/engram/models/xdg");
+
+    let replacements = [
+        ("${CODEX_APPROVAL_POLICY}", toml_str(&approval_policy)),
+        ("${CODEX_SANDBOX_MODE}", toml_str(&sandbox_mode)),
+        ("${ENGRAM_CORE_INTERNAL_URL}", toml_str(&core_url)),
+        ("${MUSIC_ASSISTANT_URL}", toml_str(&ma_url)),
+        ("${MUSIC_ASSISTANT_PLAYER_NAME}", toml_str(&ma_player)),
+        ("${MEDIA_DUCK_VOLUME}", toml_str(&duck_vol)),
+        ("${BROWSER_AUDIO_BRIDGE_URL}", toml_str(&bridge_url)),
+        ("${BROWSER_AUDIO_STREAM_URL}", toml_str(&stream_url)),
+        ("${MEDIA_CACHE_DIR}", toml_str(&cache_dir)),
+        ("${MEDIA_CACHE_MAX_BYTES}", toml_str(&cache_max_bytes)),
+        ("${MEDIA_CACHE_BASE_URL}", toml_str(&cache_base_url)),
+        ("${MUSICBRAINZ_BASE_URL}", toml_str(&musicbrainz_base_url)),
+        ("${LISTENBRAINZ_API_URL}", toml_str(&listenbrainz_api_url)),
+        ("${LISTENBRAINZ_LABS_URL}", toml_str(&listenbrainz_labs_url)),
+        (
+            "${MUSIC_KNOWLEDGE_CACHE_DIR}",
+            toml_str(&music_knowledge_cache_dir),
+        ),
+        (
+            "${MUSIC_KNOWLEDGE_USER_AGENT}",
+            toml_str(&music_knowledge_user_agent),
+        ),
+        ("${OBSIDIAN_VAULT_PATH}", toml_str(&obsidian_vault_path)),
+        ("${LOCAL_EMBEDDING_MODEL}", toml_str(&local_embedding_model)),
+        ("${HF_HOME}", toml_str(&hf_home)),
+        ("${XDG_CACHE_HOME}", toml_str(&xdg_cache_home)),
+    ];
+
+    for (key, val) in replacements {
+        text = text.replace(key, &val);
+    }
+
+    atomic_write_file(output_path, text.as_bytes())?;
+    Ok(true)
+}
+
+pub(crate) fn atomic_write_file(output_path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = output_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = output_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_name = format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4().simple());
+    let tmp_path = output_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        fs::rename(&tmp_path, output_path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+/// Atomically render `<workdir>/.playwright/cli.config.json` for `@playwright/cli`
+/// when `PLAYWRIGHT_CLI_ENABLED` is enabled (default `true`) and `playwright-cli` is in `PATH`.
+pub fn render_playwright_cli_config(
+    workdir: &Path,
+    env: &HashMap<String, String>,
+) -> anyhow::Result<bool> {
+    let enabled = env
+        .get("PLAYWRIGHT_CLI_ENABLED")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(parse_bool)
+        .unwrap_or(true);
+    if !enabled {
+        return Ok(false);
+    }
+
+    if find_bin_in_env_path("playwright-cli", env).is_none() {
+        tracing::warn!(
+            "PLAYWRIGHT_CLI_ENABLED=true, but 'playwright-cli' binary not found in PATH; skipping .playwright/cli.config.json"
+        );
+        return Ok(false);
+    }
+
+    let cdp_endpoint = env
+        .get("BROWSER_CDP_ENDPOINT")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "http://browser-audio-bridge:9222".to_string());
+
+    let content = serde_json::to_string_pretty(&serde_json::json!({
+        "browser": {
+            "cdpEndpoint": cdp_endpoint
+        }
+    }))?;
+
+    let mut targets = vec![workdir.to_path_buf()];
+    if let Some(home) = env.get("HOME").map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        let home_path = PathBuf::from(home);
+        if home_path != workdir {
+            targets.push(home_path);
+        }
+    }
+
+    for base_dir in targets {
+        let pw_dir = base_dir.join(".playwright");
+        fs::create_dir_all(&pw_dir)?;
+        let output_path = pw_dir.join("cli.config.json");
+        let tmp_path = pw_dir.join(format!(".cli.config.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(content.as_bytes())?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            fs::rename(&tmp_path, &output_path)?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    }
+    Ok(true)
+}
+
+fn find_bin_in_env_path(name: &str, env: &HashMap<String, String>) -> Option<PathBuf> {
+    let p = Path::new(name);
+    if p.components().count() > 1 {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    let path_os = match env.get("PATH") {
+        Some(v) => std::ffi::OsString::from(v),
+        None => std::env::var_os("PATH")?,
+    };
+    for dir in std::env::split_paths(&path_os) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_render_playwright_cli_config_writes_workdir_and_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let workdir = dir.path().join("workspace");
+        let home_dir = dir.path().join("home");
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("playwright-cli"), "#!/bin/sh\n").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), bin_dir.display().to_string());
+        env.insert("HOME".to_string(), home_dir.display().to_string());
+        env.insert(
+            "BROWSER_CDP_ENDPOINT".to_string(),
+            "http://127.0.0.1:9222".to_string(),
+        );
+
+        assert!(render_playwright_cli_config(&workdir, &env).unwrap());
+        let work_cfg: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(workdir.join(".playwright/cli.config.json")).unwrap(),
+        )
+        .unwrap();
+        let home_cfg: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(home_dir.join(".playwright/cli.config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(work_cfg["browser"]["cdpEndpoint"], "http://127.0.0.1:9222");
+        assert_eq!(home_cfg["browser"]["cdpEndpoint"], "http://127.0.0.1:9222");
+    }
+
+    #[test]
+    fn test_media_playback_settings_load_save_and_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("media_settings.json");
+        let defaults = MediaPlaybackSettings::default();
+
+        // Missing file -> defaults (link + youtube_music)
+        let loaded = load_media_playback_settings(&settings_path, defaults);
+        assert_eq!(loaded.mode, MediaPlaybackMode::Link);
+        assert_eq!(loaded.browser_music_service, BrowserMusicService::YoutubeMusic);
+        assert_eq!(
+            loaded.browser_music_service.service_url(),
+            Some("https://music.youtube.com")
+        );
+
+        // Save and reload
+        let updated = MediaPlaybackSettings {
+            mode: MediaPlaybackMode::Browser,
+            browser_music_service: BrowserMusicService::Auto,
+        };
+        save_media_playback_settings(&settings_path, &updated).unwrap();
+        let reloaded = load_media_playback_settings(&settings_path, defaults);
+        assert_eq!(reloaded, updated);
+        assert_eq!(reloaded.browser_music_service.service_url(), None);
+
+        // Corrupt file -> safe fallback to defaults
+        fs::write(&settings_path, "{not-valid-json").unwrap();
+        let fallback = load_media_playback_settings(&settings_path, defaults);
+        assert_eq!(fallback, defaults);
+    }
+
+    #[test]
+    fn test_codex_realtime_input_gain_parsing_clamp_and_non_finite() {
+        let default_cfg = AppConfig::load_from_map(&HashMap::new());
+        assert!((default_cfg.voice.codex_realtime_input_gain - 3.0).abs() < f32::EPSILON);
+
+        let mut env = HashMap::new();
+        env.insert("CODEX_REALTIME_INPUT_GAIN".to_string(), "4.5".to_string());
+        let cfg = AppConfig::load_from_map(&env);
+        assert!((cfg.voice.codex_realtime_input_gain - 4.5).abs() < f32::EPSILON);
+
+        env.insert("CODEX_REALTIME_INPUT_GAIN".to_string(), "15.0".to_string());
+        assert!((AppConfig::load_from_map(&env).voice.codex_realtime_input_gain - 8.0).abs() < f32::EPSILON);
+
+        env.insert("CODEX_REALTIME_INPUT_GAIN".to_string(), "0.1".to_string());
+        assert!((AppConfig::load_from_map(&env).voice.codex_realtime_input_gain - 0.5).abs() < f32::EPSILON);
+
+        env.insert("CODEX_REALTIME_INPUT_GAIN".to_string(), "NaN".to_string());
+        assert!((AppConfig::load_from_map(&env).voice.codex_realtime_input_gain - 3.0).abs() < f32::EPSILON);
+
+        env.insert("CODEX_REALTIME_INPUT_GAIN".to_string(), "inf".to_string());
+        assert!((AppConfig::load_from_map(&env).voice.codex_realtime_input_gain - 3.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_codex_realtime_agc_max_gain_parsing_clamp_and_non_finite() {
+        let default_cfg = AppConfig::load_from_map(&HashMap::new());
+        assert!((default_cfg.voice.codex_realtime_agc_max_gain - 48.0).abs() < f32::EPSILON);
+        assert_eq!(default_cfg.voice.codex_realtime_noise_gate_peak, 55);
+        assert!((default_cfg.voice.codex_realtime_idle_timeout_sec - 600.0).abs() < f64::EPSILON);
+
+        let mut env = HashMap::new();
+        env.insert("CODEX_REALTIME_AGC_MAX_GAIN".to_string(), "25.0".to_string());
+        env.insert("CODEX_REALTIME_NOISE_GATE_PEAK".to_string(), "80".to_string());
+        let parsed = AppConfig::load_from_map(&env);
+        assert!((parsed.voice.codex_realtime_agc_max_gain - 25.0).abs() < f32::EPSILON);
+        assert_eq!(parsed.voice.codex_realtime_noise_gate_peak, 80);
+
+        env.insert("CODEX_REALTIME_AGC_MAX_GAIN".to_string(), "120.0".to_string());
+        env.insert("CODEX_REALTIME_NOISE_GATE_PEAK".to_string(), "9000".to_string());
+        let clamped_hi = AppConfig::load_from_map(&env);
+        assert!((clamped_hi.voice.codex_realtime_agc_max_gain - 64.0).abs() < f32::EPSILON);
+        assert_eq!(clamped_hi.voice.codex_realtime_noise_gate_peak, 4000);
+
+        env.insert("CODEX_REALTIME_AGC_MAX_GAIN".to_string(), "0.2".to_string());
+        env.insert("CODEX_REALTIME_NOISE_GATE_PEAK".to_string(), "0".to_string());
+        let clamped_lo = AppConfig::load_from_map(&env);
+        assert!((clamped_lo.voice.codex_realtime_agc_max_gain - 1.0).abs() < f32::EPSILON);
+        assert_eq!(clamped_lo.voice.codex_realtime_noise_gate_peak, 55);
+
+        env.insert("CODEX_REALTIME_AGC_MAX_GAIN".to_string(), "NaN".to_string());
+        assert!(
+            (AppConfig::load_from_map(&env).voice.codex_realtime_agc_max_gain - 48.0).abs()
+                < f32::EPSILON
+        );
+
+        env.insert("CODEX_REALTIME_AGC_MAX_GAIN".to_string(), "inf".to_string());
+        assert!(
+            (AppConfig::load_from_map(&env).voice.codex_realtime_agc_max_gain - 48.0).abs()
+                < f32::EPSILON
+        );
+    }
+
+    #[test]
+    fn test_voice_settings_load_save_and_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("voice_settings.json");
+        let defaults = VoiceSettings {
+            pipeline_mode: VoicePipelineMode::Local,
+        };
+
+        // Missing file -> defaults
+        assert_eq!(load_voice_settings(&settings_path, defaults), defaults);
+
+        // Save and reload
+        let updated = VoiceSettings {
+            pipeline_mode: VoicePipelineMode::CodexRealtime,
+        };
+        save_voice_settings(&settings_path, &updated).unwrap();
+        assert_eq!(load_voice_settings(&settings_path, defaults), updated);
+
+        // Corrupt JSON -> safe fallback
+        fs::write(&settings_path, "{corrupt").unwrap();
+        assert_eq!(load_voice_settings(&settings_path, defaults), defaults);
+    }
+
+    #[test]
+    fn render_codex_config_without_secret_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex_home = dir.path().join("codex");
+        fs::create_dir_all(&codex_home).unwrap();
+
+        let tpl_toml = Path::new("../../core/config/codex_config.toml.template");
+        if tpl_toml.is_file() {
+            let mut env = HashMap::new();
+            env.insert("T3_BRIDGE_TOKEN".to_string(), "super-secret-t3-tok".to_string());
+            env.insert("ENGRAM_ADMIN_TOKEN".to_string(), "super-secret-adm-tok".to_string());
+            let out_toml = codex_home.join("config.toml");
+            render_codex_config_toml(tpl_toml, &out_toml, &env).unwrap();
+            let rendered = fs::read_to_string(&out_toml).unwrap();
+            assert!(rendered.contains("http://browser-audio-bridge:8098/stream.flac"));
+            assert!(!rendered.contains("super-secret-t3-tok"));
+            assert!(!rendered.contains("super-secret-adm-tok"));
+        }
+    }
+
+    #[test]
+    fn test_sendspin_format_and_browser_idle_stop_env_parsing() {
+        let default_cfg = AppConfig::load_from_map(&HashMap::new());
+        assert_eq!(default_cfg.media.sendspin_preferred_format, "opus:48000:16:2");
+        assert_eq!(default_cfg.media.browser_audio_idle_stop_sec, 180);
+
+        // Explicit empty SENDSPIN_PREFERRED_FORMAT disables auto-configuration; 0 disables idle-stop
+        let mut env = HashMap::new();
+        env.insert("SENDSPIN_PREFERRED_FORMAT".to_string(), "".to_string());
+        env.insert("BROWSER_AUDIO_IDLE_STOP_SEC".to_string(), "0".to_string());
+        let disabled_cfg = AppConfig::load_from_map(&env);
+        assert_eq!(disabled_cfg.media.sendspin_preferred_format, "");
+        assert_eq!(disabled_cfg.media.browser_audio_idle_stop_sec, 0);
+
+        // Custom values
+        env.insert(
+            "SENDSPIN_PREFERRED_FORMAT".to_string(),
+            "flac:48000:16:2".to_string(),
+        );
+        env.insert("BROWSER_AUDIO_IDLE_STOP_SEC".to_string(), "300".to_string());
+        let custom_cfg = AppConfig::load_from_map(&env);
+        assert_eq!(custom_cfg.media.sendspin_preferred_format, "flac:48000:16:2");
+        assert_eq!(custom_cfg.media.browser_audio_idle_stop_sec, 300);
+    }
+
+    #[test]
+    fn test_bark_public_hosts_and_admin_public_url() {
+        let mut env = HashMap::new();
+        env.insert(
+            "BARK_PUBLIC_HOST".to_string(),
+            "Bark.Engram.LAN:18099, http://push.home.local/ , bark.engram.lan".to_string(),
+        );
+        env.insert("ANNOUNCE_PUBLIC_HOST".to_string(), "192.168.1.50".to_string());
+        env.insert("ENGRAM_ADMIN_PUBLIC_PORT".to_string(), "80".to_string());
+
+        let cfg = AppConfig::load_from_map(&env);
+        assert_eq!(
+            cfg.bark.public_hosts,
+            vec!["bark.engram.lan".to_string(), "push.home.local".to_string()]
+        );
+        assert!(cfg.bark.matches_public_host("bark.engram.lan"));
+        assert!(cfg.bark.matches_public_host("BARK.ENGRAM.LAN:80"));
+        assert!(cfg.bark.matches_public_host("push.home.local.:18099"));
+        assert!(!cfg.bark.matches_public_host("engram.lan"));
+        assert_eq!(
+            cfg.server.admin_ui_public_url().as_deref(),
+            Some("http://192.168.1.50/")
+        );
+
+        env.insert("ENGRAM_ADMIN_PUBLIC_PORT".to_string(), "18099".to_string());
+        let cfg_port = AppConfig::load_from_map(&env);
+        assert_eq!(
+            cfg_port.server.admin_ui_public_url().as_deref(),
+            Some("http://192.168.1.50:18099/")
+        );
+
+        env.insert(
+            "ENGRAM_ADMIN_PUBLIC_URL".to_string(),
+            "http://engram.lan/".to_string(),
+        );
+        let cfg_explicit = AppConfig::load_from_map(&env);
+        assert_eq!(
+            cfg_explicit.server.admin_ui_public_url().as_deref(),
+            Some("http://engram.lan/")
+        );
+    }
+}

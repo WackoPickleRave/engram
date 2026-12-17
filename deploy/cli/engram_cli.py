@@ -1,0 +1,1058 @@
+"""Main CLI entrypoint for ENGRAM (`./engram`)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from .config_store import (
+    DeploymentConfig,
+    HostInfo,
+    REPO_ROOT,
+    VALID_MODES,
+    VALID_T3_MODES,
+    VALID_TARGETS,
+    build_host_browser_env,
+    build_host_core_env,
+    build_host_ml_worker_env,
+    build_host_t3_bridge_env,
+    detect_lan_ip,
+    load_yaml_file,
+    parse_deployment_config,
+    sync_compose_env_file,
+    update_yaml_scalars,
+    upsert_deployment_section,
+)
+from .system import (
+    BackgroundSetupTask,
+    RUST_CORE_BINS,
+    UBUNTU_BROWSER_APT_PKGS,
+    UBUNTU_CORE_APT_PKGS,
+    build_rust_binaries,
+    build_web_ui,
+    docker_compose_base,
+    docker_container_status,
+    docker_down,
+    docker_pull,
+    docker_up,
+    ensure_browser_venv,
+    ensure_ml_worker_venv,
+    install_launchd_agents,
+    install_systemd_units,
+    install_ubuntu_apt_packages,
+    log_file_path,
+    probe_http,
+    probe_tcp,
+    read_running_pid,
+    remove_launchd_agents,
+    remove_systemd_units,
+    run_cmd,
+    start_background_host_service,
+    stop_background_host_service,
+    systemd_service_state,
+    systemd_unit_dir,
+    systemd_unit_name,
+    systemd_user_available,
+    which_any,
+)
+from .station import (
+    DEFAULT_SSH_PORT,
+    DEFAULT_SSH_USER,
+    cmd_station_camilladsp,
+    cmd_station_harden_ssh,
+    cmd_station_rollback,
+    cmd_station_setup,
+    cmd_station_status,
+)
+
+COMPOSE_ENV_FILE = REPO_ROOT / ".engram.compose.env"
+
+
+def _resolve_config_path(raw: str | None) -> Path:
+    if raw:
+        p = Path(raw)
+        return p if p.is_absolute() else (REPO_ROOT / p)
+    return REPO_ROOT / "engram.yaml"
+
+
+def _load_config_or_example(config_path: Path, allow_example: bool = False) -> tuple[dict[str, Any], DeploymentConfig]:
+    if config_path.is_file():
+        data = load_yaml_file(config_path)
+    elif allow_example and (REPO_ROOT / "engram.example.yaml").is_file():
+        data = load_yaml_file(REPO_ROOT / "engram.example.yaml")
+    else:
+        raise FileNotFoundError(
+            f"Config file not found: {config_path}\nRun `./engram setup` to initialize engram.yaml."
+        )
+    return data, parse_deployment_config(data)
+
+
+def _prompt_choice(title: str, options: list[tuple[str, str]], default: str) -> str:
+    print(f"\n{title}")
+    default_idx = 1
+    for idx, (key, desc) in enumerate(options, start=1):
+        marker = " (default)" if key == default else ""
+        if key == default:
+            default_idx = idx
+        print(f"  [{idx}] {key:<10} — {desc}{marker}")
+    while True:
+        raw = input(f"Select [1-{len(options)}] (default {default_idx}): ").strip().lower()
+        if not raw:
+            return default
+        if raw.isdigit():
+            pos = int(raw)
+            if 1 <= pos <= len(options):
+                return options[pos - 1][0]
+        for key, _ in options:
+            if raw == key:
+                return key
+        print("Invalid choice, please try again.")
+
+
+def _prompt_bool(question: str, default: bool) -> bool:
+    hint = "Y/n" if default else "y/N"
+    while True:
+        raw = input(f"{question} [{hint}]: ").strip().lower()
+        if not raw:
+            return default
+        if raw in {"y", "yes", "д", "да"}:
+            return True
+        if raw in {"n", "no", "н", "нет"}:
+            return False
+        print("Please answer y or n.")
+
+
+def _print_topology(dep: DeploymentConfig, host: HostInfo) -> None:
+    print("\n--- ENGRAM Deployment Topology ---")
+    print(f"Host:            {host.os_name} ({host.arch}, docker/{host.docker_arch})")
+    print(f"Mode:            {dep.mode}")
+    print(f"Host services:   {', '.join(dep.host_services()) or '(none)'}")
+    print(f"Docker services: {', '.join(dep.docker_services()) or '(none)'}")
+    print(f"Autostart:       {'enabled' if dep.autostart else 'disabled'}")
+    print(f"Host data dir:   {dep.resolved_data_dir()}")
+    print("----------------------------------")
+
+
+def _find_rust_binary(name: str) -> Path | None:
+    candidates = [
+        REPO_ROOT / "target" / "release" / name,
+        Path.home() / ".local" / "bin" / name,
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return c
+    found = shutil.which(name)
+    return Path(found) if found else None
+
+
+def _build_required_host_components(dep: DeploymentConfig, host: HostInfo, install_apt: bool) -> None:
+    host_svcs = dep.host_services()
+    if not host_svcs:
+        return
+
+    if install_apt and host.is_ubuntu_debian:
+        apt_pkgs: list[str] = []
+        if "core" in host_svcs or "t3-bridge" in host_svcs:
+            apt_pkgs.extend(UBUNTU_CORE_APT_PKGS)
+        if "browser" in host_svcs:
+            apt_pkgs.extend(UBUNTU_BROWSER_APT_PKGS)
+        if apt_pkgs:
+            install_ubuntu_apt_packages(apt_pkgs)
+
+    rust_bins: list[str] = []
+    if "core" in host_svcs:
+        build_web_ui()
+        rust_bins.extend(RUST_CORE_BINS)
+    if "t3-bridge" in host_svcs:
+        rust_bins.append("engram-t3-bridge")
+    if rust_bins:
+        build_rust_binaries(rust_bins)
+
+    if "browser" in host_svcs:
+        ensure_browser_venv(dep)
+    if "ml-worker" in host_svcs:
+        ensure_ml_worker_venv(dep)
+
+
+def _dig_yaml(data: dict[str, Any], *keys: str, default: Any = "") -> Any:
+    cur: Any = data
+    for key in keys:
+        if not isinstance(cur, dict) or key not in cur:
+            return default
+        cur = cur[key]
+    return default if cur is None else cur
+
+
+def _prompt_field(
+    label: str,
+    description: str,
+    example: str,
+    default: Any,
+    *,
+    kind: str = "str",
+    choices: tuple[str, ...] | None = None,
+    allow_clear: bool = False,
+) -> Any:
+    print(f"\n• {label}")
+    print(f"  {description}")
+    if example:
+        print(f"  Пример: {example}")
+    if choices:
+        print(f"  Варианты: {' | '.join(choices)}")
+    clear_hint = ", '-' очистить" if allow_clear else ""
+    default_display = str(default) if str(default) != "" else "(пусто)"
+
+    while True:
+        raw = input(f"  Значение [{default_display}{clear_hint}]: ").strip()
+        if not raw:
+            return default
+        if allow_clear and raw == "-":
+            return ""
+        if kind == "int":
+            try:
+                val = int(raw)
+                if 1 <= val <= 65535:
+                    return val
+            except ValueError:
+                pass
+            print("  Введите корректный номер порта (1-65535).")
+            continue
+        if choices and raw not in choices:
+            print(f"  Выберите одно из значений: {', '.join(choices)}")
+            continue
+        return raw
+
+
+def _run_yaml_config_wizard(config_path: Path) -> None:
+    """Interactive wizard that populates essential settings in engram.yaml with explanations & examples."""
+    data = load_yaml_file(config_path)
+    detected_ip = detect_lan_ip()
+
+    cur_station_ip = str(_dig_yaml(data, "station", "ip", default=""))
+    if "x.x" in cur_station_ip:
+        cur_station_ip = ""
+    cur_station_mac = str(_dig_yaml(data, "station", "mac", default=""))
+    if cur_station_mac.upper() == "AA:BB:CC:DD:EE:FF":
+        cur_station_mac = ""
+    cur_esphome_port = int(_dig_yaml(data, "station", "esphome_port", default=6053) or 6053)
+    cur_noise_psk = str(_dig_yaml(data, "station", "noise_psk", default=""))
+
+    cur_announce_host = str(_dig_yaml(data, "server", "announce", "public_host", default=""))
+    if not cur_announce_host or "x.x" in cur_announce_host:
+        cur_announce_host = detected_ip
+    cur_tts_port = int(_dig_yaml(data, "server", "tts", "public_port", default=18095) or 18095)
+    cur_web_port = int(_dig_yaml(data, "server", "web", "public_port", default=18099) or 18099)
+    cur_admin_token = str(_dig_yaml(data, "server", "web", "admin_token", default=""))
+
+    cur_pipeline_mode = str(_dig_yaml(data, "voice", "pipeline_mode", default="local") or "local")
+    cur_working_model = str(_dig_yaml(data, "codex", "working_model", default="gpt-6.3-astra") or "gpt-6.3-astra")
+    cur_sandbox_mode = str(_dig_yaml(data, "codex", "sandbox_mode", default="danger-full-access") or "danger-full-access")
+    cur_approval_policy = str(_dig_yaml(data, "codex", "approval_policy", default="never") or "never")
+    cur_player_name = str(_dig_yaml(data, "media", "music_assistant", "player_name", default="Яндекс Станция 2") or "Яндекс Станция 2")
+    cur_playback_mode = str(_dig_yaml(data, "media", "playback_mode", default="link") or "link")
+    cur_bark_key = str(_dig_yaml(data, "notifications", "bark", "device_key", default=""))
+
+    print("\n============================================================")
+    print("Настройка основных параметров engram.yaml")
+    print("Нажмите Enter, чтобы оставить значение в квадратных скобках.")
+    print("============================================================")
+
+    station_ip = _prompt_field(
+        "IP или локальный домен Яндекс Станции 2 (station.ip)",
+        "Локальный LAN IP или домен Станции 2, на которой запущен Pulsar.",
+        "192.168.1.42 или station2.lan",
+        cur_station_ip,
+    )
+    esphome_port = _prompt_field(
+        "Порт ESPHome Native API (station.esphome_port)",
+        "Порт подключения к Pulsar на Станции 2.",
+        "6053",
+        cur_esphome_port,
+        kind="int",
+    )
+    station_mac = _prompt_field(
+        "MAC-адрес Станции 2 (station.mac, опционально)",
+        "Нужен для справки и правил изоляции; можно пропустить.",
+        "AA:BB:CC:DD:EE:FF",
+        cur_station_mac,
+        allow_clear=True,
+    )
+    noise_psk = _prompt_field(
+        "Ключ шифрования Noise PSK (station.noise_psk, опционально)",
+        "Base64-ключ, если в Pulsar включено Noise-шифрование; иначе оставьте пустым.",
+        "оставьте пустым для plaintext в LAN",
+        cur_noise_psk,
+        allow_clear=True,
+    )
+
+    announce_host = _prompt_field(
+        "LAN IP этого сервера (server.announce.public_host)",
+        "IP-адрес машины с ENGRAM, по которому Станция 2 сможет скачивать TTS WAV.",
+        detected_ip or "192.168.1.10",
+        cur_announce_host,
+    )
+    tts_port = _prompt_field(
+        "Публичный порт LAN TTS (server.tts.public_port)",
+        "Порт HTTP-сервера озвучки, доступный для Станции 2 в локальной сети.",
+        "18095",
+        cur_tts_port,
+        kind="int",
+    )
+    web_port = _prompt_field(
+        "Порт Web UI и API (server.web.public_port)",
+        "Веб-интерфейс управления ENGRAM и обратный прокси Bark.",
+        "18099 (или 80 для доступа без порта)",
+        cur_web_port,
+        kind="int",
+    )
+    admin_token = _prompt_field(
+        "Admin Bearer-токен (server.web.admin_token, опционально)",
+        "Защищает изменяющие запросы /api/*; можно оставить пустым для домашней LAN.",
+        "случайная строка или пусто",
+        cur_admin_token,
+        allow_clear=True,
+    )
+
+    pipeline_mode = _prompt_field(
+        "Режим голосового контура (voice.pipeline_mode)",
+        "codex_realtime — живой WebRTC speech-to-speech + агент; local — локальный STT/TTS через ml-worker.",
+        "codex_realtime",
+        cur_pipeline_mode,
+        choices=("codex_realtime", "local"),
+    )
+    working_model = _prompt_field(
+        "Рабочая модель Codex (codex.working_model)",
+        "Модель для агентского треда, MCP-инструментов, памяти и фоновых задач.",
+        "gpt-6.3-astra",
+        cur_working_model,
+    )
+    sandbox_mode = _prompt_field(
+        "Уровень доступа Codex к системе (codex.sandbox_mode)",
+        "ВНИМАНИЕ: danger-full-access даёт агенту полный неограниченный доступ к ФС и сети хоста/контейнера. "
+        "При желании понизьте до workspace-write (только рабочая папка) или read-only.",
+        "danger-full-access (или workspace-write / read-only)",
+        cur_sandbox_mode,
+        choices=("danger-full-access", "workspace-write", "read-only"),
+    )
+    approval_policy = _prompt_field(
+        "Политика подтверждения команд Codex (codex.approval_policy)",
+        "ВНИМАНИЕ: never выполняет команды агента без запроса подтверждения. "
+        "При желании понизьте до on-request или untrusted для ручного одобрения опасных действий.",
+        "never (или on-request / untrusted)",
+        cur_approval_policy,
+        choices=("never", "on-request", "untrusted"),
+    )
+
+    player_name = _prompt_field(
+        "Имя плеера в Music Assistant (media.music_assistant.player_name)",
+        "Название плеера Станции 2, как оно отображается в Music Assistant.",
+        "Яндекс Станция 2",
+        cur_player_name,
+    )
+    playback_mode = _prompt_field(
+        "Режим воспроизведения музыки (media.playback_mode)",
+        "link — через Music Assistant / прямые ссылки; browser — через browser-audio-bridge.",
+        "link",
+        cur_playback_mode,
+        choices=("link", "browser"),
+    )
+    bark_key = _prompt_field(
+        "Ключ iOS Bark (notifications.bark.device_key, опционально)",
+        "Ключ устройства из приложения Bark для отправки push-уведомлений на телефон.",
+        "скопируйте из Bark или оставьте пустым",
+        cur_bark_key,
+        allow_clear=True,
+    )
+
+    updates: dict[tuple[str, ...], Any] = {
+        ("station", "ip"): station_ip or "192.168.x.x",
+        ("station", "esphome_port"): esphome_port,
+        ("station", "mac"): station_mac or "AA:BB:CC:DD:EE:FF",
+        ("station", "noise_psk"): noise_psk,
+        ("server", "announce", "public_host"): announce_host or "192.168.x.x",
+        ("server", "announce", "public_port"): tts_port,
+        ("server", "tts", "public_port"): tts_port,
+        ("server", "web", "public_port"): web_port,
+        ("server", "web", "admin_token"): admin_token,
+        ("voice", "pipeline_mode"): pipeline_mode,
+        ("codex", "working_model"): working_model,
+        ("codex", "sandbox_mode"): sandbox_mode,
+        ("codex", "approval_policy"): approval_policy,
+        ("media", "music_assistant", "player_name"): player_name,
+        ("media", "playback_mode"): playback_mode,
+        ("notifications", "bark", "device_key"): bark_key,
+    }
+    update_yaml_scalars(config_path, updates)
+    print(f"\n✓ Параметры сохранены в {config_path}")
+
+
+def _build_background_setup_steps(
+    dep: DeploymentConfig,
+    host: HostInfo,
+) -> list[tuple[str, Any]]:
+    steps: list[tuple[str, Any]] = []
+    if dep.docker_services() and shutil.which("docker"):
+        steps.append(
+            (
+                f"Скачивание Docker-образов ({', '.join(dep.docker_services())})",
+                lambda log_fp: docker_pull(dep, host, COMPOSE_ENV_FILE, log_fp=log_fp),
+            )
+        )
+    host_svcs = dep.host_services()
+    if "core" in host_svcs:
+        steps.append(("Сборка Web UI (web/dist)", lambda log_fp: build_web_ui(log_fp=log_fp)))
+    rust_bins: list[str] = []
+    if "core" in host_svcs:
+        rust_bins.extend(RUST_CORE_BINS)
+    if "t3-bridge" in host_svcs:
+        rust_bins.append("engram-t3-bridge")
+    if rust_bins:
+        steps.append(
+            (
+                f"Сборка Rust-бинарей ({', '.join(rust_bins)})",
+                lambda log_fp, bins=rust_bins: build_rust_binaries(bins, log_fp=log_fp),
+            )
+        )
+    if "browser" in host_svcs:
+        steps.append(
+            (
+                "Настройка Python venv для browser-audio-bridge",
+                lambda log_fp: ensure_browser_venv(dep, log_fp=log_fp),
+            )
+        )
+    if "ml-worker" in host_svcs:
+        steps.append(
+            (
+                "Настройка Python venv для ml-worker",
+                lambda log_fp: ensure_ml_worker_venv(dep, log_fp=log_fp),
+            )
+        )
+    return steps
+
+
+def cmd_configure(args: argparse.Namespace) -> int:
+    config_path = _resolve_config_path(args.config)
+    if not config_path.is_file():
+        example = REPO_ROOT / "engram.example.yaml"
+        shutil.copyfile(example, config_path)
+        print(f"Created {config_path} from {example.name}.")
+    _run_yaml_config_wizard(config_path)
+    sync_compose_env_file(config_path, COMPOSE_ENV_FILE)
+    core_bin = _find_rust_binary("engram-core")
+    if core_bin:
+        res = subprocess.run([str(core_bin), "--check-config", str(config_path)], check=False)
+        if res.returncode != 0:
+            return res.returncode
+    return 0
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    host = HostInfo.detect()
+    config_path = _resolve_config_path(args.config)
+
+    if not config_path.is_file():
+        example = REPO_ROOT / "engram.example.yaml"
+        shutil.copyfile(example, config_path)
+        print(f"Created {config_path} from {example.name}.")
+
+    data = load_yaml_file(config_path)
+    current = parse_deployment_config(data)
+
+    if args.non_interactive:
+        mode = args.mode or current.mode
+        core = "docker" if mode == "docker" else (args.core or current.core)
+        browser = "docker" if mode == "docker" else (args.browser or current.browser)
+        ml_worker = "docker" if mode == "docker" else (args.ml_worker or current.ml_worker)
+        t3_bridge = args.t3_bridge or current.t3_bridge
+        autostart = current.autostart if args.autostart is None else args.autostart
+        data_dir = args.data_dir if args.data_dir is not None else current.data_dir
+        dep = DeploymentConfig(
+            mode=mode,
+            core=core,
+            browser=browser,
+            ml_worker=ml_worker,
+            t3_bridge=t3_bridge,
+            autostart=autostart,
+            data_dir=data_dir,
+        )
+    else:
+        print(f"ENGRAM Interactive Setup ({host.os_name}/{host.arch})")
+        mode = _prompt_choice(
+            "Choose deployment mode:",
+            [
+                ("hybrid", "Host-first: engram-core (web/API/MCP) + local Codex on host; infra in Docker"),
+                ("docker", "Full Docker stack (engram-core + Codex inside Docker + optional t3-bridge on host)"),
+            ],
+            default=current.mode,
+        )
+        if mode == "hybrid":
+            core = "host"
+            browser = _prompt_choice(
+                "Where should browser-audio-bridge (Chromium + Xvfb + PulseAudio) run?",
+                [
+                    ("host", "Locally on host (no Docker browser container)"),
+                    ("docker", "Inside Docker container (isolated Xvfb/PulseAudio)"),
+                ],
+                default=current.browser if current.browser in VALID_TARGETS else "host",
+            )
+            ml_worker = _prompt_choice(
+                "Where should ml-worker (Python local VAD/STT/TTS) run?",
+                [
+                    ("docker", "Inside Docker container (recommended: keeps PyTorch/ONNX isolated)"),
+                    ("host", "Locally on host inside a Python virtualenv"),
+                ],
+                default=current.ml_worker if current.ml_worker in VALID_TARGETS else "docker",
+            )
+            t3_bridge = "auto"
+        else:
+            core = "docker"
+            browser = "docker"
+            ml_worker = "docker"
+            t3_bridge = _prompt_choice(
+                "Enable engram-t3-bridge on host (lets Docker Codex call local `t3` CLI)?",
+                [
+                    ("auto", "Auto-enable in Docker mode"),
+                    ("disabled", "Disable t3-bridge"),
+                ],
+                default="auto" if current.t3_bridge != "disabled" else "disabled",
+            )
+
+        autostart_label = "systemd --user" if host.os_name == "linux" else "launchd"
+        autostart = _prompt_bool(
+            f"Enable automatic start after reboot ({autostart_label})?",
+            default=current.autostart,
+        )
+        dep = DeploymentConfig(
+            mode=mode,
+            core=core,
+            browser=browser,
+            ml_worker=ml_worker,
+            t3_bridge=t3_bridge,
+            autostart=autostart,
+            data_dir=current.data_dir,
+        )
+
+    upsert_deployment_section(config_path, dep)
+    sync_compose_env_file(config_path, COMPOSE_ENV_FILE)
+    _print_topology(dep, host)
+    print(f"Saved deployment configuration to {config_path}")
+
+    bg_task: BackgroundSetupTask | None = None
+    if not args.skip_build:
+        if args.non_interactive:
+            _build_required_host_components(dep, host, install_apt=False)
+        else:
+            do_build = _prompt_bool(
+                "Скачать Docker-образы и собрать хостовые компоненты в фоне, пока настраиваем engram.yaml?",
+                default=True,
+            )
+            if do_build:
+                if host.is_ubuntu_debian and dep.host_services():
+                    if _prompt_bool(
+                        "Установить системные пакеты Ubuntu/Debian через apt-get перед сборкой (может запросить sudo)?",
+                        default=False,
+                    ):
+                        apt_pkgs: list[str] = []
+                        if "core" in dep.host_services() or "t3-bridge" in dep.host_services():
+                            apt_pkgs.extend(UBUNTU_CORE_APT_PKGS)
+                        if "browser" in dep.host_services():
+                            apt_pkgs.extend(UBUNTU_BROWSER_APT_PKGS)
+                        install_ubuntu_apt_packages(apt_pkgs)
+
+                steps = _build_background_setup_steps(dep, host)
+                if steps:
+                    build_log = dep.resolved_data_dir() / "logs" / "setup-build.log"
+                    bg_task = BackgroundSetupTask(build_log, steps)
+                    bg_task.start()
+                    print(f"\n🚀 Фоновая загрузка и сборка запущены ({len(steps)} шагов, лог: {build_log}).")
+                    print("   Пока всё качается и собирается, давайте настроим engram.yaml!")
+
+    if not args.non_interactive and not args.skip_configure:
+        if _prompt_bool("Настроить основные параметры engram.yaml сейчас (IP Станции, порты, модель Codex)?", default=True):
+            _run_yaml_config_wizard(config_path)
+            sync_compose_env_file(config_path, COMPOSE_ENV_FILE)
+
+    if bg_task is not None:
+        bg_task.wait_with_progress()
+
+    if dep.autostart:
+        if host.os_name == "linux":
+            units = install_systemd_units(dep, config_path)
+            print(f"[autostart] Installed systemd user units: {', '.join(units)}")
+        elif host.os_name == "darwin":
+            plists = install_launchd_agents(dep, config_path)
+            print(f"[autostart] Installed launchd agents: {', '.join(p.name for p in plists)}")
+    else:
+        if host.os_name == "linux":
+            remove_systemd_units()
+        elif host.os_name == "darwin":
+            remove_launchd_agents()
+
+    if not args.non_interactive:
+        if _prompt_bool("Установить симлинк `~/.local/bin/engram`, чтобы вызывать `engram` из любой папки?", default=True):
+            _install_cli_symlink()
+
+    core_bin = _find_rust_binary("engram-core")
+    if core_bin:
+        print("\nПроверка engram.yaml через engram-core --check-config...")
+        subprocess.run([str(core_bin), "--check-config", str(config_path)], check=False)
+
+    print("\nУстановка завершена! Следующие шаги:")
+    print("  1. Подготовьте Станцию 2 (если ещё не настроена): `./engram station setup`")
+    print("  2. Проверьте окружение:                           `./engram doctor`")
+    print("  3. Запустите ENGRAM:                              `./engram up`")
+    return 0
+
+
+def _install_cli_symlink() -> None:
+    bin_dir = Path.home() / ".local" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    target = bin_dir / "engram"
+    source = REPO_ROOT / "engram"
+    if target.is_symlink() or target.exists():
+        target.unlink()
+    target.symlink_to(source)
+    print(f"[cli] Linked {target} -> {source}")
+
+
+def cmd_install_cli(_args: argparse.Namespace) -> int:
+    _install_cli_symlink()
+    return 0
+
+
+def cmd_build(args: argparse.Namespace) -> int:
+    host = HostInfo.detect()
+    config_path = _resolve_config_path(args.config)
+    _, dep = _load_config_or_example(config_path, allow_example=True)
+    _build_required_host_components(dep, host, install_apt=args.install_apt)
+    return 0
+
+
+def cmd_docker_up(args: argparse.Namespace) -> int:
+    host = HostInfo.detect()
+    config_path = _resolve_config_path(args.config)
+    _, dep = _load_config_or_example(config_path)
+    sync_compose_env_file(config_path, COMPOSE_ENV_FILE)
+    docker_up(dep, host, COMPOSE_ENV_FILE, build=args.build)
+    return 0
+
+
+def cmd_docker_down(args: argparse.Namespace) -> int:
+    host = HostInfo.detect()
+    config_path = _resolve_config_path(args.config)
+    _, dep = _load_config_or_example(config_path, allow_example=True)
+    sync_compose_env_file(config_path, COMPOSE_ENV_FILE, allow_example=True)
+    docker_down(dep, host, COMPOSE_ENV_FILE)
+    return 0
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    host = HostInfo.detect()
+    config_path = _resolve_config_path(args.config)
+    _, dep = _load_config_or_example(config_path)
+    sync_compose_env_file(config_path, COMPOSE_ENV_FILE)
+    _print_topology(dep, host)
+
+    # 1. Start Docker services first so loopback infra is available
+    docker_up(dep, host, COMPOSE_ENV_FILE, build=args.build)
+
+    # 2. Start host services
+    host_svcs = dep.host_services()
+    if not host_svcs:
+        return 0
+
+    use_systemd = (
+        host.os_name == "linux"
+        and dep.autostart
+        and systemd_user_available()
+        and all((systemd_unit_dir() / systemd_unit_name(s)).is_file() for s in host_svcs)
+    )
+    if use_systemd:
+        for svc in host_svcs:
+            unit = systemd_unit_name(svc)
+            print(f"[systemd] Starting {unit}...")
+            run_cmd(["systemctl", "--user", "restart", unit], check=True)
+    else:
+        for svc in host_svcs:
+            start_background_host_service(dep, svc, config_path)
+    return 0
+
+
+def cmd_down(args: argparse.Namespace) -> int:
+    host = HostInfo.detect()
+    config_path = _resolve_config_path(args.config)
+    _, dep = _load_config_or_example(config_path, allow_example=True)
+    sync_compose_env_file(config_path, COMPOSE_ENV_FILE, allow_example=True)
+
+    for svc in reversed(("ml-worker", "browser", "t3-bridge", "core")):
+        if host.os_name == "linux" and systemd_user_available():
+            unit = systemd_unit_name(svc)
+            if (systemd_unit_dir() / unit).is_file():
+                subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, check=False)
+        stop_background_host_service(dep, svc)
+
+    docker_down(dep, host, COMPOSE_ENV_FILE)
+    return 0
+
+
+def cmd_restart(args: argparse.Namespace) -> int:
+    cmd_down(args)
+    return cmd_up(args)
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    config_path = _resolve_config_path(args.config)
+    yaml_data, dep = _load_config_or_example(config_path)
+    service = args.service
+
+    os.chdir(REPO_ROOT)
+
+    if service == "core":
+        bin_path = _find_rust_binary("engram-core")
+        if not bin_path:
+            print("ERROR: `engram-core` binary not found. Run `./engram build` first.", file=sys.stderr)
+            return 1
+        env = build_host_core_env(config_path, yaml_data, dep)
+        os.execvpe(str(bin_path), [str(bin_path)], env)
+
+    if service == "browser":
+        entrypoint = REPO_ROOT / "services" / "browser-audio-bridge" / "entrypoint.sh"
+        env = build_host_browser_env(config_path, yaml_data, dep)
+        os.execvpe("bash", ["bash", str(entrypoint)], env)
+
+    if service == "ml-worker":
+        venv_py = dep.resolved_data_dir() / "venvs" / "ml-worker" / "bin" / "python"
+        py_bin = str(venv_py) if venv_py.is_file() else sys.executable
+        env = build_host_ml_worker_env(config_path, yaml_data, dep)
+        os.chdir(REPO_ROOT / "services" / "ml-worker")
+        os.execvpe(py_bin, [py_bin, "-m", "ml_worker.server"], env)
+
+    if service == "t3-bridge":
+        bin_path = _find_rust_binary("engram-t3-bridge")
+        if not bin_path:
+            print("ERROR: `engram-t3-bridge` binary not found. Run `./engram build` first.", file=sys.stderr)
+            return 1
+        env = build_host_t3_bridge_env(yaml_data)
+        os.execvpe(str(bin_path), [str(bin_path)], env)
+
+    print(f"Unknown host service: {service}", file=sys.stderr)
+    return 1
+
+
+def _host_service_status(dep: DeploymentConfig, service: str, health_url: str | None = None) -> str:
+    sd = systemd_service_state(service)
+    pid = read_running_pid(dep, service)
+    if sd == "active":
+        base = "running (systemd)"
+    elif pid is not None:
+        base = f"running (pid {pid})"
+    else:
+        base = "stopped"
+    if health_url and probe_http(health_url):
+        return f"{base} [healthy]"
+    return base
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    host = HostInfo.detect()
+    config_path = _resolve_config_path(args.config)
+    yaml_data, dep = _load_config_or_example(config_path, allow_example=True)
+    _print_topology(dep, host)
+
+    web_port = int(yaml_data.get("server", {}).get("web", {}).get("public_port", 18099) or 18099)
+    tts_port = int(yaml_data.get("server", {}).get("tts", {}).get("public_port", 18095) or 18095)
+    browser_port = int(yaml_data.get("media", {}).get("browser_bridge", {}).get("host_port", 18098) or 18098)
+    ma_port = int(yaml_data.get("media", {}).get("music_assistant", {}).get("host_port", 8096) or 8096)
+    bark_port = int(yaml_data.get("notifications", {}).get("bark", {}).get("host_port", 8085) or 8085)
+
+    rows: list[tuple[str, str, str, str]] = [
+        (
+            "engram-core",
+            dep.effective_core(),
+            _host_service_status(dep, "core", f"http://127.0.0.1:{tts_port}/healthz")
+            if dep.effective_core() == "host"
+            else docker_container_status("engram-core"),
+            f"http://127.0.0.1:{web_port}",
+        ),
+        (
+            "browser-audio-bridge",
+            dep.effective_browser(),
+            _host_service_status(dep, "browser", f"http://127.0.0.1:{browser_port}/healthz")
+            if dep.effective_browser() == "host"
+            else docker_container_status("engram-browser-audio-bridge"),
+            f"http://127.0.0.1:{browser_port}",
+        ),
+        (
+            "engram-ml-worker",
+            dep.effective_ml_worker(),
+            _host_service_status(dep, "ml-worker", "http://127.0.0.1:8093/healthz")
+            if dep.effective_ml_worker() == "host"
+            else docker_container_status("engram-ml-worker"),
+            "http://127.0.0.1:8093",
+        ),
+        (
+            "music-assistant",
+            "docker",
+            docker_container_status("engram-music-assistant"),
+            f"http://127.0.0.1:{ma_port}",
+        ),
+        (
+            "engram-qdrant",
+            "docker",
+            docker_container_status("engram-qdrant"),
+            "http://127.0.0.1:6333",
+        ),
+        (
+            "engram-bark",
+            "docker",
+            docker_container_status("engram-bark"),
+            f"http://127.0.0.1:{bark_port}",
+        ),
+        (
+            "engram-t3-bridge",
+            "host" if dep.t3_bridge_enabled() else "disabled",
+            _host_service_status(dep, "t3-bridge") if dep.t3_bridge_enabled() else "disabled",
+            "http://127.0.0.1:18100" if dep.t3_bridge_enabled() else "-",
+        ),
+    ]
+
+    print(f"\n{'SERVICE':<22} {'WHERE':<10} {'STATUS':<28} {'ENDPOINT'}")
+    print("-" * 82)
+    for name, where, status, endpoint in rows:
+        print(f"{name:<22} {where:<10} {status:<28} {endpoint}")
+    return 0
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    host = HostInfo.detect()
+    config_path = _resolve_config_path(args.config)
+    _, dep = _load_config_or_example(config_path, allow_example=True)
+    sync_compose_env_file(config_path, COMPOSE_ENV_FILE, allow_example=True)
+
+    target = args.service
+    if target in {"core", "browser", "ml-worker", "t3-bridge"} and target in dep.host_services():
+        lf = log_file_path(dep, target)
+        if not lf.is_file():
+            print(f"Log file not found yet: {lf}")
+            return 1
+        cmd = ["tail", "-n", str(args.tail)]
+        if args.follow:
+            cmd.append("-f")
+        cmd.append(str(lf))
+        return subprocess.call(cmd)
+
+    cmd = docker_compose_base(dep, host, COMPOSE_ENV_FILE) + ["logs", f"--tail={args.tail}"]
+    if args.follow:
+        cmd.append("-f")
+    if target:
+        cmd.append(target)
+    else:
+        cmd.extend(dep.docker_services())
+    return subprocess.call(cmd, cwd=str(REPO_ROOT))
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    host = HostInfo.detect()
+    config_path = _resolve_config_path(args.config)
+    ok_all = True
+
+    def check(label: str, passed: bool, detail: str = "", required: bool = True) -> None:
+        nonlocal ok_all
+        tag = "OK" if passed else ("WARN" if not required else "FAIL")
+        if not passed and required:
+            ok_all = False
+        suffix = f" — {detail}" if detail else ""
+        print(f"  [{tag:<4}] {label}{suffix}")
+
+    print(f"ENGRAM Doctor ({host.os_name}/{host.arch}, docker/{host.docker_arch})")
+
+    has_cfg = config_path.is_file()
+    check("engram.yaml", has_cfg, str(config_path) if has_cfg else "run `./engram setup`")
+    yaml_data, dep = _load_config_or_example(config_path, allow_example=True)
+    _print_topology(dep, host)
+
+    print("\nChecks:")
+    docker_bin = shutil.which("docker")
+    check("docker", bool(docker_bin), docker_bin or "install Docker Engine")
+    if docker_bin:
+        compose_ok = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False).returncode == 0
+        check("docker compose", compose_ok, "v2 plugin" if compose_ok else "install docker-compose-plugin")
+
+    if "core" in dep.host_services():
+        check("engram-core binary", _find_rust_binary("engram-core") is not None, "run `./engram build`")
+        check("web/dist", (REPO_ROOT / "web" / "dist" / "index.html").is_file(), "run `./engram build`")
+        codex_bin = shutil.which("codex")
+        check("codex CLI", bool(codex_bin), codex_bin or "npm i -g @openai/codex")
+        codex_auth = Path.home() / ".codex" / "auth.json"
+        check("codex login (~/.codex/auth.json)", codex_auth.is_file(), "run `codex login`", required=False)
+        check("ffmpeg", bool(shutil.which("ffmpeg")), shutil.which("ffmpeg") or "install ffmpeg")
+        check("yt-dlp", bool(shutil.which("yt-dlp")), shutil.which("yt-dlp") or "optional for media search", required=False)
+
+    if "browser" in dep.host_services():
+        browser_bin = which_any("chromium", "chromium-browser", "brave-browser", "google-chrome")
+        check("host browser (chromium/brave/chrome)", bool(browser_bin), browser_bin or "install chromium or brave-browser")
+        check("Xvfb", bool(shutil.which("Xvfb")), shutil.which("Xvfb") or "apt install xvfb")
+        check("pulseaudio", bool(shutil.which("pulseaudio")), shutil.which("pulseaudio") or "apt install pulseaudio")
+        check("x11vnc + openbox", bool(shutil.which("x11vnc") and shutil.which("openbox")), "apt install x11vnc openbox")
+        venv_py = dep.resolved_data_dir() / "venvs" / "browser-bridge" / "bin" / "python"
+        check("browser-bridge venv", venv_py.is_file(), str(venv_py) if venv_py.is_file() else "run `./engram build`")
+
+    if "ml-worker" in dep.host_services():
+        venv_py = dep.resolved_data_dir() / "venvs" / "ml-worker" / "bin" / "python"
+        check("ml-worker venv", venv_py.is_file(), str(venv_py) if venv_py.is_file() else "run `./engram build`")
+
+    if "t3-bridge" in dep.host_services():
+        check("engram-t3-bridge binary", _find_rust_binary("engram-t3-bridge") is not None, "run `./engram build`")
+        check("t3 CLI", bool(shutil.which("t3")), shutil.which("t3") or "install t3 CLI", required=False)
+
+    station_ip = str(yaml_data.get("station", {}).get("ip") or "").strip()
+    station_port = int(yaml_data.get("station", {}).get("esphome_port") or 6053)
+    if station_ip and "x.x" not in station_ip:
+        reachable = probe_tcp(station_ip, station_port, timeout=1.0)
+        check(f"Station 2 ({station_ip}:{station_port})", reachable, "ESPHome Native API", required=False)
+
+    return 0 if ok_all else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="engram",
+        description="ENGRAM unified CLI: interactive setup, hybrid/Docker orchestration, and host runners.",
+    )
+    parser.add_argument("--config", default=None, help="Path to engram.yaml (default: ./engram.yaml)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_setup = sub.add_parser("setup", help="Interactive setup wizard (hybrid vs Docker, autostart, build)")
+    p_setup.add_argument("--non-interactive", action="store_true", help="Apply CLI flags without prompting")
+    p_setup.add_argument("--mode", choices=VALID_MODES, help="Deployment mode")
+    p_setup.add_argument("--core", choices=VALID_TARGETS, help="Where engram-core runs (hybrid mode)")
+    p_setup.add_argument("--browser", choices=VALID_TARGETS, help="Where browser-audio-bridge runs (hybrid mode)")
+    p_setup.add_argument("--ml-worker", dest="ml_worker", choices=VALID_TARGETS, help="Where ml-worker runs")
+    p_setup.add_argument("--t3-bridge", dest="t3_bridge", choices=VALID_T3_MODES, help="t3-bridge mode")
+    p_setup.add_argument("--autostart", action=argparse.BooleanOptionalAction, default=None, help="Enable/disable autostart")
+    p_setup.add_argument("--data-dir", dest="data_dir", default=None, help="Host runtime data directory")
+    p_setup.add_argument("--skip-build", action="store_true", help="Skip building Rust/Web/venv components and Docker pull")
+    p_setup.add_argument("--skip-configure", action="store_true", help="Skip interactive engram.yaml settings wizard")
+    p_setup.set_defaults(func=cmd_setup)
+
+    p_cfg = sub.add_parser("configure", help="Interactive wizard to configure engram.yaml (Station IP, ports, Codex model, etc.)")
+    p_cfg.set_defaults(func=cmd_configure)
+
+    p_up = sub.add_parser("up", help="Start Docker infrastructure and configured host services")
+    p_up.add_argument("--build", action="store_true", help="Pass --build to docker compose up")
+    p_up.set_defaults(func=cmd_up)
+
+    p_down = sub.add_parser("down", help="Stop host services and Docker infrastructure")
+    p_down.set_defaults(func=cmd_down)
+
+    p_restart = sub.add_parser("restart", help="Restart all ENGRAM services")
+    p_restart.add_argument("--build", action="store_true", help="Pass --build to docker compose up")
+    p_restart.set_defaults(func=cmd_restart)
+
+    p_status = sub.add_parser("status", help="Show status of all host and Docker services")
+    p_status.set_defaults(func=cmd_status)
+
+    p_logs = sub.add_parser("logs", help="View logs for a host service or Docker container")
+    p_logs.add_argument("service", nargs="?", default=None, help="Service name (core, browser, ml-worker, t3-bridge, or docker service)")
+    p_logs.add_argument("-f", "--follow", action="store_true", help="Follow log output")
+    p_logs.add_argument("--tail", type=int, default=100, help="Lines to show")
+    p_logs.set_defaults(func=cmd_logs)
+
+    p_build = sub.add_parser("build", help="Build required local binaries, Web UI, and host Python venvs")
+    p_build.add_argument("--install-apt", action="store_true", help="Also install Ubuntu/Debian apt prerequisites")
+    p_build.set_defaults(func=cmd_build)
+
+    p_doctor = sub.add_parser("doctor", help="Check host dependencies, config, and connectivity")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    p_run = sub.add_parser("run", help="Run a single host service in the foreground (used by systemd/launchd)")
+    p_run.add_argument("service", choices=("core", "browser", "ml-worker", "t3-bridge"))
+    p_run.set_defaults(func=cmd_run)
+
+    p_dup = sub.add_parser("docker-up", help="Start only the Docker subset for the current mode")
+    p_dup.add_argument("--build", action="store_true")
+    p_dup.set_defaults(func=cmd_docker_up)
+
+    p_ddown = sub.add_parser("docker-down", help="Stop only the Docker subset for the current mode")
+    p_ddown.set_defaults(func=cmd_docker_down)
+
+    p_icli = sub.add_parser("install-cli", help="Symlink ./engram into ~/.local/bin/engram")
+    p_icli.set_defaults(func=cmd_install_cli)
+
+    p_station = sub.add_parser(
+        "station",
+        help="Yandex Station 2 provisioning over SSH (stat shim, Pulsar, CamillaDSP, SSH hardening, rollback)",
+    )
+    station_sub = p_station.add_subparsers(dest="station_command", required=True)
+
+    def _add_station_conn_args(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--ip", default=None, help="Station 2 LAN IP (default: station.ip from engram.yaml)")
+        sp.add_argument("--ssh-port", type=int, default=None, help=f"Station 2 SSH port (default: {DEFAULT_SSH_PORT})")
+        sp.add_argument("--ssh-user", default=DEFAULT_SSH_USER, help=f"Station 2 SSH user (default: {DEFAULT_SSH_USER})")
+
+    p_st_setup = station_sub.add_parser(
+        "setup",
+        help="Interactive Station 2 setup wizard (backup, /usr/bin/stat, Pulsar, CamillaDSP, SSH hardening, OpenWrt snippet)",
+    )
+    _add_station_conn_args(p_st_setup)
+    p_st_setup.add_argument("--skip-pulsar", action="store_true", help="Skip Pulsar installation step")
+    p_st_setup.add_argument("--skip-camilladsp", action="store_true", help="Skip CamillaDSP + room-calibrator step")
+    p_st_setup.add_argument("--skip-ssh-hardening", action="store_true", help="Skip Dropbear SSH hardening check")
+    p_st_setup.add_argument("--pulsar-installer", default=None, help="Path to local pulsar-install binary (skip GitHub download)")
+    p_st_setup.add_argument("--bin-dir", default="/tmp/engram_camilladsp_out", help="Directory for cross-compiled CamillaDSP binaries")
+    p_st_setup.add_argument("--rebuild", action="store_true", help="Force cross-compilation of camilladsp and room-calibrator")
+    p_st_setup.set_defaults(func=lambda a: cmd_station_setup(a, _resolve_config_path(a.config)))
+
+    p_st_status = station_sub.add_parser("status", help="Inspect Station 2 firmware, OTA guard, Pulsar, CamillaDSP, and LAN ports")
+    _add_station_conn_args(p_st_status)
+    p_st_status.set_defaults(func=lambda a: cmd_station_status(a, _resolve_config_path(a.config)))
+
+    p_st_dsp = station_sub.add_parser("camilladsp", help="Build, deploy, and hook CamillaDSP + room-calibrator into Pulsar")
+    _add_station_conn_args(p_st_dsp)
+    p_st_dsp.add_argument("--bin-dir", default="/tmp/engram_camilladsp_out", help="Directory for cross-compiled binaries")
+    p_st_dsp.add_argument("--rebuild", action="store_true", help="Force Docker armhf rebuild")
+    p_st_dsp.add_argument("--force-config", action="store_true", help="Overwrite /data/camilladsp/config.yml on Station")
+    p_st_dsp.set_defaults(func=lambda a: cmd_station_camilladsp(a, _resolve_config_path(a.config)))
+
+    p_st_ssh = station_sub.add_parser("harden-ssh", help="Check or remove Dropbear -B (blank password) flag on Station 2")
+    _add_station_conn_args(p_st_ssh)
+    p_st_ssh.add_argument("--apply", action="store_true", help="Apply hardening (requires --confirm-key-login-tested)")
+    p_st_ssh.add_argument(
+        "--confirm-key-login-tested",
+        action="store_true",
+        help="Confirm you verified key-only SSH login before removing -B",
+    )
+    p_st_ssh.set_defaults(func=lambda a: cmd_station_harden_ssh(a, _resolve_config_path(a.config)))
+
+    p_st_rb = station_sub.add_parser("rollback", help="Safely roll back CamillaDSP hooks, /usr/bin/stat shim, or Pulsar")
+    _add_station_conn_args(p_st_rb)
+    p_st_rb.add_argument("--camilladsp", action="store_true", help="Remove CamillaDSP hooks from Pulsar and stop DSP processes")
+    p_st_rb.add_argument("--pulsar", action="store_true", help="Disable and remove Pulsar (restore stock maind)")
+    p_st_rb.add_argument("--stat-shim", action="store_true", help="Remove /usr/bin/stat shim")
+    p_st_rb.add_argument("--reboot", action="store_true", help="Reboot Station 2 after --pulsar rollback")
+    p_st_rb.add_argument("-y", "--yes", action="store_true", help="Skip interactive confirmation prompts")
+    p_st_rb.set_defaults(func=lambda a: cmd_station_rollback(a, _resolve_config_path(a.config)))
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

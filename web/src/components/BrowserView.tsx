@@ -1,0 +1,847 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Badge, Button, Card, IconButton, Input, Screen, Segmented, Select, Switch } from "@/andeus";
+import { apiFetch, getStoredToken } from "@/lib/api";
+import type {
+  BrowserStatus,
+  CastDevice,
+  CastState,
+  CastStreamSettings,
+} from "@/types/engram";
+
+const RFB_PRESETS: Record<
+  CastStreamSettings["latency_preset"],
+  { qualityLevel: number; compressionLevel: number }
+> = {
+  ultra_low: { qualityLevel: 6, compressionLevel: 1 },
+  balanced: { qualityLevel: 7, compressionLevel: 4 },
+  compatible: { qualityLevel: 5, compressionLevel: 6 },
+};
+
+const DEFAULT_CAST_SETTINGS: CastStreamSettings = {
+  resolution: "1080p",
+  fps: 30,
+  latency_preset: "ultra_low",
+  transport: "auto",
+  audio_output: "station",
+};
+
+const RU_TO_LATIN_KEY: Record<string, string> = {
+  м: "v",
+  с: "c",
+  ч: "x",
+  ф: "a",
+};
+
+interface RfbInstance {
+  scaleViewport: boolean;
+  resizeSession: boolean;
+  clipViewport: boolean;
+  qualityLevel: number;
+  compressionLevel: number;
+  disconnect: () => void;
+  addEventListener: (ev: string, fn: (e: CustomEvent) => void) => void;
+  sendKey: (keysym: number, code?: string | null, down?: boolean) => void;
+  clipboardPasteFrom?: (text: string) => void;
+}
+
+export function BrowserView({
+  demoMode,
+  isDemoActive,
+  onUnauthorized,
+}: {
+  demoMode: boolean;
+  isDemoActive: boolean;
+  onUnauthorized: () => void;
+}) {
+  const [status, setStatus] = useState<BrowserStatus | null>(null);
+  const [castState, setCastState] = useState<CastState | null>(null);
+  const [castSettings, setCastSettings] = useState<CastStreamSettings>(DEFAULT_CAST_SETTINGS);
+  const [castSettingsFeedback, setCastSettingsFeedback] = useState("");
+  const [castDevicesFeedback, setCastDevicesFeedback] = useState("");
+  const [discovered, setDiscovered] = useState<CastDevice[]>([]);
+  const [discoverBusy, setDiscoverBusy] = useState(false);
+
+  const [bindHost, setBindHost] = useState("");
+  const [bindName, setBindName] = useState("");
+  const [bindAliases, setBindAliases] = useState("");
+  const [bindDefault, setBindDefault] = useState(false);
+
+  const [vncStateText, setVncStateText] = useState("Ожидание подключения…");
+  const [clipboardOpen, setClipboardOpen] = useState(false);
+  const [clipboardText, setClipboardText] = useState("");
+  const [clipboardStatus, setClipboardStatus] = useState("");
+  const [clipboardHasPending, setClipboardHasPending] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const screenRef = useRef<HTMLDivElement | null>(null);
+  const pasteSinkRef = useRef<HTMLTextAreaElement | null>(null);
+  const rfbRef = useRef<RfbInstance | null>(null);
+  const rfbRetryRef = useRef(0);
+  const lastSentClipRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
+  const castSettingsRef = useRef(castSettings);
+  castSettingsRef.current = castSettings;
+
+  const disconnectVnc = useCallback(() => {
+    if (rfbRef.current) {
+      try {
+        rfbRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      rfbRef.current = null;
+    }
+  }, []);
+
+  const pullRemoteClipboard = useCallback(
+    async (opts?: { fromRfbEvent?: boolean }) => {
+      if (isDemoActive) return;
+      const res = await apiFetch<{ ok?: boolean; text?: string; error?: string }>(
+        "/api/browser/clipboard",
+        { demoMode, onUnauthorized }
+      );
+      if (!res.ok || !res.data || typeof res.data.text !== "string") {
+        if (!opts?.fromRfbEvent) {
+          setClipboardStatus(res.error || "Не удалось прочитать буфер браузера");
+        }
+        return;
+      }
+      const txt = res.data.text;
+      if (
+        opts?.fromRfbEvent &&
+        txt === lastSentClipRef.current.text &&
+        Date.now() - lastSentClipRef.current.at < 2000
+      ) {
+        return;
+      }
+      setClipboardText(txt);
+      try {
+        await navigator.clipboard.writeText(txt);
+        setClipboardHasPending(false);
+        if (!opts?.fromRfbEvent) setClipboardStatus("Скопировано в локальный буфер");
+      } catch {
+        setClipboardHasPending(true);
+        if (!opts?.fromRfbEvent) setClipboardStatus("Текст загружен — нажмите «Копировать здесь»");
+      }
+    },
+    [demoMode, isDemoActive, onUnauthorized]
+  );
+
+  const sendRemoteClipboard = useCallback(
+    async (text: string, alsoPaste: boolean) => {
+      if (isDemoActive) return;
+      lastSentClipRef.current = { text, at: Date.now() };
+      const res = await apiFetch<{ ok?: boolean; error?: string }>(
+        "/api/browser/clipboard",
+        {
+          method: "POST",
+          body: { text },
+          demoMode,
+          onUnauthorized,
+        }
+      );
+      if (!res.ok || res.data?.ok === false) {
+        setClipboardStatus(res.error || "Ошибка отправки буфера");
+        return;
+      }
+      rfbRef.current?.clipboardPasteFrom?.(text);
+      if (alsoPaste && rfbRef.current) {
+        rfbRef.current.sendKey(0xffeb, null, false);
+        rfbRef.current.sendKey(0xffec, null, false);
+        rfbRef.current.sendKey(0xffe7, null, false);
+        rfbRef.current.sendKey(0xffe3, "ControlLeft", true);
+        rfbRef.current.sendKey(0x0076, "KeyV", true);
+        rfbRef.current.sendKey(0x0076, "KeyV", false);
+        rfbRef.current.sendKey(0xffe3, "ControlLeft", false);
+        setClipboardOpen(false);
+      }
+      setClipboardStatus(alsoPaste ? "Отправлено и вставлено" : "Отправлено в буфер браузера");
+    },
+    [demoMode, isDemoActive, onUnauthorized]
+  );
+
+  const connectVnc = useCallback(async () => {
+    if (isDemoActive || !screenRef.current) return;
+    disconnectVnc();
+    setVncStateText("Подключение к экрану…");
+
+    try {
+      const importUrl =
+        rfbRetryRef.current > 0
+          ? `/assets/novnc/core/rfb.js?retry=${rfbRetryRef.current}`
+          : "/assets/novnc/core/rfb.js";
+      const mod = await import(/* @vite-ignore */ importUrl);
+      const RFB = mod.default || mod;
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const tok = getStoredToken();
+      const wsUrl = `${proto}//${window.location.host}/api/browser/vnc/ws${
+        tok ? `?token=${encodeURIComponent(tok)}` : ""
+      }`;
+
+      const rfb: RfbInstance = new RFB(screenRef.current, wsUrl);
+      const preset = RFB_PRESETS[castSettingsRef.current.latency_preset] || RFB_PRESETS.ultra_low;
+      rfb.scaleViewport = true;
+      rfb.resizeSession = false;
+      rfb.clipViewport = false;
+      rfb.qualityLevel = preset.qualityLevel;
+      rfb.compressionLevel = preset.compressionLevel;
+
+      rfb.addEventListener("connect", () => setVncStateText("Подключено"));
+      rfb.addEventListener("disconnect", (ev) => {
+        setVncStateText(ev?.detail?.clean ? "Отключено" : "Связь потеряна — нажмите ↻");
+      });
+      rfb.addEventListener("securityfailure", () => setVncStateText("Ошибка авторизации VNC"));
+      rfb.addEventListener("clipboard", () => {
+        window.setTimeout(() => void pullRemoteClipboard({ fromRfbEvent: true }), 100);
+      });
+
+      rfbRef.current = rfb;
+    } catch {
+      rfbRetryRef.current += 1;
+      setVncStateText("Не удалось загрузить noVNC клиент");
+    }
+  }, [disconnectVnc, isDemoActive, pullRemoteClipboard]);
+
+  const refreshCastState = useCallback(async () => {
+    const res = await apiFetch<CastState>("/api/cast/state", { onUnauthorized });
+    if (res.ok && res.data) {
+      setCastState(res.data);
+      if (res.data.stream_settings) {
+        setCastSettings((prev) => ({ ...prev, ...res.data!.stream_settings }));
+      }
+    }
+  }, [onUnauthorized]);
+
+  const refreshBrowserStatus = useCallback(
+    async (opts?: { connectIfReady?: boolean }) => {
+      const res = await apiFetch<BrowserStatus>("/api/browser/status", {
+        demoMode,
+        onUnauthorized,
+      });
+      if (res.ok && res.data) {
+        setStatus(res.data);
+        if (opts?.connectIfReady && res.data.vnc_ready && !rfbRef.current && !isDemoActive) {
+          void connectVnc();
+        }
+      }
+      void refreshCastState();
+    },
+    [demoMode, isDemoActive, onUnauthorized, connectVnc, refreshCastState]
+  );
+
+  useEffect(() => {
+    void refreshBrowserStatus({ connectIfReady: true });
+    const id = window.setInterval(() => void refreshBrowserStatus(), 4000);
+    return () => {
+      window.clearInterval(id);
+      disconnectVnc();
+    };
+  }, [refreshBrowserStatus, disconnectVnc]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const screen = screenRef.current;
+      if (!screen || !rfbRef.current) return;
+      if (!screen.contains(document.activeElement) && document.activeElement !== screen) return;
+
+      const isMac = navigator.platform.toLowerCase().includes("mac");
+      if (!isMac || !e.metaKey) return;
+
+      const lower = e.key.toLowerCase();
+      const mapped = RU_TO_LATIN_KEY[lower] || lower;
+      if (!["v", "c", "x", "a"].includes(mapped)) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (mapped === "v") {
+        navigator.clipboard
+          ?.readText()
+          .then((txt) => {
+            if (txt) void sendRemoteClipboard(txt, true);
+          })
+          .catch(() => pasteSinkRef.current?.focus());
+        return;
+      }
+
+      const keysymMap: Record<string, [number, string]> = {
+        c: [0x0063, "KeyC"],
+        x: [0x0078, "KeyX"],
+        a: [0x0061, "KeyA"],
+      };
+      const [sym, code] = keysymMap[mapped];
+      rfbRef.current.sendKey(0xffeb, null, false);
+      rfbRef.current.sendKey(0xffe3, "ControlLeft", true);
+      rfbRef.current.sendKey(sym, code, true);
+      rfbRef.current.sendKey(sym, code, false);
+      rfbRef.current.sendKey(0xffe3, "ControlLeft", false);
+      if (mapped === "c" || mapped === "x") {
+        window.setTimeout(() => void pullRemoteClipboard(), 160);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [sendRemoteClipboard, pullRemoteClipboard]);
+
+  const toggleFullscreen = async () => {
+    const el = shellRef.current;
+    if (!el) return;
+    if (isFullscreen) {
+      if (document.fullscreenElement) {
+        try {
+          await document.exitFullscreen();
+        } catch {
+          // ignore
+        }
+      }
+      setIsFullscreen(false);
+      requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+      return;
+    }
+    try {
+      if (el.requestFullscreen) await el.requestFullscreen();
+    } catch {
+      // CSS fallback
+    }
+    setIsFullscreen(true);
+    requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+  };
+
+  useEffect(() => {
+    const onFsChange = () => {
+      if (!document.fullscreenElement) setIsFullscreen(false);
+      requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
+
+  const selectEngine = async (engine: string) => {
+    if (isDemoActive) return;
+    disconnectVnc();
+    const res = await apiFetch<BrowserStatus>("/api/browser/select", {
+      method: "POST",
+      body: { engine },
+      onUnauthorized,
+    });
+    if (res.ok && res.data) {
+      setStatus(res.data);
+      if (res.data.vnc_ready) void connectVnc();
+    }
+  };
+
+  const restartBrowser = async () => {
+    if (isDemoActive) return;
+    disconnectVnc();
+    const res = await apiFetch<BrowserStatus>("/api/browser/restart", {
+      method: "POST",
+      onUnauthorized,
+    });
+    if (res.ok && res.data) {
+      setStatus(res.data);
+      if (res.data.vnc_ready) void connectVnc();
+    }
+  };
+
+  const updateCastSetting = async (patch: Partial<CastStreamSettings>) => {
+    const next = { ...castSettings, ...patch };
+    setCastSettings(next);
+    if (isDemoActive) return;
+    setCastSettingsFeedback("Применение…");
+    const res = await apiFetch<CastState & { ok?: boolean; error?: string }>(
+      "/api/cast/settings",
+      { method: "POST", body: patch, onUnauthorized }
+    );
+    if (res.ok && res.data?.ok !== false) {
+      if (res.data?.stream_settings) {
+        setCastSettings((p) => ({ ...p, ...res.data!.stream_settings }));
+      }
+      setCastSettingsFeedback("Настройки обновлены");
+      void refreshCastState();
+    } else {
+      setCastSettingsFeedback(res.error || "Ошибка сохранения");
+    }
+  };
+
+  const discoverCast = async () => {
+    if (isDemoActive || discoverBusy) return;
+    setDiscoverBusy(true);
+    setCastDevicesFeedback("Поиск устройств в локальной сети…");
+    const res = await apiFetch<{ ok?: boolean; devices?: CastDevice[]; error?: string }>(
+      "/api/cast/discover",
+      { method: "POST", body: {}, onUnauthorized }
+    );
+    setDiscoverBusy(false);
+    if (res.ok && res.data?.ok !== false) {
+      const list = res.data?.devices || [];
+      setDiscovered(list);
+      setCastDevicesFeedback(
+        list.length ? `Найдено устройств: ${list.length}` : "Устройства не найдены"
+      );
+    } else {
+      setCastDevicesFeedback(res.error || "Ошибка поиска");
+    }
+  };
+
+  const bindDevice = async (dev: {
+    id?: string;
+    name: string;
+    host: string;
+    port?: number;
+    aliases?: string[];
+    uuid?: string;
+    model?: string;
+    is_default: boolean;
+  }) => {
+    if (isDemoActive) return;
+    const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/cast/devices", {
+      method: "POST",
+      body: dev,
+      onUnauthorized,
+    });
+    if (res.ok && res.data?.ok !== false) {
+      setCastDevicesFeedback("Устройство сохранено");
+      void refreshCastState();
+    } else {
+      setCastDevicesFeedback(res.error || "Не удалось привязать устройство");
+    }
+  };
+
+  const handleManualBind = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bindHost.trim() || !bindName.trim()) return;
+    const aliases = bindAliases
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    await bindDevice({
+      host: bindHost.trim(),
+      name: bindName.trim(),
+      aliases,
+      is_default: bindDefault,
+    });
+    setBindHost("");
+    setBindName("");
+    setBindAliases("");
+    setBindDefault(false);
+  };
+
+  const deleteDevice = async (id: string) => {
+    if (isDemoActive) return;
+    await apiFetch(`/api/cast/devices/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      onUnauthorized,
+    });
+    void refreshCastState();
+  };
+
+  const startCast = async (deviceId?: string) => {
+    if (isDemoActive) return;
+    const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/cast/start", {
+      method: "POST",
+      body: deviceId ? { device: deviceId } : {},
+      onUnauthorized,
+    });
+    if (!res.ok || res.data?.ok === false) {
+      setCastDevicesFeedback(res.error || "Не удалось запустить трансляцию");
+    }
+    void refreshCastState();
+  };
+
+  const stopCast = async () => {
+    if (isDemoActive) return;
+    await apiFetch("/api/cast/stop", { method: "POST", body: {}, onUnauthorized });
+    void refreshCastState();
+  };
+
+  const castActive = Boolean(castState?.session?.active || castState?.bridge_cast?.active);
+
+  return (
+    <div className="flex flex-col gap-[var(--page-gap)]">
+      {/* noVNC Monitor */}
+      <div
+        ref={shellRef}
+        className={isFullscreen ? "vnc-shell-fullscreen bg-[var(--surface-body)] p-2" : ""}
+      >
+        <Card
+          label="УДАЛЁННЫЙ БРАУЗЕР (noVNC)"
+          action={
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge tone={status?.vnc_ready ? "positive" : "neutral"} led={Boolean(status?.vnc_ready)}>
+                {vncStateText}
+              </Badge>
+              <Button
+                variant={clipboardHasPending ? "primary" : "secondary"}
+                size="s"
+                icon="copy"
+                disabled={isDemoActive}
+                onClick={() => setClipboardOpen((v) => !v)}
+              >
+                Буфер
+              </Button>
+              <IconButton
+                icon="reload"
+                label="Переподключить экран"
+                round
+                size="s"
+                disabled={isDemoActive}
+                onClick={() => void connectVnc()}
+              />
+              <IconButton
+                icon={isFullscreen ? "close" : "layout"}
+                label={isFullscreen ? "Выйти" : "На весь экран"}
+                round
+                size="s"
+                variant="ink"
+                onClick={() => void toggleFullscreen()}
+              />
+            </div>
+          }
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-3)]">
+            <span className="tabular">
+              {castSettings.resolution} · {castSettings.fps} fps · {castSettings.latency_preset}
+            </span>
+            {status?.current_url && (
+              <span className="truncate font-mono">{status.current_url}</span>
+            )}
+          </div>
+
+          {clipboardOpen && (
+            <div className="space-y-2.5 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3">
+              <textarea
+                rows={3}
+                className="andeus-field"
+                value={clipboardText}
+                onChange={(e) => setClipboardText(e.target.value)}
+                placeholder="Текст для обмена с браузером…"
+              />
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="primary"
+                  size="s"
+                  onClick={() => void sendRemoteClipboard(clipboardText, true)}
+                >
+                  Отправить и вставить
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="s"
+                  onClick={() => void sendRemoteClipboard(clipboardText, false)}
+                >
+                  Только в буфер
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="s"
+                  onClick={() => void pullRemoteClipboard()}
+                >
+                  Забрать из браузера
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="s"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(clipboardText);
+                      setClipboardHasPending(false);
+                      setClipboardStatus("Скопировано здесь");
+                    } catch {
+                      setClipboardStatus("Не удалось скопировать");
+                    }
+                  }}
+                >
+                  Копировать здесь
+                </Button>
+                {clipboardStatus && (
+                  <span className="text-xs text-[var(--text-3)]">{clipboardStatus}</span>
+                )}
+              </div>
+            </div>
+          )}
+
+          <textarea
+            ref={pasteSinkRef}
+            tabIndex={-1}
+            aria-hidden="true"
+            onPaste={(e) => {
+              const txt = e.clipboardData?.getData("text");
+              if (txt) void sendRemoteClipboard(txt, true);
+              screenRef.current?.focus();
+            }}
+            className="sr-only"
+          />
+
+          <Screen width="100%" padding={0}>
+            <div
+              ref={screenRef}
+              tabIndex={0}
+              className={`w-full overflow-hidden focus:outline-none ${
+                isFullscreen ? "h-[calc(100vh-110px)]" : "aspect-video max-h-[520px]"
+              }`}
+            />
+          </Screen>
+        </Card>
+      </div>
+
+      {/* Bottom 2-column Grid: Engine & Stream + Google Cast */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <Card
+          label="ДВИЖОК И СТРИМ"
+          title="Браузер и трансляция"
+          action={
+            <Badge tone={status?.cdp_ready ? "positive" : "accent"} led>
+              {status?.switching ? "Переключение…" : status?.cdp_ready ? "CDP готов" : "Ожидание"}
+            </Badge>
+          }
+        >
+          {status?.available_engines && status.available_engines.length > 0 && (
+            <Segmented
+              label="Движок"
+              value={status.active_engine || status.available_engines[0].id}
+              onChange={(eng) => void selectEngine(eng)}
+              options={status.available_engines.map((e) => ({
+                value: e.id,
+                label: e.name,
+                disabled: !e.installed || isDemoActive || Boolean(status.switching),
+              }))}
+            />
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="secondary"
+              size="s"
+              icon="repeat"
+              disabled={isDemoActive}
+              onClick={() => void restartBrowser()}
+            >
+              Перезапустить браузер
+            </Button>
+            <Button
+              variant="secondary"
+              size="s"
+              icon="reload"
+              disabled={isDemoActive}
+              onClick={() => void connectVnc()}
+            >
+              Переподключить экран
+            </Button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 pt-1">
+            <Select
+              label="Разрешение"
+              disabled={isDemoActive}
+              value={castSettings.resolution}
+              options={[
+                { value: "1080p", label: "1080p (1920×1080)" },
+                { value: "720p", label: "720p (1280×720)" },
+              ]}
+              onChange={(e) =>
+                void updateCastSetting({ resolution: e.target.value as "1080p" | "720p" })
+              }
+            />
+            <Select
+              label="FPS"
+              disabled={isDemoActive}
+              value={String(castSettings.fps)}
+              options={[
+                { value: "24", label: "24 fps" },
+                { value: "30", label: "30 fps" },
+                { value: "60", label: "60 fps" },
+              ]}
+              onChange={(e) =>
+                void updateCastSetting({ fps: Number(e.target.value) as 24 | 30 | 60 })
+              }
+            />
+            <Select
+              label="Задержка"
+              disabled={isDemoActive}
+              value={castSettings.latency_preset}
+              options={[
+                { value: "ultra_low", label: "Минимальная" },
+                { value: "balanced", label: "Сбалансированная" },
+                { value: "compatible", label: "Совместимость (HLS)" },
+              ]}
+              onChange={(e) =>
+                void updateCastSetting({
+                  latency_preset: e.target.value as CastStreamSettings["latency_preset"],
+                })
+              }
+            />
+            <Select
+              label="Транспорт Cast"
+              disabled={isDemoActive}
+              value={castSettings.transport}
+              options={[
+                { value: "auto", label: "Авто" },
+                { value: "fmp4", label: "fMP4" },
+                { value: "hls", label: "HLS" },
+              ]}
+              onChange={(e) =>
+                void updateCastSetting({
+                  transport: e.target.value as CastStreamSettings["transport"],
+                })
+              }
+            />
+            <div className="col-span-2">
+              <Select
+                label="Вывод звука"
+                disabled={isDemoActive}
+                value={castSettings.audio_output}
+                options={[
+                  { value: "station", label: "Станция" },
+                  { value: "cast", label: "Трансляция" },
+                ]}
+                onChange={(e) =>
+                  void updateCastSetting({ audio_output: e.target.value as "station" | "cast" })
+                }
+              />
+            </div>
+          </div>
+          {castSettingsFeedback && (
+            <div className="text-xs text-[var(--text-3)]">{castSettingsFeedback}</div>
+          )}
+        </Card>
+
+        <Card
+          label="ВНЕШНИЙ ЭКРАН"
+          title="Google Cast"
+          action={
+            <Badge tone={castActive ? "positive" : "neutral"} led={castActive}>
+              {castActive ? "Активна" : "Остановлена"}
+            </Badge>
+          }
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              size="s"
+              disabled={isDemoActive || discoverBusy}
+              onClick={() => void discoverCast()}
+            >
+              Найти устройства в сети
+            </Button>
+            {castActive && (
+              <Button
+                variant="primary"
+                size="s"
+                icon="close"
+                disabled={isDemoActive}
+                onClick={() => void stopCast()}
+              >
+                Остановить
+              </Button>
+            )}
+          </div>
+
+          {discovered.length > 0 && (
+            <div className="space-y-1.5">
+              {discovered.map((d, i) => (
+                <div
+                  key={`${d.host}-${i}`}
+                  className="flex items-center justify-between rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] px-3 py-2 text-xs"
+                >
+                  <div>
+                    <div className="font-semibold text-[var(--text-1)]">{d.name}</div>
+                    <div className="text-[var(--text-3)]">{d.host}</div>
+                  </div>
+                  <Button
+                    variant="primary"
+                    size="s"
+                    disabled={isDemoActive}
+                    onClick={() => void bindDevice({ ...d, is_default: false })}
+                  >
+                    Привязать
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <form onSubmit={handleManualBind} className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <Input
+              value={bindHost}
+              onChange={setBindHost}
+              placeholder="IP (192.168.1.50)"
+              disabled={isDemoActive}
+              required
+            />
+            <Input
+              value={bindName}
+              onChange={setBindName}
+              placeholder="Название (Гостиная)"
+              disabled={isDemoActive}
+              required
+            />
+            <div className="sm:col-span-2">
+              <Input
+                value={bindAliases}
+                onChange={setBindAliases}
+                placeholder="Синонимы (проектор, телевизор)"
+                disabled={isDemoActive}
+              />
+            </div>
+            <div className="flex items-center justify-between sm:col-span-2">
+              <Switch
+                label="По умолчанию"
+                checked={bindDefault}
+                disabled={isDemoActive}
+                onChange={setBindDefault}
+              />
+              <Button type="submit" variant="primary" size="s" disabled={isDemoActive}>
+                Привязать
+              </Button>
+            </div>
+          </form>
+
+          {castState?.devices && castState.devices.length > 0 && (
+            <div className="space-y-2 pt-1">
+              {castState.devices.map((dev) => (
+                <div
+                  key={dev.id || dev.host}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] px-3 py-2 text-xs"
+                >
+                  <div>
+                    <div className="flex items-center gap-1.5 font-semibold text-[var(--text-1)]">
+                      {dev.name}
+                      {dev.is_default && <Badge tone="accent">Основной</Badge>}
+                    </div>
+                    <div className="text-[var(--text-3)]">{dev.host}</div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="primary"
+                      size="s"
+                      icon="play"
+                      disabled={isDemoActive}
+                      onClick={() => void startCast(dev.id)}
+                    >
+                      Cast
+                    </Button>
+                    {dev.id && (
+                      <IconButton
+                        icon="trash"
+                        label="Удалить устройство"
+                        round
+                        size="s"
+                        disabled={isDemoActive}
+                        onClick={() => void deleteDevice(dev.id!)}
+                      />
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {castDevicesFeedback && (
+            <div className="text-xs text-[var(--text-3)]">{castDevicesFeedback}</div>
+          )}
+        </Card>
+      </div>
+    </div>
+  );
+}

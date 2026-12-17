@@ -1,0 +1,1016 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::parse_bool;
+
+pub const DEFAULT_YAML_CANDIDATES: &[&str] = &["engram.yaml", "/etc/engram/engram.yaml"];
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct YamlConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station: Option<StationYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<ServerYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notifications: Option<NotificationsYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VoiceYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex: Option<CodexYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialogue: Option<DialogueYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrations: Option<IntegrationsYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<DeploymentYaml>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StationYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub esphome_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise_psk: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconnect_min_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reconnect_max_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mock_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_correction: Option<RoomCorrectionYaml>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoomCorrectionYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub demo_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts: Option<ServerTtsYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web: Option<ServerWebYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub announce: Option<ServerAnnounceYaml>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerTtsYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clip_ttl_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerWebYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerAnnounceYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotificationsYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bark: Option<BarkYaml>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BarkYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_hosts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_sound: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify_background_tasks: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pipeline_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vad: Option<VadYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stt: Option<SttYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tts: Option<TtsYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<RealtimeYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ml_worker: Option<MlWorkerYaml>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VadYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_speech_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silence_end_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_speech_timeout_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_utterance_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_sessions: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SttYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TtsYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_rate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_threads: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub streaming_single_http: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RealtimeYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_local: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_gain: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agc_max_gain: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub noise_gate_peak: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_gain: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MlWorkerYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vad_timeout_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mock_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_warmup: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodexYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills_host_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ws_bearer_token: Option<String>,
+    #[serde(alias = "voice_model", skip_serializing_if = "Option::is_none")]
+    pub working_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_service_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interactive_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_progress_feedback_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_timeout_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mock_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playwright_cli_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice_thread: Option<CodexVoiceThreadYaml>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodexVoiceThreadYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact_turns: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotate_max_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotate_max_turns: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotate_max_age_hours: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maintenance_idle_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DialogueYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_up_timeout_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_timeout_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify_idle_silence_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify_coalesce_window_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notify_max_queue_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MediaYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duck_volume: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub playback_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_music_service: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settings_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cast_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub music_assistant: Option<MusicAssistantYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_bridge: Option<BrowserBridgeYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<MediaCacheYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<MusicDiscoveryYaml>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MusicAssistantYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auth_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sendspin_preferred_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_level: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrowserBridgeYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cdp_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_stop_sec: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xvfb_resolution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_sandbox: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MediaCacheYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MusicDiscoveryYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub musicbrainz_base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listenbrainz_api_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listenbrainz_labs_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listenbrainz_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lastfm_api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obsidian_vault_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obsidian_vault_volume: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_embedding_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hf_home: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xdg_cache_home: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_cache_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consolidate_idle_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consolidate_max_turns: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qdrant: Option<QdrantYaml>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QdrantYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mock_mode: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IntegrationsYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t3: Option<T3Yaml>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct T3Yaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridge_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridge_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_timeout_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_poll_interval_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeploymentYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<DeploymentServicesYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autostart: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeploymentServicesYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ml_worker: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t3_bridge: Option<String>,
+}
+
+fn put_str(map: &mut HashMap<String, String>, key: &str, value: &Option<String>) {
+    if let Some(raw) = value {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            map.insert(key.to_string(), trimmed.to_string());
+        }
+    }
+}
+
+fn put_display<T: ToString>(map: &mut HashMap<String, String>, key: &str, value: &Option<T>) {
+    if let Some(v) = value {
+        map.insert(key.to_string(), v.to_string());
+    }
+}
+
+fn put_bool(map: &mut HashMap<String, String>, key: &str, value: &Option<bool>) {
+    if let Some(v) = value {
+        map.insert(key.to_string(), if *v { "true" } else { "false" }.to_string());
+    }
+}
+
+fn put_list(map: &mut HashMap<String, String>, key: &str, value: &Option<Vec<String>>) {
+    if let Some(items) = value {
+        let joined: Vec<&str> = items
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            map.insert(key.to_string(), joined.join(","));
+        }
+    }
+}
+
+impl YamlConfig {
+    pub fn parse_str(raw: &str) -> anyhow::Result<Self> {
+        if raw.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_yaml::from_str(raw).map_err(|err| anyhow::anyhow!("Invalid engram.yaml: {err}"))
+    }
+
+    pub fn load_file(path: &Path) -> anyhow::Result<Self> {
+        let content = fs::read_to_string(path)
+            .map_err(|err| anyhow::anyhow!("Failed to read YAML config {}: {err}", path.display()))?;
+        Self::parse_str(&content)
+            .map_err(|err| anyhow::anyhow!("{} ({})", err, path.display()))
+    }
+
+    /// Flatten explicitly set YAML fields into canonical `ENGRAM_*` / service env keys.
+    /// Empty string fields are omitted so Compose topology defaults and built-in defaults apply,
+    /// except `media.music_assistant.sendspin_preferred_format` where explicit `""` disables auto-config.
+    pub fn to_env_map(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+
+        if let Some(st) = &self.station {
+            put_str(&mut map, "STATION_IP", &st.ip);
+            put_str(&mut map, "STATION_MAC", &st.mac);
+            put_display(&mut map, "STATION_ESPHOME_PORT", &st.esphome_port);
+            put_str(&mut map, "STATION_ESPHOME_NOISE_PSK", &st.noise_psk);
+            put_display(&mut map, "STATION_RECONNECT_MIN_SEC", &st.reconnect_min_sec);
+            put_display(&mut map, "STATION_RECONNECT_MAX_SEC", &st.reconnect_max_sec);
+            put_bool(&mut map, "ENGRAM_STATION_MOCK", &st.mock_mode);
+            if let Some(rc) = &st.room_correction {
+                put_str(&mut map, "STATION_ROOM_CORRECTION_URL", &rc.url);
+                put_display(&mut map, "STATION_ROOM_CORRECTION_TIMEOUT_SECS", &rc.timeout_secs);
+            }
+        }
+
+        if let Some(srv) = &self.server {
+            put_str(&mut map, "ENGRAM_LOG_LEVEL", &srv.log_level);
+            put_bool(&mut map, "ENGRAM_DEMO_MODE", &srv.demo_mode);
+            if let Some(tts) = &srv.tts {
+                put_str(&mut map, "ENGRAM_HOST", &tts.bind_host);
+                put_display(&mut map, "ENGRAM_TTS_HTTP_PORT", &tts.port);
+                put_display(&mut map, "ENGRAM_PUBLIC_PORT", &tts.public_port);
+                put_display(&mut map, "ENGRAM_TTS_CLIP_TTL_SEC", &tts.clip_ttl_sec);
+            }
+            if let Some(web) = &srv.web {
+                put_str(&mut map, "ENGRAM_ADMIN_BIND_HOST", &web.bind_host);
+                put_str(&mut map, "ENGRAM_ADMIN_HOST", &web.bind_host);
+                put_display(&mut map, "ENGRAM_ADMIN_HTTP_PORT", &web.port);
+                put_display(&mut map, "ENGRAM_ADMIN_PUBLIC_PORT", &web.public_port);
+                put_str(&mut map, "ENGRAM_ADMIN_PUBLIC_URL", &web.public_url);
+                put_str(&mut map, "ENGRAM_ADMIN_TOKEN", &web.admin_token);
+            }
+            if let Some(ann) = &srv.announce {
+                put_str(&mut map, "ANNOUNCE_PUBLIC_BASE_URL", &ann.public_base_url);
+                put_str(&mut map, "ANNOUNCE_PUBLIC_HOST", &ann.public_host);
+                put_display(&mut map, "ANNOUNCE_PUBLIC_PORT", &ann.public_port);
+            }
+        }
+
+        if let Some(notif) = &self.notifications {
+            if let Some(bark) = &notif.bark {
+                put_str(&mut map, "BARK_SERVER_URL", &bark.server_url);
+                put_list(&mut map, "BARK_PUBLIC_HOST", &bark.public_hosts);
+                put_str(&mut map, "BARK_DEVICE_KEY", &bark.device_key);
+                put_str(&mut map, "BARK_DEFAULT_GROUP", &bark.default_group);
+                put_str(&mut map, "BARK_DEFAULT_SOUND", &bark.default_sound);
+                put_bool(&mut map, "BARK_NOTIFY_BACKGROUND_TASKS", &bark.notify_background_tasks);
+                put_display(&mut map, "BARK_TIMEOUT_SEC", &bark.timeout_sec);
+                put_display(&mut map, "BARK_HOST_PORT", &bark.host_port);
+            }
+        }
+
+        if let Some(voice) = &self.voice {
+            put_str(&mut map, "VOICE_PIPELINE_MODE", &voice.pipeline_mode);
+            put_str(&mut map, "ENGRAM_MODELS_DIR", &voice.models_dir);
+            put_str(&mut map, "VOICE_SETTINGS_FILE", &voice.settings_file);
+            if let Some(vad) = &voice.vad {
+                put_display(&mut map, "VAD_THRESHOLD", &vad.threshold);
+                put_display(&mut map, "VAD_MIN_SPEECH_MS", &vad.min_speech_ms);
+                put_display(&mut map, "VAD_SILENCE_END_MS", &vad.silence_end_ms);
+                put_display(&mut map, "VAD_NO_SPEECH_TIMEOUT_SEC", &vad.no_speech_timeout_sec);
+                put_display(&mut map, "VAD_MAX_UTTERANCE_SEC", &vad.max_utterance_sec);
+                put_display(&mut map, "VAD_MAX_SESSIONS", &vad.max_sessions);
+            }
+            if let Some(stt) = &voice.stt {
+                put_str(&mut map, "STT_ENGINE", &stt.engine);
+                put_str(&mut map, "STT_MODEL", &stt.model);
+                put_str(&mut map, "STT_QUANTIZATION", &stt.quantization);
+            }
+            if let Some(tts) = &voice.tts {
+                put_str(&mut map, "TTS_ENGINE", &tts.engine);
+                put_str(&mut map, "TTS_SPEAKER", &tts.speaker);
+                put_display(&mut map, "TTS_SAMPLE_RATE", &tts.sample_rate);
+                put_display(&mut map, "TTS_NUM_THREADS", &tts.num_threads);
+                put_bool(&mut map, "TTS_STREAMING_SINGLE_HTTP", &tts.streaming_single_http);
+            }
+            if let Some(rt) = &voice.realtime {
+                put_str(&mut map, "CODEX_REALTIME_VOICE", &rt.voice);
+                put_bool(&mut map, "CODEX_REALTIME_FALLBACK_LOCAL", &rt.fallback_local);
+                put_display(&mut map, "CODEX_REALTIME_IDLE_TIMEOUT_SEC", &rt.idle_timeout_sec);
+                put_display(&mut map, "CODEX_REALTIME_INPUT_GAIN", &rt.input_gain);
+                put_display(&mut map, "CODEX_REALTIME_AGC_MAX_GAIN", &rt.agc_max_gain);
+                put_display(&mut map, "CODEX_REALTIME_NOISE_GATE_PEAK", &rt.noise_gate_peak);
+                put_display(&mut map, "CODEX_REALTIME_OUTPUT_GAIN", &rt.output_gain);
+                put_str(&mut map, "CODEX_REALTIME_PROMPT", &rt.prompt);
+            }
+            if let Some(ml) = &voice.ml_worker {
+                put_str(&mut map, "ML_WORKER_URL", &ml.url);
+                put_display(&mut map, "ML_WORKER_TIMEOUT_SEC", &ml.timeout_sec);
+                put_display(&mut map, "ML_WORKER_VAD_TIMEOUT_SEC", &ml.vad_timeout_sec);
+                put_bool(&mut map, "ENGRAM_ML_MOCK", &ml.mock_mode);
+                put_bool(&mut map, "ML_WORKER_SKIP_WARMUP", &ml.skip_warmup);
+            }
+        }
+
+        if let Some(codex) = &self.codex {
+            put_str(&mut map, "CODEX_TRANSPORT", &codex.transport);
+            put_str(&mut map, "CODEX_BIN", &codex.bin);
+            put_str(&mut map, "CODEX_WORKDIR", &codex.workdir);
+            put_str(&mut map, "CODEX_HOME", &codex.home);
+            put_str(&mut map, "ENGRAM_SKILLS_DIR", &codex.skills_dir);
+            put_str(&mut map, "CODEX_WS_URL", &codex.ws_url);
+            put_str(&mut map, "CODEX_WS_BEARER_TOKEN", &codex.ws_bearer_token);
+            put_str(&mut map, "CODEX_WORKING_MODEL", &codex.working_model);
+            put_str(&mut map, "CODEX_VOICE_SERVICE_TIER", &codex.voice_service_tier);
+            put_str(&mut map, "CODEX_INTERACTIVE_EFFORT", &codex.interactive_effort);
+            put_str(&mut map, "CODEX_APPROVAL_POLICY", &codex.approval_policy);
+            put_str(&mut map, "CODEX_SANDBOX_MODE", &codex.sandbox_mode);
+            put_display(&mut map, "CODEX_TOOL_PROGRESS_SEC", &codex.tool_progress_feedback_sec);
+            put_display(&mut map, "CODEX_APPROVAL_TIMEOUT_SEC", &codex.approval_timeout_sec);
+            put_bool(&mut map, "ENGRAM_CODEX_MOCK", &codex.mock_mode);
+            put_bool(&mut map, "PLAYWRIGHT_CLI_ENABLED", &codex.playwright_cli_enabled);
+            if let Some(vt) = &codex.voice_thread {
+                put_display(&mut map, "CODEX_VOICE_THREAD_COMPACT_TOKENS", &vt.compact_tokens);
+                put_display(&mut map, "CODEX_VOICE_THREAD_COMPACT_TURNS", &vt.compact_turns);
+                put_display(&mut map, "CODEX_VOICE_THREAD_ROTATE_MAX_TOKENS", &vt.rotate_max_tokens);
+                put_display(&mut map, "CODEX_VOICE_THREAD_ROTATE_MAX_TURNS", &vt.rotate_max_turns);
+                put_display(
+                    &mut map,
+                    "CODEX_VOICE_THREAD_ROTATE_MAX_AGE_HOURS",
+                    &vt.rotate_max_age_hours,
+                );
+                put_display(
+                    &mut map,
+                    "CODEX_VOICE_THREAD_MAINTENANCE_IDLE_SEC",
+                    &vt.maintenance_idle_sec,
+                );
+                put_str(&mut map, "CODEX_VOICE_THREAD_FILE", &vt.file);
+            }
+        }
+
+        if let Some(dlg) = &self.dialogue {
+            put_display(&mut map, "FOLLOW_UP_TIMEOUT_SEC", &dlg.follow_up_timeout_sec);
+            put_display(&mut map, "APPROVAL_TIMEOUT_SEC", &dlg.approval_timeout_sec);
+            put_display(&mut map, "NOTIFY_IDLE_SILENCE_SEC", &dlg.notify_idle_silence_sec);
+            put_display(
+                &mut map,
+                "NOTIFY_COALESCE_WINDOW_SEC",
+                &dlg.notify_coalesce_window_sec,
+            );
+            put_display(&mut map, "NOTIFY_MAX_QUEUE_SIZE", &dlg.notify_max_queue_size);
+            put_str(&mut map, "DIALOGUE_SETTINGS_FILE", &dlg.settings_file);
+        }
+
+        if let Some(media) = &self.media {
+            put_display(&mut map, "MEDIA_DUCK_VOLUME", &media.duck_volume);
+            put_str(&mut map, "MEDIA_PLAYBACK_MODE", &media.playback_mode);
+            put_str(&mut map, "BROWSER_MUSIC_SERVICE", &media.browser_music_service);
+            put_str(&mut map, "MEDIA_SETTINGS_FILE", &media.settings_file);
+            put_str(&mut map, "BROWSER_CAST_FILE", &media.cast_file);
+            if let Some(ma) = &media.music_assistant {
+                put_str(&mut map, "MUSIC_ASSISTANT_URL", &ma.url);
+                put_str(&mut map, "MUSIC_ASSISTANT_TOKEN", &ma.token);
+                put_str(&mut map, "MUSIC_ASSISTANT_AUTH_FILE", &ma.auth_file);
+                put_str(&mut map, "MUSIC_ASSISTANT_PLAYER_NAME", &ma.player_name);
+                if let Some(fmt) = &ma.sendspin_preferred_format {
+                    map.insert("SENDSPIN_PREFERRED_FORMAT".to_string(), fmt.trim().to_string());
+                }
+                put_display(&mut map, "MUSIC_ASSISTANT_HOST_PORT", &ma.host_port);
+                put_str(&mut map, "MUSIC_ASSISTANT_LOG_LEVEL", &ma.log_level);
+            }
+            if let Some(br) = &media.browser_bridge {
+                put_str(&mut map, "BROWSER_AUDIO_BRIDGE_URL", &br.url);
+                put_str(&mut map, "BROWSER_AUDIO_STREAM_URL", &br.stream_url);
+                put_str(&mut map, "BROWSER_CDP_ENDPOINT", &br.cdp_endpoint);
+                put_display(&mut map, "BROWSER_BRIDGE_HOST_PORT", &br.host_port);
+                put_display(&mut map, "BROWSER_AUDIO_IDLE_STOP_SEC", &br.idle_stop_sec);
+                put_display(&mut map, "BRIDGE_MAX_STREAMS", &br.max_streams);
+                put_str(&mut map, "XVFB_RESOLUTION", &br.xvfb_resolution);
+                put_str(&mut map, "BROWSER_WINDOW_SIZE", &br.window_size);
+                put_bool(&mut map, "BROWSER_NO_SANDBOX", &br.no_sandbox);
+            }
+            if let Some(cache) = &media.cache {
+                put_str(&mut map, "MEDIA_CACHE_DIR", &cache.dir);
+                put_display(&mut map, "MEDIA_CACHE_MAX_BYTES", &cache.max_bytes);
+                put_str(&mut map, "MEDIA_CACHE_BASE_URL", &cache.base_url);
+            }
+            if let Some(disc) = &media.discovery {
+                put_str(&mut map, "MUSICBRAINZ_BASE_URL", &disc.musicbrainz_base_url);
+                put_str(&mut map, "LISTENBRAINZ_API_URL", &disc.listenbrainz_api_url);
+                put_str(&mut map, "LISTENBRAINZ_LABS_URL", &disc.listenbrainz_labs_url);
+                put_str(&mut map, "MUSIC_KNOWLEDGE_CACHE_DIR", &disc.cache_dir);
+                put_str(&mut map, "MUSIC_KNOWLEDGE_USER_AGENT", &disc.user_agent);
+                put_str(&mut map, "LISTENBRAINZ_TOKEN", &disc.listenbrainz_token);
+                put_str(&mut map, "LASTFM_API_KEY", &disc.lastfm_api_key);
+            }
+        }
+
+        if let Some(mem) = &self.memory {
+            put_str(&mut map, "OBSIDIAN_VAULT_PATH", &mem.obsidian_vault_path);
+            put_str(&mut map, "OBSIDIAN_VAULT_VOLUME", &mem.obsidian_vault_volume);
+            put_str(&mut map, "LOCAL_EMBEDDING_MODEL", &mem.local_embedding_model);
+            put_str(&mut map, "HF_HOME", &mem.hf_home);
+            put_str(&mut map, "XDG_CACHE_HOME", &mem.xdg_cache_home);
+            put_str(&mut map, "MEMORY_SEMANTIC_CACHE_FILE", &mem.semantic_cache_file);
+            put_display(&mut map, "MEMORY_CONSOLIDATE_IDLE_SEC", &mem.consolidate_idle_sec);
+            put_display(&mut map, "MEMORY_CONSOLIDATE_MAX_TURNS", &mem.consolidate_max_turns);
+            if let Some(q) = &mem.qdrant {
+                put_str(&mut map, "QDRANT_URL", &q.url);
+                put_str(&mut map, "QDRANT_COLLECTION", &q.collection);
+                put_str(&mut map, "QDRANT_API_KEY", &q.api_key);
+                put_bool(&mut map, "QDRANT_MOCK", &q.mock_mode);
+            }
+        }
+
+        if let Some(int) = &self.integrations {
+            if let Some(t3) = &int.t3 {
+                put_str(&mut map, "T3_BRIDGE_URL", &t3.bridge_url);
+                put_str(&mut map, "T3_BRIDGE_TOKEN", &t3.bridge_token);
+                put_display(&mut map, "T3_BRIDGE_CONNECT_TIMEOUT_MS", &t3.connect_timeout_ms);
+                put_display(&mut map, "T3_BRIDGE_REQUEST_TIMEOUT_MS", &t3.request_timeout_ms);
+                put_display(&mut map, "T3_WATCH_POLL_INTERVAL_SEC", &t3.watch_poll_interval_sec);
+            }
+        }
+
+        map
+    }
+}
+
+pub fn resolve_yaml_config_path(os_env: &HashMap<String, String>) -> Option<PathBuf> {
+    if let Some(explicit) = os_env
+        .get("ENGRAM_CONFIG")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return Some(path);
+        }
+        return None;
+    }
+    DEFAULT_YAML_CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// Merge configuration sources in deterministic precedence order:
+///   1. Compose/CLI topology defaults (`ENGRAM_DEFAULT_<KEY>`)
+///   2. `engram.yaml` (strict typed YAML schema)
+///   3. Explicit OS environment variables (non-empty values win; `SENDSPIN_PREFERRED_FORMAT` allows empty)
+pub fn build_merged_env_map(
+    os_env: &HashMap<String, String>,
+) -> anyhow::Result<(HashMap<String, String>, Option<PathBuf>)> {
+    let mut merged = HashMap::new();
+
+    // 1. Compose/CLI topology defaults: ENGRAM_DEFAULT_<KEY>=<VALUE>
+    for (k, v) in os_env {
+        if let Some(target_key) = k.strip_prefix("ENGRAM_DEFAULT_") {
+            let trimmed = v.trim();
+            if !target_key.is_empty() && !trimmed.is_empty() {
+                merged.insert(target_key.to_string(), trimmed.to_string());
+            }
+        }
+    }
+
+    // 2. Structured engram.yaml (primary config)
+    let loaded_yaml_path = resolve_yaml_config_path(os_env);
+    if let Some(ref yaml_path) = loaded_yaml_path {
+        let yaml_cfg = YamlConfig::load_file(yaml_path)?;
+        for (k, v) in yaml_cfg.to_env_map() {
+            merged.insert(k, v);
+        }
+    }
+
+    // 3. Explicit OS environment overrides (skip ENGRAM_DEFAULT_* and empty placeholders)
+    for (k, v) in os_env {
+        if k.starts_with("ENGRAM_DEFAULT_") {
+            continue;
+        }
+        if !v.trim().is_empty() || k == "SENDSPIN_PREFERRED_FORMAT" {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+
+    // In Linux host-networking mode (`ENGRAM_LINUX_HOST_NET=1`), bind directly to public ports
+    // unless explicit internal ports were overridden in OS env.
+    let linux_host_net = os_env
+        .get("ENGRAM_LINUX_HOST_NET")
+        .map(|v| parse_bool(v))
+        .unwrap_or(false);
+    if linux_host_net {
+        let has_explicit_os = |key: &str| {
+            os_env
+                .get(key)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        };
+        if !has_explicit_os("ENGRAM_TTS_HTTP_PORT") {
+            if let Some(pub_port) = merged.get("ENGRAM_PUBLIC_PORT").cloned() {
+                merged.insert("ENGRAM_TTS_HTTP_PORT".to_string(), pub_port);
+            }
+        }
+        if !has_explicit_os("ENGRAM_ADMIN_HTTP_PORT") {
+            if let Some(admin_pub) = merged.get("ENGRAM_ADMIN_PUBLIC_PORT").cloned() {
+                merged.insert("ENGRAM_ADMIN_HTTP_PORT".to_string(), admin_pub.clone());
+                if !has_explicit_os("ENGRAM_CORE_INTERNAL_URL") {
+                    merged.insert(
+                        "ENGRAM_CORE_INTERNAL_URL".to_string(),
+                        format!("http://127.0.0.1:{admin_pub}"),
+                    );
+                }
+            }
+        }
+    }
+
+    Ok((merged, loaded_yaml_path))
+}
+
+/// Keys forwarded to child processes spawned by `engram-core` (`codex app-server`, MCP servers,
+/// `engram-t3`) so secrets and settings defined only in `engram.yaml` are available.
+pub const CODEX_CHILD_ENV_KEYS: &[&str] = &[
+    "ENGRAM_CORE_INTERNAL_URL",
+    "ENGRAM_ADMIN_TOKEN",
+    "MUSIC_ASSISTANT_URL",
+    "MUSIC_ASSISTANT_TOKEN",
+    "MUSIC_ASSISTANT_AUTH_FILE",
+    "MUSIC_ASSISTANT_PLAYER_NAME",
+    "MEDIA_DUCK_VOLUME",
+    "BROWSER_AUDIO_BRIDGE_URL",
+    "BROWSER_AUDIO_STREAM_URL",
+    "MEDIA_CACHE_DIR",
+    "MEDIA_CACHE_MAX_BYTES",
+    "MEDIA_CACHE_BASE_URL",
+    "MUSICBRAINZ_BASE_URL",
+    "LISTENBRAINZ_API_URL",
+    "LISTENBRAINZ_LABS_URL",
+    "MUSIC_KNOWLEDGE_CACHE_DIR",
+    "MUSIC_KNOWLEDGE_USER_AGENT",
+    "LISTENBRAINZ_TOKEN",
+    "LASTFM_API_KEY",
+    "OBSIDIAN_VAULT_PATH",
+    "QDRANT_URL",
+    "QDRANT_COLLECTION",
+    "QDRANT_API_KEY",
+    "T3_BRIDGE_URL",
+    "T3_BRIDGE_TOKEN",
+    "T3_BRIDGE_CONNECT_TIMEOUT_MS",
+    "T3_BRIDGE_REQUEST_TIMEOUT_MS",
+];
+
+pub fn collect_codex_child_env(merged: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut child = HashMap::new();
+    for key in CODEX_CHILD_ENV_KEYS {
+        if let Some(val) = merged.get(*key) {
+            if !val.trim().is_empty() {
+                child.insert((*key).to_string(), val.clone());
+            }
+        }
+    }
+    child
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+
+    #[test]
+    fn example_yaml_parses_under_strict_schema() {
+        let example_path = Path::new("../../engram.example.yaml");
+        let cfg = YamlConfig::load_file(example_path).expect("engram.example.yaml must parse");
+        let env_map = cfg.to_env_map();
+        assert_eq!(env_map.get("ENGRAM_ADMIN_PUBLIC_PORT").map(String::as_str), Some("18099"));
+        assert_eq!(env_map.get("STT_ENGINE").map(String::as_str), Some("gigaam_onnx"));
+        // Empty URLs in example YAML must not shadow topology defaults
+        assert!(!env_map.contains_key("BARK_SERVER_URL"));
+        assert!(!env_map.contains_key("ML_WORKER_URL"));
+        assert!(!env_map.contains_key("MUSIC_ASSISTANT_URL"));
+    }
+
+    #[test]
+    fn strict_schema_rejects_unknown_fields() {
+        let bad_yaml = r#"
+notifications:
+  bark:
+    devic_key: "typo-here"
+"#;
+        let err = YamlConfig::parse_str(bad_yaml).unwrap_err();
+        assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn precedence_topology_yaml_os_and_linux_host_net() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+
+        fs::write(
+            &yaml_path,
+            r#"
+station:
+  ip: "192.0.2.20"
+server:
+  log_level: "DEBUG"
+  web:
+    public_port: 80
+    public_url: "http://engram.lan/"
+    admin_token: "yaml-secret-token"
+notifications:
+  bark:
+    server_url: ""
+    public_hosts:
+      - "bark.engram.lan"
+      - "push.home"
+    device_key: "from-yaml"
+"#,
+        )
+        .unwrap();
+
+        let mut os_env = HashMap::new();
+        os_env.insert("ENGRAM_CONFIG".to_string(), yaml_path.display().to_string());
+        os_env.insert("ENGRAM_LINUX_HOST_NET".to_string(), "1".to_string());
+        os_env.insert(
+            "ENGRAM_DEFAULT_BARK_SERVER_URL".to_string(),
+            "http://127.0.0.1:8085".to_string(),
+        );
+        os_env.insert(
+            "ENGRAM_DEFAULT_ENGRAM_ADMIN_HOST".to_string(),
+            "0.0.0.0".to_string(),
+        );
+        // Empty OS placeholder must NOT overwrite YAML value
+        os_env.insert("BARK_DEVICE_KEY".to_string(), "".to_string());
+        // Explicit non-empty OS env DOES override YAML
+        os_env.insert("ENGRAM_LOG_LEVEL".to_string(), "ERROR".to_string());
+
+        let (merged, loaded) = build_merged_env_map(&os_env).unwrap();
+        assert_eq!(loaded.as_deref(), Some(yaml_path.as_path()));
+
+        let app = AppConfig::load_from_map(&merged);
+        assert_eq!(app.station.ip.expose(), "192.0.2.20");
+        assert_eq!(app.bark.device_key.expose(), "from-yaml");
+        assert_eq!(
+            app.bark.public_hosts,
+            vec!["bark.engram.lan".to_string(), "push.home".to_string()]
+        );
+        // Empty YAML string keeps topology default
+        assert_eq!(app.bark.server_url, "http://127.0.0.1:8085");
+        // Explicit OS env overrides YAML
+        assert_eq!(app.server.log_level, "ERROR");
+        // Linux host-net propagates public_port=80 to admin_port and internal URL
+        assert_eq!(app.server.admin_host, "0.0.0.0");
+        assert_eq!(app.server.admin_port, 80);
+        assert_eq!(app.server.admin_public_port, 80);
+        assert_eq!(
+            merged.get("ENGRAM_CORE_INTERNAL_URL").map(String::as_str),
+            Some("http://127.0.0.1:80")
+        );
+        assert_eq!(
+            app.server.admin_ui_public_url().as_deref(),
+            Some("http://engram.lan/")
+        );
+
+        let child_env = collect_codex_child_env(&merged);
+        assert_eq!(
+            child_env.get("ENGRAM_ADMIN_TOKEN").map(String::as_str),
+            Some("yaml-secret-token")
+        );
+    }
+}

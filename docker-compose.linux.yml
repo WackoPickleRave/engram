@@ -1,0 +1,60 @@
+# Linux host override: run engram-core with host networking to eliminate
+# Docker bridge UDP NAT for WebRTC and ESPHome Native API traffic to Station 2.
+#
+# Usage on Linux:
+#   make up-linux
+#   (or: docker compose --env-file .engram.compose.env -f docker-compose.yml -f docker-compose.linux.yml up -d)
+#
+# macOS Docker Desktop continues to use the base docker-compose.yml unchanged.
+
+services:
+  engram-ml-worker:
+    ports:
+      - "127.0.0.1:8093:8093"
+
+  engram-qdrant:
+    ports:
+      - "127.0.0.1:6333:6333"
+
+  browser-audio-bridge:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${BROWSER_BRIDGE_HOST_PORT:-18098}:8098"
+      - "127.0.0.1:9222:9222"
+
+  music-assistant:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  engram-bark:
+    ports:
+      # Loopback-only so host-networked engram-core can proxy Bark on the unified web port
+      - "127.0.0.1:${BARK_HOST_PORT:-8085}:8080"
+
+  engram-core:
+    network_mode: host
+    ports: !reset []
+    cap_add:
+      - NET_BIND_SERVICE
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${ENGRAM_PUBLIC_PORT:-18095}/healthz"]
+    environment:
+      # Clear bridge-only fixed bindings so engram.yaml + ENGRAM_LINUX_HOST_NET govern host ports directly
+      ENGRAM_LINUX_HOST_NET: "1"
+      ENGRAM_TTS_HTTP_PORT: ""
+      ENGRAM_ADMIN_HOST: ""
+      ENGRAM_ADMIN_HTTP_PORT: ""
+      ENGRAM_CORE_INTERNAL_URL: ""
+      ENGRAM_DEFAULT_ENGRAM_ADMIN_HOST: "0.0.0.0"
+      ENGRAM_DEFAULT_ENGRAM_PUBLIC_PORT: "${ENGRAM_PUBLIC_PORT:-18095}"
+      ENGRAM_DEFAULT_ENGRAM_ADMIN_PUBLIC_PORT: "${ENGRAM_ADMIN_PUBLIC_PORT:-18099}"
+      ENGRAM_DEFAULT_ML_WORKER_URL: "http://127.0.0.1:8093"
+      ENGRAM_DEFAULT_QDRANT_URL: "http://127.0.0.1:6333"
+      ENGRAM_DEFAULT_MUSIC_ASSISTANT_URL: "http://127.0.0.1:${MUSIC_ASSISTANT_HOST_PORT:-8096}"
+      ENGRAM_DEFAULT_BROWSER_AUDIO_BRIDGE_URL: "http://127.0.0.1:${BROWSER_BRIDGE_HOST_PORT:-18098}"
+      ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL: "http://127.0.0.1:${BROWSER_BRIDGE_HOST_PORT:-18098}/stream.mp3"
+      ENGRAM_DEFAULT_BROWSER_CDP_ENDPOINT: "http://127.0.0.1:9222"
+      ENGRAM_DEFAULT_MEDIA_CACHE_BASE_URL: "http://${ANNOUNCE_PUBLIC_HOST:-host.docker.internal}:${ENGRAM_PUBLIC_PORT:-18095}"
+      ENGRAM_DEFAULT_T3_BRIDGE_URL: "http://127.0.0.1:18100"
+      ENGRAM_DEFAULT_BARK_SERVER_URL: "http://127.0.0.1:${BARK_HOST_PORT:-8085}"

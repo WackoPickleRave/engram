@@ -1,0 +1,491 @@
+"""Configuration loading, deployment topology resolution, and YAML updates for ENGRAM CLI."""
+
+from __future__ import annotations
+
+import os
+import platform
+import re
+import socket
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+# Reuse the zero-dependency YAML loader from sync_compose_env.py
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO_ROOT / "deploy" / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from sync_compose_env import extract_compose_env, load_yaml_file  # type: ignore[import-not-found]
+
+
+VALID_MODES = ("hybrid", "docker")
+VALID_TARGETS = ("host", "docker")
+VALID_T3_MODES = ("auto", "host", "disabled")
+
+DEFAULT_INFRA_DOCKER_SERVICES = (
+    "music-assistant",
+    "engram-qdrant",
+    "engram-bark",
+)
+
+
+@dataclass
+class HostInfo:
+    os_name: str  # "linux" | "darwin" | other
+    arch: str  # "x86_64" | "aarch64" | "arm64" | ...
+    docker_arch: str  # "amd64" | "arm64"
+    is_ubuntu_debian: bool
+
+    @classmethod
+    def detect(cls) -> "HostInfo":
+        sys_name = platform.system().lower()
+        raw_arch = platform.machine().lower()
+        if raw_arch in {"x86_64", "amd64"}:
+            docker_arch = "amd64"
+        elif raw_arch in {"aarch64", "arm64"}:
+            docker_arch = "arm64"
+        else:
+            docker_arch = raw_arch
+
+        is_deb = False
+        if sys_name == "linux":
+            os_release = Path("/etc/os-release")
+            if os_release.is_file():
+                text = os_release.read_text(encoding="utf-8", errors="ignore").lower()
+                is_deb = any(tok in text for tok in ("ubuntu", "debian"))
+        return cls(
+            os_name=sys_name,
+            arch=raw_arch,
+            docker_arch=docker_arch,
+            is_ubuntu_debian=is_deb,
+        )
+
+
+@dataclass
+class DeploymentConfig:
+    mode: str = "hybrid"
+    core: str = "host"
+    browser: str = "host"
+    ml_worker: str = "docker"
+    t3_bridge: str = "auto"
+    autostart: bool = False
+    data_dir: str = ""
+
+    def resolved_data_dir(self) -> Path:
+        if self.data_dir.strip():
+            return Path(os.path.expanduser(self.data_dir.strip())).resolve()
+        return (Path.home() / ".local" / "share" / "engram").resolve()
+
+    def t3_bridge_enabled(self) -> bool:
+        if self.t3_bridge == "host":
+            return True
+        if self.t3_bridge == "disabled":
+            return False
+        # auto: needed only when engram-core runs inside Docker
+        return self.effective_core() == "docker"
+
+    def effective_core(self) -> str:
+        return "docker" if self.mode == "docker" else self.core
+
+    def effective_browser(self) -> str:
+        return "docker" if self.mode == "docker" else self.browser
+
+    def effective_ml_worker(self) -> str:
+        return "docker" if self.mode == "docker" else self.ml_worker
+
+    def host_services(self) -> list[str]:
+        services: list[str] = []
+        if self.effective_ml_worker() == "host":
+            services.append("ml-worker")
+        if self.effective_browser() == "host":
+            services.append("browser")
+        if self.t3_bridge_enabled():
+            services.append("t3-bridge")
+        if self.effective_core() == "host":
+            services.append("core")
+        return services
+
+    def docker_services(self) -> list[str]:
+        services: list[str] = list(DEFAULT_INFRA_DOCKER_SERVICES)
+        if self.effective_ml_worker() == "docker":
+            services.append("engram-ml-worker")
+        if self.effective_browser() == "docker":
+            services.append("browser-audio-bridge")
+        if self.effective_core() == "docker":
+            services.append("engram-core")
+        return services
+
+    def compose_files(self, host: HostInfo) -> list[Path]:
+        files = [REPO_ROOT / "docker-compose.yml"]
+        if self.mode == "docker":
+            if host.os_name == "linux":
+                files.append(REPO_ROOT / "docker-compose.linux.yml")
+        else:
+            files.append(REPO_ROOT / "docker-compose.hybrid.yml")
+        return files
+
+
+def _dig(data: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    cur: Any = data
+    for key in keys:
+        if not isinstance(cur, dict) or key not in cur:
+            return default
+        cur = cur[key]
+    return default if cur is None else cur
+
+
+def parse_deployment_config(yaml_data: dict[str, Any]) -> DeploymentConfig:
+    dep = yaml_data.get("deployment")
+    if not isinstance(dep, dict):
+        return DeploymentConfig()
+
+    mode = str(dep.get("mode") or "hybrid").strip().lower()
+    if mode not in VALID_MODES:
+        mode = "hybrid"
+
+    svcs = dep.get("services") if isinstance(dep.get("services"), dict) else {}
+    core = str(svcs.get("core") or ("docker" if mode == "docker" else "host")).strip().lower()
+    browser = str(svcs.get("browser") or ("docker" if mode == "docker" else "host")).strip().lower()
+    ml_worker = str(svcs.get("ml_worker") or "docker").strip().lower()
+    t3_bridge = str(svcs.get("t3_bridge") or "auto").strip().lower()
+
+    if core not in VALID_TARGETS:
+        core = "host"
+    if browser not in VALID_TARGETS:
+        browser = "host"
+    if ml_worker not in VALID_TARGETS:
+        ml_worker = "docker"
+    if t3_bridge not in VALID_T3_MODES:
+        t3_bridge = "auto"
+
+    autostart = bool(dep.get("autostart", False))
+    data_dir = str(dep.get("data_dir") or "").strip()
+
+    return DeploymentConfig(
+        mode=mode,
+        core=core,
+        browser=browser,
+        ml_worker=ml_worker,
+        t3_bridge=t3_bridge,
+        autostart=autostart,
+        data_dir=data_dir,
+    )
+
+
+def render_deployment_yaml_block(cfg: DeploymentConfig) -> str:
+    autostart_str = "true" if cfg.autostart else "false"
+    data_dir_escaped = cfg.data_dir.replace('"', '\\"')
+    return (
+        "deployment:\n"
+        "  # hybrid (host-first: engram-core + codex on host, infra in Docker) | docker (full Docker stack)\n"
+        f'  mode: "{cfg.mode}"\n'
+        "  services:\n"
+        f'    core: "{cfg.core}"            # host | docker\n'
+        f'    browser: "{cfg.browser}"         # host | docker\n'
+        f'    ml_worker: "{cfg.ml_worker}"     # host | docker\n'
+        f'    t3_bridge: "{cfg.t3_bridge}"       # auto (on in docker mode, off in hybrid) | host | disabled\n'
+        f"  autostart: {autostart_str}          # true = install/enable systemd (Linux) or launchd (macOS) units\n"
+        f'  data_dir: "{data_dir_escaped}"              # empty = ~/.local/share/engram for host-mode state/logs/venvs\n'
+    )
+
+
+def upsert_deployment_section(config_path: Path, cfg: DeploymentConfig) -> None:
+    """Update or append the top-level `deployment:` block while preserving comments in engram.yaml."""
+    text = config_path.read_text(encoding="utf-8")
+    new_block = render_deployment_yaml_block(cfg)
+
+    # Match top-level `deployment:` through the next top-level key or EOF
+    pattern = re.compile(r"(?ms)^deployment:[ \t]*\n(?:(?:[ \t]+.*|#.*)?\n)*")
+    if pattern.search(text):
+        updated = pattern.sub(new_block, text, count=1)
+    else:
+        sep = "\n" if text.endswith("\n") else "\n\n"
+        updated = f"{text}{sep}{new_block}"
+    config_path.write_text(updated, encoding="utf-8")
+
+
+def detect_lan_ip() -> str:
+    """Best-effort detection of the host's primary LAN IPv4 address (no network traffic sent)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 80))
+            ip = sock.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    return ""
+
+
+def _format_yaml_scalar(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    text = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{text}"'
+
+
+def _split_value_and_comment(raw: str) -> tuple[str, str]:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(raw):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or raw[idx - 1].isspace():
+                # Preserve spacing before the inline comment
+                val_part = raw[:idx].rstrip()
+                comment_part = raw[len(val_part) :]
+                return val_part, comment_part
+    return raw.rstrip(), ""
+
+
+def update_yaml_scalars(config_path: Path, updates: dict[tuple[str, ...], Any]) -> None:
+    """Update nested scalar values in a YAML file while preserving all comments and formatting."""
+    if not updates:
+        return
+    lines = config_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    stack: list[tuple[int, str]] = []
+    out_lines: list[str] = []
+
+    for line in lines:
+        stripped_nl = line.rstrip("\r\n")
+        nl = line[len(stripped_nl) :]
+        trimmed = stripped_nl.lstrip(" ")
+
+        if not trimmed or trimmed.startswith("#") or trimmed.startswith("- "):
+            out_lines.append(line)
+            continue
+
+        if ":" not in trimmed:
+            out_lines.append(line)
+            continue
+
+        indent = len(stripped_nl) - len(trimmed)
+        key_raw, _, rest = trimmed.partition(":")
+        key = key_raw.strip().strip('"').strip("'")
+
+        while stack and indent <= stack[-1][0]:
+            stack.pop()
+        path = tuple(k for _, k in stack) + (key,)
+
+        val_part, comment_part = _split_value_and_comment(rest)
+        if not val_part.strip():
+            # Nested mapping header
+            stack.append((indent, key))
+            out_lines.append(line)
+            continue
+
+        if path in updates:
+            formatted = _format_yaml_scalar(updates[path])
+            rebuilt = f"{' ' * indent}{key}: {formatted}{comment_part}{nl}"
+            out_lines.append(rebuilt)
+        else:
+            out_lines.append(line)
+
+    config_path.write_text("".join(out_lines), encoding="utf-8")
+
+
+def sync_compose_env_file(config_path: Path, output_path: Path, allow_example: bool = False) -> Path:
+    selected = config_path
+    if not selected.is_file():
+        example = REPO_ROOT / "engram.example.yaml"
+        if allow_example and example.is_file():
+            selected = example
+        else:
+            raise FileNotFoundError(
+                f"{config_path} not found. Run `./engram setup` first or copy engram.example.yaml."
+            )
+
+    data = load_yaml_file(selected)
+    try:
+        rel = selected.resolve().relative_to(REPO_ROOT.resolve())
+        config_ref = f"./{rel.as_posix()}"
+    except ValueError:
+        config_ref = str(selected.resolve())
+
+    env_map = extract_compose_env(data, config_ref)
+    lines = [
+        "# Auto-generated from engram.yaml by `./engram` (non-secret Docker host bindings only).",
+    ]
+    for key in sorted(env_map):
+        lines.append(f"{key}={env_map[key]}")
+    output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return output_path
+
+
+def _is_container_default_path(value: Any, prefixes: tuple[str, ...]) -> bool:
+    if not isinstance(value, str):
+        return True
+    trimmed = value.strip()
+    if not trimmed:
+        return True
+    return any(trimmed == p or trimmed.startswith(p + "/") for p in prefixes)
+
+
+def build_host_core_env(
+    config_path: Path,
+    yaml_data: dict[str, Any],
+    dep: DeploymentConfig,
+) -> dict[str, str]:
+    """Build environment variables for running `engram-core` natively on the host."""
+    env = os.environ.copy()
+    data_dir = dep.resolved_data_dir()
+    state_dir = data_dir / "data"
+    models_dir = data_dir / "models"
+    vault_dir = data_dir / "vault"
+    workspace_dir = data_dir / "workspace"
+    media_cache_dir = state_dir / "media_cache"
+    music_knowledge_dir = state_dir / "music_knowledge_cache"
+    codex_home = Path.home() / ".codex"
+
+    for p in (
+        data_dir,
+        state_dir,
+        models_dir / "hf",
+        models_dir / "xdg",
+        vault_dir,
+        workspace_dir,
+        media_cache_dir,
+        music_knowledge_dir,
+        codex_home,
+    ):
+        p.mkdir(parents=True, exist_ok=True)
+
+    # Prepend compiled Rust binaries & ~/.local/bin so Codex MCP servers resolve cleanly
+    extra_bins = [
+        str(REPO_ROOT / "target" / "release"),
+        str(Path.home() / ".local" / "bin"),
+    ]
+    current_path = env.get("PATH", "")
+    env["PATH"] = os.pathsep.join(extra_bins + ([current_path] if current_path else []))
+
+    env["ENGRAM_CONFIG"] = str(config_path.resolve())
+    env["ENGRAM_LINUX_HOST_NET"] = "1"
+
+    tts_port = int(_dig(yaml_data, "server", "tts", "public_port", default=18095))
+    web_port = int(_dig(yaml_data, "server", "web", "public_port", default=18099))
+    web_bind = str(_dig(yaml_data, "server", "web", "bind_host", default="0.0.0.0"))
+    ma_port = int(_dig(yaml_data, "media", "music_assistant", "host_port", default=8096))
+    browser_port = int(_dig(yaml_data, "media", "browser_bridge", "host_port", default=18098))
+    bark_port = int(_dig(yaml_data, "notifications", "bark", "host_port", default=8085))
+    announce_host = str(_dig(yaml_data, "server", "announce", "public_host", default="127.0.0.1"))
+
+    # Topology defaults (used only when the corresponding URL in engram.yaml is empty)
+    env.setdefault("ENGRAM_DEFAULT_ENGRAM_ADMIN_HOST", web_bind)
+    env.setdefault("ENGRAM_DEFAULT_ENGRAM_PUBLIC_PORT", str(tts_port))
+    env.setdefault("ENGRAM_DEFAULT_ENGRAM_ADMIN_PUBLIC_PORT", str(web_port))
+    env.setdefault("ENGRAM_DEFAULT_ML_WORKER_URL", "http://127.0.0.1:8093")
+    env.setdefault("ENGRAM_DEFAULT_QDRANT_URL", "http://127.0.0.1:6333")
+    env.setdefault("ENGRAM_DEFAULT_MUSIC_ASSISTANT_URL", f"http://127.0.0.1:{ma_port}")
+    env.setdefault("ENGRAM_DEFAULT_BROWSER_AUDIO_BRIDGE_URL", f"http://127.0.0.1:{browser_port}")
+    env.setdefault(
+        "ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL",
+        f"http://127.0.0.1:{browser_port}/stream.mp3",
+    )
+    env.setdefault("ENGRAM_DEFAULT_BROWSER_CDP_ENDPOINT", "http://127.0.0.1:9222")
+    env.setdefault("ENGRAM_DEFAULT_BARK_SERVER_URL", f"http://127.0.0.1:{bark_port}")
+    env.setdefault("ENGRAM_DEFAULT_T3_BRIDGE_URL", "http://127.0.0.1:18100")
+    env.setdefault(
+        "ENGRAM_DEFAULT_MEDIA_CACHE_BASE_URL",
+        f"http://{announce_host}:{tts_port}",
+    )
+    env.setdefault("ENGRAM_CORE_INTERNAL_URL", f"http://127.0.0.1:{web_port}")
+
+    # Remap container-only default paths (/var/lib/engram, /workspace) to writable host paths
+    if _is_container_default_path(_dig(yaml_data, "codex", "home"), ("/var/lib/engram",)):
+        env["CODEX_HOME"] = str(codex_home)
+    if _is_container_default_path(_dig(yaml_data, "codex", "workdir"), ("/workspace",)):
+        env["CODEX_WORKDIR"] = str(workspace_dir)
+    if _is_container_default_path(_dig(yaml_data, "voice", "models_dir"), ("/var/lib/engram",)):
+        env["ENGRAM_MODELS_DIR"] = str(models_dir)
+    if _is_container_default_path(_dig(yaml_data, "memory", "obsidian_vault_path"), ("/var/lib/engram",)):
+        env["OBSIDIAN_VAULT_PATH"] = str(vault_dir)
+    if _is_container_default_path(_dig(yaml_data, "media", "music_assistant", "auth_file"), ("/var/lib/engram",)):
+        env["MUSIC_ASSISTANT_AUTH_FILE"] = str(state_dir / "ma_auth.json")
+    if _is_container_default_path(_dig(yaml_data, "media", "cache", "dir"), ("/var/lib/engram",)):
+        env["MEDIA_CACHE_DIR"] = str(media_cache_dir)
+    if _is_container_default_path(_dig(yaml_data, "media", "discovery", "cache_dir"), ("/var/lib/engram",)):
+        env["MUSIC_KNOWLEDGE_CACHE_DIR"] = str(music_knowledge_dir)
+
+    skills_cfg = _dig(yaml_data, "codex", "skills_host_dir", default="./data/skills")
+    skills_path = Path(str(skills_cfg))
+    if not skills_path.is_absolute():
+        skills_path = (REPO_ROOT / skills_path).resolve()
+    skills_path.mkdir(parents=True, exist_ok=True)
+    env.setdefault("ENGRAM_SKILLS_DIR", str(skills_path))
+    env.setdefault("HF_HOME", str(models_dir / "hf"))
+    env.setdefault("XDG_CACHE_HOME", str(models_dir / "xdg"))
+    env.setdefault("VOICE_SETTINGS_FILE", str(state_dir / "voice_settings.json"))
+    env.setdefault("MEDIA_SETTINGS_FILE", str(state_dir / "media_settings.json"))
+    env.setdefault("BROWSER_CAST_FILE", str(state_dir / "browser_cast.json"))
+    env.setdefault("DIALOGUE_SETTINGS_FILE", str(state_dir / "dialogue_settings.json"))
+    env.setdefault("VOICE_THREAD_FILE", str(state_dir / "voice_thread.json"))
+    env.setdefault("SEMANTIC_MEMORY_CACHE_FILE", str(state_dir / "semantic_memory_cache.json"))
+
+    return env
+
+
+def build_host_browser_env(
+    config_path: Path,
+    yaml_data: dict[str, Any],
+    dep: DeploymentConfig,
+) -> dict[str, str]:
+    env = os.environ.copy()
+    data_dir = dep.resolved_data_dir()
+    profiles_dir = data_dir / "browser-profiles"
+    runtime_dir = data_dir / "pulse-engram"
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+
+    browser_port = int(_dig(yaml_data, "media", "browser_bridge", "host_port", default=18098))
+
+    env["ENGRAM_CONFIG"] = str(config_path.resolve())
+    env["BRIDGE_HOST"] = "127.0.0.1"
+    env["BRIDGE_PORT"] = str(browser_port)
+    env["BROWSER_CDP_PORT"] = "9222"
+    env["BROWSER_CDP_INTERNAL_PORT"] = "9223"
+    env["BROWSER_PROFILES_DIR"] = str(profiles_dir)
+    env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+    env["PULSE_SINK"] = "engram_browser"
+    env["DISPLAY"] = ":99"
+
+    venv_py = data_dir / "venvs" / "browser-bridge" / "bin" / "python"
+    if venv_py.is_file():
+        env["PYTHON_BIN"] = str(venv_py)
+
+    return env
+
+
+def build_host_ml_worker_env(
+    config_path: Path,
+    yaml_data: dict[str, Any],
+    dep: DeploymentConfig,
+) -> dict[str, str]:
+    env = os.environ.copy()
+    data_dir = dep.resolved_data_dir()
+    models_dir = data_dir / "models"
+    (models_dir / "hf").mkdir(parents=True, exist_ok=True)
+
+    env["ENGRAM_CONFIG"] = str(config_path.resolve())
+    env["ML_WORKER_HOST"] = "127.0.0.1"
+    env["ML_WORKER_PORT"] = "8093"
+    if _is_container_default_path(_dig(yaml_data, "voice", "models_dir"), ("/var/lib/engram",)):
+        env["ENGRAM_MODELS_DIR"] = str(models_dir)
+    env["HF_HOME"] = str(models_dir / "hf")
+    return env
+
+
+def build_host_t3_bridge_env(yaml_data: dict[str, Any]) -> dict[str, str]:
+    env = os.environ.copy()
+    token = str(_dig(yaml_data, "integrations", "t3", "bridge_token", default="") or "").strip()
+    if token:
+        env["T3_BRIDGE_TOKEN"] = token
+    env.setdefault("T3_BRIDGE_HOST", "127.0.0.1")
+    env.setdefault("T3_BRIDGE_PORT", "18100")
+    return env

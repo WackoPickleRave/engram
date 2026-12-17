@@ -1,0 +1,191 @@
+# yaml-language-server: $schema=./engram.schema.json
+#
+# ENGRAM unified YAML configuration.
+# 1. Run `./engram setup` (or copy to `engram.yaml` manually).
+# 2. Fill in your local LAN values (never commit `engram.yaml` — it is gitignored).
+# 3. Validate anytime with `make check-config`.
+#
+# Tip: Leave internal service URLs empty ("") to let Docker Compose automatically pick
+# the right addresses for Mac bridge, Linux host-net, or ARM64 prod.
+
+station:
+  # LAN IP or local hostname/domain of Station 2 (e.g. "192.168.1.42" or "station2.lan")
+  ip: "192.168.x.x"
+  mac: "AA:BB:CC:DD:EE:FF"
+  esphome_port: 6053
+  noise_psk: ""
+  mock_mode: false
+  room_correction:
+    # CamillaDSP + room-calibrator LAN HTTP server on Station 2 (e.g. http://192.168.x.x:1235)
+    url: ""
+    timeout_secs: 90
+
+server:
+  log_level: "INFO"
+  demo_mode: false
+  tts:
+    # Public LAN TTS WAV & Cast stream listener (reachable from Station 2)
+    public_port: 18095
+  web:
+    # Unified Web UI, Backend API, and Bark phone-notifications reverse proxy
+    bind_host: "0.0.0.0"
+    # Set to 80 to open http://engram.lan/ and http://engram.lan/bark without specifying a port
+    public_port: 18099
+    # Optional public URL used in interactive phone notification links (e.g. http://engram.lan/)
+    public_url: ""
+    # Optional Bearer token protecting mutating /api/* routes
+    admin_token: ""
+  announce:
+    # Address reachable from Station 2 over LAN (either public_base_url OR public_host + public_port)
+    public_base_url: ""
+    public_host: "192.168.x.x"
+    public_port: 18095
+
+notifications:
+  bark:
+    # Self-hosted engram-bark is proxied on the unified web port:
+    #   - Single domain:    http://<domain>/bark
+    #   - Dedicated domain: http://<bark-domain>/  (add hostname to public_hosts below)
+    # Leave server_url empty for bundled engram-bark, or set "https://api.day.app" for cloud Bark.
+    server_url: ""
+    public_hosts: [] # e.g. ["bark.engram.lan"]
+    device_key: ""   # copy from the Bark iOS app
+    default_group: "ENGRAM"
+    default_sound: ""
+    notify_background_tasks: true
+    timeout_sec: 10.0
+    host_port: 8085  # loopback-only port used under docker-compose.linux.yml
+
+voice:
+  # local | codex_realtime
+  pipeline_mode: "local"
+  models_dir: "/var/lib/engram/models"
+  vad:
+    threshold: 0.5
+    min_speech_ms: 150
+    silence_end_ms: 700
+    no_speech_timeout_sec: 6.0
+    max_utterance_sec: 45.0
+  stt:
+    engine: "gigaam_onnx"   # gigaam_onnx | faster_whisper
+    model: "v2_ctc"
+    quantization: "int8"    # int8 | none
+  tts:
+    engine: "silero"        # silero | piper
+    speaker: "baya"
+    sample_rate: 24000
+    num_threads: null       # null = auto (min(4, cpu_count))
+    streaming_single_http: true
+  realtime:
+    voice: "marin"
+    fallback_local: true
+    idle_timeout_sec: 600.0
+    input_gain: 3.0
+    agc_max_gain: 48.0
+    noise_gate_peak: 55
+    output_gain: 2.5
+    prompt: ""
+  ml_worker:
+    url: ""                 # empty = compose topology default
+    timeout_sec: 60.0
+    vad_timeout_sec: 5.0
+    mock_mode: false
+
+codex:
+  transport: "stdio"        # stdio | ws
+  bin: "codex"
+  workdir: "/workspace"
+  home: "/var/lib/engram/codex"
+  # Gitignored local/personal skills directory (seeded non-destructively from tracked ./core/skills)
+  skills_host_dir: "./data/skills"
+  ws_url: ""
+  ws_bearer_token: ""
+  working_model: "gpt-6.3-astra"  # agentic/working Codex model (threads, tools, local voice & realtime delegation)
+  voice_service_tier: ""    # e.g. "fast"
+  interactive_effort: "low"
+  approval_policy: "never"  # never | on-request | untrusted
+  sandbox_mode: "danger-full-access" # danger-full-access | workspace-write | read-only
+  mock_mode: false
+  playwright_cli_enabled: true
+  voice_thread:
+    compact_tokens: 35000
+    compact_turns: 12
+    rotate_max_tokens: 75000
+    rotate_max_turns: 35
+    rotate_max_age_hours: 24
+    maintenance_idle_sec: 15.0
+
+dialogue:
+  follow_up_timeout_sec: 5.5
+  approval_timeout_sec: 15.0
+  notify_idle_silence_sec: 1.5
+  notify_coalesce_window_sec: 12.0
+  notify_max_queue_size: 32
+
+media:
+  duck_volume: 20
+  playback_mode: "link"     # link | browser
+  browser_music_service: "youtube_music"
+  music_assistant:
+    url: ""                 # empty = compose topology default
+    token: ""               # optional; auto-bootstrapped via auth_file when empty
+    auth_file: "/var/lib/engram/data/ma_auth.json"
+    player_name: "Яндекс Станция 2"
+    # Preferred Sendspin audio format (set "" to leave Music Assistant default untouched)
+    sendspin_preferred_format: "opus:48000:16:2"
+    host_port: 8096
+    log_level: "info"
+  browser_bridge:
+    url: ""                 # empty = compose topology default
+    stream_url: ""          # empty = compose topology default
+    cdp_endpoint: ""        # empty = compose topology default
+    host_port: 18098
+    idle_stop_sec: 180      # 0 = disabled
+    max_streams: 2
+    xvfb_resolution: "1920x1080x24"
+    window_size: "1920,1080"
+    no_sandbox: false
+  cache:
+    dir: "/var/lib/engram/data/media_cache"
+    max_bytes: 1073741824
+    base_url: ""            # empty = compose topology default
+  discovery:
+    musicbrainz_base_url: "https://musicbrainz.org/ws/2"
+    listenbrainz_api_url: "https://api.listenbrainz.org/1"
+    listenbrainz_labs_url: "https://labs.api.listenbrainz.org"
+    cache_dir: "/var/lib/engram/data/music_knowledge_cache"
+    user_agent: "ENGRAM-Media-MCP/0.1.0 (https://github.com/engram)"
+    listenbrainz_token: ""
+    lastfm_api_key: ""
+
+memory:
+  obsidian_vault_path: "/var/lib/engram/vault"
+  # Docker named volume ("engram_vault") or host directory path (e.g. /home/user/ObsidianVault)
+  obsidian_vault_volume: "engram_vault"
+  consolidate_idle_sec: 35.0
+  consolidate_max_turns: 8
+  qdrant:
+    url: ""                 # empty = compose topology default
+    collection: "engram_memory"
+    api_key: ""
+    mock_mode: false
+
+integrations:
+  # Optional T3 Code bridge (needed only if you use T3 Code with ENGRAM)
+  t3:
+    bridge_url: ""          # empty = compose topology default (http://host.docker.internal:18100)
+    bridge_token: ""
+    connect_timeout_ms: 2500
+    request_timeout_ms: 30000
+    watch_poll_interval_sec: 5
+
+deployment:
+  # hybrid (host-first: engram-core + codex on host, infra in Docker) | docker (full Docker stack)
+  mode: "hybrid"
+  services:
+    core: "host"            # host | docker
+    browser: "host"         # host | docker
+    ml_worker: "docker"     # host | docker
+    t3_bridge: "auto"       # auto (on in docker mode, off in hybrid) | host | disabled
+  autostart: false          # true = install/enable systemd (Linux) or launchd (macOS) units
+  data_dir: ""              # empty = ~/.local/share/engram for host-mode state/logs/venvs

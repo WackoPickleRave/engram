@@ -1,0 +1,353 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://engram.local/schemas/engram.schema.json",
+  "title": "ENGRAM Configuration",
+  "description": "Structured YAML configuration schema for ENGRAM (engram-core, ml-worker, browser-audio-bridge, and Docker Compose).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "station": {
+      "type": "object",
+      "description": "Yandex Station 2 (Pulsar / ESPHome Native API) connection settings.",
+      "additionalProperties": false,
+      "properties": {
+        "ip": { "type": "string", "description": "LAN IP address of Station 2." },
+        "mac": { "type": "string", "description": "MAC address of Station 2." },
+        "esphome_port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 6053 },
+        "noise_psk": { "type": "string", "description": "Optional base64 ESPHome Noise PSK." },
+        "reconnect_min_sec": { "type": "number", "minimum": 0.1 },
+        "reconnect_max_sec": { "type": "number", "minimum": 0.1 },
+        "mock_mode": { "type": "boolean", "default": false },
+        "room_correction": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "type": "string", "description": "CamillaDSP room-calibrator HTTP URL on Station 2." },
+            "timeout_secs": { "type": "integer", "minimum": 1, "default": 90 }
+          }
+        }
+      }
+    },
+    "server": {
+      "type": "object",
+      "description": "HTTP server listeners, unified web/Bark port, and LAN announce address.",
+      "additionalProperties": false,
+      "properties": {
+        "log_level": { "type": "string", "enum": ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"], "default": "INFO" },
+        "demo_mode": { "type": "boolean", "default": false },
+        "tts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bind_host": { "type": "string", "default": "0.0.0.0" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 8095 },
+            "public_port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 18095 },
+            "clip_ttl_sec": { "type": "number", "minimum": 1, "default": 60.0 }
+          }
+        },
+        "web": {
+          "type": "object",
+          "description": "Unified Web UI, Backend API, and Bark reverse proxy listener.",
+          "additionalProperties": false,
+          "properties": {
+            "bind_host": { "type": "string", "default": "0.0.0.0" },
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 8099 },
+            "public_port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 18099, "description": "Host port; set to 80 to use router host domains without a port." },
+            "public_url": { "type": "string", "description": "Public URL used in phone notification links (e.g. http://engram.lan/)." },
+            "admin_token": { "type": "string", "description": "Optional Bearer token protecting mutating /api/* routes." }
+          }
+        },
+        "announce": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "public_base_url": { "type": "string" },
+            "public_host": { "type": "string" },
+            "public_port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 18095 }
+          }
+        }
+      }
+    },
+    "notifications": {
+      "type": "object",
+      "description": "Phone push notification delivery.",
+      "additionalProperties": false,
+      "properties": {
+        "bark": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "server_url": { "type": "string", "description": "Upstream Bark server URL (empty = bundled engram-bark, or https://api.day.app)." },
+            "public_hosts": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Optional hostnames routed directly to Bark on the unified web port (e.g. [\"bark.engram.lan\"])."
+            },
+            "device_key": { "type": "string", "description": "Device key copied from the Bark iOS app." },
+            "default_group": { "type": "string", "default": "ENGRAM" },
+            "default_sound": { "type": "string" },
+            "notify_background_tasks": { "type": "boolean", "default": true },
+            "timeout_sec": { "type": "number", "minimum": 1, "maximum": 60, "default": 10.0 },
+            "host_port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 8085 }
+          }
+        }
+      }
+    },
+    "voice": {
+      "type": "object",
+      "description": "Voice pipeline (local VAD/STT/TTS via ml-worker or Codex Realtime WebRTC).",
+      "additionalProperties": false,
+      "properties": {
+        "pipeline_mode": { "type": "string", "enum": ["local", "codex_realtime"], "default": "local" },
+        "models_dir": { "type": "string", "default": "/var/lib/engram/models" },
+        "settings_file": { "type": "string" },
+        "vad": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "threshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.5 },
+            "min_speech_ms": { "type": "integer", "minimum": 1, "default": 150 },
+            "silence_end_ms": { "type": "integer", "minimum": 1, "default": 700 },
+            "no_speech_timeout_sec": { "type": "number", "minimum": 0.5, "default": 6.0 },
+            "max_utterance_sec": { "type": "number", "minimum": 1, "default": 45.0 },
+            "max_sessions": { "type": "integer", "minimum": 1, "default": 4 }
+          }
+        },
+        "stt": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": { "type": "string", "enum": ["gigaam_onnx", "faster_whisper"], "default": "gigaam_onnx" },
+            "model": { "type": "string", "default": "v2_ctc" },
+            "quantization": { "type": "string", "enum": ["int8", "none"], "default": "int8" }
+          }
+        },
+        "tts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "engine": { "type": "string", "enum": ["silero", "piper"], "default": "silero" },
+            "speaker": { "type": "string", "default": "baya" },
+            "sample_rate": { "type": "integer", "minimum": 8000, "default": 24000 },
+            "num_threads": { "type": ["integer", "null"], "minimum": 1 },
+            "streaming_single_http": { "type": "boolean", "default": true }
+          }
+        },
+        "realtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "voice": { "type": "string", "default": "marin" },
+            "fallback_local": { "type": "boolean", "default": true },
+            "idle_timeout_sec": { "type": "number", "minimum": 1, "default": 600.0 },
+            "input_gain": { "type": "number", "minimum": 0.5, "maximum": 8.0, "default": 3.0 },
+            "agc_max_gain": { "type": "number", "minimum": 1.0, "maximum": 64.0, "default": 48.0 },
+            "noise_gate_peak": { "type": "integer", "minimum": 1, "maximum": 4000, "default": 55 },
+            "output_gain": { "type": "number", "minimum": 0.5, "maximum": 6.0, "default": 2.5 },
+            "prompt": { "type": "string" }
+          }
+        },
+        "ml_worker": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "type": "string" },
+            "timeout_sec": { "type": "number", "minimum": 1, "default": 60.0 },
+            "vad_timeout_sec": { "type": "number", "minimum": 0.5, "default": 5.0 },
+            "mock_mode": { "type": "boolean", "default": false },
+            "skip_warmup": { "type": "boolean", "default": false }
+          }
+        }
+      }
+    },
+    "codex": {
+      "type": "object",
+      "description": "OpenAI Codex App Server & skills configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "transport": { "type": "string", "enum": ["stdio", "ws"], "default": "stdio" },
+        "bin": { "type": "string", "default": "codex" },
+        "workdir": { "type": "string", "default": "/workspace" },
+        "home": { "type": "string", "default": "/var/lib/engram/codex" },
+        "skills_host_dir": { "type": "string", "default": "./data/skills" },
+        "skills_dir": { "type": "string" },
+        "ws_url": { "type": "string" },
+        "ws_bearer_token": { "type": "string" },
+        "working_model": { "type": "string", "default": "gpt-6.3-astra" },
+        "voice_model": { "type": "string", "deprecated": true },
+        "voice_service_tier": { "type": "string" },
+        "interactive_effort": { "type": "string", "enum": ["low", "medium", "high"], "default": "low" },
+        "approval_policy": { "type": "string", "enum": ["never", "on-request", "untrusted"], "default": "never" },
+        "sandbox_mode": { "type": "string", "enum": ["danger-full-access", "workspace-write", "read-only"], "default": "danger-full-access" },
+        "tool_progress_feedback_sec": { "type": "number", "minimum": 0 },
+        "approval_timeout_sec": { "type": "number", "minimum": 1 },
+        "mock_mode": { "type": "boolean", "default": false },
+        "playwright_cli_enabled": { "type": "boolean", "default": true },
+        "voice_thread": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "compact_tokens": { "type": "integer", "minimum": 0, "default": 35000 },
+            "compact_turns": { "type": "integer", "minimum": 0, "default": 12 },
+            "rotate_max_tokens": { "type": "integer", "minimum": 0, "default": 75000 },
+            "rotate_max_turns": { "type": "integer", "minimum": 0, "default": 35 },
+            "rotate_max_age_hours": { "type": "integer", "minimum": 0, "default": 24 },
+            "maintenance_idle_sec": { "type": "number", "minimum": 0, "maximum": 600, "default": 15.0 },
+            "file": { "type": "string" }
+          }
+        }
+      }
+    },
+    "dialogue": {
+      "type": "object",
+      "description": "Dialogue FSM and spoken background notification timers.",
+      "additionalProperties": false,
+      "properties": {
+        "follow_up_timeout_sec": { "type": "number", "minimum": 0, "default": 5.5 },
+        "approval_timeout_sec": { "type": "number", "minimum": 1, "default": 15.0 },
+        "notify_idle_silence_sec": { "type": "number", "minimum": 0, "default": 1.5 },
+        "notify_coalesce_window_sec": { "type": "number", "minimum": 0, "default": 12.0 },
+        "notify_max_queue_size": { "type": "integer", "minimum": 1, "default": 32 },
+        "settings_file": { "type": "string" }
+      }
+    },
+    "media": {
+      "type": "object",
+      "description": "Music Assistant, Browser Audio Bridge, media cache, and music discovery.",
+      "additionalProperties": false,
+      "properties": {
+        "duck_volume": { "type": "integer", "minimum": 0, "maximum": 100, "default": 20 },
+        "playback_mode": { "type": "string", "enum": ["link", "browser"], "default": "link" },
+        "browser_music_service": { "type": "string", "default": "youtube_music" },
+        "settings_file": { "type": "string" },
+        "cast_file": { "type": "string" },
+        "music_assistant": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "type": "string" },
+            "token": { "type": "string" },
+            "auth_file": { "type": "string" },
+            "player_name": { "type": "string", "default": "Яндекс Станция 2" },
+            "sendspin_preferred_format": { "type": "string", "default": "opus:48000:16:2" },
+            "host_port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 8096 },
+            "log_level": { "type": "string", "default": "info" }
+          }
+        },
+        "browser_bridge": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "type": "string" },
+            "stream_url": { "type": "string" },
+            "cdp_endpoint": { "type": "string" },
+            "host_port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 18098 },
+            "idle_stop_sec": { "type": "integer", "minimum": 0, "default": 180 },
+            "max_streams": { "type": "integer", "minimum": 1, "default": 2 },
+            "xvfb_resolution": { "type": "string", "default": "1920x1080x24" },
+            "window_size": { "type": "string", "default": "1920,1080" },
+            "no_sandbox": { "type": "boolean", "default": false }
+          }
+        },
+        "cache": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "dir": { "type": "string", "default": "/var/lib/engram/data/media_cache" },
+            "max_bytes": { "type": "integer", "minimum": 0, "default": 1073741824 },
+            "base_url": { "type": "string" }
+          }
+        },
+        "discovery": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "musicbrainz_base_url": { "type": "string" },
+            "listenbrainz_api_url": { "type": "string" },
+            "listenbrainz_labs_url": { "type": "string" },
+            "cache_dir": { "type": "string" },
+            "user_agent": { "type": "string" },
+            "listenbrainz_token": { "type": "string" },
+            "lastfm_api_key": { "type": "string" }
+          }
+        }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "description": "Obsidian vault & Qdrant semantic memory graph.",
+      "additionalProperties": false,
+      "properties": {
+        "obsidian_vault_path": { "type": "string", "default": "/var/lib/engram/vault" },
+        "obsidian_vault_volume": { "type": "string", "default": "engram_vault" },
+        "local_embedding_model": { "type": "string" },
+        "hf_home": { "type": "string" },
+        "xdg_cache_home": { "type": "string" },
+        "semantic_cache_file": { "type": "string" },
+        "consolidate_idle_sec": { "type": "number", "minimum": 1, "maximum": 600, "default": 35.0 },
+        "consolidate_max_turns": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 },
+        "qdrant": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": { "type": "string" },
+            "collection": { "type": "string", "default": "engram_memory" },
+            "api_key": { "type": "string" },
+            "mock_mode": { "type": "boolean", "default": false }
+          }
+        }
+      }
+    },
+    "integrations": {
+      "type": "object",
+      "description": "Optional external tools and bridges (T3 Code).",
+      "additionalProperties": false,
+      "properties": {
+        "t3": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "bridge_url": { "type": "string" },
+            "bridge_token": { "type": "string" },
+            "connect_timeout_ms": { "type": "integer", "minimum": 100, "default": 2500 },
+            "request_timeout_ms": { "type": "integer", "minimum": 100, "default": 30000 },
+            "watch_poll_interval_sec": { "type": "integer", "minimum": 1, "default": 5 }
+          }
+        }
+      }
+    },
+    "deployment": {
+      "type": "object",
+      "description": "Host vs Docker deployment topology managed by the `./engram` CLI.",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["hybrid", "docker"],
+          "default": "hybrid",
+          "description": "hybrid = host-first (engram-core + codex on host, infra in Docker); docker = full Docker Compose stack."
+        },
+        "services": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "core": { "type": "string", "enum": ["host", "docker"], "default": "host" },
+            "browser": { "type": "string", "enum": ["host", "docker"], "default": "host" },
+            "ml_worker": { "type": "string", "enum": ["host", "docker"], "default": "docker" },
+            "t3_bridge": { "type": "string", "enum": ["auto", "host", "disabled"], "default": "auto" }
+          }
+        },
+        "autostart": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable boot autostart via systemd (Linux) or launchd (macOS)."
+        },
+        "data_dir": {
+          "type": "string",
+          "default": "",
+          "description": "Base host directory for local runtime state (defaults to ~/.local/share/engram)."
+        }
+      }
+    }
+  }
+}

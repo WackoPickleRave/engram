@@ -1,0 +1,898 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Badge,
+  Button,
+  Card,
+  Input,
+  Metric,
+  Screen,
+  Segmented,
+  Select,
+  Slider,
+  Switch,
+  Tabs,
+} from "@/andeus";
+import { BrowserView } from "@/components/BrowserView";
+import { LogsView } from "@/components/LogsView";
+import { apiFetch } from "@/lib/api";
+import { fmtDuration, formatClock } from "@/lib/format";
+import type {
+  DialogueSettings,
+  RoomCorrectionState,
+  StatusSnapshot,
+} from "@/types/engram";
+
+const DEFAULT_DIALOGUE: DialogueSettings = {
+  mode: "continuous",
+  follow_up_min_sec: 3.0,
+  follow_up_base_sec: 4.0,
+  follow_up_ask_bonus_sec: 3.0,
+  follow_up_max_sec: 8.0,
+  follow_up_vad_threshold: 0.55,
+  follow_up_vad_min_speech_ms: 220,
+  closing_ack_mode: "brief",
+};
+
+export type SystemSubTab =
+  | "voice_audio"
+  | "browser_cast"
+  | "services_account"
+  | "logs";
+
+export function SystemView({
+  initialSubTab = "voice_audio",
+  onSubTabChange,
+  statusSnap,
+  demoMode,
+  isDemoActive,
+  token,
+  authFeedback,
+  onSaveToken,
+  onToggleDemo,
+  onUnauthorized,
+  onRefreshStatus,
+}: {
+  initialSubTab?: SystemSubTab;
+  onSubTabChange?: (next: SystemSubTab) => void;
+  statusSnap: StatusSnapshot | null;
+  demoMode: boolean;
+  isDemoActive: boolean;
+  token: string;
+  authFeedback: string;
+  onSaveToken: (next: string) => void;
+  onToggleDemo: () => void;
+  onUnauthorized: () => void;
+  onRefreshStatus: () => void;
+}) {
+  const [subTab, setSubTab] = useState<SystemSubTab>(initialSubTab);
+
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
+
+  const handleSubTabChange = (next: SystemSubTab) => {
+    setSubTab(next);
+    onSubTabChange?.(next);
+  };
+
+  const [tokenInput, setTokenInput] = useState(token);
+  const [copyFeedback, setCopyFeedback] = useState("");
+  const [codexErr, setCodexErr] = useState("");
+  const [voiceFeedback, setVoiceFeedback] = useState("");
+
+  const [dialogue, setDialogue] = useState<DialogueSettings>(DEFAULT_DIALOGUE);
+  const [dialogueFeedback, setDialogueFeedback] = useState("");
+
+  const [musicMode, setMusicMode] = useState<"link" | "browser">("link");
+  const [musicService, setMusicService] = useState("youtube_music");
+  const [musicFeedback, setMusicFeedback] = useState("");
+
+  const [maUser, setMaUser] = useState("");
+  const [maPass, setMaPass] = useState("");
+  const [maBusy, setMaBusy] = useState(false);
+  const [maFeedback, setMaFeedback] = useState("");
+
+  const [rc, setRc] = useState<RoomCorrectionState | null>(null);
+  const [rcBusy, setRcBusy] = useState(false);
+  const [levelingDraft, setLevelingDraft] = useState(0);
+  const [levelingFeedback, setLevelingFeedback] = useState("");
+  const levelingDraggingRef = useRef(false);
+  const rcSeqRef = useRef(0);
+
+  useEffect(() => {
+    setTokenInput(token);
+  }, [token]);
+
+  const loadDialogue = useCallback(async () => {
+    const res = await apiFetch<{ settings?: DialogueSettings }>("/api/dialogue/settings", {
+      onUnauthorized,
+    });
+    if (res.ok && res.data?.settings) {
+      setDialogue({ ...DEFAULT_DIALOGUE, ...res.data.settings });
+    }
+  }, [onUnauthorized]);
+
+  const loadMusicMode = useCallback(async () => {
+    const res = await apiFetch<{
+      mode?: "link" | "browser";
+      browser_music_service?: string;
+    }>("/api/media/playback-mode", { demoMode, onUnauthorized });
+    if (res.ok && res.data) {
+      if (res.data.mode) setMusicMode(res.data.mode);
+      if (res.data.browser_music_service) setMusicService(res.data.browser_music_service);
+    }
+  }, [demoMode, onUnauthorized]);
+
+  const loadRoomCorrection = useCallback(async () => {
+    const seq = ++rcSeqRef.current;
+    const res = await apiFetch<RoomCorrectionState>("/api/audio/room-correction", {
+      onUnauthorized,
+    });
+    if (seq !== rcSeqRef.current) return;
+    if (res.ok && res.data) {
+      setRc(res.data);
+      if (!levelingDraggingRef.current) {
+        setLevelingDraft(Math.round(res.data.loudness_leveling ?? 0));
+      }
+    }
+  }, [onUnauthorized]);
+
+  useEffect(() => {
+    void loadDialogue();
+    void loadMusicMode();
+    void loadRoomCorrection();
+  }, [loadDialogue, loadMusicMode, loadRoomCorrection]);
+
+  useEffect(() => {
+    if (!rc?.calibrating) return;
+    const id = window.setInterval(() => void loadRoomCorrection(), 2000);
+    return () => window.clearInterval(id);
+  }, [rc?.calibrating, loadRoomCorrection]);
+
+  const saveDialogue = async (next: DialogueSettings) => {
+    setDialogue(next);
+    if (isDemoActive) return;
+    setDialogueFeedback("Сохранение…");
+    const res = await apiFetch<{ ok?: boolean; settings?: DialogueSettings; error?: string }>(
+      "/api/dialogue/settings",
+      { method: "POST", body: next, onUnauthorized }
+    );
+    if (res.ok && res.data?.ok !== false) {
+      if (res.data?.settings) setDialogue({ ...DEFAULT_DIALOGUE, ...res.data.settings });
+      setDialogueFeedback("Сохранено");
+    } else {
+      setDialogueFeedback(res.error || "Ошибка сохранения");
+    }
+  };
+
+  const setVoiceMode = async (mode: "local" | "codex_realtime") => {
+    if (isDemoActive) return;
+    setVoiceFeedback("Переключение…");
+    const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/voice/mode", {
+      method: "POST",
+      body: { mode },
+      onUnauthorized,
+    });
+    if (res.ok && res.data?.ok !== false) {
+      setVoiceFeedback("Режим обновлён");
+      onRefreshStatus();
+    } else {
+      setVoiceFeedback(res.error || "Ошибка переключения");
+    }
+  };
+
+  const updateMusicMode = async (patch: {
+    mode?: "link" | "browser";
+    browser_music_service?: string;
+  }) => {
+    if (patch.mode) setMusicMode(patch.mode);
+    if (patch.browser_music_service) setMusicService(patch.browser_music_service);
+    if (isDemoActive) return;
+    setMusicFeedback("Сохранение…");
+    const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/media/playback-mode", {
+      method: "POST",
+      body: patch,
+      onUnauthorized,
+    });
+    setMusicFeedback(res.ok && res.data?.ok !== false ? "Сохранено" : res.error || "Ошибка");
+  };
+
+  const connectMa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isDemoActive || !maUser.trim() || !maPass) return;
+    setMaBusy(true);
+    setMaFeedback("");
+    const res = await apiFetch<{ ok?: boolean; error?: string }>(
+      "/api/media/music-assistant/connect",
+      {
+        method: "POST",
+        body: { username: maUser.trim(), password: maPass },
+        demoMode,
+        onUnauthorized,
+        maAuthException: true,
+      }
+    );
+    setMaBusy(false);
+    if (res.ok && res.data?.ok !== false) {
+      setMaPass("");
+      setMaFeedback("Подключено");
+      onRefreshStatus();
+    } else {
+      setMaFeedback(res.error || "Ошибка входа в Music Assistant");
+    }
+  };
+
+  const startCodexLogin = async () => {
+    if (isDemoActive) return;
+    setCodexErr("");
+    const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/codex/login/start", {
+      method: "POST",
+      onUnauthorized,
+    });
+    if (!res.ok || res.data?.ok === false) {
+      setCodexErr(res.error || "Не удалось начать авторизацию");
+    }
+    onRefreshStatus();
+  };
+
+  const cancelCodexLogin = async () => {
+    if (isDemoActive) return;
+    await apiFetch("/api/codex/login/cancel", { method: "POST", onUnauthorized });
+    onRefreshStatus();
+  };
+
+  const toggleRc = async (enabled: boolean) => {
+    if (isDemoActive || rcBusy) return;
+    setRcBusy(true);
+    const res = await apiFetch<RoomCorrectionState & { ok?: boolean; error?: string }>(
+      "/api/audio/room-correction/toggle",
+      { method: "POST", body: { enabled }, onUnauthorized }
+    );
+    setRcBusy(false);
+    if (res.ok && res.data && res.data.ok !== false) setRc(res.data);
+  };
+
+  const startCalibration = async () => {
+    if (isDemoActive || rcBusy) return;
+    setRcBusy(true);
+    const res = await apiFetch<RoomCorrectionState & { ok?: boolean; error?: string }>(
+      "/api/audio/room-correction/calibrate",
+      { method: "POST", onUnauthorized }
+    );
+    setRcBusy(false);
+    if (res.ok && res.data && res.data.ok !== false) {
+      setRc(res.data);
+      setLevelingDraft(Math.round(res.data.loudness_leveling ?? 0));
+    }
+  };
+
+  const saveLeveling = async (next: number) => {
+    const clamped = Math.max(0, Math.min(100, Math.round(next)));
+    setLevelingDraft(clamped);
+    levelingDraggingRef.current = false;
+    if (isDemoActive || rcBusy || !rc?.available || rc?.calibrating) return;
+    setRcBusy(true);
+    setLevelingFeedback("Применение…");
+    const res = await apiFetch<RoomCorrectionState & { ok?: boolean; error?: string }>(
+      "/api/audio/leveling",
+      { method: "POST", body: { leveling: clamped }, onUnauthorized }
+    );
+    setRcBusy(false);
+    if (res.ok && res.data && res.data.ok !== false) {
+      setRc(res.data);
+      setLevelingDraft(Math.round(res.data.loudness_leveling ?? clamped));
+      setLevelingFeedback(clamped === 0 ? "Выключено" : `Установлено ${clamped}%`);
+    } else {
+      setLevelingDraft(Math.round(rc.loudness_leveling ?? 0));
+      setLevelingFeedback(res.error || "Ошибка применения");
+    }
+  };
+
+  const formatLevelingLabel = (val: number) => {
+    const n = Math.round(val);
+    if (n <= 0) return "Выкл (0%)";
+    if (n <= 40) return `Мягко · ${n}%`;
+    if (n <= 75) return `Баланс · ${n}%`;
+    return `Ночь · ${n}%`;
+  };
+
+  const codex = statusSnap?.codex;
+  const authFlow = codex?.auth_flow;
+  const awaitingDevice =
+    authFlow?.status === "awaiting_user" &&
+    Boolean(authFlow.verification_url) &&
+    Boolean(authFlow.user_code);
+
+  const voiceMode = (statusSnap?.voice?.pipeline_mode || "local") as
+    | "local"
+    | "codex_realtime";
+  const dlgSnap = statusSnap?.dialogue;
+  const dlgLiveText =
+    dlgSnap && dlgSnap.fsm_state !== "IDLE" && (dlgSnap.turn_count || 0) > 0
+      ? `Ход #${dlgSnap.turn_count} · окно ${dlgSnap.follow_up_window_sec ?? dialogue.follow_up_base_sec}с`
+      : dlgSnap?.last_close_reason || dialogue.mode;
+
+  const services = statusSnap?.services || [];
+
+  return (
+    <div
+      className={
+        subTab === "logs"
+          ? "flex min-h-0 flex-1 flex-col gap-[var(--page-gap)] overflow-hidden"
+          : "flex flex-col gap-[var(--page-gap)]"
+      }
+    >
+      {/* Sub-navigation Tabs */}
+      <div
+        className={`overflow-x-auto ${subTab === "logs" ? "shrink-0" : ""}`}
+      >
+        <Tabs
+          value={subTab}
+          onChange={(v) => handleSubTabChange(v as SystemSubTab)}
+          tabs={[
+            { value: "voice_audio", label: "Голос и Аудио" },
+            { value: "browser_cast", label: "Браузер & Cast" },
+            { value: "services_account", label: "Сервисы и Аккаунт" },
+            { value: "logs", label: "Логи" },
+          ]}
+        />
+      </div>
+
+      {subTab === "browser_cast" && (
+        <BrowserView
+          demoMode={demoMode}
+          isDemoActive={isDemoActive}
+          onUnauthorized={onUnauthorized}
+        />
+      )}
+
+      {subTab === "logs" && (
+        <LogsView
+          demoMode={demoMode}
+          isDemoActive={isDemoActive}
+          token={token}
+          onUnauthorized={onUnauthorized}
+        />
+      )}
+
+      {subTab === "voice_audio" && (
+        <div className="grid grid-cols-1 gap-[var(--page-gap)] lg:grid-cols-2">
+          {/* Voice & Continuous Dialogue */}
+          <Card
+            label="ГОЛОСОВОЙ КОНТУР"
+            title="Режим и диалог"
+            action={
+              <Badge tone="ink">
+                {voiceMode === "codex_realtime" ? "Realtime" : "Локальный"}
+              </Badge>
+            }
+          >
+            <div className="space-y-2">
+              <Segmented
+                label="Пайплайн"
+                value={voiceMode}
+                onChange={(m) => void setVoiceMode(m as "local" | "codex_realtime")}
+                options={[
+                  { value: "local", label: "Локальный (STT + TTS)", disabled: isDemoActive },
+                  { value: "codex_realtime", label: "Codex Realtime", disabled: isDemoActive },
+                ]}
+              />
+              <div className="text-xs text-[var(--text-3)]">
+                Режим: {statusSnap?.voice?.pipeline_mode || "local"} · WebRTC:{" "}
+                {statusSnap?.voice?.realtime_status || "inactive"}
+              </div>
+              {voiceFeedback && (
+                <div className="text-xs font-medium text-[var(--signal-orange)]">
+                  {voiceFeedback}
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-3 border-t border-[var(--border-hair)] pt-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-semibold text-[var(--text-1)]">
+                  Непрерывный диалог
+                </span>
+                <Badge tone="neutral">{dlgLiveText}</Badge>
+              </div>
+
+              <Segmented
+                value={dialogue.mode}
+                onChange={(mode) =>
+                  void saveDialogue({
+                    ...dialogue,
+                    mode: mode as DialogueSettings["mode"],
+                  })
+                }
+                options={[
+                  { value: "continuous", label: "Непрерывный", disabled: isDemoActive },
+                  { value: "question_only", label: "Только вопросы", disabled: isDemoActive },
+                  { value: "off", label: "Выкл", disabled: isDemoActive },
+                ]}
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <label className="text-xs text-[var(--text-2)]">Базовое окно (сек)</label>
+                <input
+                  type="number"
+                  min={dialogue.follow_up_min_sec}
+                  max={dialogue.follow_up_max_sec}
+                  step={0.5}
+                  disabled={isDemoActive}
+                  value={dialogue.follow_up_base_sec}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v)) {
+                      const clamped = Math.max(
+                        dialogue.follow_up_min_sec,
+                        Math.min(dialogue.follow_up_max_sec, v)
+                      );
+                      void saveDialogue({ ...dialogue, follow_up_base_sec: clamped });
+                    }
+                  }}
+                  className="andeus-field tabular max-w-[96px]"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <span className="text-xs text-[var(--text-2)]">Стиль закрытия</span>
+                <Segmented
+                  size="s"
+                  value={dialogue.closing_ack_mode}
+                  onChange={(closing_ack_mode) =>
+                    void saveDialogue({
+                      ...dialogue,
+                      closing_ack_mode: closing_ack_mode as "brief" | "silent",
+                    })
+                  }
+                  options={[
+                    { value: "brief", label: "Лаконично", disabled: isDemoActive },
+                    { value: "silent", label: "Тихо", disabled: isDemoActive },
+                  ]}
+                />
+              </div>
+
+              {dialogueFeedback && (
+                <div className="text-xs text-[var(--text-3)]">{dialogueFeedback}</div>
+              )}
+            </div>
+          </Card>
+
+          {/* Music Playback Mode & Music Assistant */}
+          <Card
+            label="АУДИО И МУЗЫКА"
+            title="Воспроизведение и Music Assistant"
+            action={
+              <Badge
+                tone={statusSnap?.media?.music_assistant_connected ? "positive" : "accent"}
+                led
+              >
+                {statusSnap?.media?.music_assistant_connected ? "MA подключён" : "MA не подключён"}
+              </Badge>
+            }
+          >
+            <div className="space-y-3">
+              <Segmented
+                label="Способ воспроизведения"
+                value={musicMode}
+                onChange={(mode) => void updateMusicMode({ mode: mode as "link" | "browser" })}
+                options={[
+                  { value: "link", label: "Через ссылку (MA / yt-dlp)", disabled: isDemoActive },
+                  { value: "browser", label: "Браузер (RDP)", disabled: isDemoActive },
+                ]}
+              />
+
+              <Select
+                label="Сервис по умолчанию (для браузера)"
+                disabled={isDemoActive}
+                value={musicService}
+                options={[
+                  { value: "youtube_music", label: "YouTube Music" },
+                  { value: "yandex_music", label: "Яндекс Музыка" },
+                  { value: "vk_music", label: "VK Музыка" },
+                  { value: "youtube", label: "YouTube" },
+                  { value: "auto", label: "Авто (по запросу)" },
+                ]}
+                onChange={(e) =>
+                  void updateMusicMode({ browser_music_service: e.target.value })
+                }
+              />
+              {musicFeedback && (
+                <div className="text-xs text-[var(--text-3)]">{musicFeedback}</div>
+              )}
+            </div>
+
+            {statusSnap?.media?.music_assistant_status && (
+              <div className="border-t border-[var(--border-hair)] pt-3 text-xs text-[var(--text-3)]">
+                Music Assistant: {statusSnap.media.music_assistant_status}
+              </div>
+            )}
+
+            {!statusSnap?.media?.music_assistant_connected && !isDemoActive && (
+              <form
+                onSubmit={connectMa}
+                className="space-y-2.5 border-t border-[var(--border-hair)] pt-3"
+              >
+                <Input
+                  label="Логин Music Assistant"
+                  value={maUser}
+                  onChange={setMaUser}
+                  autoComplete="username"
+                  required
+                />
+                <Input
+                  label="Пароль"
+                  type="password"
+                  value={maPass}
+                  onChange={setMaPass}
+                  autoComplete="current-password"
+                  required
+                />
+                <div className="flex items-center gap-3">
+                  <Button type="submit" variant="primary" size="s" disabled={maBusy}>
+                    Подключить
+                  </Button>
+                  {maFeedback && (
+                    <span className="text-xs text-[var(--text-3)]">{maFeedback}</span>
+                  )}
+                </div>
+              </form>
+            )}
+          </Card>
+
+          {/* Room Correction (CamillaDSP) */}
+          <div className="lg:col-span-2">
+            <Card
+              label="CAMILLADSP"
+              title="Коррекция комнаты и выравнивание"
+              action={
+                <Badge
+                  tone={
+                    rc?.calibrating
+                      ? "accent"
+                      : rc?.enabled
+                        ? "positive"
+                        : rc?.available
+                          ? "neutral"
+                          : "negative"
+                  }
+                  led
+                >
+                  {rc?.calibrating
+                    ? "Калибровка…"
+                    : rc?.enabled
+                      ? "Активна"
+                      : rc?.calibrated
+                        ? "Выключена"
+                        : rc?.available
+                          ? "Не откалибрована"
+                          : "Недоступно"}
+                </Badge>
+              }
+            >
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <Switch
+                  label="Включить DSP-коррекцию"
+                  checked={Boolean(rc?.enabled)}
+                  disabled={
+                    isDemoActive ||
+                    !rc?.available ||
+                    !rc?.calibrated ||
+                    rc?.calibrating ||
+                    rcBusy
+                  }
+                  onChange={(v) => void toggleRc(v)}
+                />
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="text-xs text-[var(--text-3)]">
+                    ~30 сек тестовый звук, ассистент на паузе
+                  </span>
+                  <Button
+                    variant="primary"
+                    size="m"
+                    disabled={isDemoActive || !rc?.available || rc?.calibrating || rcBusy}
+                    onClick={() => void startCalibration()}
+                  >
+                    Откалибровать комнату
+                  </Button>
+                </div>
+              </div>
+
+              {rc?.calibrated && (
+                <div className="tabular text-xs text-[var(--text-3)]">
+                  Калибровка: {rc.calibrated_at || "—"}
+                  {typeof rc.preamp_db === "number"
+                    ? ` · Preamp: ${rc.preamp_db.toFixed(1)} дБ`
+                    : ""}
+                </div>
+              )}
+
+              {rc?.bands && rc.bands.length > 0 && (
+                <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+                  {rc.bands.map((b, i) => (
+                    <Metric
+                      key={i}
+                      label={`${Math.round(b.freq_hz)} Гц`}
+                      value={`${b.gain_db >= 0 ? "+" : ""}${b.gain_db.toFixed(1)} дБ`}
+                    />
+                  ))}
+                </div>
+              )}
+
+              {/* Loudness Leveling (CamillaDSP 2-stage Compressor, independent of Room EQ) */}
+              <div className="space-y-3 border-t border-[var(--border-hair)] pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-semibold text-[var(--text-1)]">
+                      Выравнивание громкости
+                    </div>
+                    <div className="text-xs text-[var(--text-3)]">
+                      0 мс доп. задержки · действует на весь звук колонки и паузится при диалоге
+                    </div>
+                  </div>
+                  <Badge tone={levelingDraft > 0 ? "positive" : "neutral"} led>
+                    {formatLevelingLabel(levelingDraft)}
+                  </Badge>
+                </div>
+
+                <Slider
+                  width="100%"
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={levelingDraft}
+                  disabled={isDemoActive || !rc?.available || rc?.calibrating || rcBusy}
+                  label="Глубина выравнивания"
+                  format={(v) => `${Math.round(v)}%`}
+                  onChange={(v) => {
+                    levelingDraggingRef.current = true;
+                    setLevelingDraft(Math.round(v));
+                  }}
+                  onCommit={(v) => void saveLeveling(v)}
+                />
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {[
+                      { label: "Выкл", value: 0 },
+                      { label: "Мягко · 35%", value: 35 },
+                      { label: "Баланс · 65%", value: 65 },
+                      { label: "Ночь · 100%", value: 100 },
+                    ].map((preset) => (
+                      <Button
+                        key={preset.value}
+                        size="s"
+                        variant={levelingDraft === preset.value ? "primary" : "secondary"}
+                        disabled={isDemoActive || !rc?.available || rc?.calibrating || rcBusy}
+                        onClick={() => void saveLeveling(preset.value)}
+                      >
+                        {preset.label}
+                      </Button>
+                    ))}
+                  </div>
+                  {levelingFeedback && (
+                    <span className="text-xs text-[var(--text-3)]">{levelingFeedback}</span>
+                  )}
+                </div>
+              </div>
+
+              {rc?.last_error && (
+                <div className="rounded-[4px] border border-[var(--negative)] bg-[var(--negative-tint)] p-3 text-xs text-[var(--negative)]">
+                  {rc.last_error}
+                </div>
+              )}
+            </Card>
+          </div>
+        </div>
+      )}
+
+      {subTab === "services_account" && (
+        <div className="grid grid-cols-1 gap-[var(--page-gap)] lg:grid-cols-2">
+          {/* Codex Auth & Operator Token */}
+          <Card
+            label="ДОСТУП И АВТОРИЗАЦИЯ"
+            title="Codex (ChatGPT) и токен"
+            action={
+              <Badge tone={codex?.authenticated ? "positive" : "accent"} led>
+                {codex?.authenticated ? "Авторизован" : "Требуется вход"}
+              </Badge>
+            }
+          >
+            <div className="text-xs text-[var(--text-2)]">
+              {codex?.account_info ||
+                (codex?.authenticated ? "Подписка ChatGPT активна" : "Не выполнен вход")}
+            </div>
+
+            {isDemoActive && (
+              <div className="text-xs font-medium text-[var(--signal-orange)]">
+                Недоступно в демо-режиме
+              </div>
+            )}
+
+            {(codexErr || authFlow?.error) && (
+              <div className="rounded-[4px] border border-[var(--negative)] bg-[var(--negative-tint)] p-3 text-xs text-[var(--negative)]">
+                {codexErr || authFlow?.error}
+              </div>
+            )}
+
+            {!awaitingDevice ? (
+              <div>
+                <Button
+                  variant="primary"
+                  size="m"
+                  disabled={isDemoActive}
+                  onClick={() => void startCodexLogin()}
+                >
+                  Начать Device Auth
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-3 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3.5 text-xs">
+                <div>
+                  <div className="text-[var(--text-3)]">1. Откройте ссылку авторизации:</div>
+                  {authFlow?.verification_url?.startsWith("https://") ? (
+                    <a
+                      href={authFlow.verification_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-1 inline-block font-semibold text-[var(--signal-orange)] underline"
+                    >
+                      {authFlow.verification_url}
+                    </a>
+                  ) : (
+                    <span>—</span>
+                  )}
+                </div>
+
+                <div>
+                  <div className="text-[var(--text-3)]">2. Введите одноразовый код:</div>
+                  <div className="mt-1.5 flex items-center gap-2">
+                    <Screen padding={8}>
+                      <code className="font-mono text-base font-bold tracking-widest text-[var(--screen-orange)]">
+                        {authFlow?.user_code}
+                      </code>
+                    </Screen>
+                    <Button
+                      variant="secondary"
+                      size="s"
+                      icon="copy"
+                      onClick={async () => {
+                        if (!authFlow?.user_code) return;
+                        try {
+                          await navigator.clipboard.writeText(authFlow.user_code);
+                          setCopyFeedback("Код скопирован");
+                        } catch {
+                          setCopyFeedback("Не удалось скопировать");
+                        }
+                      }}
+                    >
+                      Копировать
+                    </Button>
+                  </div>
+                  {copyFeedback && (
+                    <div className="mt-1 text-[var(--positive)]">{copyFeedback}</div>
+                  )}
+                </div>
+
+                <Button
+                  variant="secondary"
+                  size="s"
+                  disabled={isDemoActive}
+                  onClick={() => void cancelCodexLogin()}
+                >
+                  Отменить вход
+                </Button>
+              </div>
+            )}
+
+            <div className="space-y-2.5 border-t border-[var(--border-hair)] pt-3">
+              <Input
+                label="Bearer-токен оператора (sessionStorage)"
+                type="password"
+                value={tokenInput}
+                onChange={setTokenInput}
+                placeholder="Введите ENGRAM_ADMIN_TOKEN"
+                autoComplete="off"
+              />
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="primary"
+                  size="s"
+                  onClick={() => onSaveToken(tokenInput)}
+                >
+                  Сохранить в сессии
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="s"
+                  onClick={() => {
+                    setTokenInput("");
+                    onSaveToken("");
+                  }}
+                >
+                  Очистить
+                </Button>
+              </div>
+              {authFeedback && (
+                <div className="text-xs font-medium text-[var(--signal-orange)]" aria-live="polite">
+                  {authFeedback}
+                </div>
+              )}
+            </div>
+          </Card>
+
+          {/* Services Health, Station 2 & System Config */}
+          <Card
+            label="ТЕЛЕМЕТРИЯ"
+            title="Сервисы и Станция 2"
+            action={
+              <Switch
+                label="Demo"
+                checked={demoMode}
+                onChange={() => onToggleDemo()}
+              />
+            }
+          >
+            <div className="space-y-2">
+              {services.length === 0 ? (
+                <div className="text-xs text-[var(--text-3)]">Нет данных о сервисах…</div>
+              ) : (
+                services.map((svc) => {
+                  const tone =
+                    svc.status === "ok"
+                      ? "positive"
+                      : svc.status === "degraded" || svc.status === "mock"
+                        ? "accent"
+                        : svc.status === "offline"
+                          ? "negative"
+                          : "neutral";
+                  return (
+                    <div
+                      key={svc.name}
+                      className="flex items-center justify-between gap-3 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[var(--text-1)]">{svc.name}</div>
+                        {svc.detail && (
+                          <div className="truncate text-[var(--text-3)]">{svc.detail}</div>
+                        )}
+                      </div>
+                      <Badge tone={tone} led>
+                        {svc.status}
+                      </Badge>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3 text-xs text-[var(--text-2)]">
+              <div className="font-semibold text-[var(--text-1)]">
+                Станция 2 (ESPHome Native API)
+              </div>
+              <div className="mt-1">
+                API: {statusSnap?.station?.native_api_status || "—"} ({statusSnap?.station?.mode || "—"})
+              </div>
+              <div>
+                VQE: {statusSnap?.station?.vqe_status || "—"} · Споттер:{" "}
+                {statusSnap?.station?.spotter_status || "—"}
+              </div>
+              <div className="tabular">
+                Сущности: {statusSnap?.station?.entity_count ?? "—"} · Heartbeat:{" "}
+                {formatClock(statusSnap?.station?.heartbeat_at)} · Uptime:{" "}
+                {fmtDuration(statusSnap?.uptime_sec)}
+              </div>
+            </div>
+
+            <Screen width="100%" padding={10} label="Конфигурация ядра">
+              <pre className="max-h-40 overflow-auto font-mono text-[11px] text-[var(--screen-ink)]">
+                {statusSnap?.config ? JSON.stringify(statusSnap.config, null, 2) : "—"}
+              </pre>
+            </Screen>
+          </Card>
+        </div>
+      )}
+    </div>
+  );
+}

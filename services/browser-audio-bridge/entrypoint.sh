@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+
+# Apply defaults from engram.yaml (if present) before starting Xvfb/bridge
+if [ -f "${SCRIPT_DIR}/config_yaml.py" ]; then
+  eval "$("${PYTHON_BIN}" "${SCRIPT_DIR}/config_yaml.py" --export-shell)"
+fi
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/pulse-engram}"
+mkdir -p "${XDG_RUNTIME_DIR}"
+chmod 700 "${XDG_RUNTIME_DIR}"
+
+PROFILES_DIR="${BROWSER_PROFILES_DIR:-/var/lib/engram/browser-profiles}"
+mkdir -p "${PROFILES_DIR}"
+chmod 700 "${PROFILES_DIR}"
+
+PULSE_SOCK="${XDG_RUNTIME_DIR}/native"
+PULSE_SINK_NAME="${PULSE_SINK:-engram_browser}"
+INTERNAL_CDP_PORT="${BROWSER_CDP_INTERNAL_PORT:-9223}"
+DISPLAY_NUM="${DISPLAY:-:99}"
+export DISPLAY="${DISPLAY_NUM}"
+
+# Start PulseAudio daemon on a local unix socket with virtual null-sink (fail explicitly on error)
+pulseaudio --daemonize=yes \
+  --exit-idle-time=-1 \
+  --disallow-exit=yes \
+  --log-target=stderr \
+  --use-pid-file=no \
+  --load="module-native-protocol-unix socket=${PULSE_SOCK} auth-anonymous=1" \
+  --load="module-null-sink sink_name=${PULSE_SINK_NAME} rate=48000 channels=2 format=s16le sink_properties=device.description=ENGRAM_Browser_Sink"
+
+export PULSE_SERVER="unix:${PULSE_SOCK}"
+export PULSE_SINK="${PULSE_SINK_NAME}"
+
+# Wait briefly for PulseAudio unix socket to become ready
+for _ in $(seq 1 20); do
+  if [ -S "${PULSE_SOCK}" ]; then
+    break
+  fi
+  sleep 0.1
+done
+
+if [ ! -S "${PULSE_SOCK}" ]; then
+  echo "ERROR: PulseAudio socket ${PULSE_SOCK} did not appear." >&2
+  exit 1
+fi
+
+# Prevent PulseAudio from suspending the virtual sink during pauses/track changes
+pactl unload-module module-suspend-on-idle >/dev/null 2>&1 || true
+
+pactl set-default-sink "${PULSE_SINK_NAME}"
+if ! pactl list short sources | grep -q "${PULSE_SINK_NAME}\.monitor"; then
+  echo "ERROR: PulseAudio monitor source ${PULSE_SINK_NAME}.monitor not found." >&2
+  exit 1
+fi
+
+# Start Xvfb virtual framebuffer (:99, default 1920x1080x24) for headed browser + noVNC + Cast
+XVFB_RESOLUTION="${XVFB_RESOLUTION:-1920x1080x24}"
+DISPLAY_INDEX="${DISPLAY_NUM#:}"
+DISPLAY_INDEX="${DISPLAY_INDEX%%.*}"
+rm -f "/tmp/.X${DISPLAY_INDEX}-lock" "/tmp/.X11-unix/X${DISPLAY_INDEX}"
+Xvfb "${DISPLAY_NUM}" -screen 0 "${XVFB_RESOLUTION}" -ac +extension GLX +render -noreset >"${XDG_RUNTIME_DIR}/xvfb.log" 2>&1 &
+
+for _ in $(seq 1 30); do
+  if [ -S "/tmp/.X11-unix/X${DISPLAY_INDEX}" ]; then
+    break
+  fi
+  sleep 0.1
+done
+
+if [ ! -S "/tmp/.X11-unix/X${DISPLAY_INDEX}" ]; then
+  echo "ERROR: Xvfb socket /tmp/.X11-unix/X${DISPLAY_INDEX} did not appear." >&2
+  exit 1
+fi
+
+# Lightweight window manager so browser windows maximize cleanly
+openbox >"${XDG_RUNTIME_DIR}/openbox.log" 2>&1 &
+
+# Loopback-only x11vnc server (proxied over WebSocket by bridge_server.py -> engram-core)
+x11vnc -display "${DISPLAY_NUM}" -localhost -nopw -forever -shared -rfbport 5900 -wait 10 -defer 10 -noxdamage -quiet >"${XDG_RUNTIME_DIR}/x11vnc.log" 2>&1 &
+
+export BROWSER_CDP_URL="http://127.0.0.1:${INTERNAL_CDP_PORT}"
+export BROWSER_AUTO_START="${BROWSER_AUTO_START:-1}"
+
+exec "${PYTHON_BIN}" "${SCRIPT_DIR}/bridge_server.py"

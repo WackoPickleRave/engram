@@ -1,0 +1,365 @@
+export type VoiceState =
+  | "idle"
+  | "listening"
+  | "thinking"
+  | "speaking"
+  | "red_muted"
+  | "offline";
+
+export type NavTabId =
+  | "console"
+  | "tasks"
+  | "memory"
+  | "skills"
+  | "system";
+
+export interface LedPanel {
+  source: "live" | "mock" | "demo" | "offline" | string;
+  synced?: boolean;
+  seq?: number;
+  updated_at?: string;
+  voice_state?: VoiceState | string;
+  mic_muted?: boolean;
+  illuminance_lx?: number;
+  on: boolean;
+  voice_indication: boolean;
+  brightness: number;
+  led_speed: number;
+  led_speed_min?: number;
+  led_speed_max?: number;
+  led_speed_step?: number;
+  rgb: [number, number, number];
+  effect: string;
+  available_effects: string[];
+  music_visualization: string;
+  available_music_visualizations: string[];
+}
+
+export interface ThinkingStep {
+  id?: string;
+  status: "running" | "completed" | "failed" | "waiting_approval" | string;
+  label: string;
+  detail?: string;
+  duration_ms?: number;
+  started_at?: string;
+  finished_at?: string;
+}
+
+export interface ActiveTurn {
+  turn_id?: string;
+  phase?: "thinking" | "calling_tool" | "waiting_approval" | "responding" | string;
+  steps?: ThinkingStep[];
+  reasoning_text?: string;
+  partial_reply?: string;
+}
+
+export interface ChoiceOption {
+  label: string;
+  description?: string;
+}
+
+export interface TranscriptChoices {
+  question?: string;
+  options: ChoiceOption[];
+  allow_custom?: boolean;
+}
+
+export interface UserInputQuestion {
+  id: string;
+  header?: string;
+  question: string;
+  options: ChoiceOption[];
+  allow_custom?: boolean;
+  is_secret?: boolean;
+}
+
+export interface UserInputRequest {
+  request_id: string;
+  thread_id?: string;
+  turn_id?: string;
+  questions: UserInputQuestion[];
+  status: "pending" | "answered" | "expired" | "cancelled" | string;
+  answers?: Record<string, string[]>;
+  created_at?: string;
+  expires_at?: string;
+  resolved_at?: string;
+}
+
+export interface TranscriptEntry {
+  id: string;
+  role?: "user" | "assistant" | "system" | string;
+  kind?: "task_event" | "t3_watch" | string;
+  text: string;
+  timestamp?: string;
+  latency_ms?: number;
+  turn_id?: string;
+  interrupted?: boolean;
+  reasoning_summary?: string;
+  thinking?: ThinkingStep[];
+  task_ref?: {
+    task_id: string;
+    status: string;
+    title?: string;
+  };
+  choices?: TranscriptChoices;
+}
+
+export interface Approval {
+  approval_id?: string;
+  id?: string;
+  status: "pending" | "approved" | "denied" | "expired" | string;
+  title?: string;
+  summary?: string;
+  tool_name?: string;
+  command?: string;
+  reason?: string;
+  task_id?: string;
+  expires_at?: string;
+  created_at?: string;
+  resolved_by?: string;
+}
+
+export interface BackgroundTask {
+  task_id: string;
+  title: string;
+  status: "running" | "waiting_approval" | "completed" | "failed" | "cancelled" | string;
+  created_at?: string;
+  updated_at?: string;
+  progress?: string;
+  summary?: string;
+  current_step?: string;
+  reasoning_preview?: string;
+  steps?: ThinkingStep[];
+  output_tail?: string;
+  approval_id?: string;
+  error?: string;
+}
+
+export interface T3Watch {
+  watch_id: string;
+  thread_id: string;
+  subject: string;
+  status: "waiting" | "replied" | "expired" | "failed" | string;
+  created_at?: string;
+  updated_at?: string;
+  reply_preview?: string;
+}
+
+export interface MediaState {
+  playback_state?: "playing" | "paused" | "idle" | "stopped" | string;
+  artist?: string;
+  track_title?: string;
+  browser_streaming?: boolean;
+  browser_active_url?: string;
+  volume?: number;
+  source?: string;
+  ducking_active?: boolean;
+  music_assistant_connected?: boolean;
+  music_assistant_status?: string;
+  browser_bridge_connected?: boolean;
+  playback_mode?: "link" | "browser" | string;
+  browser_music_service?: string;
+}
+
+export interface ServiceHealth {
+  name: string;
+  status: "ok" | "degraded" | "offline" | "mock" | "unknown" | string;
+  detail?: string;
+}
+
+export interface StatusSnapshot {
+  demo_mode?: boolean;
+  admin_auth_required?: boolean;
+  uptime_sec?: number;
+  config?: Record<string, unknown>;
+  station?: {
+    connected?: boolean;
+    mode?: string;
+    native_api_status?: string;
+    vqe_status?: string;
+    spotter_status?: string;
+    entity_count?: number;
+    heartbeat_at?: string;
+    led_state?: VoiceState | string;
+    led_panel?: LedPanel;
+  };
+  dialogue?: {
+    mode?: "continuous" | "question_only" | "off" | string;
+    fsm_state?: string;
+    fsm_duration_sec?: number;
+    turn_count?: number;
+    follow_up_window_sec?: number;
+    last_close_reason?: string | null;
+    active_turn?: ActiveTurn | null;
+    transcript?: TranscriptEntry[];
+    latencies?: {
+      stt_ms?: number | null;
+      llm_first_token_ms?: number | null;
+      tts_first_audio_ms?: number | null;
+      total_ms?: number | null;
+      updated_at?: string | null;
+    };
+  };
+  voice?: {
+    pipeline_mode?: "local" | "codex_realtime" | string;
+    realtime_status?: string;
+    realtime_voice?: string;
+    realtime_last_fallback_reason?: string | null;
+    vad_backend?: string;
+    stt_engine?: string;
+    tts_engine?: string;
+  };
+  media?: MediaState;
+  codex?: {
+    authenticated?: boolean;
+    account_info?: string;
+    auth_flow?: {
+      status?: "idle" | "starting" | "awaiting_user" | string;
+      verification_url?: string;
+      user_code?: string;
+      error?: string | null;
+    };
+    tasks?: BackgroundTask[];
+  };
+  approvals?: Approval[];
+  user_inputs?: UserInputRequest[];
+  t3_watches?: T3Watch[];
+  services?: ServiceHealth[];
+}
+
+export interface DialogueSettings {
+  mode: "continuous" | "question_only" | "off";
+  follow_up_min_sec: number;
+  follow_up_base_sec: number;
+  follow_up_ask_bonus_sec: number;
+  follow_up_max_sec: number;
+  follow_up_vad_threshold: number;
+  follow_up_vad_min_speech_ms: number;
+  closing_ack_mode: "brief" | "silent";
+}
+
+export interface RoomCorrectionBand {
+  freq_hz: number;
+  gain_db: number;
+}
+
+export interface RoomCorrectionState {
+  available: boolean;
+  calibrated: boolean;
+  enabled: boolean;
+  calibrating: boolean;
+  calibrated_at?: string | null;
+  preamp_db?: number | null;
+  bands?: RoomCorrectionBand[];
+  loudness_leveling?: number;
+  last_error?: string | null;
+}
+
+export interface BrowserEngine {
+  id: string;
+  name: string;
+  installed: boolean;
+}
+
+export interface BrowserStatus {
+  active_engine?: string;
+  available_engines?: BrowserEngine[];
+  cdp_ready?: boolean;
+  vnc_ready?: boolean;
+  switching?: boolean;
+  current_url?: string;
+  error?: string;
+}
+
+export interface CastStreamSettings {
+  resolution: "1080p" | "720p";
+  fps: 24 | 30 | 60;
+  latency_preset: "ultra_low" | "balanced" | "compatible";
+  transport: "auto" | "fmp4" | "hls";
+  audio_output: "station" | "cast";
+}
+
+export interface CastDevice {
+  id?: string;
+  name: string;
+  host: string;
+  port?: number;
+  aliases?: string[];
+  uuid?: string;
+  model?: string;
+  is_default?: boolean;
+}
+
+export interface CastState {
+  stream_settings?: Partial<CastStreamSettings>;
+  devices?: CastDevice[];
+  session?: {
+    active?: boolean;
+    device?: CastDevice | string;
+    last_error?: string | null;
+  };
+  bridge_cast?: {
+    active?: boolean;
+    ffmpeg_running?: boolean;
+    last_error?: string | null;
+  };
+}
+
+export interface SkillSummary {
+  slug: string;
+  name?: string;
+  description?: string;
+  path: string;
+  frontmatter_valid?: boolean;
+}
+
+export interface SkillLink {
+  label?: string;
+  slug?: string;
+  target_path: string;
+  exists: boolean;
+}
+
+export interface SkillFileResponse {
+  path: string;
+  content: string;
+  is_main: boolean;
+  frontmatter_warnings?: string[];
+  links?: SkillLink[];
+}
+
+export interface MemoryGraphData {
+  ok?: boolean;
+  nodes?: Array<Record<string, unknown>>;
+  links?: Array<Record<string, unknown>>;
+  edges?: Array<Record<string, unknown>>;
+  stats?: {
+    topics?: number;
+    episodes?: number;
+    facts?: number;
+    links?: number;
+    notes?: number;
+  };
+  error?: string;
+}
+
+export type LogLevelFilter = "all" | "info" | "warn" | "error";
+
+export interface LogEntry {
+  seq: number;
+  timestamp: string;
+  level: string;
+  target: string;
+  source: string;
+  message: string;
+}
+
+export interface LogSnapshotPayload {
+  source: string;
+  available_sources?: string[];
+  log_level?: string;
+  capacity?: number;
+  total_buffered?: number;
+  latest_seq?: number;
+  entries: LogEntry[];
+}

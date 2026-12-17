@@ -1,0 +1,455 @@
+"""Critical-logic tests for engram-ml-worker: VAD 512-sample chunking, session isolation, STT/TTS HTTP contract, and /readyz."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any
+
+import aiohttp
+import numpy as np
+import pytest
+from aiohttp import web
+
+from ml_worker.server import MLWorkerService
+from ml_worker.stt import STTResult
+from ml_worker.tts import PiperOnnxTTS, SileroTTS, TTSAudio, resolve_tts_num_threads
+from ml_worker.vad import FRAME_BYTES, SAMPLE_RATE, SileroVADEngine
+
+
+def _make_pcm16_tone(duration_ms: int, *, amplitude: int = 4000, sample_rate: int = SAMPLE_RATE) -> bytes:
+    num_samples = int(sample_rate * duration_ms / 1000)
+    if amplitude == 0:
+        return b"\x00\x00" * num_samples
+    t = np.arange(num_samples, dtype=np.float32) / float(sample_rate)
+    return (amplitude * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.int16).tobytes()
+
+
+class _StubSTT:
+    name = "gigaam_onnx:v2_rnnt"
+    model_name = "v2_rnnt"
+
+    def __init__(self, *, fail: bool = False, delay_sec: float = 0.0) -> None:
+        self.fail = fail
+        self.delay_sec = delay_sec
+        self.received_rates: list[int] = []
+
+    def is_available(self) -> tuple[bool, str]:
+        return True, "ready"
+
+    def transcribe_sync(self, pcm16: bytes, sample_rate: int = 16000) -> STTResult:
+        if self.delay_sec:
+            time.sleep(self.delay_sec)
+        if self.fail:
+            raise RuntimeError("stt backend failed")
+        self.received_rates.append(sample_rate)
+        return STTResult(text=f"ok:{len(pcm16)}", engine=self.name, latency_ms=12.5, language="ru")
+
+
+class _StubTTS:
+    name = "silero:baya"
+    speaker = "baya"
+    sample_rate = 24000
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+
+    def is_available(self) -> tuple[bool, str]:
+        return True, "ready"
+
+    def synthesize_sync(self, text: str) -> TTSAudio:
+        if self.fail:
+            raise RuntimeError("tts backend failed")
+        return TTSAudio(
+            pcm16=b"\x01\x02" * 120,
+            sample_rate=self.sample_rate,
+            engine=self.name,
+            latency_ms=18.25,
+        )
+
+
+def test_vad_512_sample_buffering_and_session_isolation_lru() -> None:
+    vad = SileroVADEngine(
+        models_dir=None,
+        threshold=0.5,
+        min_speech_ms=150,
+        silence_end_ms=700,
+        no_speech_timeout_sec=6.0,
+        max_utterance_sec=45.0,
+        max_sessions=3,
+    )
+
+    # Arbitrary non-1024B chunk sizes keep remainder properly across calls
+    speech = _make_pcm16_tone(256, amplitude=4000)
+    silence = _make_pcm16_tone(768, amplitude=0)
+    combined = speech + silence
+
+    vad.reset("sess-1")
+    vad.reset("sess-2")
+
+    # Feed sess-1 in awkward 300B pieces until finalized
+    finalized = False
+    for i in range(0, len(combined), 300):
+        dec = vad.process_frame(combined[i : i + 300], session_id="sess-1")
+        if dec.should_finalize:
+            finalized = True
+            assert dec.state.value == "speech_ended"
+            break
+    assert finalized
+
+    # sess-2 is completely untouched by sess-1 finalization (isolated state!)
+    dec2 = vad.process_frame(b"\x00\x00" * 100, session_id="sess-2")
+    assert dec2.should_finalize is False
+    assert dec2.state.value == "waiting_speech"
+
+    # LRU limit evicts oldest session when exceeding max_sessions=3
+    vad.reset("sess-3")
+    vad.reset("sess-4")
+    assert len(vad.active_session_ids) == 3
+    assert "sess-1" not in vad.active_session_ids
+
+
+@pytest.mark.asyncio
+async def test_ml_worker_http_contract_readyz_and_non_blocking_healthz() -> None:
+    vad = SileroVADEngine(models_dir=None, min_speech_ms=150, silence_end_ms=700)
+    stt = _StubSTT(delay_sec=0.12)
+    tts = _StubTTS()
+    svc = MLWorkerService(vad=vad, stt=stt, tts=tts)
+
+    runner = web.AppRunner(svc.build_app())
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    base = f"http://127.0.0.1:{port}"
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            # 1. /healthz
+            async with session.get(f"{base}/healthz") as r:
+                assert r.status == 200
+                assert (await r.json()) == {"status": "ok", "service": "engram-ml-worker"}
+
+            # 2. /readyz (503 while VAD is energy_fallback; exact fields present)
+            async with session.get(f"{base}/readyz") as r:
+                assert r.status == 503
+                rd: dict[str, Any] = await r.json()
+                assert rd["ready"] is False
+                assert rd["status"] == "degraded"
+                assert rd["vad"]["backend"] == "energy_fallback"
+                assert rd["stt"]["engine"] == "gigaam_onnx:v2_rnnt"
+                assert rd["stt"]["model"] == "v2_rnnt"
+                assert rd["tts"]["speaker"] == "baya"
+                assert rd["tts"]["sample_rate"] == 24000
+
+            # 3. /v1/vad/reset & /v1/vad/frame?session_id=...
+            async with session.post(f"{base}/v1/vad/reset", json={"session_id": "turn-A"}) as r:
+                assert r.status == 200
+                assert (await r.json()) == {"ok": True, "session_id": "turn-A"}
+
+            async with session.post(
+                f"{base}/v1/vad/frame?session_id=turn-A", data=b"\x00" * FRAME_BYTES
+            ) as r:
+                assert r.status == 200
+                vd = await r.json()
+                assert vd["state"] == "waiting_speech"
+                assert vd["should_finalize"] is False
+
+            # 4. /v1/stt/transcribe runs in worker thread and does NOT block /healthz
+            stt_task = asyncio.create_task(
+                session.post(
+                    f"{base}/v1/stt/transcribe",
+                    headers={"X-Sample-Rate": "16000"},
+                    data=b"\x01\x00" * 512,
+                )
+            )
+            await asyncio.sleep(0.02)
+            t0 = time.perf_counter()
+            async with session.get(f"{base}/healthz") as rh:
+                assert rh.status == 200
+                assert (time.perf_counter() - t0) < 0.08
+            async with await stt_task as rs:
+                assert rs.status == 200
+                sd = await rs.json()
+                assert sd["text"] == "ok:1024"
+                assert sd["language"] == "ru"
+                assert stt.received_rates == [16000]
+
+            # 5. /v1/tts/synthesize returns raw PCM16 + headers
+            async with session.post(f"{base}/v1/tts/synthesize", json={"text": "Привет"}) as rt:
+                assert rt.status == 200
+                assert rt.headers["X-Sample-Rate"] == "24000"
+                assert rt.headers["X-Engine"] == "silero:baya"
+                assert float(rt.headers["X-Latency-Ms"]) > 0
+                pcm = await rt.read()
+                assert len(pcm) == 240
+
+            # 6. TTS error returns 500 JSON
+            tts.fail = True
+            async with session.post(f"{base}/v1/tts/synthesize", json={"text": "Привет"}) as re:
+                assert re.status == 500
+                err = await re.json()
+                assert err["ok"] is False
+                assert "tts backend failed" in err["error"]
+    finally:
+        await runner.cleanup()
+
+
+def test_piper_1_8_synthesize_wav_and_legacy_fallback() -> None:
+    expected_pcm = b"\x01\x00\x02\x00\x03\x00\x04\x00" * 16
+
+    class _FakePiperV18Voice:
+        def synthesize_wav(self, text: str, wav_file: Any) -> None:
+            assert text == "Привет"
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(22050)
+            wav_file.writeframes(expected_pcm)
+
+    piper_v18 = PiperOnnxTTS(sample_rate=24000)
+    piper_v18._voice = _FakePiperV18Voice()
+    audio = piper_v18.synthesize_sync("Привет")
+    assert audio.pcm16 == expected_pcm
+    assert audio.sample_rate == 22050
+
+    class _FakePiperLegacyVoice:
+        def synthesize_stream_raw(self, text: str) -> list[bytes]:
+            assert text == "Тест"
+            return [expected_pcm[:16], expected_pcm[16:]]
+
+    piper_legacy = PiperOnnxTTS(sample_rate=22050)
+    piper_legacy._voice = _FakePiperLegacyVoice()
+    audio_legacy = piper_legacy.synthesize_sync("Тест")
+    assert audio_legacy.pcm16 == expected_pcm
+    assert audio_legacy.sample_rate == 22050
+
+
+def test_silero_vad_v4_hc_tensor_shape_and_v5_state_shape() -> None:
+    # 1. Silero VAD v4: separate h and c tensors of shape (2, 1, 64)
+    v4_calls: list[dict[str, Any]] = []
+
+    class _FakeV4Session:
+        def run(self, _outputs: Any, feeds: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            v4_calls.append(
+                {
+                    "input_shape": feeds["input"].shape,
+                    "h_shape": feeds["h"].shape,
+                    "c_shape": feeds["c"].shape,
+                    "h_dtype": feeds["h"].dtype,
+                    "c_dtype": feeds["c"].dtype,
+                    "h_sum": float(np.sum(feeds["h"])),
+                }
+            )
+            h_next = np.ones((2, 1, 64), dtype=np.float32) * (len(v4_calls))
+            c_next = np.ones((2, 1, 64), dtype=np.float32) * (len(v4_calls))
+            return np.array([[0.85]], dtype=np.float32), h_next, c_next
+
+    vad_v4 = SileroVADEngine(models_dir=None, min_speech_ms=32, silence_end_ms=700)
+    vad_v4._session = _FakeV4Session()
+    vad_v4._input_names = {"input", "sr", "h", "c"}
+    vad_v4.reset("v4-sess")
+
+    dec1 = vad_v4.process_frame(b"\x00" * FRAME_BYTES, session_id="v4-sess")
+    dec2 = vad_v4.process_frame(b"\x00" * FRAME_BYTES, session_id="v4-sess")
+    assert dec1.speech_prob == pytest.approx(0.85, abs=1e-4)
+    assert dec2.state.value == "speaking"
+    assert len(v4_calls) == 2
+    for c in v4_calls:
+        assert c["input_shape"] == (1, 512)
+        assert c["h_shape"] == (2, 1, 64)
+        assert c["c_shape"] == (2, 1, 64)
+        assert c["h_dtype"] == np.float32
+        assert c["c_dtype"] == np.float32
+    assert v4_calls[0]["h_sum"] == 0.0
+    assert v4_calls[1]["h_sum"] == pytest.approx(128.0)
+
+    # 2. Silero VAD v5: combined state tensor of shape (2, 1, 128)
+    v5_calls: list[dict[str, Any]] = []
+
+    class _FakeV5Session:
+        def run(self, _outputs: Any, feeds: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+            v5_calls.append(
+                {
+                    "input_shape": feeds["input"].shape,
+                    "state_shape": feeds["state"].shape,
+                }
+            )
+            return np.array([[0.9]], dtype=np.float32), np.zeros((2, 1, 128), dtype=np.float32)
+
+    vad_v5 = SileroVADEngine(models_dir=None, min_speech_ms=32, silence_end_ms=700)
+    vad_v5._session = _FakeV5Session()
+    vad_v5._input_names = {"input", "sr", "state"}
+    vad_v5.reset("v5-sess")
+
+    dec_v5 = vad_v5.process_frame(b"\x00" * FRAME_BYTES, session_id="v5-sess")
+    assert dec_v5.speech_prob == pytest.approx(0.9, abs=1e-4)
+    assert v5_calls[0]["input_shape"] == (1, 576)
+    assert v5_calls[0]["state_shape"] == (2, 1, 128)
+
+
+@pytest.mark.asyncio
+async def test_ml_worker_startup_warmup_and_non_blocking_healthz(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ML_WORKER_SKIP_WARMUP", raising=False)
+
+    class _WarmupSTT(_StubSTT):
+        def __init__(self) -> None:
+            super().__init__()
+            self.warmup_calls = 0
+
+        def warmup(self) -> bool:
+            time.sleep(0.08)
+            self.warmup_calls += 1
+            return True
+
+    class _WarmupTTS(_StubTTS):
+        def __init__(self) -> None:
+            super().__init__()
+            self.warmup_calls = 0
+
+        def warmup(self) -> bool:
+            self.warmup_calls += 1
+            return True
+
+    vad = SileroVADEngine(models_dir=None)
+    stt = _WarmupSTT()
+    tts = _WarmupTTS()
+    svc = MLWorkerService(vad=vad, stt=stt, tts=tts)
+
+    runner = web.AppRunner(svc.build_app())
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    try:
+        async with aiohttp.ClientSession() as sess:
+            # /healthz responds immediately without waiting for background warmup
+            t0 = time.perf_counter()
+            async with sess.get(f"http://127.0.0.1:{port}/healthz") as resp:
+                assert resp.status == 200
+            assert (time.perf_counter() - t0) < 0.05
+
+            # Wait for background warmup task to finish
+            assert svc._warmup_task is not None
+            await asyncio.wait_for(svc._warmup_task, timeout=2.0)
+            assert stt.warmup_calls == 1
+            assert tts.warmup_calls == 1
+
+            payload = svc.readiness_payload()
+            assert payload["stt"]["warmed_up"] is True
+            assert payload["tts"]["warmed_up"] is True
+    finally:
+        await runner.cleanup()
+
+
+def test_tts_num_threads_env_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TTS_NUM_THREADS", "6")
+    assert resolve_tts_num_threads() == 6
+    assert SileroTTS()._num_threads == 6
+
+    for bad in ("", "0", "-3", "not-a-number"):
+        monkeypatch.setenv("TTS_NUM_THREADS", bad)
+        resolved = resolve_tts_num_threads()
+        assert 1 <= resolved <= 4
+
+
+@pytest.mark.asyncio
+async def test_vad_reset_per_session_overrides_and_backward_compat() -> None:
+    vad = SileroVADEngine(
+        models_dir=None,
+        threshold=0.5,
+        min_speech_ms=150,
+        silence_end_ms=700,
+        no_speech_timeout_sec=6.0,
+    )
+    svc = MLWorkerService(vad=vad, stt=_StubSTT(), tts=_StubTTS())
+
+    runner = web.AppRunner(svc.build_app())
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    base = f"http://127.0.0.1:{port}"
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            # Backward-compatible reset without optional fields
+            async with session.post(f"{base}/v1/vad/reset", json={"session_id": "compat"}) as r:
+                assert r.status == 200
+                assert (await r.json()) == {"ok": True, "session_id": "compat"}
+
+            # Per-session override with short no_speech_timeout_sec=0.5s (~16 frames of 32ms)
+            async with session.post(
+                f"{base}/v1/vad/reset",
+                json={
+                    "session_id": "followup-short",
+                    "threshold": 0.6,
+                    "min_speech_ms": 220,
+                    "silence_end_ms": 850,
+                    "no_speech_timeout_sec": 0.5,
+                },
+            ) as r:
+                assert r.status == 200
+
+            silence_frame = b"\x00" * FRAME_BYTES
+            final_state = None
+            for _ in range(20):
+                async with session.post(
+                    f"{base}/v1/vad/frame?session_id=followup-short",
+                    data=silence_frame,
+                ) as r:
+                    assert r.status == 200
+                    vd = await r.json()
+                    if vd["should_finalize"]:
+                        final_state = vd["state"]
+                        break
+            assert final_state == "no_speech_timeout"
+
+            # Meanwhile, "compat" session still uses default 6.0s timeout (not timed out after 20 frames)
+            for _ in range(20):
+                async with session.post(
+                    f"{base}/v1/vad/frame?session_id=compat",
+                    data=silence_frame,
+                ) as r:
+                    assert r.status == 200
+                    vd = await r.json()
+                    assert vd["should_finalize"] is False
+    finally:
+        await runner.cleanup()
+
+
+def test_gigaam_onnx_stt_defaults_and_quantization_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+    from ml_worker.stt import GigaAMOnnxSTT
+
+    stt = GigaAMOnnxSTT()
+    assert stt.model_name == "v2_ctc"
+    assert stt.name == "gigaam_onnx:v2_ctc:int8"
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeModel:
+        def recognize(self, _audio: Any, sample_rate: int = 16000) -> str:
+            return f"ok:{sample_rate}"
+
+    fake_onnx_asr = types.ModuleType("onnx_asr")
+
+    def _fake_load_model(model_id: str, **kwargs: Any) -> Any:
+        calls.append({"model_id": model_id, **kwargs})
+        if kwargs.get("quantization") == "int8":
+            raise RuntimeError("int8 unavailable")
+        return _FakeModel()
+
+    fake_onnx_asr.load_model = _fake_load_model  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnx_asr", fake_onnx_asr)
+    monkeypatch.setattr(stt, "is_available", lambda: (True, "ready"))
+
+    res = stt.transcribe_sync(b"\x01\x00" * 160, sample_rate=16000)
+    assert res.text == "ok:16000"
+    assert stt.name == "gigaam_onnx:v2_ctc"
+    assert len(calls) == 2
+    assert calls[0]["quantization"] == "int8"
+    assert "quantization" not in calls[1]

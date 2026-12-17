@@ -1,0 +1,832 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  apiFetch,
+  buildApiUrl,
+  getStoredToken,
+  isInitialDemoFromUrl,
+  setStoredToken,
+  syncDemoToUrl,
+} from "@/lib/api";
+import type {
+  ActiveTurn,
+  Approval,
+  BackgroundTask,
+  LedPanel,
+  MediaState,
+  T3Watch,
+  StatusSnapshot,
+  TranscriptEntry,
+  UserInputRequest,
+} from "@/types/engram";
+
+const POLL_MS = 2000;
+const SLOW_POLL_MS = 9000;
+const STALE_AFTER_MS = 8000;
+const MAX_TRANSCRIPT = 60;
+
+export interface ApprovalFeedbackItem {
+  kind: "confirmed" | "error";
+  text: string;
+  expiresAt: number;
+}
+
+export interface EngramLedRendererInstance {
+  attachPreview: (canvas: HTMLCanvasElement) => void;
+  detachPreview?: (canvas: HTMLCanvasElement) => void;
+  previewCanvases?: Set<HTMLCanvasElement> | HTMLCanvasElement[];
+  start: () => void;
+  stop?: () => void;
+  setState: (panel: Partial<LedPanel>) => void;
+  setLiveActive: (active: boolean) => void;
+  setLiveFrame: (bytes: Uint8Array) => void;
+  clearLiveFrame: () => void;
+}
+
+declare global {
+  interface Window {
+    EngramLedRenderer?: {
+      PANEL_XY: number[][];
+      RGB_SUPPORTED_EFFECTS: readonly string[];
+      FrostedLedRenderer: new (
+        canvas: HTMLCanvasElement,
+        options?: { onVisibilityResume?: () => void }
+      ) => EngramLedRendererInstance;
+    };
+  }
+}
+
+export function shouldApplyLedPanel(
+  cur: LedPanel | null,
+  next: LedPanel | null | undefined
+): boolean {
+  if (!next) return false;
+  if (!cur) return true;
+  if (next.source !== cur.source) return true;
+  if ((next.seq || 0) >= (cur.seq || 0)) return true;
+  const nextTs = Date.parse(next.updated_at || "");
+  const curTs = Date.parse(cur.updated_at || "");
+  if (Number.isFinite(nextTs) && Number.isFinite(curTs) && nextTs > curTs) {
+    return true;
+  }
+  return false;
+}
+
+export function upsertTranscriptEntry(
+  prev: TranscriptEntry[],
+  entry: TranscriptEntry
+): TranscriptEntry[] {
+  let list = [...prev];
+  if (entry.role === "assistant") {
+    list = list.filter((item) => {
+      if (!item.interrupted) return true;
+      if (entry.turn_id && item.turn_id && item.turn_id === entry.turn_id) {
+        return false;
+      }
+      const normItem = (item.text || "").trim();
+      const normEntry = (entry.text || "").trim();
+      if (normItem && (normEntry === normItem || normEntry.startsWith(normItem))) {
+        return false;
+      }
+      return true;
+    });
+  }
+  const idx = list.findIndex((x) => x.id === entry.id);
+  if (idx >= 0) {
+    list[idx] = entry;
+  } else {
+    list.push(entry);
+  }
+  while (list.length > MAX_TRANSCRIPT) {
+    list.shift();
+  }
+  return list;
+}
+
+export function useEngramCore(options: {
+  onUnauthorized?: () => void;
+}) {
+  const { onUnauthorized } = options;
+  const [demoMode, setDemoMode] = useState<boolean>(() => isInitialDemoFromUrl());
+  const [token, setTokenState] = useState<string>(() => getStoredToken());
+  const [authRequiredBanner, setAuthRequiredBanner] = useState(false);
+  const [authFeedback, setAuthFeedback] = useState("");
+
+  const [statusSnap, setStatusSnap] = useState<StatusSnapshot | null>(null);
+  const [ledPanel, setLedPanel] = useState<LedPanel | null>(null);
+  const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
+  const [activeTurn, setActiveTurn] = useState<ActiveTurn | null>(null);
+  const [approvals, setApprovals] = useState<Approval[]>([]);
+  const [userInputs, setUserInputs] = useState<UserInputRequest[]>([]);
+  const [userInputsInFlight, setUserInputsInFlight] = useState<Record<string, boolean>>({});
+  const [chatSending, setChatSending] = useState(false);
+  const [chatError, setChatError] = useState("");
+  const [tasks, setTasks] = useState<BackgroundTask[]>([]);
+  const [t3Watches, setT3Watches] = useState<T3Watch[]>([]);
+  const [media, setMedia] = useState<MediaState | null>(null);
+
+  const [stale, setStale] = useState(false);
+  const [activitySseConnected, setActivitySseConnected] = useState(false);
+  const [activitySseDisconnectedBanner, setActivitySseDisconnectedBanner] = useState(false);
+
+  const [approvalsInFlight, setApprovalsInFlight] = useState<Record<string, boolean>>({});
+  const [approvalFeedback, setApprovalFeedback] = useState<Record<string, ApprovalFeedbackItem>>({});
+  const [ledCmdStatus, setLedCmdStatus] = useState("");
+
+  // Mutable refs for race-free async coordination
+  const demoModeRef = useRef(demoMode);
+  demoModeRef.current = demoMode;
+  const rendererRef = useRef<EngramLedRendererInstance | null>(null);
+  const ledPanelRef = useRef<LedPanel | null>(null);
+  ledPanelRef.current = ledPanel;
+  const activeTurnRef = useRef<ActiveTurn | null>(null);
+  activeTurnRef.current = activeTurn;
+  const transcriptRef = useRef<TranscriptEntry[]>([]);
+  transcriptRef.current = transcript;
+
+  const lastSuccessAtRef = useRef(0);
+  const consecutiveFailuresRef = useRef(0);
+  const wasStaleRef = useRef(false);
+  const activitySseSeqRef = useRef(0);
+  const activitySseConnectedRef = useRef(false);
+  const activitySseWasDisconnectedRef = useRef(false);
+  const ledEditingUntilRef = useRef(0);
+  const ledDebounceTimerRef = useRef<number | null>(null);
+  const ledPendingPatchRef = useRef<Partial<LedPanel>>({});
+  const mediaVolSeqRef = useRef(0);
+  const mediaVolInFlightRef = useRef(0);
+  const sseReconnectTriggerRef = useRef(0);
+  const [sseEpoch, setSseEpoch] = useState(0);
+
+  const isDemoActive = demoMode || Boolean(statusSnap?.demo_mode);
+
+  const handleUnauthorized = useCallback(() => {
+    setAuthRequiredBanner(true);
+    setAuthFeedback(
+      "Неверный или отсутствующий Bearer-токен. Введите токен и повторите действие."
+    );
+    onUnauthorized?.();
+  }, [onUnauthorized]);
+
+  const applyLedPanel = useCallback((next: LedPanel | null | undefined, force = false) => {
+    if (!next) return;
+    if (!force && Date.now() < ledEditingUntilRef.current) return;
+    if (!force && !shouldApplyLedPanel(ledPanelRef.current, next)) return;
+    ledPanelRef.current = next;
+    setLedPanel(next);
+    rendererRef.current?.setState(next);
+  }, []);
+
+  const fetchStatus = useCallback(
+    async (opts?: { forceActivity?: boolean }) => {
+      const seqBefore = activitySseSeqRef.current;
+      try {
+        const res = await apiFetch<StatusSnapshot>("/api/status", {
+          demoMode: demoModeRef.current,
+        });
+        if (!res.ok || !res.data) {
+          throw new Error(res.error || "status failed");
+        }
+        const snap = res.data;
+        lastSuccessAtRef.current = Date.now();
+        consecutiveFailuresRef.current = 0;
+
+        if (wasStaleRef.current) {
+          wasStaleRef.current = false;
+          setStale(false);
+          ledPanelRef.current = null;
+        }
+
+        setStatusSnap(snap);
+        if (snap.admin_auth_required && !getStoredToken()) {
+          setAuthRequiredBanner(true);
+        }
+
+        if (snap.station?.led_panel) {
+          applyLedPanel(snap.station.led_panel);
+        }
+
+        if (snap.media) {
+          setMedia((prev) => {
+            if (mediaVolInFlightRef.current > 0 && prev && typeof prev.volume === "number") {
+              return { ...snap.media, volume: prev.volume };
+            }
+            return snap.media || null;
+          });
+        }
+
+        const sseAdvanced = activitySseSeqRef.current !== seqBefore;
+        const shouldApplyActivity =
+          opts?.forceActivity ||
+          (!sseAdvanced && (!activitySseConnectedRef.current || activitySseSeqRef.current === 0));
+
+        if (shouldApplyActivity) {
+          if (Array.isArray(snap.approvals)) setApprovals(snap.approvals);
+          if (Array.isArray(snap.user_inputs)) setUserInputs(snap.user_inputs);
+          if (snap.dialogue && "active_turn" in snap.dialogue) {
+            setActiveTurn(snap.dialogue.active_turn ?? null);
+          }
+          if (Array.isArray(snap.dialogue?.transcript)) {
+            setTranscript(snap.dialogue.transcript.slice(-MAX_TRANSCRIPT));
+          }
+          if (Array.isArray(snap.codex?.tasks)) {
+            setTasks(snap.codex.tasks);
+          }
+          if (Array.isArray(snap.t3_watches)) {
+            setT3Watches(snap.t3_watches);
+          }
+        }
+      } catch {
+        consecutiveFailuresRef.current += 1;
+        const now = Date.now();
+        const isNowStale =
+          (lastSuccessAtRef.current > 0 && now - lastSuccessAtRef.current > STALE_AFTER_MS) ||
+          (lastSuccessAtRef.current === 0 && consecutiveFailuresRef.current >= 3);
+        if (isNowStale) {
+          wasStaleRef.current = true;
+          setStale(true);
+        }
+      }
+    },
+    [applyLedPanel]
+  );
+
+  // /api/status dynamic polling (2s when SSE down, 9s when SSE up)
+  useEffect(() => {
+    void fetchStatus({ forceActivity: true });
+    const intervalMs = activitySseConnected ? SLOW_POLL_MS : POLL_MS;
+    const id = window.setInterval(() => {
+      void fetchStatus();
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [fetchStatus, activitySseConnected, demoMode, sseEpoch]);
+
+  // /api/activity/stream SSE
+  useEffect(() => {
+    let closed = false;
+    let es: EventSource | null = null;
+    let backoff = 1000;
+    let timer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      es = new EventSource(buildApiUrl("/api/activity/stream", demoModeRef.current));
+
+      es.onopen = () => {
+        backoff = 1000;
+        activitySseConnectedRef.current = true;
+        setActivitySseConnected(true);
+        setActivitySseDisconnectedBanner(false);
+        if (activitySseWasDisconnectedRef.current) {
+          activitySseWasDisconnectedRef.current = false;
+          void fetchStatus({ forceActivity: true });
+        }
+      };
+
+      es.addEventListener("snapshot", (ev) => {
+        activitySseSeqRef.current += 1;
+        backoff = 1000;
+        try {
+          const data = JSON.parse((ev as MessageEvent).data);
+          if (data.dialogue) {
+            if ("active_turn" in data.dialogue) {
+              setActiveTurn(data.dialogue.active_turn ?? null);
+            }
+            if (Array.isArray(data.dialogue.transcript)) {
+              setTranscript(data.dialogue.transcript.slice(-MAX_TRANSCRIPT));
+            }
+          }
+          if (Array.isArray(data.approvals)) setApprovals(data.approvals);
+          if (Array.isArray(data.user_inputs)) setUserInputs(data.user_inputs);
+          if (Array.isArray(data.tasks)) setTasks(data.tasks);
+          if (Array.isArray(data.t3_watches)) setT3Watches(data.t3_watches);
+        } catch {
+          // ignore malformed payload
+        }
+      });
+
+      es.addEventListener("active_turn", (ev) => {
+        activitySseSeqRef.current += 1;
+        backoff = 1000;
+        try {
+          const nextTurn = JSON.parse((ev as MessageEvent).data) as ActiveTurn | null;
+          const prevTurn = activeTurnRef.current;
+          if (prevTurn && !nextTurn && prevTurn.partial_reply?.trim()) {
+            const alreadyFinalized = transcriptRef.current.some(
+              (item) =>
+                item.role === "assistant" &&
+                ((prevTurn.turn_id && item.turn_id === prevTurn.turn_id) ||
+                  item.text.trim() === prevTurn.partial_reply!.trim())
+            );
+            if (!alreadyFinalized) {
+              const interruptedEntry: TranscriptEntry = {
+                id: `interrupted-${prevTurn.turn_id || Date.now()}`,
+                role: "assistant",
+                text: prevTurn.partial_reply,
+                timestamp: new Date().toISOString(),
+                turn_id: prevTurn.turn_id,
+                interrupted: true,
+                thinking: prevTurn.steps,
+                reasoning_summary: prevTurn.reasoning_text,
+              };
+              setTranscript((cur) => upsertTranscriptEntry(cur, interruptedEntry));
+            }
+          }
+          setActiveTurn(nextTurn);
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("transcript_append", (ev) => {
+        activitySseSeqRef.current += 1;
+        backoff = 1000;
+        try {
+          const entry = JSON.parse((ev as MessageEvent).data) as TranscriptEntry;
+          setTranscript((cur) => upsertTranscriptEntry(cur, entry));
+          if (entry.role === "assistant") {
+            const curTurn = activeTurnRef.current;
+            if (
+              curTurn &&
+              ((entry.turn_id && curTurn.turn_id === entry.turn_id) ||
+                Boolean(curTurn.partial_reply?.trim()))
+            ) {
+              setActiveTurn(null);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("tasks", (ev) => {
+        activitySseSeqRef.current += 1;
+        backoff = 1000;
+        try {
+          const list = JSON.parse((ev as MessageEvent).data);
+          if (Array.isArray(list)) setTasks(list);
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("t3_watches", (ev) => {
+        activitySseSeqRef.current += 1;
+        backoff = 1000;
+        try {
+          const list = JSON.parse((ev as MessageEvent).data);
+          if (Array.isArray(list)) setT3Watches(list);
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("approvals", (ev) => {
+        activitySseSeqRef.current += 1;
+        backoff = 1000;
+        try {
+          const list = JSON.parse((ev as MessageEvent).data);
+          if (Array.isArray(list)) setApprovals(list);
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("user_inputs", (ev) => {
+        activitySseSeqRef.current += 1;
+        backoff = 1000;
+        try {
+          const list = JSON.parse((ev as MessageEvent).data);
+          if (Array.isArray(list)) setUserInputs(list);
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("resync", () => {
+        activitySseSeqRef.current += 1;
+        void fetchStatus({ forceActivity: true });
+      });
+
+      es.onerror = () => {
+        es?.close();
+        es = null;
+        activitySseConnectedRef.current = false;
+        activitySseWasDisconnectedRef.current = true;
+        setActivitySseConnected(false);
+        setActivitySseDisconnectedBanner(true);
+        if (!closed) {
+          timer = window.setTimeout(connect, backoff);
+          backoff = Math.min(16000, backoff * 2);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (timer !== null) window.clearTimeout(timer);
+      es?.close();
+    };
+  }, [demoMode, sseEpoch, fetchStatus]);
+
+  // /api/led/stream SSE (pauses when tab hidden)
+  useEffect(() => {
+    let closed = false;
+    let es: EventSource | null = null;
+    let backoff = 1000;
+    let timer: number | null = null;
+
+    const disconnect = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      es?.close();
+      es = null;
+      rendererRef.current?.clearLiveFrame();
+    };
+
+    const connect = () => {
+      if (closed || document.hidden) return;
+      disconnect();
+      es = new EventSource(buildApiUrl("/api/led/stream", demoModeRef.current));
+
+      es.addEventListener("led_state", (ev) => {
+        backoff = 1000;
+        try {
+          const panel = JSON.parse((ev as MessageEvent).data) as LedPanel;
+          applyLedPanel(panel);
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("led_live", (ev) => {
+        backoff = 1000;
+        try {
+          const data = JSON.parse((ev as MessageEvent).data);
+          rendererRef.current?.setLiveActive(Boolean(data?.active));
+        } catch {
+          // ignore
+        }
+      });
+
+      es.addEventListener("led_frame", (ev) => {
+        backoff = 1000;
+        try {
+          const raw = (ev as MessageEvent).data as string;
+          const bin = atob(raw);
+          if (bin.length === 264) {
+            const bytes = new Uint8Array(264);
+            for (let i = 0; i < 264; i++) bytes[i] = bin.charCodeAt(i);
+            rendererRef.current?.setLiveFrame(bytes);
+          }
+        } catch {
+          // ignore
+        }
+      });
+
+      es.onerror = () => {
+        es?.close();
+        es = null;
+        rendererRef.current?.setLiveActive(false);
+        if (!closed && !document.hidden) {
+          timer = window.setTimeout(connect, backoff);
+          backoff = Math.min(16000, backoff * 2);
+        }
+      };
+    };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        disconnect();
+      } else {
+        void fetchStatus();
+        connect();
+      }
+    };
+
+    connect();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      closed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      disconnect();
+    };
+  }, [demoMode, sseEpoch, applyLedPanel, fetchStatus]);
+
+  // Expire approval confirmed feedback after 6s
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const now = Date.now();
+      setApprovalFeedback((prev) => {
+        let changed = false;
+        const next: Record<string, ApprovalFeedbackItem> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (v.expiresAt > now) {
+            next[k] = v;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  const toggleDemoMode = useCallback(() => {
+    const next = !demoModeRef.current;
+    demoModeRef.current = next;
+    setDemoMode(next);
+    syncDemoToUrl(next);
+    ledPanelRef.current = null;
+    setLedPanel(null);
+    setStatusSnap(null);
+    consecutiveFailuresRef.current = 0;
+    wasStaleRef.current = false;
+    setStale(false);
+    setApprovalFeedback({});
+    sseReconnectTriggerRef.current += 1;
+    setSseEpoch(sseReconnectTriggerRef.current);
+  }, []);
+
+  const saveToken = useCallback(
+    (nextToken: string) => {
+      setStoredToken(nextToken);
+      setTokenState(nextToken.trim());
+      setAuthRequiredBanner(false);
+      setAuthFeedback(nextToken.trim() ? "Токен сохранён в текущей сессии." : "Токен очищен.");
+      void fetchStatus({ forceActivity: true });
+    },
+    [fetchStatus]
+  );
+
+  const sendMediaControl = useCallback(
+    async (
+      payload:
+        | { action: "previous" | "next" | "pause" | "resume" }
+        | { action: "volume"; volume: number }
+    ) => {
+      if (isDemoActive) return;
+      const isVol = payload.action === "volume";
+      let seq = 0;
+      if (isVol) {
+        seq = ++mediaVolSeqRef.current;
+        mediaVolInFlightRef.current += 1;
+        setMedia((prev) => (prev ? { ...prev, volume: payload.volume } : prev));
+      }
+      try {
+        const res = await apiFetch<{ ok?: boolean; media?: MediaState }>("/api/media/control", {
+          method: "POST",
+          body: payload,
+          demoMode: demoModeRef.current,
+          onUnauthorized: handleUnauthorized,
+        });
+        if (res.ok && res.data?.media) {
+          if (!isVol || seq === mediaVolSeqRef.current) {
+            setMedia(res.data.media);
+          }
+        }
+      } finally {
+        if (isVol) {
+          mediaVolInFlightRef.current = Math.max(0, mediaVolInFlightRef.current - 1);
+        }
+      }
+    },
+    [isDemoActive, handleUnauthorized]
+  );
+
+  const resolveApproval = useCallback(
+    async (approvalId: string, approved: boolean, withResolvedBy = false) => {
+      if (isDemoActive) return;
+      setApprovalsInFlight((prev) => ({ ...prev, [approvalId]: true }));
+      try {
+        const action = approved ? "approve" : "deny";
+        const res = await apiFetch<{
+          ok?: boolean;
+          status?: string;
+          resolved_by?: string;
+          error?: string;
+        }>(`/api/approvals/${encodeURIComponent(approvalId)}/${action}`, {
+          method: "POST",
+          body: withResolvedBy ? { resolved_by: "web_admin" } : undefined,
+          onUnauthorized: handleUnauthorized,
+        });
+        if (res.ok && res.data?.ok !== false) {
+          const label = res.data?.status || (approved ? "approved" : "denied");
+          const by = res.data?.resolved_by ? ` · ${res.data.resolved_by}` : "";
+          setApprovalFeedback((prev) => ({
+            ...prev,
+            [approvalId]: {
+              kind: "confirmed",
+              text: `Подтверждено сервером: ${label}${by}`,
+              expiresAt: Date.now() + 6000,
+            },
+          }));
+          void fetchStatus({ forceActivity: true });
+        } else {
+          setApprovalFeedback((prev) => ({
+            ...prev,
+            [approvalId]: {
+              kind: "error",
+              text: res.error || "Ошибка подтверждения",
+              expiresAt: Date.now() + 8000,
+            },
+          }));
+        }
+      } finally {
+        setApprovalsInFlight((prev) => {
+          const copy = { ...prev };
+          delete copy[approvalId];
+          return copy;
+        });
+      }
+    },
+    [isDemoActive, handleUnauthorized, fetchStatus]
+  );
+
+  const sendLedPatch = useCallback(
+    (patch: Partial<LedPanel>, debounce = false) => {
+      if (isDemoActive) return;
+      ledEditingUntilRef.current = Date.now() + 900;
+      setLedPanel((prev) => (prev ? { ...prev, ...patch } : prev));
+      rendererRef.current?.setState(patch);
+
+      const flush = async (body: Partial<LedPanel>) => {
+        setLedCmdStatus("Отправка…");
+        const res = await apiFetch<{ ok?: boolean; led_panel?: LedPanel; error?: string }>(
+          "/api/station/led",
+          {
+            method: "POST",
+            body,
+            demoMode: demoModeRef.current,
+            onUnauthorized: handleUnauthorized,
+          }
+        );
+        if (res.ok && res.data?.ok !== false) {
+          setLedCmdStatus("Сохранено");
+          if (res.data?.led_panel) {
+            applyLedPanel(res.data.led_panel, true);
+          }
+        } else {
+          setLedCmdStatus(res.error || "Ошибка LED");
+        }
+      };
+
+      if (!debounce) {
+        if (ledDebounceTimerRef.current !== null) {
+          window.clearTimeout(ledDebounceTimerRef.current);
+          ledDebounceTimerRef.current = null;
+        }
+        const merged = { ...ledPendingPatchRef.current, ...patch };
+        ledPendingPatchRef.current = {};
+        void flush(merged);
+      } else {
+        ledPendingPatchRef.current = { ...ledPendingPatchRef.current, ...patch };
+        if (ledDebounceTimerRef.current !== null) {
+          window.clearTimeout(ledDebounceTimerRef.current);
+        }
+        ledDebounceTimerRef.current = window.setTimeout(() => {
+          ledDebounceTimerRef.current = null;
+          const merged = { ...ledPendingPatchRef.current };
+          ledPendingPatchRef.current = {};
+          void flush(merged);
+        }, 140);
+      }
+    },
+    [isDemoActive, handleUnauthorized, applyLedPanel]
+  );
+
+  const sendChatMessage = useCallback(
+    async (text: string, speak = false): Promise<boolean> => {
+      const cleaned = text.trim();
+      if (!cleaned) return false;
+      setChatError("");
+
+      if (isDemoActive) {
+        const nowIso = new Date().toISOString();
+        setTranscript((cur) =>
+          upsertTranscriptEntry(cur, {
+            id: `demo-user-${Date.now()}`,
+            role: "user",
+            text: cleaned,
+            timestamp: nowIso,
+          })
+        );
+        window.setTimeout(() => {
+          setTranscript((cur) =>
+            upsertTranscriptEntry(cur, {
+              id: `demo-assistant-${Date.now()}`,
+              role: "assistant",
+              text: `Demo-ответ на «${cleaned}». Выберите, как продолжить:`,
+              timestamp: new Date().toISOString(),
+              choices: {
+                question: "Какой вариант подходит?",
+                allow_custom: true,
+                options: [
+                  { label: "Краткая сводка", description: "Только главные пункты" },
+                  { label: "Подробный разбор", description: "С деталями и шагами" },
+                ],
+              },
+            })
+          );
+        }, 350);
+        return true;
+      }
+
+      setChatSending(true);
+      try {
+        const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/dialogue/send", {
+          method: "POST",
+          body: { text: cleaned, speak },
+          demoMode: demoModeRef.current,
+          onUnauthorized: handleUnauthorized,
+        });
+        if (!res.ok || res.data?.ok === false) {
+          setChatError(res.error || res.data?.error || "Не удалось отправить сообщение");
+          return false;
+        }
+        return true;
+      } finally {
+        setChatSending(false);
+      }
+    },
+    [isDemoActive, handleUnauthorized]
+  );
+
+  const respondUserInput = useCallback(
+    async (requestId: string, answers: Record<string, string[]>): Promise<boolean> => {
+      if (isDemoActive) return false;
+      setUserInputsInFlight((prev) => ({ ...prev, [requestId]: true }));
+      try {
+        const res = await apiFetch<{ ok?: boolean; error?: string }>(
+          `/api/dialogue/input/${encodeURIComponent(requestId)}/respond`,
+          {
+            method: "POST",
+            body: { answers },
+            demoMode: demoModeRef.current,
+            onUnauthorized: handleUnauthorized,
+          }
+        );
+        if (res.ok && res.data?.ok !== false) {
+          void fetchStatus({ forceActivity: true });
+          return true;
+        }
+        setChatError(res.error || res.data?.error || "Не удалось отправить выбор");
+        return false;
+      } finally {
+        setUserInputsInFlight((prev) => {
+          const copy = { ...prev };
+          delete copy[requestId];
+          return copy;
+        });
+      }
+    },
+    [isDemoActive, handleUnauthorized, fetchStatus]
+  );
+
+  const registerRenderer = useCallback((instance: EngramLedRendererInstance | null) => {
+    rendererRef.current = instance;
+    if (instance && ledPanelRef.current) {
+      instance.setState(ledPanelRef.current);
+    }
+  }, []);
+
+  return {
+    demoMode,
+    isDemoActive,
+    toggleDemoMode,
+    token,
+    saveToken,
+    authRequiredBanner,
+    authFeedback,
+    handleUnauthorized,
+    statusSnap,
+    ledPanel,
+    transcript,
+    activeTurn,
+    approvals,
+    userInputs,
+    userInputsInFlight,
+    chatSending,
+    chatError,
+    tasks,
+    t3Watches,
+    media,
+    stale,
+    activitySseConnected,
+    activitySseDisconnectedBanner,
+    approvalsInFlight,
+    approvalFeedback,
+    ledCmdStatus,
+    fetchStatus,
+    sendMediaControl,
+    resolveApproval,
+    sendChatMessage,
+    respondUserInput,
+    sendLedPatch,
+    registerRenderer,
+    rendererRef,
+  };
+}

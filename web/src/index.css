@@ -1,0 +1,264 @@
+@import "tailwindcss";
+@import "./andeus/styles/index.css";
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--surface-body);
+  color: var(--text-1);
+  overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Hidden offscreen LED renderer host canvas (drives desktop 88-LED preview) */
+.led-bg-canvas {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+  z-index: -1;
+}
+
+/* Hardware inset textarea & native select matching Andeus Input */
+.andeus-field {
+  width: 100%;
+  background: var(--surface-paper);
+  color: var(--text-1);
+  border: 1px solid var(--border-1);
+  border-radius: var(--radius-control);
+  box-shadow: var(--shadow-inset);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.andeus-field:focus {
+  outline: none;
+  border-color: var(--signal-orange);
+  box-shadow: var(--shadow-inset), 0 0 0 2px var(--signal-orange-tint);
+}
+
+.andeus-field:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  background: var(--surface-panel);
+}
+
+.andeus-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-3);
+  margin-bottom: 5px;
+}
+
+:root {
+  /* Single source of truth for outer page padding, inter-card gap, and mobile-compact frames */
+  --page-gap: 6px;
+  --card-pad: 10px;
+  --card-gap: 8px;
+  --card-radius: 7px;
+  --card-title-fs: 14px;
+  --screen-bezel-pad: 2px;
+  --screen-bezel-radius: 5px;
+}
+
+@media (max-width: 767px) {
+  :root {
+    --fs-body: 14px;
+    --fs-body-s: 12px;
+    --fs-lead: 15px;
+    --fs-h3: 17px;
+    --fs-h2: 20px;
+    --fs-h1: 26px;
+    --fs-screen-num: 24px;
+    --control-h-m: 30px;
+    --control-h-l: 38px;
+  }
+
+  .andeus-field {
+    padding: 6px 8px;
+    font-size: 14px;
+  }
+}
+
+@media (min-width: 768px) {
+  :root {
+    --page-gap: 16px;
+    --card-pad: 16px;
+    --card-gap: 12px;
+    --card-radius: 10px;
+    --card-title-fs: 15px;
+    --screen-bezel-pad: 5px;
+    --screen-bezel-radius: 8px;
+  }
+}
+
+/* Mobile top & bottom safe area */
+.pt-safe {
+  padding-top: max(var(--page-gap), env(safe-area-inset-top));
+}
+
+.pb-safe {
+  padding-bottom: max(4px, env(safe-area-inset-bottom));
+}
+
+/* Exact bottom clearance for viewport-locked mobile views above the fixed bottom nav */
+.pb-mobile-nav {
+  padding-bottom: calc(46px + var(--page-gap) + max(4px, env(safe-area-inset-bottom)));
+}
+
+@media (min-width: 768px) {
+  .pb-mobile-nav {
+    padding-bottom: var(--page-gap);
+  }
+}
+
+/* Subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 95, 87, 0.35);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 95, 87, 0.55);
+}
+
+/* Markdown inside black-glass Screen & paper cards */
+.engram-md p {
+  margin: 0.35rem 0;
+}
+.engram-md p:first-child {
+  margin-top: 0;
+}
+.engram-md p:last-child {
+  margin-bottom: 0;
+}
+.engram-md ul,
+.engram-md ol {
+  margin: 0.35rem 0 0.35rem 1.2rem;
+  padding: 0;
+}
+.engram-md ul {
+  list-style: disc;
+}
+.engram-md ol {
+  list-style: decimal;
+}
+.engram-md li {
+  margin: 0.15rem 0;
+}
+.engram-md pre,
+.engram-md .md-pre {
+  margin: 0.5rem 0;
+  padding: 0.65rem 0.8rem;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  overflow-x: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+.engram-md-paper pre,
+.engram-md-paper .md-pre {
+  background: var(--platinum-900);
+  color: var(--screen-ink);
+  border-color: var(--platinum-800);
+}
+.engram-md code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.86em;
+  padding: 0.1rem 0.32rem;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.1);
+}
+.engram-md-paper code {
+  background: var(--platinum-200);
+  color: var(--text-1);
+}
+.engram-md pre code {
+  padding: 0;
+  background: transparent;
+}
+.engram-md blockquote {
+  margin: 0.4rem 0;
+  padding-left: 0.75rem;
+  border-left: 2px solid var(--signal-orange);
+  opacity: 0.88;
+}
+.engram-md h2,
+.engram-md h3,
+.engram-md h4 {
+  font-weight: 600;
+  margin: 0.65rem 0 0.3rem;
+}
+.engram-md [data-wikilink] {
+  color: var(--signal-orange);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+/* Browser VNC CSS fullscreen fallback */
+.vnc-shell-fullscreen {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 90 !important;
+  border-radius: 0 !important;
+  height: 100vh !important;
+  width: 100vw !important;
+  max-height: none !important;
+}
+
+/* Codex-style thinking shimmer text inside black-glass Screen */
+@keyframes codex-shimmer {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+.codex-shimmer {
+  background: linear-gradient(
+    90deg,
+    #8c877d 0%,
+    #8c877d 32%,
+    #ff8f5c 48%,
+    #fff5ee 54%,
+    #ff8f5c 60%,
+    #8c877d 76%,
+    #8c877d 100%
+  );
+  background-size: 240% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: codex-shimmer 2.4s linear infinite;
+}

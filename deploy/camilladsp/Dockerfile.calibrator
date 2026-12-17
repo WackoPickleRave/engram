@@ -1,0 +1,8 @@
+FROM engram-camilladsp-builder AS base
+
+WORKDIR /workspace
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release --target armv7-unknown-linux-gnueabihf -p room-calibrator \
+    && arm-linux-gnueabihf-strip target/armv7-unknown-linux-gnueabihf/release/room-calibrator

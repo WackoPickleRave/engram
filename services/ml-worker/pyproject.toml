@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "engram-ml-worker"
+version = "0.1.0"
+description = "Thin local CPU/ONNX ML worker (VAD, STT, TTS) for ENGRAM"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9,<4.0",
+    "numpy>=1.26,<3.0",
+    "pyyaml>=6.0,<7.0",
+]
+
+[project.optional-dependencies]
+voice = [
+    "onnxruntime>=1.18",
+    "onnx-asr>=0.4; platform_machine=='aarch64' or platform_machine=='arm64' or platform_machine=='x86_64'",
+    "faster-whisper>=1.0",
+    "torch>=2.2; platform_machine=='aarch64' or platform_machine=='arm64' or platform_machine=='x86_64'",
+    "piper-tts>=1.2; platform_system=='Linux'",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[project.scripts]
+engram-ml-worker = "ml_worker.server:cli"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ml_worker*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,0 +1,28 @@
+# Hybrid (host-first) Docker Compose override.
+# Used by `./engram` when `engram-core` (web server + API + MCP + Codex) runs natively on the host,
+# while infrastructure services (music-assistant, qdrant, bark, and optionally ml-worker / browser-audio-bridge)
+# run in Docker and bind to loopback so the host `engram-core` reaches them at 127.0.0.1.
+
+services:
+  engram-ml-worker:
+    ports:
+      - "127.0.0.1:8093:8093"
+
+  engram-qdrant:
+    ports:
+      - "127.0.0.1:6333:6333"
+
+  engram-bark:
+    ports:
+      - "127.0.0.1:${BARK_HOST_PORT:-8085}:8080"
+
+  browser-audio-bridge:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:${BROWSER_BRIDGE_HOST_PORT:-18098}:8098"
+      - "127.0.0.1:9222:9222"
+
+  music-assistant:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

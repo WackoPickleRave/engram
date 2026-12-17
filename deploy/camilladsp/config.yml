@@ -1,0 +1,18 @@
+devices:
+  samplerate: 48000
+  chunksize: 512
+  queuelimit: 4
+  silence_threshold: 0
+  silence_timeout: 0
+  capture:
+    type: Alsa
+    channels: 2
+    device: "hw:Loopback,1,0"
+    format: S16LE
+  playback:
+    type: Alsa
+    channels: 2
+    device: "hw:0,0"
+    format: S16LE
+
+pipeline: []

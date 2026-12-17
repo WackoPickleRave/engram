@@ -1,0 +1,124 @@
+.PHONY: help setup doctor status sync-compose-env check-config config config-linux config-hybrid up up-linux down down-linux logs logs-linux ps ps-linux codex-login test clippy compile benchmark hygiene secrets-check
+
+COMPOSE_ENV := .engram.compose.env
+COMPOSE := docker compose --env-file $(COMPOSE_ENV)
+COMPOSE_LINUX := docker compose --env-file $(COMPOSE_ENV) -f docker-compose.yml -f docker-compose.linux.yml
+COMPOSE_HYBRID := docker compose --env-file $(COMPOSE_ENV) -f docker-compose.yml -f docker-compose.hybrid.yml
+PYTHON ?= python3
+ENGRAM_CONFIG ?= engram.yaml
+
+help:
+	@echo "ENGRAM Make targets:"
+	@echo "  make setup              Interactive CLI setup (hybrid host-first vs full Docker, autostart)"
+	@echo "  make doctor             Check host dependencies, Docker, Codex login, and config"
+	@echo "  make status             Show status of all host and Docker services"
+	@echo "  make check-config       Validate engram.yaml schema and runtime settings"
+	@echo "  make config             Validate base docker-compose.yml"
+	@echo "  make config-linux       Validate Linux host-net compose override"
+	@echo "  make config-hybrid      Validate hybrid (host-first) compose override"
+	@echo "  make up                 Build & start full Docker stack"
+	@echo "  make up-linux           Build & start Linux host-net Docker stack"
+	@echo "  make down               Stop Docker stack"
+	@echo "  make down-linux         Stop Linux host-net Docker stack"
+	@echo "  make logs               Follow Docker stack logs"
+	@echo "  make logs-linux         Follow Linux host-net Docker logs"
+	@echo "  make ps                 Show Docker container status"
+	@echo "  make ps-linux           Show Linux host-net container status"
+	@echo "  make codex-login        Sign into ChatGPT subscription inside Docker engram-core"
+	@echo "  make clippy             Run cargo clippy across all Rust crates"
+	@echo "  make compile            Check Rust workspace & Python syntax"
+	@echo "  make test               Run Rust workspace tests, CLI tests & ML worker pytest"
+	@echo "  make benchmark          Measure local CPU/ONNX VAD/STT/TTS latencies"
+	@echo "  make hygiene            Check tracked files for accidental secrets/LAN IPs"
+	@echo "  make secrets-check      Alias for make hygiene"
+
+setup:
+	./engram setup
+
+doctor:
+	./engram doctor
+
+status:
+	./engram status
+
+sync-compose-env:
+	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)"
+
+check-config:
+	cargo run -q -p engram-core --bin engram-core -- --check-config "$(ENGRAM_CONFIG)"
+
+config:
+	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
+	$(COMPOSE) config -q && echo "docker-compose.yml: OK"
+
+config-linux:
+	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
+	$(COMPOSE_LINUX) config -q && echo "docker-compose.yml + docker-compose.linux.yml: OK"
+
+config-hybrid:
+	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
+	$(COMPOSE_HYBRID) config -q && echo "docker-compose.yml + docker-compose.hybrid.yml: OK"
+
+up: sync-compose-env
+	$(COMPOSE) up -d --build
+
+up-linux: sync-compose-env
+	$(COMPOSE_LINUX) up -d --build
+
+down:
+	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
+	$(COMPOSE) down
+
+down-linux:
+	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
+	$(COMPOSE_LINUX) down
+
+logs:
+	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
+	$(COMPOSE) logs -f
+
+logs-linux:
+	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
+	$(COMPOSE_LINUX) logs -f
+
+ps:
+	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
+	$(COMPOSE) ps
+
+ps-linux:
+	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
+	$(COMPOSE_LINUX) ps
+
+codex-login:
+	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
+	$(COMPOSE) exec -it engram-core codex login --device-auth
+
+clippy:
+	cargo clippy --workspace --all-targets -- -D warnings
+
+compile:
+	cargo check --workspace --all-targets
+	$(PYTHON) -m compileall -q services/ml-worker services/browser-audio-bridge deploy/scripts deploy/cli engram
+
+test:
+	cargo test --workspace
+	$(PYTHON) -m unittest discover -s deploy/cli -p "test_*.py" -v
+	cd services/ml-worker && pytest -v
+
+benchmark:
+	$(PYTHON) deploy/scripts/benchmark_voice.py
+
+secrets-check: hygiene
+
+hygiene:
+	@echo "Checking for accidental private LAN IPs or secrets in tracked files..."
+	@status=0; \
+	git grep -nE '192\.168\.10\.[0-9]+|sk-[A-Za-z0-9]{20,}' || status=$$?; \
+	if [ "$$status" -eq 0 ]; then \
+	  echo "Secret hygiene check FAILED."; \
+	  exit 1; \
+	elif [ "$$status" -ne 1 ]; then \
+	  echo "git grep error (exit $$status)."; \
+	  exit "$$status"; \
+	fi
+	@echo "Secret hygiene check passed."
