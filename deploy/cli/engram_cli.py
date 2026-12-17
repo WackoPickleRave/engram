@@ -655,6 +655,14 @@ def cmd_build(args: argparse.Namespace) -> int:
     host = HostInfo.detect()
     config_path = _resolve_config_path(args.config)
     _, dep = _load_config_or_example(config_path, allow_example=True)
+    if dep.mode == "hybrid" and dep.host_services():
+        ensure_host_toolchains(
+            dep,
+            host,
+            prompt_bool=_prompt_bool,
+            prompt_choice=_prompt_choice,
+            non_interactive=not sys.stdin.isatty(),
+        )
     _build_required_host_components(dep, host, install_apt=args.install_apt)
     return 0
 

@@ -348,6 +348,10 @@ def install_or_update_rust(host: HostInfo, *, update: bool) -> bool:
         if res.returncode == 0:
             return True
 
+    if not shutil.which("curl") and host.is_ubuntu_debian and shutil.which("apt-get"):
+        run_cmd(_sudo_prefix() + ["apt-get", "update"], check=False)
+        run_cmd(_sudo_prefix() + ["apt-get", "install", "-y", "--no-install-recommends", "curl", "ca-certificates"], check=False)
+
     if not shutil.which("curl"):
         print("[toolchain] Error: `curl` not found, please install Rust manually from https://rustup.rs", file=sys.stderr)
         return False
