@@ -2,6 +2,12 @@
 
 Персональный голосовой ИИ-ассистент на базе **OpenAI Codex**, использующий модифицированную **Яндекс Станцию 2** (`station-midi / yandexmidi`) как полностью локальный голосовой и мультимедийный терминал без доступа к интернету и облаку Яндекса.
 
+## Интерфейс (Demo)
+
+| Пульт управления (Desktop) | Граф памяти Qdrant | Мобильный чат (Push-to-Talk) |
+|---|---|---|
+| ![ENGRAM Desktop Console](docs/screenshots/console-desktop.png) | ![ENGRAM Memory Graph](docs/screenshots/memory-graph.png) | <img src="docs/screenshots/console-mobile.png" alt="ENGRAM Mobile Chat" width="220" /> |
+
 ## Зафиксированные параметры проекта
 
 | Компонент | Решение / ограничения |
