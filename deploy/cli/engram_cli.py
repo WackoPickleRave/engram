@@ -295,9 +295,9 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
     )
 
     announce_host = _prompt_field(
-        "LAN IP этого сервера (server.announce.public_host)",
-        "IP-адрес машины с ENGRAM, по которому Станция 2 сможет скачивать TTS WAV.",
-        detected_ip or "192.168.1.10",
+        "LAN IP или локальный хост/домен этого сервера (server.announce.public_host)",
+        "IP-адрес или локальный домен машины с ENGRAM, по которому Станция 2 сможет скачивать TTS WAV.",
+        f"{detected_ip or '192.168.1.10'} или engram.lan",
         cur_announce_host,
     )
     tts_port = _prompt_field(

@@ -36,9 +36,9 @@ server:
     # Optional Bearer token protecting mutating /api/* routes
     admin_token: ""
   announce:
-    # Address reachable from Station 2 over LAN (either public_base_url OR public_host + public_port)
+    # LAN IP or local hostname/domain reachable from Station 2 (either public_base_url OR public_host + public_port)
     public_base_url: ""
-    public_host: "192.168.x.x"
+    public_host: "192.168.x.x" # e.g. "192.168.1.10" or "engram.lan"
     public_port: 18095
 
 notifications:
