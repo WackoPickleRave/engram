@@ -22,6 +22,7 @@ from .config_store import (
     build_host_ml_worker_env,
     build_host_t3_bridge_env,
     detect_lan_ip,
+    detect_mac_for_host,
     load_yaml_file,
     parse_deployment_config,
     sync_compose_env_file,
@@ -292,13 +293,12 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
         cur_esphome_port,
         kind="int",
     )
-    station_mac = _prompt_field(
-        "Station 2 MAC address (station.mac, optional)",
-        "Used for reference and router isolation rules; can be skipped.",
-        "AA:BB:CC:DD:EE:FF",
-        cur_station_mac,
-        allow_clear=True,
-    )
+    detected_mac = detect_mac_for_host(station_ip, esphome_port) if station_ip else ""
+    if detected_mac:
+        station_mac = detected_mac
+        print(f"\n• Station 2 MAC address (station.mac): auto-detected {station_mac}")
+    else:
+        station_mac = cur_station_mac
     noise_psk = _prompt_field(
         "Noise PSK encryption key (station.noise_psk, optional)",
         "Base64 key if Noise encryption is enabled in Pulsar; leave empty for plaintext in LAN.",

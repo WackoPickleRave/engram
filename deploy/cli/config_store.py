@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import platform
 import re
+import shutil
 import socket
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -489,3 +491,67 @@ def build_host_t3_bridge_env(yaml_data: dict[str, Any]) -> dict[str, str]:
     env.setdefault("T3_BRIDGE_HOST", "127.0.0.1")
     env.setdefault("T3_BRIDGE_PORT", "18100")
     return env
+
+
+_MAC_RE = re.compile(r"\b([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})\b")
+
+
+def _normalize_mac(raw: str) -> str:
+    parts = [p.zfill(2).upper() for p in raw.strip().split(":")]
+    if len(parts) != 6:
+        return ""
+    mac = ":".join(parts)
+    if mac in {"00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF"}:
+        return ""
+    return mac
+
+
+def detect_mac_for_host(host: str, port: int = 6053) -> str:
+    """Resolve LAN host/IP to its MAC address via OS neighbor/ARP table (best-effort)."""
+    cleaned = host.strip()
+    if not cleaned or "x.x" in cleaned:
+        return ""
+    try:
+        ip = socket.gethostbyname(cleaned)
+    except OSError:
+        return ""
+
+    # Trigger a quick neighbor/ARP entry for the target IP
+    try:
+        with socket.create_connection((ip, port), timeout=0.6):
+            pass
+    except OSError:
+        pass
+
+    # 1. Linux /proc/net/arp (zero subprocesses)
+    proc_arp = Path("/proc/net/arp")
+    if proc_arp.is_file():
+        try:
+            for line in proc_arp.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+                cols = line.split()
+                if len(cols) >= 4 and cols[0] == ip:
+                    mac = _normalize_mac(cols[3])
+                    if mac:
+                        return mac
+        except OSError:
+            pass
+
+    # 2. `ip neigh show <ip>` (Linux) or `arp -n <ip>` (macOS/Linux)
+    cmds: list[list[str]] = []
+    if shutil.which("ip"):
+        cmds.append(["ip", "neigh", "show", ip])
+    if shutil.which("arp"):
+        cmds.append(["arp", "-n", ip])
+
+    for cmd in cmds:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
+            if res.returncode == 0 and res.stdout:
+                m = _MAC_RE.search(res.stdout)
+                if m:
+                    mac = _normalize_mac(m.group(1))
+                    if mac:
+                        return mac
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return ""
