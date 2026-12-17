@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Badge, Button, Card, IconButton, Input, Screen, Segmented, Select, Switch } from "@/andeus";
+import { Badge, Button, Card, IconButton, Input, Segmented, Select, Switch } from "@/andeus";
 import { apiFetch, getStoredToken } from "@/lib/api";
 import type {
   BrowserStatus,
@@ -462,24 +462,27 @@ export function BrowserView({
       {/* noVNC Monitor */}
       <div
         ref={shellRef}
-        className={isFullscreen ? "vnc-shell-fullscreen bg-[var(--surface-body)] p-2" : ""}
+        className={
+          isFullscreen
+            ? "vnc-shell-fullscreen flex flex-col bg-[var(--surface-screen)]"
+            : ""
+        }
       >
-        <Card
-          label="УДАЛЁННЫЙ БРАУЗЕР (noVNC)"
-          action={
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Badge tone={status?.vnc_ready ? "positive" : "neutral"} led={Boolean(status?.vnc_ready)}>
-                {vncStateText}
-              </Badge>
-              <Button
-                variant={clipboardHasPending ? "primary" : "secondary"}
-                size="s"
-                icon="copy"
-                disabled={isDemoActive}
-                onClick={() => setClipboardOpen((v) => !v)}
-              >
-                Буфер
-              </Button>
+        <div
+          className={
+            isFullscreen
+              ? "flex h-full min-h-0 flex-1 flex-col gap-0 rounded-none border-0 bg-[var(--surface-screen)] p-0 shadow-none"
+              : "flex flex-col gap-[var(--card-gap,12px)] rounded-[var(--card-radius,var(--radius-4))] border border-[var(--border-hair)] bg-[var(--surface-raised)] px-[var(--card-pad,16px)] pt-[var(--card-pad,16px)] pb-2 shadow-[0_1px_0_rgba(27,26,24,.12)]"
+          }
+        >
+          <div
+            className={
+              isFullscreen
+                ? "grid shrink-0 grid-cols-3 items-center gap-2 border-b border-[var(--border-hair)] bg-[var(--surface-raised)] px-2.5 py-1"
+                : "grid grid-cols-3 items-center gap-2"
+            }
+          >
+            <div className="flex items-center gap-2 justify-self-start">
               <IconButton
                 icon="reload"
                 label="Переподключить экран"
@@ -488,8 +491,36 @@ export function BrowserView({
                 disabled={isDemoActive}
                 onClick={() => void connectVnc()}
               />
+              {(!isFullscreen || !status?.vnc_ready) && (
+                <Badge
+                  tone={status?.vnc_ready ? "positive" : "neutral"}
+                  led={Boolean(status?.vnc_ready)}
+                >
+                  {vncStateText}
+                </Badge>
+              )}
+            </div>
+
+            <div className="justify-self-center">
+              <Button
+                variant={clipboardHasPending ? "primary" : "secondary"}
+                size="s"
+                icon="copy"
+                disabled={isDemoActive}
+                onClick={() => {
+                  setClipboardOpen((v) => !v);
+                  if (isFullscreen) {
+                    requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+                  }
+                }}
+              >
+                Буфер
+              </Button>
+            </div>
+
+            <div className="justify-self-end">
               <IconButton
-                icon={isFullscreen ? "close" : "layout"}
+                icon={isFullscreen ? "close" : "fullscreen"}
                 label={isFullscreen ? "Выйти" : "На весь экран"}
                 round
                 size="s"
@@ -497,19 +528,16 @@ export function BrowserView({
                 onClick={() => void toggleFullscreen()}
               />
             </div>
-          }
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-3)]">
-            <span className="tabular">
-              {castSettings.resolution} · {castSettings.fps} fps · {castSettings.latency_preset}
-            </span>
-            {status?.current_url && (
-              <span className="truncate font-mono">{status.current_url}</span>
-            )}
           </div>
 
           {clipboardOpen && (
-            <div className="space-y-2.5 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3">
+            <div
+              className={
+                isFullscreen
+                  ? "shrink-0 space-y-2.5 border-b border-[var(--border-hair)] bg-[var(--surface-panel)] px-3 py-2.5"
+                  : "space-y-2.5 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3"
+              }
+            >
               <textarea
                 rows={3}
                 className="andeus-field"
@@ -573,16 +601,53 @@ export function BrowserView({
             className="sr-only"
           />
 
-          <Screen width="100%" padding={0}>
+          <div className={isFullscreen ? "flex min-h-0 flex-1 flex-col" : "flex flex-col gap-1"}>
             <div
-              ref={screenRef}
-              tabIndex={0}
-              className={`w-full overflow-hidden focus:outline-none ${
-                isFullscreen ? "h-[calc(100vh-110px)]" : "aspect-video max-h-[520px]"
-              }`}
-            />
-          </Screen>
-        </Card>
+              className={
+                isFullscreen
+                  ? "flex min-h-0 flex-1 flex-col bg-transparent p-0 shadow-none"
+                  : "rounded-[var(--screen-bezel-radius,8px)] bg-[var(--surface-inset)] p-[var(--screen-bezel-pad,5px)] shadow-[var(--shadow-bezel)]"
+              }
+            >
+              <div
+                className={
+                  isFullscreen
+                    ? "relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-none bg-[var(--surface-screen)] text-[var(--screen-ink)] shadow-none"
+                    : "relative overflow-hidden rounded-[3px] text-[var(--screen-ink)] shadow-[var(--shadow-screen)]"
+                }
+                style={
+                  isFullscreen
+                    ? undefined
+                    : {
+                        background:
+                          "var(--screen-glass), var(--screen-pixels), var(--surface-screen)",
+                      }
+                }
+              >
+                <div
+                  ref={screenRef}
+                  tabIndex={0}
+                  className={
+                    isFullscreen
+                      ? "h-full w-full flex-1 overflow-hidden focus:outline-none"
+                      : "aspect-video max-h-[520px] w-full overflow-hidden focus:outline-none"
+                  }
+                />
+              </div>
+            </div>
+
+            {!isFullscreen && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] leading-tight text-[var(--text-3)] sm:text-[11px]">
+                <span className="font-medium tracking-[0.04em] text-[var(--text-label)]">
+                  УДАЛЁННЫЙ БРАУЗЕР (noVNC)
+                </span>
+                <span className="tabular">
+                  {castSettings.resolution} · {castSettings.fps} fps · {castSettings.latency_preset}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
       </div>
 
       {/* Bottom 2-column Grid: Engine & Stream + Google Cast */}

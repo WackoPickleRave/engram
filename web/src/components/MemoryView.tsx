@@ -160,13 +160,9 @@ export function MemoryView({
     const data = res.data;
     graphDataRef.current = data;
     const s = data.stats || {};
-    const nodeCount = Array.isArray(data.nodes) ? data.nodes.length : 0;
     setStatsText(
       `Темы: ${s.topics ?? 0} · Беседы: ${s.episodes ?? 0} · Факты: ${s.facts ?? 0} · Связи: ${s.links ?? 0}`
     );
-    if (nodeCount === 0) {
-      setEmptyHint("Граф памяти пока пуст.");
-    }
     graphRef.current?.setData(data, false);
     graphRef.current?.resume();
   }, [demoMode, onUnauthorized]);
@@ -381,7 +377,7 @@ export function MemoryView({
                 className="block h-full w-full"
               />
               {emptyHint && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6 text-center text-sm text-[var(--screen-dim)]">
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#0b0f19]/95 p-6 text-center text-sm text-[var(--screen-dim)]">
                   {emptyHint}
                 </div>
               )}

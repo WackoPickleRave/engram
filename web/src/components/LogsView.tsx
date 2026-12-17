@@ -355,7 +355,13 @@ export function LogsView({
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <Card
         title="Логи engram-core"
-        style={{ flex: 1, minHeight: 0, height: "100%", overflow: "hidden" }}
+        style={{
+          flex: 1,
+          minHeight: 0,
+          height: "100%",
+          overflow: "hidden",
+          paddingBottom: 8,
+        }}
         action={
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
           {serverLogLevel && (
@@ -368,42 +374,40 @@ export function LogsView({
       }
     >
       {/* Controls Bar */}
-      <div className="flex shrink-0 flex-wrap items-end justify-between gap-2 sm:gap-3">
-        <div className="flex min-w-0 flex-1 flex-wrap items-end gap-2 sm:flex-none sm:gap-3">
-          <div className="max-w-full overflow-x-auto">
-            <Segmented
-              label="Уровень"
-              size="s"
-              value={levelFilter}
-              onChange={(v) => setLevelFilter(v as LogLevelFilter)}
-              options={[
-                { value: "all", label: "Все" },
-                { value: "info", label: "INFO+" },
-                {
-                  value: "warn",
-                  label: warnCount > 0 ? `WARN+ (${warnCount})` : "WARN+",
-                },
-                {
-                  value: "error",
-                  label: errorCount > 0 ? `ERROR (${errorCount})` : "ERROR",
-                },
-              ]}
-            />
-          </div>
-
-          <div className="min-w-[140px] flex-1 sm:w-72 sm:flex-none">
-            <Input
-              label="Поиск"
-              size="s"
-              icon="search"
-              value={searchQuery}
-              onChange={setSearchQuery}
-              placeholder="Текст, модуль (fsm, codex, media)…"
-            />
-          </div>
+      <div className="flex shrink-0 flex-wrap items-start gap-x-3 gap-y-2">
+        <div className="max-w-full shrink-0 overflow-x-auto">
+          <Segmented
+            label="Уровень"
+            size="s"
+            value={levelFilter}
+            onChange={(v) => setLevelFilter(v as LogLevelFilter)}
+            options={[
+              { value: "all", label: "Все" },
+              { value: "info", label: "INFO+" },
+              {
+                value: "warn",
+                label: warnCount > 0 ? `WARN+ (${warnCount})` : "WARN+",
+              },
+              {
+                value: "error",
+                label: errorCount > 0 ? `ERROR (${errorCount})` : "ERROR",
+              },
+            ]}
+          />
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+        <div className="min-w-[180px] max-w-full flex-[1_1_200px] sm:w-64 sm:flex-none">
+          <Input
+            label="Поиск"
+            size="s"
+            icon="search"
+            value={searchQuery}
+            onChange={setSearchQuery}
+            placeholder="Текст, модуль (fsm, codex, media)…"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
           <Button
             variant={paused ? "primary" : "secondary"}
             size="s"
@@ -452,29 +456,8 @@ export function LogsView({
             Очистить
           </Button>
         </div>
-      </div>
 
-      {/* Status & Toggles Row */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 text-[11px] text-[var(--text-3)] sm:gap-2 sm:text-xs">
-        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-          <span className="tabular">
-            Показано <strong className="text-[var(--text-1)]">{filteredEntries.length}</strong> из{" "}
-            {entries.length} (буфер {serverCapacity})
-          </span>
-          {laggedCount > 0 && (
-            <span className="font-medium text-[var(--signal-orange)]">
-              Пропущено при переполнении потока: {laggedCount}
-            </span>
-          )}
-          {copyFeedback && (
-            <span className="font-medium text-[var(--positive)]">{copyFeedback}</span>
-          )}
-          {streamError && streamStatus !== "live" && (
-            <span className="font-medium text-[var(--negative)]">{streamError}</span>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3 sm:gap-4">
+        <div className="flex shrink-0 items-start gap-3 pt-[2px]">
           <div className="hidden md:block">
             <Switch
               label="Перенос строк"
@@ -493,81 +476,102 @@ export function LogsView({
         </div>
       </div>
 
-      {/* Auto-fit Terminal Screen (viewport-locked like Chat, internal scroll only) */}
-      <div className="relative flex min-h-0 flex-1 flex-col">
-        <Screen width="100%" height="100%" padding={0}>
-          <div
-            ref={scrollRef}
-            onScroll={handleScroll}
-            className="min-h-0 flex-1 overflow-auto overscroll-contain px-2 py-2 font-mono text-[11px] leading-[1.5] text-[var(--screen-ink)] sm:px-3 sm:py-2.5 sm:text-[11.5px] sm:leading-[1.55]"
-          >
-            {streamStatus === "unauthorized" ? (
-              <div className="flex h-full items-center justify-center text-center text-xs text-[#ff7b72]">
-                Нет доступа к /api/logs/stream — введите Bearer-токен во вкладке «Сервисы и Аккаунт».
-              </div>
-            ) : filteredEntries.length === 0 ? (
-              <div className="flex h-full items-center justify-center text-center text-xs text-[#8c877d]">
-                {entries.length === 0
-                  ? streamStatus === "connecting"
-                    ? "Подключение к журналу engram-core…"
-                    : "Журнал пуст — новые события появятся автоматически."
-                  : "Нет записей, подходящих под текущий фильтр."}
-              </div>
-            ) : (
-              <div className={`space-y-0.5 ${wrapLines ? "max-md:w-max max-md:min-w-full" : "w-max min-w-full"}`}>
-                {filteredEntries.map((entry) => {
-                  const lvlStyle = LEVEL_STYLES[entry.level] || LEVEL_STYLES.INFO;
-                  const shortTarget = compactLogTarget(entry.target);
-                  return (
-                    <div
-                      key={entry.seq}
-                      className={`group flex items-baseline gap-1.5 rounded-[3px] px-1 py-0.5 hover:bg-white/[0.04] sm:gap-2 sm:px-1.5 ${
-                        wrapLines ? "whitespace-pre md:whitespace-pre-wrap md:break-words" : "whitespace-pre"
-                      }`}
-                    >
-                      <span className="tabular shrink-0 select-none text-[10px] text-[#7c776e] sm:text-[10.5px]">
-                        {formatLogTimestamp(entry.timestamp)}
-                      </span>
-                      <span
-                        className="shrink-0 rounded-[3px] px-1 py-[1px] text-[9.5px] font-semibold tracking-wide sm:px-1.5 sm:text-[10px]"
-                        style={{
-                          color: lvlStyle.color,
-                          backgroundColor: lvlStyle.bg,
-                        }}
-                      >
-                        {entry.level.padEnd(5, " ")}
-                      </span>
-                      <button
-                        type="button"
-                        title={`Фильтровать по модулю: ${entry.target}`}
-                        onClick={() => setSearchQuery(shortTarget)}
-                        className="shrink-0 cursor-pointer text-left text-[10.5px] text-[#9ecbff]/80 hover:text-[#9ecbff] hover:underline sm:text-[11px]"
-                      >
-                        [{renderHighlighted(shortTarget, searchQuery)}]
-                      </button>
-                      <span className={`text-[#ece9e2] ${wrapLines ? "shrink-0 md:min-w-0 md:flex-1" : "shrink-0"}`}>
-                        {renderHighlighted(entry.message, searchQuery)}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </Screen>
-
-        {!autoScroll && filteredEntries.length > 0 && (
-          <div className="absolute right-4 bottom-4">
-            <Button
-              variant="primary"
-              size="s"
-              icon="arrow-down"
-              onClick={scrollToBottom}
+      {/* Auto-fit Terminal Screen + compact footer */}
+      <div className="flex min-h-0 flex-1 flex-col gap-1">
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <Screen width="100%" height="100%" padding={0}>
+            <div
+              ref={scrollRef}
+              onScroll={handleScroll}
+              className="min-h-0 flex-1 overflow-auto overscroll-contain px-2 py-2 font-mono text-[11px] leading-[1.5] text-[var(--screen-ink)] sm:px-3 sm:py-2.5 sm:text-[11.5px] sm:leading-[1.55]"
             >
-              К новым
-            </Button>
-          </div>
-        )}
+              {streamStatus === "unauthorized" ? (
+                <div className="flex h-full items-center justify-center text-center text-xs text-[#ff7b72]">
+                  Нет доступа к /api/logs/stream — введите Bearer-токен во вкладке «Сервисы и Аккаунт».
+                </div>
+              ) : filteredEntries.length === 0 ? (
+                <div className="flex h-full items-center justify-center text-center text-xs text-[#8c877d]">
+                  {entries.length === 0
+                    ? streamStatus === "connecting"
+                      ? "Подключение к журналу engram-core…"
+                      : "Журнал пуст — новые события появятся автоматически."
+                    : "Нет записей, подходящих под текущий фильтр."}
+                </div>
+              ) : (
+                <div className={`space-y-0.5 ${wrapLines ? "max-md:w-max max-md:min-w-full" : "w-max min-w-full"}`}>
+                  {filteredEntries.map((entry) => {
+                    const lvlStyle = LEVEL_STYLES[entry.level] || LEVEL_STYLES.INFO;
+                    const shortTarget = compactLogTarget(entry.target);
+                    return (
+                      <div
+                        key={entry.seq}
+                        className={`group flex items-baseline gap-1.5 rounded-[3px] px-1 py-0.5 hover:bg-white/[0.04] sm:gap-2 sm:px-1.5 ${
+                          wrapLines ? "whitespace-pre md:whitespace-pre-wrap md:break-words" : "whitespace-pre"
+                        }`}
+                      >
+                        <span className="tabular shrink-0 select-none text-[10px] text-[#7c776e] sm:text-[10.5px]">
+                          {formatLogTimestamp(entry.timestamp)}
+                        </span>
+                        <span
+                          className="shrink-0 rounded-[3px] px-1 py-[1px] text-[9.5px] font-semibold tracking-wide sm:px-1.5 sm:text-[10px]"
+                          style={{
+                            color: lvlStyle.color,
+                            backgroundColor: lvlStyle.bg,
+                          }}
+                        >
+                          {entry.level.padEnd(5, " ")}
+                        </span>
+                        <button
+                          type="button"
+                          title={`Фильтровать по модулю: ${entry.target}`}
+                          onClick={() => setSearchQuery(shortTarget)}
+                          className="shrink-0 cursor-pointer text-left text-[10.5px] text-[#9ecbff]/80 hover:text-[#9ecbff] hover:underline sm:text-[11px]"
+                        >
+                          [{renderHighlighted(shortTarget, searchQuery)}]
+                        </button>
+                        <span className={`text-[#ece9e2] ${wrapLines ? "shrink-0 md:min-w-0 md:flex-1" : "shrink-0"}`}>
+                          {renderHighlighted(entry.message, searchQuery)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </Screen>
+
+          {!autoScroll && filteredEntries.length > 0 && (
+            <div className="absolute right-4 bottom-4">
+              <Button
+                variant="primary"
+                size="s"
+                icon="arrow-down"
+                onClick={scrollToBottom}
+              >
+                К новым
+              </Button>
+            </div>
+          )}
+        </div>
+
+        {/* Status Footer */}
+        <div className="flex shrink-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] leading-tight text-[var(--text-3)] sm:text-[11px]">
+          <span className="tabular">
+            Показано <strong className="text-[var(--text-1)]">{filteredEntries.length}</strong> из{" "}
+            {entries.length} (буфер {serverCapacity})
+          </span>
+          {laggedCount > 0 && (
+            <span className="font-medium text-[var(--signal-orange)]">
+              Пропущено при переполнении потока: {laggedCount}
+            </span>
+          )}
+          {copyFeedback && (
+            <span className="font-medium text-[var(--positive)]">{copyFeedback}</span>
+          )}
+          {streamError && streamStatus !== "live" && (
+            <span className="font-medium text-[var(--negative)]">{streamError}</span>
+          )}
+        </div>
       </div>
     </Card>
     </div>
