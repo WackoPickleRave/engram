@@ -35,6 +35,8 @@ UBUNTU_CORE_APT_PKGS = (
     "protobuf-compiler",
     "ffmpeg",
     "curl",
+    "python3-venv",
+    "python3-pip",
 )
 
 UBUNTU_BROWSER_APT_PKGS = (
@@ -47,6 +49,8 @@ UBUNTU_BROWSER_APT_PKGS = (
     "dbus-x11",
     "xsel",
     "ffmpeg",
+    "python3-venv",
+    "python3-pip",
 )
 
 
@@ -180,14 +184,28 @@ def build_rust_binaries(bins: Iterable[str], log_fp: IO[str] | None = None) -> N
     run_cmd(cmd, cwd=REPO_ROOT, check=True, log_fp=log_fp)
 
 
+def _ensure_venv_with_pip(venv_dir: Path, label: str, log_fp: IO[str] | None = None) -> Path:
+    py_bin = venv_dir / "bin" / "python"
+    pip_bin = venv_dir / "bin" / "pip"
+    if not py_bin.is_file() or not pip_bin.is_file():
+        if venv_dir.exists():
+            shutil.rmtree(venv_dir, ignore_errors=True)
+        if log_fp is None:
+            print(f"[venv] Creating {label} virtualenv at {venv_dir}...")
+        venv_dir.parent.mkdir(parents=True, exist_ok=True)
+        res = run_cmd([sys.executable, "-m", "venv", str(venv_dir)], check=False, log_fp=log_fp)
+        if res.returncode != 0 or not pip_bin.is_file():
+            shutil.rmtree(venv_dir, ignore_errors=True)
+            raise RuntimeError(
+                f"Failed to create Python virtualenv for {label} (missing ensurepip/pip). "
+                "On Ubuntu/Debian run: sudo apt-get install -y python3-venv python3-pip"
+            )
+    return py_bin
+
+
 def ensure_browser_venv(dep: DeploymentConfig, log_fp: IO[str] | None = None) -> Path:
     venv_dir = dep.resolved_data_dir() / "venvs" / "browser-bridge"
-    py_bin = venv_dir / "bin" / "python"
-    if not py_bin.is_file():
-        if log_fp is None:
-            print(f"[venv] Creating browser-audio-bridge virtualenv at {venv_dir}...")
-        venv_dir.parent.mkdir(parents=True, exist_ok=True)
-        run_cmd([sys.executable, "-m", "venv", str(venv_dir)], check=True, log_fp=log_fp)
+    py_bin = _ensure_venv_with_pip(venv_dir, "browser-audio-bridge", log_fp=log_fp)
     if log_fp is None:
         print("[venv] Installing browser-audio-bridge Python dependencies...")
     run_cmd(
@@ -210,12 +228,7 @@ def ensure_browser_venv(dep: DeploymentConfig, log_fp: IO[str] | None = None) ->
 
 def ensure_ml_worker_venv(dep: DeploymentConfig, log_fp: IO[str] | None = None) -> Path:
     venv_dir = dep.resolved_data_dir() / "venvs" / "ml-worker"
-    py_bin = venv_dir / "bin" / "python"
-    if not py_bin.is_file():
-        if log_fp is None:
-            print(f"[venv] Creating ml-worker virtualenv at {venv_dir}...")
-        venv_dir.parent.mkdir(parents=True, exist_ok=True)
-        run_cmd([sys.executable, "-m", "venv", str(venv_dir)], check=True, log_fp=log_fp)
+    py_bin = _ensure_venv_with_pip(venv_dir, "ml-worker", log_fp=log_fp)
     if log_fp is None:
         print("[venv] Installing ml-worker Python dependencies (CPU PyTorch + voice stack)...")
     run_cmd(
@@ -280,9 +293,16 @@ class BackgroundSetupTask:
                 self._done.wait(timeout=1.5)
         self._thread.join()
         if self.error is not None:
+            tail = ""
+            try:
+                lines = self.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if lines:
+                    tail = "\n--- Last log lines ---\n" + "\n".join(lines[-20:])
+            except OSError:
+                pass
             raise RuntimeError(
                 f"Background build/download failed at step '{self.current_step}': "
-                f"{self.error}\nSee log for details: {self.log_path}"
+                f"{self.error}\nSee log for details: {self.log_path}{tail}"
             )
         print(f"  ✓ Background download and build finished ({len(self.completed)}/{len(self._steps)}).")
 
