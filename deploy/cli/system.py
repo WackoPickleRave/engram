@@ -271,20 +271,20 @@ class BackgroundSetupTask:
 
     def wait_with_progress(self) -> None:
         if not self.is_done():
-            print(f"\nОжидаю завершения фоновой установки/сборки (лог: {self.log_path})...")
+            print(f"\nWaiting for background download/build to finish (log: {self.log_path})...")
             last_shown = ""
             while not self.is_done():
                 if self.current_step != last_shown:
-                    print(f"  ⏳ {self.current_step} ({len(self.completed)}/{len(self._steps)})")
+                    print(f"  ... {self.current_step} ({len(self.completed)}/{len(self._steps)})")
                     last_shown = self.current_step
                 self._done.wait(timeout=1.5)
         self._thread.join()
         if self.error is not None:
             raise RuntimeError(
-                f"Фоновая сборка/скачивание завершилось с ошибкой на шаге '{self.current_step}': "
-                f"{self.error}\nПодробности в логе: {self.log_path}"
+                f"Background build/download failed at step '{self.current_step}': "
+                f"{self.error}\nSee log for details: {self.log_path}"
             )
-        print(f"  ✓ Фоновая установка и сборка завершены ({len(self.completed)}/{len(self._steps)}).")
+        print(f"  ✓ Background download and build finished ({len(self.completed)}/{len(self._steps)}).")
 
 
 # --- Background PID process manager (when autostart/systemd is off) ---

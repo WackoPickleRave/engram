@@ -47,7 +47,7 @@ class ComponentStatus:
     reason: str = ""
 
     def installed_str(self) -> str:
-        return format_version(self.installed_version) if self.installed_version else "не установлен"
+        return format_version(self.installed_version) if self.installed_version else "not installed"
 
     def target_str(self) -> str:
         return format_version(self.target_version) if self.target_version else "latest"
@@ -149,7 +149,7 @@ def detect_rust_status(*, check_remote: bool = True) -> ComponentStatus:
             label="Rust (rustc/cargo)",
             state="missing",
             target_version=MIN_RUST_VERSION,
-            reason=f"требуется >= {format_version(MIN_RUST_VERSION)}",
+            reason=f"requires >= {format_version(MIN_RUST_VERSION)}",
         )
 
     out = _capture_stdout([rustc_bin, "--version"])
@@ -160,7 +160,7 @@ def detect_rust_status(*, check_remote: bool = True) -> ComponentStatus:
             label="Rust (rustc/cargo)",
             state="ok",
             binary_path=rustc_bin,
-            reason="версия не распознана",
+            reason="version unrecognized",
         )
 
     if ver < MIN_RUST_VERSION:
@@ -171,7 +171,7 @@ def detect_rust_status(*, check_remote: bool = True) -> ComponentStatus:
             installed_version=ver,
             target_version=MIN_RUST_VERSION,
             binary_path=rustc_bin,
-            reason=f"установлена {format_version(ver)}, требуется >= {format_version(MIN_RUST_VERSION)}",
+            reason=f"installed {format_version(ver)}, requires >= {format_version(MIN_RUST_VERSION)}",
         )
 
     if check_remote:
@@ -184,7 +184,7 @@ def detect_rust_status(*, check_remote: bool = True) -> ComponentStatus:
                 installed_version=ver,
                 target_version=latest,
                 binary_path=rustc_bin,
-                reason=f"доступно обновление rustup: {format_version(ver)} -> {format_version(latest)}",
+                reason=f"rustup update available: {format_version(ver)} -> {format_version(latest)}",
             )
 
     return ComponentStatus(
@@ -205,7 +205,7 @@ def detect_node_status() -> ComponentStatus:
             label="Node.js + npm",
             state="missing",
             target_version=MIN_NODE_VERSION,
-            reason=f"требуется Node.js >= {format_version(MIN_NODE_VERSION)} и npm",
+            reason=f"requires Node.js >= {format_version(MIN_NODE_VERSION)} and npm",
         )
 
     out = _capture_stdout([node_bin, "--version"])
@@ -218,7 +218,7 @@ def detect_node_status() -> ComponentStatus:
             installed_version=ver,
             target_version=MIN_NODE_VERSION,
             binary_path=node_bin,
-            reason=f"установлена {format_version(ver)}, требуется >= {format_version(MIN_NODE_VERSION)}",
+            reason=f"installed {format_version(ver)}, requires >= {format_version(MIN_NODE_VERSION)}",
         )
 
     return ComponentStatus(
@@ -237,7 +237,7 @@ def detect_codex_status(*, check_remote: bool = True) -> ComponentStatus:
             key="codex",
             label="Codex CLI (@openai/codex)",
             state="missing",
-            reason="не установлен (@openai/codex)",
+            reason="not installed (@openai/codex)",
         )
 
     out = _capture_stdout([codex_bin, "--version"])
@@ -252,7 +252,7 @@ def detect_codex_status(*, check_remote: bool = True) -> ComponentStatus:
                 installed_version=ver,
                 target_version=latest,
                 binary_path=codex_bin,
-                reason=f"доступна новая версия: {format_version(ver)} -> {format_version(latest)}",
+                reason=f"newer version available: {format_version(ver)} -> {format_version(latest)}",
             )
 
     return ComponentStatus(
@@ -272,7 +272,7 @@ def detect_browser_status(host: HostInfo) -> ComponentStatus:
             label="Browser (Chromium/Brave/Chrome)",
             state="missing",
             target_version=MIN_BROWSER_VERSION,
-            reason="не найден (chromium / brave-browser / google-chrome)",
+            reason="not found (chromium / brave-browser / google-chrome)",
         )
 
     out = _capture_stdout([bin_path, "--version"])
@@ -287,7 +287,7 @@ def detect_browser_status(host: HostInfo) -> ComponentStatus:
             target_version=MIN_BROWSER_VERSION,
             binary_path=bin_path,
             browser_kind=kind,
-            reason=f"установлена {format_version(ver)}, рекомендуется >= {format_version(MIN_BROWSER_VERSION)}",
+            reason=f"installed {format_version(ver)}, recommended >= {format_version(MIN_BROWSER_VERSION)}",
         )
 
     return ComponentStatus(
@@ -338,21 +338,21 @@ def install_or_update_rust(host: HostInfo, *, update: bool) -> bool:
     _ensure_cargo_in_path()
     rustup_bin = shutil.which("rustup")
     if update and rustup_bin:
-        print("[toolchain] Обновляю Rust через `rustup update stable`...")
+        print("[toolchain] Updating Rust via `rustup update stable`...")
         res = run_cmd([rustup_bin, "update", "stable"], check=False)
         return res.returncode == 0
 
     if update and host.os_name == "darwin" and shutil.which("brew"):
-        print("[toolchain] Обновляю Rust через Homebrew (`brew upgrade rust`)...")
+        print("[toolchain] Updating Rust via Homebrew (`brew upgrade rust`)...")
         res = run_cmd(["brew", "upgrade", "rust"], check=False)
         if res.returncode == 0:
             return True
 
     if not shutil.which("curl"):
-        print("[toolchain] Ошибка: `curl` не найден, установите Rust вручную с https://rustup.rs", file=sys.stderr)
+        print("[toolchain] Error: `curl` not found, please install Rust manually from https://rustup.rs", file=sys.stderr)
         return False
 
-    print("[toolchain] Устанавливаю Rust (stable) через rustup...")
+    print("[toolchain] Installing Rust (stable) via rustup...")
     cmd = [
         "sh",
         "-c",
@@ -364,12 +364,12 @@ def install_or_update_rust(host: HostInfo, *, update: bool) -> bool:
 
 
 def install_or_update_node(host: HostInfo, *, update: bool) -> bool:
-    action = "Обновляю" if update else "Устанавливаю"
+    action = "Updating" if update else "Installing"
     if host.is_ubuntu_debian and shutil.which("apt-get"):
         if not shutil.which("curl"):
             run_cmd(_sudo_prefix() + ["apt-get", "update"], check=False)
             run_cmd(_sudo_prefix() + ["apt-get", "install", "-y", "curl", "ca-certificates"], check=False)
-        print(f"[toolchain] {action} Node.js 22 LTS через NodeSource APT...")
+        print(f"[toolchain] {action} Node.js 22 LTS via NodeSource APT...")
         sudo = "sudo -E " if os.geteuid() != 0 and shutil.which("sudo") else ""
         res = run_cmd(
             ["bash", "-c", f"curl -fsSL https://deb.nodesource.com/setup_22.x | {sudo}bash -"],
@@ -382,13 +382,13 @@ def install_or_update_node(host: HostInfo, *, update: bool) -> bool:
 
     if host.os_name == "darwin" and shutil.which("brew"):
         brew_cmd = ["brew", "upgrade", "node"] if update else ["brew", "install", "node"]
-        print(f"[toolchain] {action} Node.js через Homebrew (`{' '.join(brew_cmd)}`)...")
+        print(f"[toolchain] {action} Node.js via Homebrew (`{' '.join(brew_cmd)}`)...")
         res = run_cmd(brew_cmd, check=False)
         return res.returncode == 0
 
     print(
-        "[toolchain] Автоматическая установка Node.js 22+ поддерживается на Ubuntu/Debian и macOS (Homebrew).\n"
-        "            Установите Node.js 22+ вручную (например, через nvm: https://github.com/nvm-sh/nvm).",
+        "[toolchain] Automatic Node.js 22+ installation is supported on Ubuntu/Debian and macOS (Homebrew).\n"
+        "            Please install Node.js 22+ manually (e.g. via nvm: https://github.com/nvm-sh/nvm).",
         file=sys.stderr,
     )
     return False
@@ -411,10 +411,10 @@ def _npm_global_needs_sudo() -> bool:
 def install_or_update_codex(*, update: bool) -> bool:
     npm_bin = shutil.which("npm")
     if not npm_bin:
-        print("[toolchain] Ошибка: `npm` не найден. Сначала установите Node.js.", file=sys.stderr)
+        print("[toolchain] Error: `npm` not found. Please install Node.js first.", file=sys.stderr)
         return False
 
-    action = "Обновляю" if update else "Устанавливаю"
+    action = "Updating" if update else "Installing"
     cmd = ([*_sudo_prefix(), npm_bin] if _npm_global_needs_sudo() else [npm_bin]) + [
         "install",
         "-g",
@@ -457,7 +457,7 @@ def _install_browser_ubuntu(browser_kind: str, host: HostInfo, *, update: bool) 
             check=False,
         )
         if dl_key.returncode != 0:
-            print("[toolchain] Не удалось скачать GPG-ключ Brave.", file=sys.stderr)
+            print("[toolchain] Failed to download Brave GPG keyring.", file=sys.stderr)
             return False
         repo_line = (
             f"deb [signed-by={keyring} arch={arch}] "
@@ -471,7 +471,7 @@ def _install_browser_ubuntu(browser_kind: str, host: HostInfo, *, update: bool) 
             check=False,
         )
         if write_src.returncode != 0:
-            print(f"[toolchain] Не удалось записать {sources}.", file=sys.stderr)
+            print(f"[toolchain] Failed to write {sources}.", file=sys.stderr)
             return False
         upd = run_cmd(prefix + ["apt-get", "update"], check=False)
         if upd.returncode != 0:
@@ -483,8 +483,8 @@ def _install_browser_ubuntu(browser_kind: str, host: HostInfo, *, update: bool) 
     if browser_kind == "chrome":
         if host.docker_arch != "amd64":
             print(
-                f"[toolchain] Google Chrome .deb доступен только для amd64 (текущая архитектура: {host.arch}). "
-                "Выберите chromium или brave.",
+                f"[toolchain] Google Chrome .deb is only available for amd64 (current arch: {host.arch}). "
+                "Please choose chromium or brave.",
                 file=sys.stderr,
             )
             return False
@@ -502,9 +502,9 @@ def _install_browser_ubuntu(browser_kind: str, host: HostInfo, *, update: bool) 
 
 
 def install_or_update_browser(host: HostInfo, browser_kind: str, *, update: bool) -> bool:
-    action = "Обновляю" if update else "Устанавливаю"
+    action = "Updating" if update else "Installing"
     if host.is_ubuntu_debian and shutil.which("apt-get"):
-        print(f"[toolchain] {action} браузер {browser_kind} через APT...")
+        print(f"[toolchain] {action} browser {browser_kind} via APT...")
         return _install_browser_ubuntu(browser_kind, host, update=update)
 
     if host.os_name == "darwin" and shutil.which("brew"):
@@ -515,13 +515,13 @@ def install_or_update_browser(host: HostInfo, browser_kind: str, *, update: bool
         }
         cask = cask_map.get(browser_kind, "chromium")
         verb = "upgrade" if update else "install"
-        print(f"[toolchain] {action} браузер {browser_kind} через Homebrew (`brew {verb} --cask {cask}`)...")
+        print(f"[toolchain] {action} browser {browser_kind} via Homebrew (`brew {verb} --cask {cask}`)...")
         res = run_cmd(["brew", verb, "--cask", cask], check=False)
         return res.returncode == 0
 
     print(
-        f"[toolchain] Автоматическая установка {browser_kind} поддерживается на Ubuntu/Debian и macOS (Homebrew).\n"
-        "            Установите Chromium, Brave или Google Chrome вручную.",
+        f"[toolchain] Automatic {browser_kind} installation is supported on Ubuntu/Debian and macOS (Homebrew).\n"
+        "            Please install Chromium, Brave, or Google Chrome manually.",
         file=sys.stderr,
     )
     return False
@@ -543,13 +543,13 @@ def run_codex_login(
 ) -> bool:
     remote = is_remote_or_headless_session(host)
     default_mode = "device" if remote else "browser"
-    hint = " (обнаружена SSH/headless-сессия — рекомендуется вход по коду)" if remote else ""
+    hint = " (SSH/headless session detected — device code auth recommended)" if remote else ""
     mode = prompt_choice(
-        f"Авторизация Codex (~/.codex/auth.json) не найдена. Как войти?{hint}",
+        f"Codex auth (~/.codex/auth.json) not found. Choose login method:{hint}",
         [
-            ("device", "По коду устройства (`codex login --device-auth`, работает по SSH без localhost-редиректа)"),
-            ("browser", "Через локальный браузер (`codex login`, только если браузер на этой же машине)"),
-            ("skip", "Пропустить сейчас (можно войти позже или через Web UI ENGRAM)"),
+            ("device", "Device code (`codex login --device-auth`, works over SSH without localhost redirect)"),
+            ("browser", "Local browser (`codex login`, only if a browser is available on this machine)"),
+            ("skip", "Skip for now (you can log in later or via ENGRAM Web UI)"),
         ],
         default_mode,
     )
@@ -573,7 +573,7 @@ def ensure_host_toolchains(
     if not keys:
         return []
 
-    print("\nПроверка компонентов хоста (Rust, Node.js, Codex, браузер)...")
+    print("\nChecking host components (Rust, Node.js, Codex, browser)...")
     statuses = inspect_host_toolchains(dep, host, check_remote=True)
 
     for st in statuses:
@@ -598,7 +598,7 @@ def ensure_host_toolchains(
             continue
 
         if st.state == "missing":
-            if not prompt_bool(f"Компонент {st.label} не найден. Установить сейчас?", True):
+            if not prompt_bool(f"{st.label} is missing. Install now?", True):
                 updated_statuses.append(st)
                 continue
             ok = False
@@ -614,24 +614,24 @@ def ensure_host_toolchains(
                 st = detect_codex_status(check_remote=False) if ok else st
             elif st.key == "browser":
                 choice = prompt_choice(
-                    "Какой браузер установить для browser-audio-bridge?",
+                    "Which browser would you like to install for browser-audio-bridge?",
                     [
-                        ("chromium", "Chromium (открытый, работает на x86_64 и ARM64)"),
-                        ("brave", "Brave Browser (встроенный блокировщик рекламы)"),
-                        ("chrome", "Google Chrome (только x86_64 на Linux / универсальный на macOS)"),
+                        ("chromium", "Chromium (open-source, works on x86_64 and ARM64)"),
+                        ("brave", "Brave Browser (built-in ad blocker)"),
+                        ("chrome", "Google Chrome (x86_64 only on Linux / universal on macOS)"),
                     ],
                     "chromium",
                 )
                 ok = install_or_update_browser(host, choice, update=False)
                 st = detect_browser_status(host) if ok else st
             if not ok:
-                print(f"[toolchain] Не удалось установить {st.label}. Можно поставить вручную и повторить `./engram build`.", file=sys.stderr)
+                print(f"[toolchain] Failed to install {st.label}. You can install it manually and re-run `./engram build`.", file=sys.stderr)
             updated_statuses.append(st)
             continue
 
         if st.state == "outdated":
             question = (
-                f"Обновить {st.label} ({st.installed_str()} -> {st.target_str()})?"
+                f"Update {st.label} ({st.installed_str()} -> {st.target_str()})?"
             )
             if not prompt_bool(question, True):
                 updated_statuses.append(st)
@@ -652,7 +652,7 @@ def ensure_host_toolchains(
                 ok = install_or_update_browser(host, kind, update=True)
                 st = detect_browser_status(host) if ok else st
             if not ok:
-                print(f"[toolchain] Не удалось обновить {st.label}. Продолжаю с текущей версией.", file=sys.stderr)
+                print(f"[toolchain] Failed to update {st.label}. Continuing with the current version.", file=sys.stderr)
             updated_statuses.append(st)
 
     # If Codex is present on host and not logged in yet, offer `codex login` (SSH-safe --device-auth default)

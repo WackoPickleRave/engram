@@ -97,11 +97,16 @@ def _load_config_or_example(config_path: Path, allow_example: bool = False) -> t
 
 
 def _safe_input(prompt: str) -> str:
-    try:
-        raw = input(prompt)
-    except UnicodeDecodeError:
-        return ""
-    return raw.replace("\ufffd", "")
+    while True:
+        try:
+            raw = input(prompt)
+        except UnicodeDecodeError:
+            print("  Input decoding error (invalid UTF-8). Please try again.")
+            continue
+        if "\ufffd" in raw:
+            print("  Input contained invalid UTF-8 bytes. Please try again.")
+            continue
+        return raw
 
 
 def _prompt_choice(title: str, options: list[tuple[str, str]], default: str) -> str:
@@ -213,14 +218,14 @@ def _prompt_field(
     print(f"\n• {label}")
     print(f"  {description}")
     if example:
-        print(f"  Пример: {example}")
+        print(f"  Example: {example}")
     if choices:
-        print(f"  Варианты: {' | '.join(choices)}")
-    clear_hint = ", '-' очистить" if allow_clear else ""
-    default_display = str(default) if str(default) != "" else "(пусто)"
+        print(f"  Options: {' | '.join(choices)}")
+    clear_hint = ", '-' to clear" if allow_clear else ""
+    default_display = str(default) if str(default) != "" else "(empty)"
 
     while True:
-        raw = _safe_input(f"  Значение [{default_display}{clear_hint}]: ").strip()
+        raw = _safe_input(f"  Value [{default_display}{clear_hint}]: ").strip()
         if not raw:
             return default
         if allow_clear and raw == "-":
@@ -232,10 +237,10 @@ def _prompt_field(
                     return val
             except ValueError:
                 pass
-            print("  Введите корректный номер порта (1-65535).")
+            print("  Please enter a valid port number (1-65535).")
             continue
         if choices and raw not in choices:
-            print(f"  Выберите одно из значений: {', '.join(choices)}")
+            print(f"  Please choose one of: {', '.join(choices)}")
             continue
         return raw
 
@@ -270,113 +275,113 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
     cur_bark_key = str(_dig_yaml(data, "notifications", "bark", "device_key", default=""))
 
     print("\n============================================================")
-    print("Настройка основных параметров engram.yaml")
-    print("Нажмите Enter, чтобы оставить значение в квадратных скобках.")
+    print("Core engram.yaml configuration")
+    print("Press Enter to keep the default value shown in brackets.")
     print("============================================================")
 
     station_ip = _prompt_field(
-        "IP или локальный домен Яндекс Станции 2 (station.ip)",
-        "Локальный LAN IP или домен Станции 2, на которой запущен Pulsar.",
-        "192.168.1.42 или station2.lan",
+        "Station 2 LAN IP or local hostname (station.ip)",
+        "LAN IP address or local hostname of Station 2 running Pulsar.",
+        "192.168.1.42 or station2.lan",
         cur_station_ip,
     )
     esphome_port = _prompt_field(
-        "Порт ESPHome Native API (station.esphome_port)",
-        "Порт подключения к Pulsar на Станции 2.",
+        "ESPHome Native API port (station.esphome_port)",
+        "Port used to connect to Pulsar on Station 2.",
         "6053",
         cur_esphome_port,
         kind="int",
     )
     station_mac = _prompt_field(
-        "MAC-адрес Станции 2 (station.mac, опционально)",
-        "Нужен для справки и правил изоляции; можно пропустить.",
+        "Station 2 MAC address (station.mac, optional)",
+        "Used for reference and router isolation rules; can be skipped.",
         "AA:BB:CC:DD:EE:FF",
         cur_station_mac,
         allow_clear=True,
     )
     noise_psk = _prompt_field(
-        "Ключ шифрования Noise PSK (station.noise_psk, опционально)",
-        "Base64-ключ, если в Pulsar включено Noise-шифрование; иначе оставьте пустым.",
-        "оставьте пустым для plaintext в LAN",
+        "Noise PSK encryption key (station.noise_psk, optional)",
+        "Base64 key if Noise encryption is enabled in Pulsar; leave empty for plaintext in LAN.",
+        "leave empty for plaintext in LAN",
         cur_noise_psk,
         allow_clear=True,
     )
 
     announce_host = _prompt_field(
-        "LAN IP или локальный хост/домен этого сервера (server.announce.public_host)",
-        "IP-адрес или локальный домен машины с ENGRAM, по которому Станция 2 сможет скачивать TTS WAV.",
-        f"{detected_ip or '192.168.1.10'} или engram.lan",
+        "Server LAN IP or local hostname (server.announce.public_host)",
+        "IP address or local hostname of this ENGRAM host reachable from Station 2 for TTS WAV playback.",
+        f"{detected_ip or '192.168.1.10'} or engram.lan",
         cur_announce_host,
     )
     tts_port = _prompt_field(
-        "Публичный порт LAN TTS (server.tts.public_port)",
-        "Порт HTTP-сервера озвучки, доступный для Станции 2 в локальной сети.",
+        "Public LAN TTS port (server.tts.public_port)",
+        "HTTP port serving TTS audio to Station 2 on the local network.",
         "18095",
         cur_tts_port,
         kind="int",
     )
     web_port = _prompt_field(
-        "Порт Web UI и API (server.web.public_port)",
-        "Веб-интерфейс управления ENGRAM и обратный прокси Bark.",
-        "18099 (или 80 для доступа без порта)",
+        "Web UI & API port (server.web.public_port)",
+        "Unified port for the ENGRAM Web UI, API, and Bark reverse proxy.",
+        "18099 (or 80 for access without a port)",
         cur_web_port,
         kind="int",
     )
     admin_token = _prompt_field(
-        "Admin Bearer-токен (server.web.admin_token, опционально)",
-        "Защищает изменяющие запросы /api/*; можно оставить пустым для домашней LAN.",
-        "случайная строка или пусто",
+        "Admin Bearer token (server.web.admin_token, optional)",
+        "Protects mutating /api/* routes; can be left empty on a trusted home LAN.",
+        "random string or empty",
         cur_admin_token,
         allow_clear=True,
     )
 
     pipeline_mode = _prompt_field(
-        "Режим голосового контура (voice.pipeline_mode)",
-        "codex_realtime — живой WebRTC speech-to-speech + агент; local — локальный STT/TTS через ml-worker.",
+        "Voice pipeline mode (voice.pipeline_mode)",
+        "codex_realtime — live WebRTC speech-to-speech + agent; local — local STT/TTS via ml-worker.",
         "codex_realtime",
         cur_pipeline_mode,
         choices=("codex_realtime", "local"),
     )
     working_model = _prompt_field(
-        "Рабочая модель Codex (codex.working_model)",
-        "Модель для агентского треда, MCP-инструментов, памяти и фоновых задач.",
+        "Codex working model (codex.working_model)",
+        "Model used for the agent thread, MCP tools, memory, and background tasks.",
         "gpt-6.3-astra",
         cur_working_model,
     )
     sandbox_mode = _prompt_field(
-        "Уровень доступа Codex к системе (codex.sandbox_mode)",
-        "ВНИМАНИЕ: danger-full-access даёт агенту полный неограниченный доступ к ФС и сети хоста/контейнера. "
-        "При желании понизьте до workspace-write (только рабочая папка) или read-only.",
-        "danger-full-access (или workspace-write / read-only)",
+        "Codex sandbox mode (codex.sandbox_mode)",
+        "WARNING: danger-full-access grants unrestricted filesystem and network access. "
+        "Lower to workspace-write or read-only if desired.",
+        "danger-full-access (or workspace-write / read-only)",
         cur_sandbox_mode,
         choices=("danger-full-access", "workspace-write", "read-only"),
     )
     approval_policy = _prompt_field(
-        "Политика подтверждения команд Codex (codex.approval_policy)",
-        "ВНИМАНИЕ: never выполняет команды агента без запроса подтверждения. "
-        "При желании понизьте до on-request или untrusted для ручного одобрения опасных действий.",
-        "never (или on-request / untrusted)",
+        "Codex command approval policy (codex.approval_policy)",
+        "WARNING: never executes agent commands without prompting. "
+        "Lower to on-request or untrusted for manual approval.",
+        "never (or on-request / untrusted)",
         cur_approval_policy,
         choices=("never", "on-request", "untrusted"),
     )
 
     player_name = _prompt_field(
-        "Имя плеера в Music Assistant (media.music_assistant.player_name)",
-        "Название плеера Станции 2, как оно отображается в Music Assistant.",
+        "Music Assistant player name (media.music_assistant.player_name)",
+        "Name of the Station 2 player as shown in Music Assistant.",
         "Яндекс Станция 2",
         cur_player_name,
     )
     playback_mode = _prompt_field(
-        "Режим воспроизведения музыки (media.playback_mode)",
-        "link — через Music Assistant / прямые ссылки; browser — через browser-audio-bridge.",
+        "Music playback mode (media.playback_mode)",
+        "link — via Music Assistant / direct links; browser — via browser-audio-bridge.",
         "link",
         cur_playback_mode,
         choices=("link", "browser"),
     )
     bark_key = _prompt_field(
-        "Ключ iOS Bark (notifications.bark.device_key, опционально)",
-        "Ключ устройства из приложения Bark для отправки push-уведомлений на телефон.",
-        "скопируйте из Bark или оставьте пустым",
+        "iOS Bark device key (notifications.bark.device_key, optional)",
+        "Device key from the Bark iOS app for phone push notifications.",
+        "copy from Bark app or leave empty",
         cur_bark_key,
         allow_clear=True,
     )
@@ -400,7 +405,7 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
         ("notifications", "bark", "device_key"): bark_key,
     }
     update_yaml_scalars(config_path, updates)
-    print(f"\n✓ Параметры сохранены в {config_path}")
+    print(f"\n✓ Settings saved to {config_path}")
 
 
 def _build_background_setup_steps(
@@ -411,13 +416,13 @@ def _build_background_setup_steps(
     if dep.docker_services() and shutil.which("docker"):
         steps.append(
             (
-                f"Скачивание Docker-образов ({', '.join(dep.docker_services())})",
+                f"Pulling Docker images ({', '.join(dep.docker_services())})",
                 lambda log_fp: docker_pull(dep, host, COMPOSE_ENV_FILE, log_fp=log_fp),
             )
         )
     host_svcs = dep.host_services()
     if "core" in host_svcs:
-        steps.append(("Сборка Web UI (web/dist)", lambda log_fp: build_web_ui(log_fp=log_fp)))
+        steps.append(("Building Web UI (web/dist)", lambda log_fp: build_web_ui(log_fp=log_fp)))
     rust_bins: list[str] = []
     if "core" in host_svcs:
         rust_bins.extend(RUST_CORE_BINS)
@@ -426,21 +431,21 @@ def _build_background_setup_steps(
     if rust_bins:
         steps.append(
             (
-                f"Сборка Rust-бинарей ({', '.join(rust_bins)})",
+                f"Building Rust binaries ({', '.join(rust_bins)})",
                 lambda log_fp, bins=rust_bins: build_rust_binaries(bins, log_fp=log_fp),
             )
         )
     if "browser" in host_svcs:
         steps.append(
             (
-                "Настройка Python venv для browser-audio-bridge",
+                "Setting up Python venv for browser-audio-bridge",
                 lambda log_fp: ensure_browser_venv(dep, log_fp=log_fp),
             )
         )
     if "ml-worker" in host_svcs:
         steps.append(
             (
-                "Настройка Python venv для ml-worker",
+                "Setting up Python venv for ml-worker",
                 lambda log_fp: ensure_ml_worker_venv(dep, log_fp=log_fp),
             )
         )
@@ -569,13 +574,13 @@ def cmd_setup(args: argparse.Namespace) -> int:
             _build_required_host_components(dep, host, install_apt=False)
         else:
             do_build = _prompt_bool(
-                "Скачать Docker-образы и собрать хостовые компоненты в фоне, пока настраиваем engram.yaml?",
+                "Pull Docker images and build host components in the background while configuring engram.yaml?",
                 default=True,
             )
             if do_build:
                 if host.is_ubuntu_debian and dep.host_services():
                     if _prompt_bool(
-                        "Установить системные пакеты Ubuntu/Debian через apt-get перед сборкой (может запросить sudo)?",
+                        "Install Ubuntu/Debian system packages via apt-get before building (may prompt for sudo)?",
                         default=False,
                     ):
                         apt_pkgs: list[str] = []
@@ -590,11 +595,11 @@ def cmd_setup(args: argparse.Namespace) -> int:
                     build_log = dep.resolved_data_dir() / "logs" / "setup-build.log"
                     bg_task = BackgroundSetupTask(build_log, steps)
                     bg_task.start()
-                    print(f"\n🚀 Фоновая загрузка и сборка запущены ({len(steps)} шагов, лог: {build_log}).")
-                    print("   Пока всё качается и собирается, давайте настроим engram.yaml!")
+                    print(f"\nBackground download and build started ({len(steps)} steps, log: {build_log}).")
+                    print("While everything downloads and builds, let's configure engram.yaml!")
 
     if not args.non_interactive and not args.skip_configure:
-        if _prompt_bool("Настроить основные параметры engram.yaml сейчас (IP Станции, порты, модель Codex)?", default=True):
+        if _prompt_bool("Configure core engram.yaml settings now (Station IP, ports, Codex model)?", default=True):
             _run_yaml_config_wizard(config_path)
             sync_compose_env_file(config_path, COMPOSE_ENV_FILE)
 
@@ -615,18 +620,18 @@ def cmd_setup(args: argparse.Namespace) -> int:
             remove_launchd_agents()
 
     if not args.non_interactive:
-        if _prompt_bool("Установить симлинк `~/.local/bin/engram`, чтобы вызывать `engram` из любой папки?", default=True):
+        if _prompt_bool("Install `~/.local/bin/engram` symlink to run `engram` from any directory?", default=True):
             _install_cli_symlink()
 
     core_bin = _find_rust_binary("engram-core")
     if core_bin:
-        print("\nПроверка engram.yaml через engram-core --check-config...")
+        print("\nValidating engram.yaml with engram-core --check-config...")
         subprocess.run([str(core_bin), "--check-config", str(config_path)], check=False)
 
-    print("\nУстановка завершена! Следующие шаги:")
-    print("  1. Подготовьте Станцию 2 (если ещё не настроена): `./engram station setup`")
-    print("  2. Проверьте окружение:                           `./engram doctor`")
-    print("  3. Запустите ENGRAM:                              `./engram up`")
+    print("\nSetup complete! Next steps:")
+    print("  1. Prepare Station 2 (if not configured yet): `./engram station setup`")
+    print("  2. Verify environment:                        `./engram doctor`")
+    print("  3. Start ENGRAM:                              `./engram up`")
     return 0
 
 
