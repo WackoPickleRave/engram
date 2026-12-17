@@ -92,6 +92,44 @@ class ToolchainTests(unittest.TestCase):
         m_browser.assert_called_once_with(host, "brave", update=False)
         self.assertEqual([s.state for s in result], ["ok", "ok", "missing", "ok"])
 
+    def test_is_remote_or_headless_and_codex_device_auth(self) -> None:
+        linux_host = HostInfo(os_name="linux", arch="x86_64", docker_arch="amd64", is_ubuntu_debian=True)
+        mac_host = HostInfo(os_name="darwin", arch="arm64", docker_arch="arm64", is_ubuntu_debian=False)
+
+        with mock.patch.dict("os.environ", {"SSH_CONNECTION": "1.2.3.4 1234 5.6.7.8 22"}, clear=True):
+            self.assertTrue(toolchains.is_remote_or_headless_session(mac_host))
+
+        with mock.patch.dict("os.environ", {}, clear=True):
+            self.assertTrue(toolchains.is_remote_or_headless_session(linux_host))
+            self.assertFalse(toolchains.is_remote_or_headless_session(mac_host))
+
+        seen_default: list[str] = []
+
+        def fake_choice(_title: str, _opts: list[tuple[str, str]], default: str) -> str:
+            seen_default.append(default)
+            return default
+
+        ok_res = mock.Mock(returncode=0)
+        with mock.patch.dict("os.environ", {"SSH_TTY": "/dev/pts/0"}, clear=True), \
+             mock.patch("deploy.cli.toolchains.run_cmd", return_value=ok_res) as m_run:
+            self.assertTrue(toolchains.run_codex_login(linux_host, prompt_choice=fake_choice))
+        self.assertEqual(seen_default, ["device"])
+        m_run.assert_called_once_with(["codex", "login", "--device-auth"], check=False)
+
+    def test_brave_apt_repo_writes_real_newline(self) -> None:
+        host = HostInfo(os_name="linux", arch="x86_64", docker_arch="amd64", is_ubuntu_debian=True)
+        ok_res = mock.Mock(returncode=0)
+        with mock.patch("deploy.cli.toolchains.shutil.which", return_value="/usr/bin/curl"), \
+             mock.patch("deploy.cli.toolchains._sudo_prefix", return_value=["sudo"]), \
+             mock.patch("deploy.cli.toolchains.run_cmd", return_value=ok_res), \
+             mock.patch("deploy.cli.toolchains.subprocess.run", return_value=ok_res) as m_sub:
+            self.assertTrue(toolchains._install_browser_ubuntu("brave", host, update=False))
+        m_sub.assert_called_once()
+        written = m_sub.call_args.kwargs["input"]
+        self.assertTrue(written.startswith("deb [signed-by="))
+        self.assertTrue(written.endswith(" stable main\n"))
+        self.assertNotIn("\\n", written)
+
 
 if __name__ == "__main__":
     unittest.main()

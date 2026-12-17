@@ -443,23 +443,39 @@ def _install_browser_ubuntu(browser_kind: str, host: HostInfo, *, update: bool) 
         arch = "arm64" if host.docker_arch == "arm64" else "amd64"
         keyring = "/usr/share/keyrings/brave-browser-archive-keyring.gpg"
         sources = "/etc/apt/sources.list.d/brave-browser-release.list"
-        if not Path(sources).is_file():
-            run_cmd(
-                prefix + [
-                    "curl",
-                    "-fsSLo",
-                    keyring,
-                    "https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg",
-                ],
-                check=False,
-            )
-            repo_line = (
-                f"deb [signed-by={keyring} arch={arch}] "
-                "https://brave-browser-apt-release.s3.brave.com/ stable main\n"
-            )
-            sudo = "sudo " if prefix else ""
-            run_cmd(["sh", "-c", f"printf '%s' {repo_line!r} | {sudo}tee {sources} >/dev/null"], check=False)
-        run_cmd(prefix + ["apt-get", "update"], check=False)
+        if not shutil.which("curl"):
+            run_cmd(prefix + ["apt-get", "update"], check=False)
+            run_cmd(prefix + ["apt-get", "install", "-y", "--no-install-recommends", "curl", "ca-certificates"], check=False)
+        run_cmd(prefix + ["mkdir", "-p", "/usr/share/keyrings"], check=False)
+        dl_key = run_cmd(
+            prefix + [
+                "curl",
+                "-fsSLo",
+                keyring,
+                "https://brave-browser-apt-release.s3.brave.com/brave-browser-archive-keyring.gpg",
+            ],
+            check=False,
+        )
+        if dl_key.returncode != 0:
+            print("[toolchain] Не удалось скачать GPG-ключ Brave.", file=sys.stderr)
+            return False
+        repo_line = (
+            f"deb [signed-by={keyring} arch={arch}] "
+            "https://brave-browser-apt-release.s3.brave.com/ stable main\n"
+        )
+        write_src = subprocess.run(
+            prefix + ["tee", sources],
+            input=repo_line,
+            text=True,
+            stdout=subprocess.DEVNULL,
+            check=False,
+        )
+        if write_src.returncode != 0:
+            print(f"[toolchain] Не удалось записать {sources}.", file=sys.stderr)
+            return False
+        upd = run_cmd(prefix + ["apt-get", "update"], check=False)
+        if upd.returncode != 0:
+            return False
         flags = ["--only-upgrade"] if update else ["--no-install-recommends"]
         res = run_cmd(prefix + ["apt-get", "install", "-y", *flags, "brave-browser"], check=False)
         return res.returncode == 0
@@ -509,6 +525,39 @@ def install_or_update_browser(host: HostInfo, browser_kind: str, *, update: bool
         file=sys.stderr,
     )
     return False
+
+
+def is_remote_or_headless_session(host: HostInfo) -> bool:
+    """Detect SSH or headless Linux sessions where localhost browser OAuth redirects won't reach the client."""
+    if any(os.environ.get(var) for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+        return True
+    if host.os_name == "linux" and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    return False
+
+
+def run_codex_login(
+    host: HostInfo,
+    *,
+    prompt_choice: Callable[[str, list[tuple[str, str]], str], str],
+) -> bool:
+    remote = is_remote_or_headless_session(host)
+    default_mode = "device" if remote else "browser"
+    hint = " (обнаружена SSH/headless-сессия — рекомендуется вход по коду)" if remote else ""
+    mode = prompt_choice(
+        f"Авторизация Codex (~/.codex/auth.json) не найдена. Как войти?{hint}",
+        [
+            ("device", "По коду устройства (`codex login --device-auth`, работает по SSH без localhost-редиректа)"),
+            ("browser", "Через локальный браузер (`codex login`, только если браузер на этой же машине)"),
+            ("skip", "Пропустить сейчас (можно войти позже или через Web UI ENGRAM)"),
+        ],
+        default_mode,
+    )
+    if mode == "skip":
+        return False
+    cmd = ["codex", "login", "--device-auth"] if mode == "device" else ["codex", "login"]
+    res = run_cmd(cmd, check=False)
+    return res.returncode == 0
 
 
 def ensure_host_toolchains(
@@ -606,11 +655,10 @@ def ensure_host_toolchains(
                 print(f"[toolchain] Не удалось обновить {st.label}. Продолжаю с текущей версией.", file=sys.stderr)
             updated_statuses.append(st)
 
-    # If Codex is present on host and not logged in yet, offer `codex login`
+    # If Codex is present on host and not logged in yet, offer `codex login` (SSH-safe --device-auth default)
     if "core" in dep.host_services() and shutil.which("codex"):
         codex_auth = Path.home() / ".codex" / "auth.json"
         if not codex_auth.is_file():
-            if prompt_bool("Авторизация Codex (~/.codex/auth.json) не найдена. Выполнить `codex login` сейчас?", True):
-                run_cmd(["codex", "login"], check=False)
+            run_codex_login(host, prompt_choice=prompt_choice)
 
     return updated_statuses
