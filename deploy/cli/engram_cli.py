@@ -37,6 +37,7 @@ from .system import (
     build_rust_binaries,
     build_web_ui,
     configure_ufw_lan_ports,
+    docker_build,
     docker_compose_base,
     docker_container_status,
     docker_down,
@@ -773,6 +774,84 @@ def cmd_restart(args: argparse.Namespace) -> int:
     return cmd_up(args)
 
 
+def _git_head_sha() -> str | None:
+    res = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    if not args.no_pull:
+        if not shutil.which("git"):
+            print("ERROR: `git` is not installed. Run with `--no-pull` to skip git pull.", file=sys.stderr)
+            return 1
+        if not (REPO_ROOT / ".git").exists():
+            print(f"ERROR: {REPO_ROOT} is not a git repository. Run with `--no-pull` to skip git pull.", file=sys.stderr)
+            return 1
+
+        old_head = _git_head_sha()
+        print("[update] Pulling latest changes (git pull --ff-only)...")
+        res = run_cmd(["git", "pull", "--ff-only"], cwd=REPO_ROOT, check=False)
+        if res.returncode != 0:
+            print(
+                "ERROR: `git pull --ff-only` failed. Commit/stash local changes or resolve branch divergence, "
+                "or re-run with `--no-pull`.",
+                file=sys.stderr,
+            )
+            return res.returncode
+
+        new_head = _git_head_sha()
+        if old_head and new_head and old_head != new_head:
+            print(f"[update] Updated {old_head[:7]} -> {new_head[:7]}; reloading CLI...")
+            reexec_argv = [sys.executable, str(REPO_ROOT / "engram")]
+            if args.config:
+                reexec_argv.extend(["--config", args.config])
+            reexec_argv.extend(["update", "--no-pull"])
+            if args.no_build:
+                reexec_argv.append("--no-build")
+            if args.no_restart:
+                reexec_argv.append("--no-restart")
+            if args.install_apt:
+                reexec_argv.append("--install-apt")
+            if args.pull_images:
+                reexec_argv.append("--pull-images")
+            os.execv(sys.executable, reexec_argv)
+
+    host = HostInfo.detect()
+    config_path = _resolve_config_path(args.config)
+    _, dep = _load_config_or_example(config_path)
+    _print_topology(dep, host)
+
+    if not args.no_build:
+        if dep.mode == "hybrid" and dep.host_services():
+            ensure_host_toolchains(
+                dep,
+                host,
+                prompt_bool=_prompt_bool,
+                prompt_choice=_prompt_choice,
+                non_interactive=not sys.stdin.isatty(),
+            )
+        _build_required_host_components(dep, host, install_apt=args.install_apt)
+
+        if dep.docker_services():
+            sync_compose_env_file(config_path, COMPOSE_ENV_FILE)
+            if args.pull_images:
+                docker_pull(dep, host, COMPOSE_ENV_FILE)
+            docker_build(dep, host, COMPOSE_ENV_FILE)
+
+    if not args.no_restart:
+        restart_args = argparse.Namespace(config=args.config, build=False)
+        return cmd_restart(restart_args)
+
+    print("[update] Done (restart skipped via --no-restart).")
+    return 0
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     config_path = _resolve_config_path(args.config)
     yaml_data, dep = _load_config_or_example(config_path)
@@ -1028,6 +1107,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_restart = sub.add_parser("restart", help="Restart all ENGRAM services")
     p_restart.add_argument("--build", action="store_true", help="Pass --build to docker compose up")
     p_restart.set_defaults(func=cmd_restart)
+
+    p_update = sub.add_parser(
+        "update",
+        help="Pull latest code from git, rebuild host/Docker components, and restart services",
+    )
+    p_update.add_argument("--no-pull", action="store_true", help="Skip `git pull --ff-only`")
+    p_update.add_argument("--no-build", action="store_true", help="Skip rebuilding host binaries, Web UI, and Docker images")
+    p_update.add_argument("--no-restart", action="store_true", help="Skip restarting services after update/build")
+    p_update.add_argument("--install-apt", action="store_true", help="Also install Ubuntu/Debian apt prerequisites before building")
+    p_update.add_argument("--pull-images", action="store_true", help="Also pull prebuilt Docker images (qdrant, music-assistant, bark)")
+    p_update.set_defaults(func=cmd_update)
 
     p_status = sub.add_parser("status", help="Show status of all host and Docker services")
     p_status.set_defaults(func=cmd_status)

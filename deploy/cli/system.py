@@ -27,6 +27,12 @@ RUST_CORE_BINS = (
     "engram-t3",
 )
 
+BUILDABLE_DOCKER_SERVICES = (
+    "engram-core",
+    "browser-audio-bridge",
+    "engram-ml-worker",
+)
+
 UBUNTU_CORE_APT_PKGS = (
     "build-essential",
     "pkg-config",
@@ -90,6 +96,23 @@ def docker_pull(
     if log_fp is None:
         print(f"[docker] {' '.join(cmd)}")
     run_cmd(cmd, cwd=REPO_ROOT, check=False, log_fp=log_fp)
+
+
+def docker_build(
+    dep: DeploymentConfig,
+    host: HostInfo,
+    compose_env: Path,
+    log_fp: IO[str] | None = None,
+) -> None:
+    services = [s for s in dep.docker_services() if s in BUILDABLE_DOCKER_SERVICES]
+    if not services:
+        return
+    if not shutil.which("docker"):
+        raise RuntimeError("docker is not installed; cannot build Docker services.")
+    cmd = docker_compose_base(dep, host, compose_env) + ["build"] + services
+    if log_fp is None:
+        print(f"[docker] {' '.join(cmd)}")
+    run_cmd(cmd, cwd=REPO_ROOT, check=True, log_fp=log_fp)
 
 
 def which_any(*names: str) -> str | None:

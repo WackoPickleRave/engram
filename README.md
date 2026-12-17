@@ -123,6 +123,7 @@
 | `./engram up [--build]` | Запуск Docker-инфраструктуры и всех хостовых сервисов выбранного режима |
 | `./engram down` | Остановка хостовых сервисов и Docker-контейнеров |
 | `./engram restart [--build]` | Перезапуск всего стека |
+| `./engram update [--no-pull] [--no-build] [--no-restart] [--pull-images]` | Обновление из Git (`git pull --ff-only`), пересборка хостовых и Docker-компонентов (в обоих режимах) и перезапуск |
 | `./engram status` | Таблица всех сервисов: где работает (`host` / `docker` / `disabled`), статус и endpoint |
 | `./engram logs [service] [-f]` | Просмотр логов (`core`, `browser`, `ml-worker`, `t3-bridge` или имя Docker-сервиса) |
 | `./engram install-cli` | Создать симлинк `~/.local/bin/engram`, чтобы запускать `engram` из любой директории |
