@@ -28,17 +28,6 @@ import type {
   UserInputRequest,
 } from "@/types/engram";
 
-function MicSvg({ size = 16 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-      <rect x="9" y="2" width="6" height="12" rx="3" />
-      <path d="M5 10a7 7 0 0 0 14 0" />
-      <line x1="12" y1="17" x2="12" y2="22" />
-      <line x1="8" y1="22" x2="16" y2="22" />
-    </svg>
-  );
-}
-
 function VolumeSvg({ muted = false, size = 15 }: { muted?: boolean; size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -798,14 +787,14 @@ export function ConsoleView({
                   return (
                     <div
                       key={id}
-                      className="flex flex-wrap items-center justify-between gap-3 rounded-[6px] border p-3"
+                      className="flex items-center justify-between gap-2 rounded-[6px] border p-2.5 sm:flex-wrap sm:gap-3 sm:p-3"
                       style={{
                         background: "var(--accent-tint)",
                         borderColor: "var(--signal-orange)",
                       }}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
                           <Icon name="warning-box" size={16} color="var(--signal-orange)" />
                           <span className="truncate text-sm font-semibold text-[var(--text-1)]">
                             {a.title || a.tool_name || "Требуется подтверждение"}
@@ -837,26 +826,52 @@ export function ConsoleView({
                       </div>
 
                       {isPending && (
-                        <div className="flex items-center gap-2">
-                          <Button
-                            variant="primary"
-                            size="m"
-                            icon="check"
-                            disabled={inFlight || isDemoActive}
-                            onClick={() => onResolveApproval(id, true, false)}
-                          >
-                            Подтвердить
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            size="m"
-                            icon="close"
-                            disabled={inFlight || isDemoActive}
-                            onClick={() => onResolveApproval(id, false, false)}
-                          >
-                            Отклонить
-                          </Button>
-                        </div>
+                        <>
+                          {/* Mobile: compact icon-only buttons */}
+                          <div className="flex shrink-0 items-center gap-1.5 sm:hidden">
+                            <Button
+                              variant="primary"
+                              size="m"
+                              icon="check"
+                              aria-label="Подтвердить"
+                              title="Подтвердить"
+                              disabled={inFlight}
+                              onClick={() => onResolveApproval(id, true, false)}
+                              style={{ width: 34, padding: 0 }}
+                            />
+                            <Button
+                              variant="secondary"
+                              size="m"
+                              icon="close"
+                              aria-label="Отклонить"
+                              title="Отклонить"
+                              disabled={inFlight}
+                              onClick={() => onResolveApproval(id, false, false)}
+                              style={{ width: 34, padding: 0 }}
+                            />
+                          </div>
+                          {/* Desktop: full labeled buttons */}
+                          <div className="hidden shrink-0 items-center gap-2 sm:flex">
+                            <Button
+                              variant="primary"
+                              size="m"
+                              icon="check"
+                              disabled={inFlight}
+                              onClick={() => onResolveApproval(id, true, false)}
+                            >
+                              Подтвердить
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="m"
+                              icon="close"
+                              disabled={inFlight}
+                              onClick={() => onResolveApproval(id, false, false)}
+                            >
+                              Отклонить
+                            </Button>
+                          </div>
+                        </>
                       )}
                     </div>
                   );
@@ -924,7 +939,12 @@ export function ConsoleView({
                     const hasThinking =
                       Boolean(entry.reasoning_summary) ||
                       (Array.isArray(entry.thinking) && entry.thinking.length > 0);
-                    const thinkingOpen = Boolean(expandedThinking[entry.id]);
+                    const defaultExpanded =
+                      isDemoActive && entryIdx === transcript.length - 1 && hasThinking;
+                    const thinkingOpen =
+                      expandedThinking[entry.id] !== undefined
+                        ? Boolean(expandedThinking[entry.id])
+                        : defaultExpanded;
 
                     return (
                       <div
@@ -963,7 +983,7 @@ export function ConsoleView({
                                 onClick={() =>
                                   setExpandedThinking((p) => ({
                                     ...p,
-                                    [entry.id]: !p[entry.id],
+                                    [entry.id]: !thinkingOpen,
                                   }))
                                 }
                                 className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--screen-dim)] transition-colors hover:text-[var(--screen-ink)]"
@@ -1502,29 +1522,6 @@ export function ConsoleView({
                   onSubmit={(e) => void handleChatSubmit(e)}
                   className="flex items-center gap-1.5 sm:gap-2"
                 >
-                  <button
-                    type="button"
-                    onClick={webVoice.toggleReplyAudio}
-                    title={
-                      webVoice.replyAudioEnabled
-                        ? "Голосовой ответ на этом устройстве: ВКЛ"
-                        : "Голосовой ответ на этом устройстве: ВЫКЛ (только текст)"
-                    }
-                    aria-label={
-                      webVoice.replyAudioEnabled
-                        ? "Отключить озвучку ответов"
-                        : "Включить озвучку ответов"
-                    }
-                    className="flex h-[36px] w-[34px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border transition-colors sm:h-[40px] sm:w-[38px]"
-                    style={{
-                      background: "var(--surface-panel)",
-                      borderColor: "var(--border-1)",
-                      color: webVoice.replyAudioEnabled ? "var(--text-1)" : "var(--text-3)",
-                    }}
-                  >
-                    <VolumeSvg muted={!webVoice.replyAudioEnabled} size={15} />
-                  </button>
-
                   {webVoice.status === "speaking" ? (
                     <Button
                       type="button"
@@ -1563,7 +1560,7 @@ export function ConsoleView({
                         boxShadow: "var(--shadow-control)",
                       }}
                     >
-                      <MicSvg size={16} />
+                      <Icon name="mic" size={16} />
                     </button>
                   )}
 

@@ -599,7 +599,17 @@ export function useEngramCore(options: {
 
   const resolveApproval = useCallback(
     async (approvalId: string, approved: boolean, withResolvedBy = false) => {
-      if (isDemoActive) return;
+      if (isDemoActive) {
+        setApprovalFeedback((prev) => ({
+          ...prev,
+          [approvalId]: {
+            kind: "confirmed",
+            text: approved ? "Demo: действие подтверждено" : "Demo: действие отклонено",
+            expiresAt: Date.now() + 4000,
+          },
+        }));
+        return;
+      }
       setApprovalsInFlight((prev) => ({ ...prev, [approvalId]: true }));
       try {
         const action = approved ? "approve" : "deny";

@@ -69,6 +69,10 @@ from .station import (
     cmd_station_setup,
     cmd_station_status,
 )
+from .toolchains import (
+    ensure_host_toolchains,
+    inspect_host_toolchains,
+)
 
 COMPOSE_ENV_FILE = REPO_ROOT / ".engram.compose.env"
 
@@ -542,6 +546,15 @@ def cmd_setup(args: argparse.Namespace) -> int:
     _print_topology(dep, host)
     print(f"Saved deployment configuration to {config_path}")
 
+    if dep.mode == "hybrid" and dep.host_services():
+        ensure_host_toolchains(
+            dep,
+            host,
+            prompt_bool=_prompt_bool,
+            prompt_choice=_prompt_choice,
+            non_interactive=args.non_interactive,
+        )
+
     bg_task: BackgroundSetupTask | None = None
     if not args.skip_build:
         if args.non_interactive:
@@ -883,19 +896,26 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         compose_ok = subprocess.run(["docker", "compose", "version"], capture_output=True, check=False).returncode == 0
         check("docker compose", compose_ok, "v2 plugin" if compose_ok else "install docker-compose-plugin")
 
+    if dep.mode == "hybrid" and dep.host_services():
+        tc_statuses = inspect_host_toolchains(dep, host, check_remote=False)
+        for st in tc_statuses:
+            if st.state == "ok":
+                detail = f"{st.installed_str()} ({st.binary_path})" if st.binary_path else st.installed_str()
+                check(st.label, True, detail)
+            elif st.state == "outdated":
+                check(st.label, False, f"{st.reason} — run `./engram setup` to update", required=False)
+            else:
+                check(st.label, False, f"{st.reason} — run `./engram setup` to install")
+
     if "core" in dep.host_services():
         check("engram-core binary", _find_rust_binary("engram-core") is not None, "run `./engram build`")
         check("web/dist", (REPO_ROOT / "web" / "dist" / "index.html").is_file(), "run `./engram build`")
-        codex_bin = shutil.which("codex")
-        check("codex CLI", bool(codex_bin), codex_bin or "npm i -g @openai/codex")
         codex_auth = Path.home() / ".codex" / "auth.json"
         check("codex login (~/.codex/auth.json)", codex_auth.is_file(), "run `codex login`", required=False)
         check("ffmpeg", bool(shutil.which("ffmpeg")), shutil.which("ffmpeg") or "install ffmpeg")
         check("yt-dlp", bool(shutil.which("yt-dlp")), shutil.which("yt-dlp") or "optional for media search", required=False)
 
     if "browser" in dep.host_services():
-        browser_bin = which_any("chromium", "chromium-browser", "brave-browser", "google-chrome")
-        check("host browser (chromium/brave/chrome)", bool(browser_bin), browser_bin or "install chromium or brave-browser")
         check("Xvfb", bool(shutil.which("Xvfb")), shutil.which("Xvfb") or "apt install xvfb")
         check("pulseaudio", bool(shutil.which("pulseaudio")), shutil.which("pulseaudio") or "apt install pulseaudio")
         check("x11vnc + openbox", bool(shutil.which("x11vnc") and shutil.which("openbox")), "apt install x11vnc openbox")

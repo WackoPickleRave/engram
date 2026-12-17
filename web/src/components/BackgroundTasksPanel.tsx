@@ -303,7 +303,6 @@ export function BackgroundTasksPanel({
                     <Button
                       variant="primary"
                       size="s"
-                      disabled={isDemoActive}
                       onClick={() =>
                         onResolveApproval(
                           item.approval!.approval_id || item.approval!.id || "",
@@ -316,7 +315,6 @@ export function BackgroundTasksPanel({
                     <Button
                       variant="secondary"
                       size="s"
-                      disabled={isDemoActive}
                       onClick={() =>
                         onResolveApproval(
                           item.approval!.approval_id || item.approval!.id || "",

@@ -1899,38 +1899,162 @@ impl StateStore {
             )
         };
 
-        let long_transcript: Vec<TranscriptEntry> = (0..10)
-            .map(|idx| {
-                let is_user = idx % 2 == 0;
-                TranscriptEntry {
-                    id: format!("demo-{idx}"),
-                    role: if is_user { "user" } else { "assistant" }.to_string(),
-                    text: if is_user {
-                        format!(
-                            "Тестовый запрос #{}: проверь статус фоновых задач и музыки.",
-                            idx / 2 + 1
-                        )
-                    } else {
-                        format!(
-                            "Ответ #{}: музыка на паузе, активны две фоновые задачи, одна ждёт подтверждения.",
-                            idx / 2 + 1
-                        )
+        let now_ms = now.timestamp_millis().max(0) as u64;
+        let long_transcript: Vec<TranscriptEntry> = vec![
+            TranscriptEntry {
+                id: "demo-0".into(),
+                role: "user".into(),
+                text: "Доброе утро! Поставь спокойный джаз и приглуши подсветку до 75%.".into(),
+                timestamp: iso_utc(Some(now - ChronoDuration::minutes(8))),
+                latency_ms: None,
+                turn_id: None,
+                kind: TranscriptKind::Message,
+                reasoning_summary: None,
+                thinking: Vec::new(),
+                task_ref: None,
+                choices: None,
+            },
+            TranscriptEntry {
+                id: "demo-1".into(),
+                role: "assistant".into(),
+                text: "Готово — включил утренний джаз на Станции и снизил яркость подсветки до 75%.".into(),
+                timestamp: iso_utc(Some(now - ChronoDuration::minutes(8) + ChronoDuration::seconds(3))),
+                latency_ms: Some(1650.0),
+                turn_id: Some("demo-turn-1".into()),
+                kind: TranscriptKind::Message,
+                reasoning_summary: None,
+                thinking: vec![
+                    ThinkingStep {
+                        id: "demo-s1".into(),
+                        kind: ThinkingStepKind::Tool,
+                        label: "MCP: engram-media.play_music (утренний джаз)".into(),
+                        detail: None,
+                        status: ThinkingStepStatus::Completed,
+                        started_at: now_ms.saturating_sub(480_000),
+                        finished_at: Some(now_ms.saturating_sub(479_680)),
+                        duration_ms: Some(320),
                     },
-                    timestamp: iso_utc(Some(now - ChronoDuration::minutes(10 - idx as i64))),
-                    latency_ms: if is_user {
-                        None
-                    } else {
-                        Some(1840.0 + (idx as f64) * 45.0)
+                    ThinkingStep {
+                        id: "demo-s2".into(),
+                        kind: ThinkingStepKind::Tool,
+                        label: "LED: яркость → 75%".into(),
+                        detail: None,
+                        status: ThinkingStepStatus::Completed,
+                        started_at: now_ms.saturating_sub(479_680),
+                        finished_at: Some(now_ms.saturating_sub(479_635)),
+                        duration_ms: Some(45),
                     },
-                    turn_id: None,
-                    kind: TranscriptKind::Message,
-                    reasoning_summary: None,
-                    thinking: Vec::new(),
-                    task_ref: None,
-                    choices: None,
-                }
-            })
-            .collect();
+                ],
+                task_ref: None,
+                choices: None,
+            },
+            TranscriptEntry {
+                id: "demo-2".into(),
+                role: "user".into(),
+                text: "Напомни, какой фильтр мы ставили на бас, чтобы в углу не гудело?".into(),
+                timestamp: iso_utc(Some(now - ChronoDuration::minutes(5))),
+                latency_ms: None,
+                turn_id: None,
+                kind: TranscriptKind::Message,
+                reasoning_summary: None,
+                thinking: Vec::new(),
+                task_ref: None,
+                choices: None,
+            },
+            TranscriptEntry {
+                id: "demo-3".into(),
+                role: "assistant".into(),
+                text: "Мы ослабили пик на 60 Гц на 4.5 дБ в профиле CamillaDSP — после этого контрабас перестал гудеть.".into(),
+                timestamp: iso_utc(Some(now - ChronoDuration::minutes(5) + ChronoDuration::seconds(2))),
+                latency_ms: Some(1420.0),
+                turn_id: Some("demo-turn-2".into()),
+                kind: TranscriptKind::Message,
+                reasoning_summary: None,
+                thinking: vec![
+                    ThinkingStep {
+                        id: "demo-s3".into(),
+                        kind: ThinkingStepKind::Tool,
+                        label: "MCP: engram-memory.search (\"фильтр 60 Гц бас\")".into(),
+                        detail: None,
+                        status: ThinkingStepStatus::Completed,
+                        started_at: now_ms.saturating_sub(300_000),
+                        finished_at: Some(now_ms.saturating_sub(299_810)),
+                        duration_ms: Some(190),
+                    },
+                ],
+                task_ref: None,
+                choices: None,
+            },
+            TranscriptEntry {
+                id: "demo-4".into(),
+                role: "user".into(),
+                text: "Проверь, как идут фоновые задачи и почему подвис медиа-мост.".into(),
+                timestamp: iso_utc(Some(now - ChronoDuration::minutes(1))),
+                latency_ms: None,
+                turn_id: None,
+                kind: TranscriptKind::Message,
+                reasoning_summary: None,
+                thinking: Vec::new(),
+                task_ref: None,
+                choices: None,
+            },
+            TranscriptEntry {
+                id: "demo-5".into(),
+                role: "assistant".into(),
+                text: "Сборка ARM64 идёт в фоне (шаг 2/4, проверяет зависимости ONNX Runtime). Медиа-мост перестал отвечать на healthcheck — я подготовил перезапуск контейнера, нажми «Подтвердить», чтобы перезапустить его.".into(),
+                timestamp: iso_utc(Some(now - ChronoDuration::seconds(55))),
+                latency_ms: Some(2410.0),
+                turn_id: Some("demo-turn-3".into()),
+                kind: TranscriptKind::Message,
+                reasoning_summary: Some(
+                    "Анализ логов ARM64 идёт штатно (шаг 2/4), а browser-audio-bridge не отвечает на /healthz. Подготовил перезапуск контейнера и отправил запрос на подтверждение.".into(),
+                ),
+                thinking: vec![
+                    ThinkingStep {
+                        id: "demo-s4".into(),
+                        kind: ThinkingStepKind::Tool,
+                        label: "MCP: engram-tasks.list_tasks".into(),
+                        detail: None,
+                        status: ThinkingStepStatus::Completed,
+                        started_at: now_ms.saturating_sub(58_000),
+                        finished_at: Some(now_ms.saturating_sub(57_860)),
+                        duration_ms: Some(140),
+                    },
+                    ThinkingStep {
+                        id: "demo-s5".into(),
+                        kind: ThinkingStepKind::Command,
+                        label: "Команда: docker ps --filter name=browser-audio-bridge".into(),
+                        detail: None,
+                        status: ThinkingStepStatus::Completed,
+                        started_at: now_ms.saturating_sub(57_860),
+                        finished_at: Some(now_ms.saturating_sub(57_580)),
+                        duration_ms: Some(280),
+                    },
+                    ThinkingStep {
+                        id: "demo-s6".into(),
+                        kind: ThinkingStepKind::Command,
+                        label: "Команда: curl -sf http://127.0.0.1:18098/healthz".into(),
+                        detail: None,
+                        status: ThinkingStepStatus::Failed,
+                        started_at: now_ms.saturating_sub(57_580),
+                        finished_at: Some(now_ms.saturating_sub(57_485)),
+                        duration_ms: Some(95),
+                    },
+                    ThinkingStep {
+                        id: "demo-s7".into(),
+                        kind: ThinkingStepKind::Approval,
+                        label: "Запрос подтверждения: перезапуск browser-audio-bridge".into(),
+                        detail: None,
+                        status: ThinkingStepStatus::Completed,
+                        started_at: now_ms.saturating_sub(57_485),
+                        finished_at: Some(now_ms.saturating_sub(57_425)),
+                        duration_ms: Some(60),
+                    },
+                ],
+                task_ref: None,
+                choices: None,
+            },
+        ];
 
         let demo_tasks = vec![
             BackgroundTaskRecord {

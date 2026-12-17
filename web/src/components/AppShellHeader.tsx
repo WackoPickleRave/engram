@@ -55,9 +55,9 @@ export function AppShellHeader({
           boxShadow: "0 1px 0 rgba(255,255,255,0.65)",
         }}
       >
-        <div className="mx-auto flex max-w-[1360px] items-center justify-between gap-3 px-4 py-2.5 sm:px-6">
+        <div className="mx-auto grid max-w-[1360px] grid-cols-[1fr_auto_1fr] items-center gap-3 px-4 py-2.5 sm:px-6">
           {/* Left: Brand & Hardware LED Status */}
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 justify-self-start">
             <button
               type="button"
               onClick={() => onSelectTab("console")}
@@ -83,16 +83,10 @@ export function AppShellHeader({
             <Badge tone={connTone} led>
               {connLabel}
             </Badge>
-
-            {demoMode && (
-              <Button variant="primary" size="s" onClick={onExitDemo}>
-                Выйти из Demo
-              </Button>
-            )}
           </div>
 
           {/* Center: Desktop 5-section Hardware Segmented Nav */}
-          <nav aria-label="Разделы пульта" className="hidden md:block">
+          <nav aria-label="Разделы пульта" className="hidden justify-self-center md:block">
             <Segmented
               value={activeTab}
               onChange={(val) => onSelectTab(val as NavTabId)}
@@ -130,7 +124,12 @@ export function AppShellHeader({
           </nav>
 
           {/* Right: Quick Actions */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center justify-end gap-2 justify-self-end">
+            {demoMode && (
+              <Button variant="primary" size="s" onClick={onExitDemo}>
+                Выйти из Demo
+              </Button>
+            )}
             {authRequiredBanner && (
               <Button
                 variant="primary"

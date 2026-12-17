@@ -168,6 +168,10 @@ export function App() {
   const isConsoleTab = activeTab === "console";
   const isViewportFill =
     isConsoleTab || (activeTab === "system" && systemSubTab === "logs");
+  const hasDesktopAlert = Boolean(
+    core.stale || core.activitySseDisconnectedBanner || choiceAlert
+  );
+  const hasAnyAlert = hasDesktopAlert || core.demoMode;
 
   return (
     <div
@@ -200,8 +204,12 @@ export function App() {
         />
 
         {/* Compact Status Alert Strip (with quick Demo switch if offline) */}
-        {(core.stale || core.activitySseDisconnectedBanner || choiceAlert || core.demoMode) && (
-          <div className="pt-safe mx-auto w-full max-w-[1360px] shrink-0 space-y-1.5 px-[var(--page-gap)] md:pt-[var(--page-gap)] sm:px-6">
+        {hasAnyAlert && (
+          <div
+            className={`pt-safe mx-auto w-full max-w-[1360px] shrink-0 space-y-1.5 px-[var(--page-gap)] sm:px-6 ${
+              hasDesktopAlert ? "md:pt-[var(--page-gap)]" : "md:hidden"
+            }`}
+          >
             {core.demoMode && (
               <div
                 className="flex items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1.5 text-xs md:hidden"
@@ -308,7 +316,7 @@ export function App() {
         {/* Active View Content (extra bottom padding on mobile for Bottom Tab Bar) */}
         <main
           className={`mx-auto w-full max-w-[1360px] flex-1 px-[var(--page-gap)] sm:px-6 ${
-            core.stale || core.activitySseDisconnectedBanner || choiceAlert || core.demoMode
+            hasAnyAlert
               ? "pt-[var(--page-gap)]"
               : "pt-safe md:pt-[var(--page-gap)]"
           } ${

@@ -40,6 +40,7 @@ const ICON_PATHS = {
   list: 'M6 6H4v2h2V6zm14 0H8v2h12V6zM4 11h2v2H4v-2zm16 0H8v2h12v-2zM4 16h2v2H4v-2zm16 0H8v2h12v-2z',
   lock: 'M15 2H9v2H7v4H4v14h16V8h-3V4h-2V2zm0 2v4H9V4h6zm-6 6h9v10H6V10h3zm4 3h-2v4h2v-4z',
   menu: 'M4 6h16v2H4V6zm0 5h16v2H4v-2zm16 5H4v2h16v-2z',
+  mic: 'M9 2h6v2H9V2zM7 4h2v8H7V4zm8 0h2v8h-2V4zM9 12h6v2H9v-2zm-5-2h2v4H4v-4zm14 0h2v4h-2v-4zM6 14h2v2H6v-2zm10 0h2v2h-2v-2zm-8 2h8v2H8v-2zm3 2h2v2h-2v-2zm-3 2h8v2H8v-2z',
   minus: 'M4 11h16v2H4z',
   'more-horizontal': 'M1 9h6v6H1V9zm2 2v2h2v-2H3zm6-2h6v6H9V9zm2 2v2h2v-2h-2zm6-2h6v6h-6V9zm2 2v2h2v-2h-2z',
   pause: 'M10 4H5v16h5V4zm9 0h-5v16h5V4z',

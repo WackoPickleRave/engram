@@ -12,8 +12,6 @@ export interface WebVoiceResponse {
   error?: string;
 }
 
-const REPLY_AUDIO_STORAGE_KEY = "engram_web_voice_reply_audio";
-
 function pickRecorderMimeType(): string {
   if (typeof MediaRecorder === "undefined") return "";
   const candidates = [
@@ -52,14 +50,6 @@ export function useWebVoiceChat({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState("");
   const [playingEntryId, setPlayingEntryId] = useState<string | null>(null);
-  const [replyAudioEnabled, setReplyAudioEnabled] = useState<boolean>(() => {
-    try {
-      const saved = localStorage.getItem(REPLY_AUDIO_STORAGE_KEY);
-      return saved === null ? true : saved !== "false";
-    } catch {
-      return true;
-    }
-  });
 
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -69,8 +59,6 @@ export function useWebVoiceChat({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activeSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const clipUrlCacheRef = useRef<Map<string, string>>(new Map());
-  const replyAudioRef = useRef(replyAudioEnabled);
-  replyAudioRef.current = replyAudioEnabled;
 
   const isSupported =
     typeof window !== "undefined" &&
@@ -80,18 +68,6 @@ export function useWebVoiceChat({
 
   const isSecureContext =
     typeof window === "undefined" ? true : Boolean(window.isSecureContext);
-
-  const toggleReplyAudio = useCallback(() => {
-    setReplyAudioEnabled((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem(REPLY_AUDIO_STORAGE_KEY, String(next));
-      } catch {
-        // ignore storage errors
-      }
-      return next;
-    });
-  }, []);
 
   /** Synchronously create/resume AudioContext inside a user gesture (required by iOS Safari). */
   const unlockAudio = useCallback(() => {
@@ -197,7 +173,7 @@ export function useWebVoiceChat({
         const headers = buildRequestHeaders({
           "Content-Type": blob.type || "application/octet-stream",
         });
-        const url = `/api/dialogue/voice?reply_audio=${replyAudioRef.current ? "true" : "false"}`;
+        const url = "/api/dialogue/voice?reply_audio=true";
         const res = await fetch(url, {
           method: "POST",
           headers,
@@ -226,7 +202,7 @@ export function useWebVoiceChat({
 
         onCompleted?.();
 
-        if (data.audio_url && replyAudioRef.current) {
+        if (data.audio_url) {
           try {
             await playClipUrl(data.audio_url, null);
           } catch (playErr) {
@@ -238,7 +214,7 @@ export function useWebVoiceChat({
             setStatus("idle");
           }
         } else {
-          if (data.tts_error && replyAudioRef.current) {
+          if (data.tts_error) {
             setError(`Ответ получен текстом (TTS недоступен: ${data.tts_error})`);
           }
           setStatus("idle");
@@ -412,8 +388,6 @@ export function useWebVoiceChat({
     elapsedSec,
     error,
     clearError: () => setError(""),
-    replyAudioEnabled,
-    toggleReplyAudio,
     playingEntryId,
     isSupported,
     isSecureContext,
