@@ -5,9 +5,10 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN set -eux; \
     if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
         sed -i 's/^deb /deb [arch=amd64] /' /etc/apt/sources.list; \
-        printf 'deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports bionic main universe\n' \
-            'deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports bionic-updates main universe\n' \
-            'deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports bionic-security main universe\n' \
+        printf '%s\n' \
+            'deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports bionic main universe' \
+            'deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports bionic-updates main universe' \
+            'deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports bionic-security main universe' \
             > /etc/apt/sources.list.d/armhf-ports.list; \
     fi; \
     dpkg --add-architecture armhf \
