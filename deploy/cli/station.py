@@ -869,6 +869,10 @@ def cmd_station_camilladsp(args: Any, config_path: Path) -> int:
         rebuild=args.rebuild,
         force_config=args.force_config,
     )
+    if config_path.is_file():
+        from .config_store import update_yaml_scalars
+        update_yaml_scalars(config_path, {("station", "room_correction", "url"): f"http://{target.ip}:1235"})
+        print(f"[camilladsp] Updated station.room_correction.url -> http://{target.ip}:1235 in {config_path}")
     return 0
 
 

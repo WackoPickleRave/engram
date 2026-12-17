@@ -159,6 +159,53 @@ def install_ubuntu_apt_packages(packages: Iterable[str]) -> bool:
         return False
 
 
+def ufw_is_enabled() -> bool:
+    """Return True if UFW is installed and enabled in /etc/ufw/ufw.conf (no sudo required)."""
+    if not shutil.which("ufw"):
+        return False
+    conf = Path("/etc/ufw/ufw.conf")
+    if not conf.is_file():
+        return False
+    try:
+        for line in conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.strip().lower() == "enabled=yes":
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def lan_subnet_for_ip(ip: str) -> str:
+    parts = ip.strip().split(".")
+    if len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+        return f"{parts[0]}.{parts[1]}.{parts[2]}.0/24"
+    return "any"
+
+
+def configure_ufw_lan_ports(ports: Iterable[tuple[int, str]], subnet: str) -> bool:
+    """Open configured ENGRAM TCP ports in UFW for the local LAN subnet."""
+    if not shutil.which("ufw"):
+        return False
+    prefix = [] if os.geteuid() == 0 else (["sudo"] if shutil.which("sudo") else [])
+    ok = True
+    seen: set[int] = set()
+    for port, comment in ports:
+        if port in seen or not (1 <= port <= 65535):
+            continue
+        seen.add(port)
+        cmd = prefix + ["ufw", "allow"]
+        if subnet and subnet != "any":
+            cmd.extend(["from", subnet, "to", "any", "port", str(port), "proto", "tcp"])
+        else:
+            cmd.append(f"{port}/tcp")
+        cmd.extend(["comment", comment])
+        print(f"[ufw] {' '.join(cmd)}")
+        res = run_cmd(cmd, check=False)
+        if res.returncode != 0:
+            ok = False
+    return ok
+
+
 def build_web_ui(log_fp: IO[str] | None = None) -> None:
     web_dir = REPO_ROOT / "web"
     if not (web_dir / "package.json").is_file():

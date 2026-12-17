@@ -36,6 +36,7 @@ from .system import (
     UBUNTU_CORE_APT_PKGS,
     build_rust_binaries,
     build_web_ui,
+    configure_ufw_lan_ports,
     docker_compose_base,
     docker_container_status,
     docker_down,
@@ -46,6 +47,7 @@ from .system import (
     install_launchd_agents,
     install_systemd_units,
     install_ubuntu_apt_packages,
+    lan_subnet_for_ip,
     log_file_path,
     probe_http,
     probe_tcp,
@@ -59,6 +61,7 @@ from .system import (
     systemd_unit_dir,
     systemd_unit_name,
     systemd_user_available,
+    ufw_is_enabled,
     which_any,
 )
 from .station import (
@@ -257,6 +260,7 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
     cur_station_mac = str(_dig_yaml(data, "station", "mac", default=""))
     if cur_station_mac.upper() == "AA:BB:CC:DD:EE:FF":
         cur_station_mac = ""
+    cur_room_corr_url = str(_dig_yaml(data, "station", "room_correction", "url", default="") or "").strip()
     cur_esphome_port = int(_dig_yaml(data, "station", "esphome_port", default=6053) or 6053)
     cur_noise_psk = str(_dig_yaml(data, "station", "noise_psk", default=""))
 
@@ -386,11 +390,17 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
         allow_clear=True,
     )
 
+    room_corr_url = cur_room_corr_url
+    if not room_corr_url and station_ip and probe_tcp(station_ip, 1235, timeout=0.6):
+        room_corr_url = f"http://{station_ip}:1235"
+        print(f"• Station 2 room-calibrator (station.room_correction.url): auto-detected {room_corr_url}")
+
     updates: dict[tuple[str, ...], Any] = {
         ("station", "ip"): station_ip or "192.168.x.x",
         ("station", "esphome_port"): esphome_port,
         ("station", "mac"): station_mac or "AA:BB:CC:DD:EE:FF",
         ("station", "noise_psk"): noise_psk,
+        ("station", "room_correction", "url"): room_corr_url,
         ("server", "announce", "public_host"): announce_host or "192.168.x.x",
         ("server", "announce", "public_port"): tts_port,
         ("server", "tts", "public_port"): tts_port,
@@ -452,7 +462,29 @@ def _build_background_setup_steps(
     return steps
 
 
+def _offer_ufw_lan_ports(config_path: Path, host: HostInfo) -> None:
+    if host.os_name != "linux" or not ufw_is_enabled():
+        return
+    data = load_yaml_file(config_path)
+    tts_port = int(_dig_yaml(data, "server", "tts", "public_port", default=18095) or 18095)
+    web_port = int(_dig_yaml(data, "server", "web", "public_port", default=18099) or 18099)
+    ma_port = int(_dig_yaml(data, "media", "music_assistant", "host_port", default=8096) or 8096)
+    subnet = lan_subnet_for_ip(detect_lan_ip())
+    ports = [
+        (tts_port, "ENGRAM LAN TTS"),
+        (web_port, "ENGRAM Web UI"),
+        (ma_port, "ENGRAM Music Assistant"),
+    ]
+    ports_desc = ", ".join(f"{p}/tcp" for p, _ in ports)
+    if _prompt_bool(
+        f"UFW firewall is active. Open configured ENGRAM ports ({ports_desc}) for LAN ({subnet})?",
+        default=True,
+    ):
+        configure_ufw_lan_ports(ports, subnet)
+
+
 def cmd_configure(args: argparse.Namespace) -> int:
+    host = HostInfo.detect()
     config_path = _resolve_config_path(args.config)
     if not config_path.is_file():
         example = REPO_ROOT / "engram.example.yaml"
@@ -460,6 +492,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
         print(f"Created {config_path} from {example.name}.")
     _run_yaml_config_wizard(config_path)
     sync_compose_env_file(config_path, COMPOSE_ENV_FILE)
+    _offer_ufw_lan_ports(config_path, host)
     core_bin = _find_rust_binary("engram-core")
     if core_bin:
         res = subprocess.run([str(core_bin), "--check-config", str(config_path)], check=False)
@@ -602,6 +635,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         if _prompt_bool("Configure core engram.yaml settings now (Station IP, ports, Codex model)?", default=True):
             _run_yaml_config_wizard(config_path)
             sync_compose_env_file(config_path, COMPOSE_ENV_FILE)
+            _offer_ufw_lan_ports(config_path, host)
 
     if bg_task is not None:
         bg_task.wait_with_progress()
