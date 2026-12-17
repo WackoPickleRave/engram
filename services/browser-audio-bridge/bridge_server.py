@@ -716,6 +716,7 @@ class BrowserSessionManager:
         cmd = [
             binary,
             *(["--no-sandbox"] if no_sandbox else []),
+            "--ozone-platform=x11",
             "--no-first-run",
             "--no-default-browser-check",
             "--password-store=basic",
@@ -736,6 +737,10 @@ class BrowserSessionManager:
         env.setdefault("DISPLAY", ":99")
         env.setdefault("PULSE_SINK", "engram_browser")
         env["DBUS_SESSION_BUS_ADDRESS"] = "/dev/null"
+        env.pop("WAYLAND_DISPLAY", None)
+        env.pop("WAYLAND_SOCKET", None)
+        env["XDG_SESSION_TYPE"] = "x11"
+        env["OZONE_PLATFORM"] = "x11"
         os.environ["BROWSER_CDP_URL"] = f"http://127.0.0.1:{internal_port}"
 
         logger.info("Launching browser engine '%s' (%s) with profile %s", engine_id, binary, profile_dir)

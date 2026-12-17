@@ -456,6 +456,11 @@ def build_host_browser_env(
     env["XDG_RUNTIME_DIR"] = str(runtime_dir)
     env["PULSE_SINK"] = "engram_browser"
     env["DISPLAY"] = ":99"
+    # Force Chromium/Brave onto Xvfb X11 even when systemd --user runs inside a Wayland desktop session
+    env.pop("WAYLAND_DISPLAY", None)
+    env.pop("WAYLAND_SOCKET", None)
+    env["XDG_SESSION_TYPE"] = "x11"
+    env["OZONE_PLATFORM"] = "x11"
 
     venv_py = data_dir / "venvs" / "browser-bridge" / "bin" / "python"
     if venv_py.is_file():
