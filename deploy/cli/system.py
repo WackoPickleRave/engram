@@ -174,6 +174,11 @@ def build_rust_binaries(bins: Iterable[str], log_fp: IO[str] | None = None) -> N
     bin_list = list(bins)
     if not bin_list:
         return
+    cargo_bin_dir = Path.home() / ".cargo" / "bin"
+    if cargo_bin_dir.is_dir():
+        cur_path = os.environ.get("PATH", "")
+        if str(cargo_bin_dir) not in cur_path.split(os.pathsep):
+            os.environ["PATH"] = f"{cargo_bin_dir}{os.pathsep}{cur_path}" if cur_path else str(cargo_bin_dir)
     if not shutil.which("cargo"):
         raise RuntimeError("cargo is not installed; install Rust (https://rustup.rs) first.")
     cmd = ["cargo", "build", "--release", "--workspace"]
