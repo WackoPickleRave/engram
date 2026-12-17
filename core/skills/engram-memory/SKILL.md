@@ -23,11 +23,11 @@ Whenever you:
 
 When the owner explicitly asks you to remember, update, or correct an important preference, decision, or project detail:
 1. Search first (`memory_search`) to check whether a broad `topic:*` or `memory:*` node already exists.
-2. **Topic granularity rule:** `topic:*` nodes MUST be broad, durable domains, projects, specific games, or services (e.g., `topic:gta6`, `topic:music`, `topic:browser`, `topic:engram`, `topic:personal`, `topic:smart-home`). Never create a `topic:*` for a single quest, song, or one-off glitch. If no matching broad `topic:*` exists yet, create it with `memory_upsert(group="topic", ...)`.
+2. **Topic granularity rule:** `topic:*` nodes MUST be broad, durable domains, projects, specific games, or services (e.g., `topic:music`, `topic:browser`, `topic:engram`, `topic:personal`, `topic:smart-home`, `topic:projects`). Never create a `topic:*` for a single quest, song, or one-off glitch. If no matching broad `topic:*` exists yet, create it with `memory_upsert(group="topic", ...)`.
 3. Call `memory_upsert` with:
    - `group`: `"memory"` (for concrete durable facts/preferences/fixes) or `"topic"` (for broad themes),
    - `importance`: `0.1..1.0` reflecting how durable and central the fact is,
-   - `tags`: non-empty category + concrete entity tags (e.g. `["игры", "gta6"]`, `["музыка", "браузер", "youtube-music"]`),
+   - `tags`: non-empty category + concrete entity tags (e.g. `["умный-дом", "освещение"]`, `["музыка", "браузер", "youtube-music"]`),
    - `concepts`: 5–10 lowercase Russian/English semantic concepts & synonyms (always including the concrete game/service/project name) with weights `0.1..1.0` so Qdrant sparse search finds it effortlessly,
    - `edges`: **at least one** weighted link (`weight: 0.1..1.0`, `relation: "относится к теме" / "решает проблему" / ...`) to a broad `topic:*` node (never leave orphan `memory:*` nodes without a topic),
    - `supersedes`: list of old `memory:*` IDs if this new fact replaces an outdated preference or setting.

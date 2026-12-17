@@ -1,16 +1,16 @@
 ---
 name: t3-control
-description: Inspect T3 Code threads and workflows, start new tasks, and send messages to running threads on the owner's Mac via engram-t3 CLI.
+description: Inspect T3 Code threads and workflows, start new tasks, and send messages to running threads on the owner's computer via engram-t3 CLI.
 ---
 
 # T3 Code Control (`engram-t3`)
 
-Используй CLI-утилиту `engram-t3` через shell для работы с **T3 Code** на Mac владельца (просмотр запущенных задач/тредов, чтение истории, запуск новых задач, отправка сообщений, просмотр workflows).
+Используй CLI-утилиту `engram-t3` через shell для работы с **T3 Code** на компьютере владельца (просмотр запущенных задач/тредов, чтение истории, запуск новых задач, отправка сообщений, просмотр workflows).
 
 ## Если T3 Code недоступен
 
 Если `engram-t3` вернул `ok: false`:
-- При `reason: "t3_not_running"` спокойно скажи: «Mac на связи, но T3 Code сейчас не запущен».
+- При `reason: "t3_not_running"` спокойно скажи: «Компьютер на связи, но T3 Code сейчас не запущен».
 - При `reason: "bridge_unreachable"` или `"auth_failed"` спокойно скажи: «T3 Code сейчас не в сети» (или «не отвечает»).
 
 ## Основные команды

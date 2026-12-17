@@ -75,7 +75,7 @@ pub fn tools_spec() -> Value {
         },
         {
             "name": "phone_notify",
-            "description": "Send a push notification to the owner's iPhone via Bark (for links, shopping lists, recipes, summaries, codes, or reminders).",
+            "description": "Send a push notification to the owner's phone via Bark (for links, shopping lists, recipes, summaries, codes, or reminders).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

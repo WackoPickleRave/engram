@@ -23,7 +23,7 @@
 
 ## 2. Сетевая изоляция Станции 2 на OpenWrt
 
-Закрываем Станции любой выход в WAN (IPv4 и IPv6), оставляя только LAN (общение с ENGRAM Server / Mac):
+Закрываем Станции любой выход в WAN (IPv4 и IPv6), оставляя только LAN (общение с ENGRAM Server):
 
 ```sh
 # На OpenWrt (подставить STATION_MAC из .env)
@@ -37,16 +37,17 @@ uci set firewall.@rule[-1].target='REJECT'
 uci commit firewall && /etc/init.d/firewall reload
 ```
 
-Проверка: со Станции `ping -c 1 1.1.1.1` и `ping -c 1 213.180.193.230` должны отклоняться, а связь с Mac / роутером в LAN — работать.
+Проверка: со Станции `ping -c 1 1.1.1.1` и `ping -c 1 213.180.193.230` должны отклоняться, а связь с сервером ENGRAM / роутером в LAN — работать.
 
 ---
 
-## 3. Установка Pulsar (`v0.7.0` или новее) с Mac (Apple Silicon)
+## 3. Установка Pulsar (`v0.7.0` или новее) с хоста (Linux / macOS)
 
 ```bash
 mkdir -p /tmp/pulsar-install && cd /tmp/pulsar-install
-curl -fLO https://github.com/Morvex885/pulsar/releases/latest/download/pulsar-macos-arm64.tar.gz
-tar -xzf pulsar-macos-arm64.tar.gz && cd pulsar
+# Выберите архив под вашу ОС/архитектуру (например pulsar-linux-x86_64.tar.gz, pulsar-linux-arm64.tar.gz или pulsar-macos-arm64.tar.gz)
+curl -fLO https://github.com/Morvex885/pulsar/releases/latest/download/pulsar-<os>-<arch>.tar.gz
+tar -xzf pulsar-<os>-<arch>.tar.gz && cd pulsar
 ./pulsar-install --list
 ./pulsar-install "$STATION_IP"
 ```
@@ -66,7 +67,7 @@ tar -xzf pulsar-macos-arm64.tar.gz && cd pulsar
 | 2 | **Сетевая изоляция** | На OpenWrt проверить `grep "src=$STATION_IP " /proc/net/nf_conntrack` (трафик в WAN = 0 пакетов, только LAN) | 0 успешных соединений наружу; `Pulsar` стабильно работает без интернета |
 | 3 | **LED-панель `/dev/fb0` и кнопки** | Нажать сенсорные кнопки (`VOL+`, `VOL-`, `Action`), проверить индикацию состояния, яркость и реакцию на физический переключатель микрофона | Кнопки и LED-панель работают; при физическом mute микрофоны реально глушатся и горит красный индикатор |
 | 4 | **VQE + локальный спотер (тишина)** | Произнести «Алиса» / «Яндекс» с расстояния 1–3 м; принять 16 kHz PCM по `aioesphomeapi` (или через `frontend_probe`) и прослушать запись | Чёткая речь без клиппинга; начало фразы не обрезано (проверить `spotter_get_unhandled_nbytes`) |
-| 5 | **Sendspin + Music Assistant** | Запустить контейнер `ghcr.io/music-assistant/server` на Mac, убедиться, что плеер «Яндекс Станция 2 (Sendspin)» обнаружился автоматически, включить музыку | Чистое lossless-воспроизведение, регулировка громкости и локальные команды («тише», «громче», «пауза») работают |
+| 5 | **Sendspin + Music Assistant** | Запустить контейнер `ghcr.io/music-assistant/server` на сервере ENGRAM, убедиться, что плеер «Яндекс Станция 2 (Sendspin)» обнаружился автоматически, включить музыку | Чистое lossless-воспроизведение, регулировка громкости и локальные команды («тише», «громче», «пауза») работают |
 | 6 | **Ducking + VQE поверх музыки (ключевой гейт!)** | Включить музыку по Sendspin на 60–80% громкости; сказать wake word и продиктовать фразу; одновременно проиграть тестовый WAV через канал `Announce` | Музыка плавно приглушается (не останавливается), в захваченном 16 kHz PCM музыка подавлена эхоподавлением (речь разборчива для STT), после `Announce` громкость музыки плавно возвращается |
 | 7 | **Barge-in** | Во время длинного тестового `Announce` произнести wake word | Текущий `Announce` обрывается, открывается новый голосовой поток |
 | 8 | **Earcons и стабильность** | Проверить наличие/воспроизведение earcons (`.mp3`/`.wav`) и аптайм без утечек памяти за 30+ минут | Нет падений, рестартов или утечки RAM (свободно > 150 МБ) |
@@ -117,7 +118,7 @@ sec="$(uci show firewall | sed -n "s/^\(firewall\.[^.]*\)\.name='ENGRAM-Station-
 - [x] **ESPHome Native API без Home Assistant:** прямое подключение `aioesphomeapi` к `:6053` успешно — `voice_assistant_feature_flags=61` (`VOICE_ASSISTANT | SPEAKER | API_AUDIO | TIMERS | ANNOUNCE`), 23 сущности (`Media Player`, `Microphones`, `Panel`, `Follow-up duration`, `Microphone gain`, `Button`, `Hardware mic mute`, `Illuminance` и др.).
 - [x] **Sendspin:** слушает `ws://192.168.x.x:8928/sendspin` (`Яндекс Станция 2`), анонсируется по mDNS.
 - [x] **Сетевая активность:** `netstat -ntu` показывает **0 внешних соединений**; `auto_update=0` в `/data/pulsar/state.conf`.
-- [x] **Dev-окружение на Mac:** `Python 3.11.8`, `OrbStack/Docker`, `ffmpeg`, `codex-cli 0.171.0-alpha.13.2` (`Logged in using ChatGPT`, `codex app-server` готов).
-- [ ] **Осталось выполнить (требует пароль OpenWrt / дневное время):**
+- [x] **Dev-окружение на хосте:** `Python 3.11+`, `Docker`, `ffmpeg`, `codex-cli` (`Logged in using ChatGPT`, `codex app-server` готов).
+- [ ] **Осталось выполнить:**
   1. Добавить правило `ENGRAM-Station-Block-WAN` на OpenWrt (раздел 2 выше).
   2. Провести живой акустический тест (пункты 4–7 чек-листа): речь + Sendspin-музыка (60–80%) + ducking + barge-in + физический mute.

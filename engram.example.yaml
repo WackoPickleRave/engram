@@ -6,7 +6,7 @@
 # 3. Validate anytime with `make check-config`.
 #
 # Tip: Leave internal service URLs empty ("") to let Docker Compose automatically pick
-# the right addresses for Mac bridge, Linux host-net, or ARM64 prod.
+# the right addresses for macOS Docker bridge, Linux host-net, or ARM64 prod.
 
 station:
   # LAN IP or local hostname/domain of Station 2 (e.g. "192.168.1.42" or "station2.lan")

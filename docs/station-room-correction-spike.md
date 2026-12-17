@@ -186,7 +186,7 @@ Compiled with `arm-linux-gnueabihf-gcc` (`ubuntu:18.04`, max `GLIBC_2.4`), `Puls
 
 ### 2.3 Live Verification Results
 
-- **WebSocket API (`ws://192.168.x.x:1234` from Mac):**
+- **WebSocket API (`ws://192.168.x.x:1234` from LAN host):**
   - `GetVersion`: `3.0.1`
   - `GetState`: `Running`
   - `SetConfig` hot-swap (adding 318.2 Hz `Peaking` +2.42 dB Biquad filter): `Ok`, `GetState` remained `Running`, playback peak rose from `-14.75 dBFS` to `-13.95 dBFS`, then restored to flat bypass `Ok`.

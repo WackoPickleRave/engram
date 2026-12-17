@@ -26,7 +26,7 @@
 ### Предусловия стенда
 1. Станция 2 прошита `Pulsar` (`v0.7.0+`), на OpenWrt активно правило изоляции WAN (`ENGRAM-Station-Block-WAN`).
 2. Заполнена конфигурация `.env` (`STATION_IP`, `STATION_MAC`, при необходимости `ANNOUNCE_PUBLIC_HOST`, `ENGRAM_ADMIN_TOKEN`), выполнен `codex login` (или через Web Codex Device Auth на Dashboard).
-3. Поднят стек: `docker compose up -d --build` (на Mac) или `docker compose -f docker-compose.yml -f deploy/docker-compose.arm64.yml up -d --build` (на Linux aarch64-сервере).
+3. Поднят стек: `docker compose up -d --build` (Docker bridge / macOS) или `docker compose -f docker-compose.yml -f docker-compose.linux.yml up -d --build` (на Linux-сервере с host-сетью).
 
 ### Матрица тест-кейсов
 
