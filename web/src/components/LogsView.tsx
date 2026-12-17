@@ -375,7 +375,7 @@ export function LogsView({
     >
       {/* Controls Bar */}
       <div className="flex shrink-0 flex-wrap items-start gap-x-3 gap-y-2">
-        <div className="max-w-full shrink-0 overflow-x-auto">
+        <div className="order-1 max-w-full shrink-0 overflow-x-auto">
           <Segmented
             label="Уровень"
             size="s"
@@ -396,7 +396,7 @@ export function LogsView({
           />
         </div>
 
-        <div className="min-w-[180px] max-w-full flex-[1_1_200px] sm:w-64 sm:flex-none">
+        <div className="order-3 min-w-0 basis-full sm:order-2 sm:w-64 sm:flex-none sm:basis-auto">
           <Input
             label="Поиск"
             size="s"
@@ -407,7 +407,7 @@ export function LogsView({
           />
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="order-4 flex flex-wrap items-center gap-1.5 sm:order-3">
           <Button
             variant={paused ? "primary" : "secondary"}
             size="s"
@@ -457,7 +457,7 @@ export function LogsView({
           </Button>
         </div>
 
-        <div className="flex shrink-0 items-start gap-3 pt-[2px]">
+        <div className="order-2 ml-auto flex shrink-0 items-start gap-3 pt-[2px] sm:order-4">
           <div className="hidden md:block">
             <Switch
               label="Перенос строк"
