@@ -96,6 +96,14 @@ def _load_config_or_example(config_path: Path, allow_example: bool = False) -> t
     return data, parse_deployment_config(data)
 
 
+def _safe_input(prompt: str) -> str:
+    try:
+        raw = input(prompt)
+    except UnicodeDecodeError:
+        return ""
+    return raw.replace("\ufffd", "")
+
+
 def _prompt_choice(title: str, options: list[tuple[str, str]], default: str) -> str:
     print(f"\n{title}")
     default_idx = 1
@@ -105,7 +113,7 @@ def _prompt_choice(title: str, options: list[tuple[str, str]], default: str) -> 
             default_idx = idx
         print(f"  [{idx}] {key:<10} — {desc}{marker}")
     while True:
-        raw = input(f"Select [1-{len(options)}] (default {default_idx}): ").strip().lower()
+        raw = _safe_input(f"Select [1-{len(options)}] (default {default_idx}): ").strip().lower()
         if not raw:
             return default
         if raw.isdigit():
@@ -121,7 +129,7 @@ def _prompt_choice(title: str, options: list[tuple[str, str]], default: str) -> 
 def _prompt_bool(question: str, default: bool) -> bool:
     hint = "Y/n" if default else "y/N"
     while True:
-        raw = input(f"{question} [{hint}]: ").strip().lower()
+        raw = _safe_input(f"{question} [{hint}]: ").strip().lower()
         if not raw:
             return default
         if raw in {"y", "yes", "д", "да"}:
@@ -212,7 +220,7 @@ def _prompt_field(
     default_display = str(default) if str(default) != "" else "(пусто)"
 
     while True:
-        raw = input(f"  Значение [{default_display}{clear_hint}]: ").strip()
+        raw = _safe_input(f"  Значение [{default_display}{clear_hint}]: ").strip()
         if not raw:
             return default
         if allow_clear and raw == "-":
@@ -1061,7 +1069,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_interactive_stdin() -> None:
+    try:
+        import readline  # noqa: F401  # enables proper UTF-8 backspace & arrow keys in SSH TTYs
+    except Exception:
+        pass
+    try:
+        if hasattr(sys.stdin, "reconfigure"):
+            sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_interactive_stdin()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
