@@ -590,6 +590,7 @@ impl EngramHttpServer {
             .route("/api/tasks/{task_id}/steer", post(handle_task_steer))
             .route("/api/tasks/{task_id}/cancel", post(handle_task_cancel))
             .route("/api/notify/status", get(handle_notify_status))
+            .route("/api/notify/settings", post(handle_notify_settings))
             .route("/api/notify/send", post(handle_notify_send))
             .route("/api/browser/status", get(handle_browser_status))
             .route("/api/browser/select", post(handle_browser_select))
@@ -2789,6 +2790,56 @@ struct NotifySendPayload {
     url: Option<String>,
     copy: Option<String>,
     sound: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NotifySettingsPayload {
+    device_key: String,
+}
+
+async fn handle_notify_settings(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+    body: Result<Json<NotifySettingsPayload>, JsonRejection>,
+) -> Response {
+    if browser_credentials_demo(&state, q.demo.as_deref()) {
+        return browser_credentials_demo_conflict();
+    }
+    let Ok(Json(payload)) = body else {
+        return browser_credentials_bad_request("invalid_json");
+    };
+    let key = payload.device_key.trim().to_string();
+    if key.len() > 256 || key.chars().any(|c| c.is_control()) {
+        return browser_credentials_bad_request("invalid_device_key");
+    }
+    let notifier_opt = state.phone_notifier.read().await.clone();
+    let Some(notifier) = notifier_opt else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({ "ok": false, "error": "phone_notifier_unavailable" })),
+        )
+            .into_response();
+    };
+    if let Err(err) = notifier.update_device_key(key) {
+        warn!("Failed to update Bark device key: {err}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({ "ok": false, "error": "persist_failed" })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "ok": true,
+            "configured": notifier.is_configured(),
+            "provider": notifier.provider_name(),
+        })),
+    )
+        .into_response()
 }
 
 async fn handle_notify_status(State(state): State<ServerAppState>) -> Response {

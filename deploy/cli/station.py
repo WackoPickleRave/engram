@@ -263,7 +263,7 @@ def build_openwrt_wan_block_snippet(mac: str) -> str:
     """Return copy-pasteable OpenWrt UCI commands to isolate Station 2 from WAN."""
     mac_val = mac.strip().upper() if mac.strip() else "<STATION_MAC>"
     return (
-        "# Выполните на роутере OpenWrt по SSH (запрет выхода Станции 2 в WAN, LAN остаётся):\n"
+        "# Run on your OpenWrt router over SSH (blocks Station 2 WAN access while keeping LAN):\n"
         "uci add firewall rule\n"
         "uci set firewall.@rule[-1].name='ENGRAM-Station-Block-WAN'\n"
         "uci set firewall.@rule[-1].src='lan'\n"
@@ -285,7 +285,7 @@ def _prompt_bool(question: str, default: bool) -> bool:
             return True
         if raw in {"n", "no", "н", "нет"}:
             return False
-        print("Ответьте y или n.")
+        print("Please answer y or n.")
 
 
 def resolve_station_target(
@@ -315,10 +315,10 @@ def resolve_station_target(
         if not interactive:
             raise ValueError("Station IP is not configured. Pass --ip <IP> or set station.ip in engram.yaml.")
         while not ip:
-            ip = input("Введите LAN IP или домен Яндекс Станции 2 (например 192.168.1.42 или station2.lan): ").strip()
+            ip = input("Enter Yandex Station 2 LAN IP or hostname (e.g. 192.168.1.42 or station2.lan): ").strip()
 
     if interactive and cli_ssh_port is None:
-        raw_port = input(f"SSH-порт Станции 2 [{ssh_port}]: ").strip()
+        raw_port = input(f"Station 2 SSH port [{ssh_port}]: ").strip()
         if raw_port.isdigit():
             ssh_port = int(raw_port)
 
@@ -378,7 +378,7 @@ fi
     res = ssh_run(target, probe_script, capture=True, check=False, timeout=20)
     if res.returncode != 0:
         raise RuntimeError(
-            f"SSH-подключение к {target.host}:{target.ssh_port} не удалось:\n{(res.stderr or res.stdout).strip()}"
+            f"SSH connection to {target.host}:{target.ssh_port} failed:\n{(res.stderr or res.stdout).strip()}"
         )
     info: dict[str, str] = {}
     for line in res.stdout.splitlines():
@@ -438,9 +438,9 @@ mv /usr/bin/stat.engram.tmp /usr/bin/stat
 """
     res = ssh_run(target, remote_script, input_text=STAT_SHIM_SCRIPT, capture=True, check=False, timeout=25)
     if res.returncode != 0:
-        raise RuntimeError(f"Не удалось установить /usr/bin/stat:\n{(res.stderr or res.stdout).strip()}")
-    print("[OK] Установлен /usr/bin/stat (проверено `stat -Lc '%d:%i' /`).")
-    print("     Откат: ssh -p {port} {host} 'mount -o remount,rw / && rm -f /usr/bin/stat && sync && mount -o remount,ro /'".format(
+        raise RuntimeError(f"Failed to install /usr/bin/stat:\n{(res.stderr or res.stdout).strip()}")
+    print("[OK] Installed /usr/bin/stat (verified `stat -Lc '%d:%i' /`).")
+    print("     Rollback: ssh -p {port} {host} 'mount -o remount,rw / && rm -f /usr/bin/stat && sync && mount -o remount,ro /'".format(
         port=target.ssh_port, host=target.host
     ))
 
@@ -458,8 +458,8 @@ rm -f /usr/bin/stat
 """
     res = ssh_run(target, remote_script, capture=True, check=False, timeout=25)
     if res.returncode != 0:
-        raise RuntimeError(f"Не удалось удалить /usr/bin/stat:\n{(res.stderr or res.stdout).strip()}")
-    print("[OK] Удалён /usr/bin/stat (раздел / возвращён в ro).")
+        raise RuntimeError(f"Failed to remove /usr/bin/stat:\n{(res.stderr or res.stdout).strip()}")
+    print("[OK] Removed /usr/bin/stat (root filesystem remounted ro).")
 
 
 def _download_latest_pulsar_installer(host: HostInfo, tmp_dir: Path) -> Path:
@@ -472,8 +472,8 @@ def _download_latest_pulsar_installer(host: HostInfo, tmp_dir: Path) -> Path:
             release = json.loads(resp.read().decode("utf-8"))
     except urllib.error.URLError as exc:
         raise RuntimeError(
-            f"Не удалось получить список релизов Pulsar ({PULSAR_RELEASES_API}): {exc}\n"
-            "Можно скачать релиз вручную и передать `--pulsar-installer /path/to/pulsar-install`."
+            f"Failed to fetch Pulsar releases ({PULSAR_RELEASES_API}): {exc}\n"
+            "You can download a release manually and pass `--pulsar-installer /path/to/pulsar-install`."
         ) from exc
 
     tag = release.get("tag_name", "latest")
@@ -482,12 +482,12 @@ def _download_latest_pulsar_installer(host: HostInfo, tmp_dir: Path) -> Path:
     if not picked:
         names = ", ".join(str(a.get("name")) for a in assets)
         raise RuntimeError(
-            f"Не найден архив Pulsar {tag} для {host.os_name}/{host.arch}. Доступные ассеты: {names}"
+            f"No Pulsar {tag} archive found for {host.os_name}/{host.arch}. Available assets: {names}"
         )
 
     asset_name, download_url = picked
     archive_path = tmp_dir / asset_name
-    print(f"[pulsar] Скачиваю {tag} ({asset_name})...")
+    print(f"[pulsar] Downloading {tag} ({asset_name})...")
     urllib.request.urlretrieve(download_url, archive_path)
 
     with tarfile.open(archive_path, "r:gz") as tf:
@@ -497,7 +497,7 @@ def _download_latest_pulsar_installer(host: HostInfo, tmp_dir: Path) -> Path:
         if candidate.is_file():
             candidate.chmod(0o755)
             return candidate
-    raise RuntimeError(f"В архиве {asset_name} не найден исполняемый файл `pulsar-install`.")
+    raise RuntimeError(f"Executable `pulsar-install` not found in archive {asset_name}.")
 
 
 def install_pulsar_on_station(
@@ -511,14 +511,14 @@ def install_pulsar_on_station(
         if pulsar_installer:
             installer = Path(pulsar_installer).expanduser().resolve()
             if not installer.is_file():
-                raise FileNotFoundError(f"Указанный pulsar-install не найден: {installer}")
+                raise FileNotFoundError(f"Specified pulsar-install not found: {installer}")
         else:
             installer = _download_latest_pulsar_installer(host, Path(td))
 
-        print(f"[pulsar] Запускаю установку на Станцию {target.ip}...")
+        print(f"[pulsar] Installing onto Station {target.ip}...")
         res = subprocess.run([str(installer), target.ip], cwd=str(installer.parent), check=False)
         if res.returncode != 0:
-            raise RuntimeError(f"pulsar-install завершился с кодом {res.returncode}.")
+            raise RuntimeError(f"pulsar-install exited with status {res.returncode}.")
 
     # Ensure auto_update=0 in /data/pulsar/state.conf (Station must stay strictly offline/LAN-only)
     read_res = ssh_run(
@@ -536,9 +536,9 @@ def install_pulsar_on_station(
         check=False,
     )
     if write_res.returncode != 0:
-        print(f"[WARN] Не удалось записать auto_update=0 в /data/pulsar/state.conf: {write_res.stderr}")
+        print(f"[WARN] Failed to write auto_update=0 to /data/pulsar/state.conf: {write_res.stderr}")
     else:
-        print("[OK] Pulsar установлен, в /data/pulsar/state.conf зафиксировано auto_update=0.")
+        print("[OK] Pulsar installed; set auto_update=0 in /data/pulsar/state.conf.")
 
 
 def _remote_patch_script(
@@ -555,15 +555,15 @@ def _remote_patch_script(
         check=False,
     )
     if read_res.returncode == 42:
-        print(f"[WARN] Файл {remote_path} не найден на Станции — шаг пропущен.")
+        print(f"[WARN] File {remote_path} not found on Station — skipping step.")
         return False
     if read_res.returncode != 0:
-        raise RuntimeError(f"Не удалось прочитать {remote_path}: {read_res.stderr}")
+        raise RuntimeError(f"Failed to read {remote_path}: {read_res.stderr}")
 
     original = read_res.stdout
     patched = transform(original)
     if patched == original:
-        print(f"[OK] {remote_path} уже в актуальном состоянии.")
+        print(f"[OK] {remote_path} is already up to date.")
         return False
 
     remote_apply = f"""
@@ -579,8 +579,8 @@ mv "$TMP" {shlex.quote(remote_path)}
 """
     apply_res = ssh_run(target, remote_apply, input_text=patched, capture=True, check=False)
     if apply_res.returncode != 0:
-        raise RuntimeError(f"Не удалось обновить {remote_path}:\n{(apply_res.stderr or apply_res.stdout).strip()}")
-    print(f"[OK] Обновлён {remote_path} (бэкап сохранён в /data/camilladsp/backups/{backup_name}.*.bak).")
+        raise RuntimeError(f"Failed to update {remote_path}:\n{(apply_res.stderr or apply_res.stdout).strip()}")
+    print(f"[OK] Updated {remote_path} (backup saved in /data/camilladsp/backups/{backup_name}.*.bak).")
     return True
 
 
@@ -598,15 +598,15 @@ def install_camilladsp_on_station(
 
     if rebuild or not (camilla_bin.is_file() and calibrator_bin.is_file()):
         if not shutil.which("docker"):
-            raise RuntimeError("Для кросс-компиляции CamillaDSP / room-calibrator (armhf) нужен Docker.")
+            raise RuntimeError("Docker is required to cross-compile CamillaDSP / room-calibrator (armhf).")
         if rebuild or not camilla_bin.is_file():
-            print("[camilladsp] Кросс-компиляция camilladsp (armhf) через Docker...")
+            print("[camilladsp] Cross-compiling camilladsp (armhf) via Docker...")
             subprocess.run(["bash", str(camilla_dir / "build.sh"), str(bin_dir)], check=True)
         if rebuild or not calibrator_bin.is_file():
-            print("[camilladsp] Кросс-компиляция room-calibrator (armhf) через Docker...")
+            print("[camilladsp] Cross-compiling room-calibrator (armhf) via Docker...")
             subprocess.run(["bash", str(camilla_dir / "build-calibrator.sh"), str(bin_dir)], check=True)
 
-    print(f"[camilladsp] Деплой бинарей и конфигов на {target.host}:{target.ssh_port} (/data/camilladsp)...")
+    print(f"[camilladsp] Deploying binaries and configs to {target.host}:{target.ssh_port} (/data/camilladsp)...")
     env = os.environ.copy()
     env["STATION_HOST"] = target.host
     env["STATION_PORT"] = str(target.ssh_port)
@@ -627,7 +627,7 @@ def install_camilladsp_on_station(
     _remote_patch_script(target, "/data/pulsar/boot.sh", "boot.sh", patch_pulsar_boot_sh)
     _remote_patch_script(target, "/data/pulsar/supervise.sh", "supervise.sh", patch_pulsar_supervise_sh)
 
-    print("[camilladsp] Запускаю watchdog и перезапускаю Pulsar...")
+    print("[camilladsp] Starting watchdog and restarting Pulsar...")
     restart_script = r"""
 set -eu
 if [ -x /data/camilladsp/watchdog.sh ]; then
@@ -639,8 +639,8 @@ if [ -x /data/pulsar/ctl.sh ]; then
 fi
 """
     ssh_run(target, restart_script, capture=True, check=False, timeout=30)
-    print("[OK] CamillaDSP и room-calibrator установлены и подключены к Pulsar.")
-    print("     Откат: `./engram station rollback --camilladsp`")
+    print("[OK] CamillaDSP and room-calibrator installed and hooked into Pulsar.")
+    print("     Rollback: `./engram station rollback --camilladsp`")
 
 
 def run_ssh_hardening(target: StationTarget, *, apply: bool = False, confirm_tested: bool = False) -> int:
@@ -668,8 +668,8 @@ rmdir /tmp/camilladsp-watchdog.lock 2>/dev/null || true
     _remote_patch_script(target, "/data/pulsar/boot.sh", "boot.sh.pre-rollback", unpatch_pulsar_boot_sh)
     _remote_patch_script(target, "/data/pulsar/supervise.sh", "supervise.sh.pre-rollback", unpatch_pulsar_supervise_sh)
     ssh_run(target, "[ -x /data/pulsar/ctl.sh ] && /data/pulsar/ctl.sh restart || true", capture=True, check=False)
-    print("[OK] Хуки CamillaDSP удалены из Pulsar, процессы остановлены, Pulsar перезапущен.")
-    print("     Файлы и бэкапы в /data/camilladsp сохранены (можно удалить вручную при желании).")
+    print("[OK] CamillaDSP hooks removed from Pulsar, processes stopped, Pulsar restarted.")
+    print("     Files and backups in /data/camilladsp were kept (remove manually if desired).")
 
 
 def rollback_pulsar(target: StationTarget, *, remove_stat: bool = False, reboot: bool = False) -> None:
@@ -686,18 +686,18 @@ rm -f /etc/init.d/S99zpulsar
 """
     res = ssh_run(target, remote_script, capture=True, check=False, timeout=25)
     if res.returncode != 0:
-        raise RuntimeError(f"Ошибка при удалении S99zpulsar:\n{(res.stderr or res.stdout).strip()}")
+        raise RuntimeError(f"Error removing S99zpulsar:\n{(res.stderr or res.stdout).strip()}")
 
     ssh_run(target, "rm -rf /data/pulsar", capture=True, check=False, timeout=20)
     if remove_stat:
         remove_stat_shim(target)
 
-    print("[OK] Pulsar отключён и удалён (защита OTA yandex-noupdate.sh, SSH и root сохранены).")
+    print("[OK] Pulsar disabled and removed (OTA guard yandex-noupdate.sh, SSH, and root preserved).")
     if reboot:
-        print("Отправляю команду reboot на Станцию 2...")
+        print("Sending reboot command to Station 2...")
         ssh_run(target, "reboot", capture=True, check=False, timeout=10)
     else:
-        print("Выполните перезагрузку Станции (`ssh -p {port} {host} reboot`), чтобы вернуться на стоковую прошивку.".format(
+        print("Reboot Station 2 (`ssh -p {port} {host} reboot`) to return to stock firmware.".format(
             port=target.ssh_port, host=target.host
         ))
 
@@ -710,7 +710,7 @@ def cmd_station_status(args: Any, config_path: Path) -> int:
         cli_ssh_user=args.ssh_user,
         interactive=False,
     )
-    print(f"Проверка Яндекс Станции 2 ({target.host}:{target.ssh_port})...")
+    print(f"Inspecting Yandex Station 2 ({target.host}:{target.ssh_port})...")
     info = probe_station_state(target)
 
     esphome_ok = probe_tcp(target.ip, target.esphome_port, timeout=1.5)
@@ -753,18 +753,18 @@ def cmd_station_setup(args: Any, config_path: Path) -> int:
         interactive=True,
     )
 
-    print(f"\n=== Подготовка Яндекс Станции 2 ({target.host}:{target.ssh_port}) ===")
+    print(f"\n=== Yandex Station 2 Provisioning ({target.host}:{target.ssh_port}) ===")
     info = probe_station_state(target)
     detected_mac = info.get("MAC") or target.mac
-    print(f"  Прошивка:  {info.get('FIRMWARE', 'unknown')}")
-    print(f"  MAC:       {detected_mac or 'не определён'}")
-    print(f"  Память:    RAM free {info.get('MEM_FREE', '?')}, /data free {info.get('DATA_FREE', '?')}")
+    print(f"  Firmware:  {info.get('FIRMWARE', 'unknown')}")
+    print(f"  MAC:       {detected_mac or 'not detected'}")
+    print(f"  Memory:    RAM free {info.get('MEM_FREE', '?')}, /data free {info.get('DATA_FREE', '?')}")
     print(f"  OTA guard: {info.get('OTA_GUARD', 'missing')}")
 
     if info.get("OTA_GUARD") == "missing":
-        print("\n[WARN] На Станции не найден /data/opt/yandex-noupdate.sh!")
-        print("       Рекомендуется сначала включить защиту от OTA и заблокировать WAN на роутере.")
-        if not _prompt_bool("Продолжить настройку Станции несмотря на отсутствие yandex-noupdate.sh?", default=False):
+        print("\n[WARN] /data/opt/yandex-noupdate.sh was not found on Station 2!")
+        print("       Enabling OTA protection and blocking WAN on your router first is recommended.")
+        if not _prompt_bool("Continue Station setup despite missing yandex-noupdate.sh?", default=False):
             return 1
 
     # Save detected station.ip / station.mac into engram.yaml if present
@@ -772,44 +772,44 @@ def cmd_station_setup(args: Any, config_path: Path) -> int:
         updates: dict[tuple[str, ...], Any] = {("station", "ip"): target.ip}
         if detected_mac:
             updates[("station", "mac")] = detected_mac.upper()
-        if _prompt_bool(f"Сохранить station.ip ({target.ip}) и MAC в {config_path.name}?", default=True):
+        if _prompt_bool(f"Save station.ip ({target.ip}) and MAC to {config_path.name}?", default=True):
             update_yaml_scalars(config_path, updates)
 
     # Step 1: Backup stock & current files locally
-    print("\n[Шаг 1/6] Бэкап файлов Станции в backups/station2/ (игнорируется Git)...")
+    print("\n[Step 1/6] Backing up Station files to backups/station2/ (gitignored)...")
     saved = backup_station_files(target)
     if saved:
-        print(f"  Сохранено файлов: {len(saved)} ({', '.join(p.name for p in saved)})")
+        print(f"  Saved {len(saved)} files ({', '.join(p.name for p in saved)})")
     else:
-        print("  Существующие .orig бэкапы уже на месте.")
+        print("  Existing .orig backups are already in place.")
 
     # Step 2: /usr/bin/stat shim
-    print("\n[Шаг 2/6] Проверка POSIX-шима /usr/bin/stat (нужен для Pulsar на BusyBox)...")
+    print("\n[Step 2/6] Checking POSIX /usr/bin/stat shim (required for Pulsar on BusyBox)...")
     if info.get("STAT_SHIM") == "ok":
-        print("  [OK] `stat -Lc '%d:%i' /` уже работает.")
+        print("  [OK] `stat -Lc '%d:%i' /` already works.")
     else:
-        print("  В BusyBox Станции 2 отсутствует апплет `stat`, без него `supervise.sh` Pulsar падает при старте.")
-        print("  Будет выполнено: remount / rw -> запись /usr/bin/stat -> проверка -> remount / ro.")
-        if _prompt_bool("Установить /usr/bin/stat на Станцию 2?", default=True):
+        print("  Station 2 BusyBox lacks the `stat` applet, which causes Pulsar `supervise.sh` to fail on startup.")
+        print("  Will run: remount / rw -> write /usr/bin/stat -> verify -> remount / ro.")
+        if _prompt_bool("Install /usr/bin/stat onto Station 2?", default=True):
             install_stat_shim(target)
         else:
-            print("  Пропущено. Установка Pulsar может не стартовать без /usr/bin/stat.")
+            print("  Skipped. Pulsar may fail to start without /usr/bin/stat.")
 
     # Step 3: Pulsar
     if not args.skip_pulsar:
-        print("\n[Шаг 3/6] Установка Pulsar (отключает maind/Алису, поднимает локальный ESPHome + Sendspin)...")
+        print("\n[Step 3/6] Installing Pulsar (disables maind/Alice, starts local ESPHome + Sendspin)...")
         already = info.get("PULSAR_BIN") == "present"
         prompt_msg = (
-            "Pulsar уже установлен (/data/pulsar/pulsar). Переустановить / обновить его?"
+            "Pulsar is already installed (/data/pulsar/pulsar). Reinstall / update it?"
             if already
-            else "Скачать и установить последнюю версию Pulsar на Станцию 2?"
+            else "Download and install the latest Pulsar release onto Station 2?"
         )
         if _prompt_bool(prompt_msg, default=not already):
             install_pulsar_on_station(target, host, pulsar_installer=args.pulsar_installer)
         else:
             # Still ensure auto_update=0 if Pulsar is present
             if already and info.get("PULSAR_AUTO_UPDATE") != "0":
-                if _prompt_bool("Зафиксировать `auto_update=0` в /data/pulsar/state.conf?", default=True):
+                if _prompt_bool("Set `auto_update=0` in /data/pulsar/state.conf?", default=True):
                     read_res = ssh_run(target, "cat /data/pulsar/state.conf 2>/dev/null || true", capture=True)
                     updated = set_state_conf_key(read_res.stdout or "", "auto_update", "0")
                     ssh_run(
@@ -819,38 +819,38 @@ def cmd_station_setup(args: Any, config_path: Path) -> int:
                         capture=True,
                         check=True,
                     )
-                    print("  [OK] Записано auto_update=0.")
+                    print("  [OK] Set auto_update=0.")
 
     # Step 4: CamillaDSP + room-calibrator
     if not args.skip_camilladsp:
-        print("\n[Шаг 4/6] Установка CamillaDSP + room-calibrator (выравнивание громкости и рум-коррекция)...")
-        print("  Ставится в /data/camilladsp (не трогает /etc/asound.conf и /system), патчит boot.sh и supervise.sh с бэкапом.")
+        print("\n[Step 4/6] Installing CamillaDSP + room-calibrator (loudness leveling & room EQ)...")
+        print("  Installs into /data/camilladsp (leaves /etc/asound.conf and /system untouched), patches boot.sh & supervise.sh with backups.")
         already_dsp = info.get("CAMILLA_BIN") == "present" and info.get("CALIBRATOR_BIN") == "present"
         if _prompt_bool(
-            "Обновить/переустановить CamillaDSP + room-calibrator?" if already_dsp else "Собрать и установить CamillaDSP + room-calibrator?",
+            "Update/reinstall CamillaDSP + room-calibrator?" if already_dsp else "Build and install CamillaDSP + room-calibrator?",
             default=not already_dsp,
         ):
             install_camilladsp_on_station(target, bin_dir=Path(args.bin_dir), rebuild=args.rebuild)
 
     # Step 5: SSH Hardening
     if not args.skip_ssh_hardening:
-        print("\n[Шаг 5/6] Проверка безопасности SSH (Dropbear -B / вход без пароля)...")
+        print("\n[Step 5/6] Checking SSH security (Dropbear -B / blank password login)...")
         if info.get("DROPBEAR_SSH") == "hardened":
-            print("  [OK] Dropbear уже защищён (флаг -B отсутствует).")
+            print("  [OK] Dropbear is already hardened (-B flag absent).")
         else:
             rc = run_ssh_hardening(target, apply=False)
             if rc == 0 and _prompt_bool(
-                "Убрать флаг -B (запретить пустой пароль SSH)? Убедитесь, что вход по SSH-ключу уже проверен!",
+                "Remove -B flag (disable blank SSH password)? Make sure SSH key login is already tested!",
                 default=False,
             ):
-                if _prompt_bool("Подтверждаете, что вход по SSH-ключу на Станцию 2 уже протестирован?", default=False):
+                if _prompt_bool("Confirm you have already verified SSH key login to Station 2?", default=False):
                     run_ssh_hardening(target, apply=True, confirm_tested=True)
 
     # Step 6: OpenWrt WAN isolation reminder
-    print("\n[Шаг 6/6] Сетевая изоляция Станции 2 (WAN -> REJECT на роутере OpenWrt):")
+    print("\n[Step 6/6] Station 2 network isolation (WAN -> REJECT on OpenWrt router):")
     print(build_openwrt_wan_block_snippet(detected_mac))
 
-    print("Финальная проверка состояния Станции:")
+    print("Final Station 2 status check:")
     return cmd_station_status(args, config_path)
 
 
@@ -900,23 +900,23 @@ def cmd_station_rollback(args: Any, config_path: Path) -> int:
         interactive=True,
     )
     if not (args.camilladsp or args.pulsar or args.stat_shim):
-        print("Укажите цель отката: --camilladsp, --pulsar или --stat-shim.", file=sys.stderr)
+        print("Specify a rollback target: --camilladsp, --pulsar, or --stat-shim.", file=sys.stderr)
         return 2
 
     if args.pulsar:
-        print(f"ВНИМАНИЕ: будет отключён и удалён Pulsar на {target.host}:{target.ssh_port} (Станция вернётся к стоковому maind).")
-        if not args.yes and not _prompt_bool("Продолжить полный откат Pulsar?", default=False):
+        print(f"WARNING: Pulsar will be disabled and removed on {target.host}:{target.ssh_port} (Station will return to stock maind).")
+        if not args.yes and not _prompt_bool("Continue full Pulsar rollback?", default=False):
             return 1
         rollback_pulsar(target, remove_stat=args.stat_shim, reboot=args.reboot)
         return 0
 
     if args.camilladsp:
-        if not args.yes and not _prompt_bool("Откатить CamillaDSP и убрать хуки из Pulsar?", default=True):
+        if not args.yes and not _prompt_bool("Roll back CamillaDSP and remove hooks from Pulsar?", default=True):
             return 1
         rollback_camilladsp(target)
 
     if args.stat_shim:
-        if not args.yes and not _prompt_bool("Удалить /usr/bin/stat со Станции 2?", default=False):
+        if not args.yes and not _prompt_bool("Remove /usr/bin/stat from Station 2?", default=False):
             return 1
         remove_stat_shim(target)
     return 0

@@ -81,8 +81,12 @@ class VaultTests(unittest.TestCase):
                     if domain:
                         self.assertTrue(vault.host_covered_by(domain, data["host"]))
         self.assertFalse(vault.host_covered_by("com", "example.com"))
+        self.assertFalse(vault.host_covered_by("co.uk", "shop.co.uk"))
+        self.assertFalse(vault.host_covered_by("github.io", "user.github.io"))
         self.assertFalse(vault.host_covered_by("192.0.2.1", "www.192.0.2.1"))
         self.assertFalse(vault.host_covered_by("iam.example.com", "example.com"))
+        status, err = vault.create_entry({"domain": "co.uk", "login": "u", "password": PLACEHOLDER})
+        self.assertEqual((status, err["error"]), (400, "invalid_domain"))
 
     def test_file_validation(self):
         # A missing file is an empty vault, a broken one is unavailable (never clobbered).

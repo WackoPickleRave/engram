@@ -132,6 +132,11 @@ body {
   }
 }
 
+/* Minimum usable height for viewport-filling views (Console, Logs) on landscape phones & short windows */
+.viewport-fill-shell {
+  height: max(100dvh, 640px);
+}
+
 /* Subtle scrollbars */
 ::-webkit-scrollbar {
   width: 6px;

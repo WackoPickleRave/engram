@@ -393,8 +393,17 @@ async fn main() -> anyhow::Result<()> {
         config.dialogue.notify_max_queue_size,
     ));
 
-    let phone_notifier: Arc<dyn engram_core::notify::PhoneNotifier> =
-        Arc::new(engram_core::notify::BarkNotifier::new(config.bark.clone())?);
+    let bark_settings_file = config
+        .voice
+        .voice_settings_file
+        .parent()
+        .map(|p| p.join("bark_settings.json"));
+    let phone_notifier: Arc<dyn engram_core::notify::PhoneNotifier> = Arc::new(
+        engram_core::notify::BarkNotifier::new_with_settings_file(
+            config.bark.clone(),
+            bark_settings_file,
+        )?,
+    );
     if phone_notifier.is_configured() {
         info!(
             "Phone notifications enabled: provider={}, server={}, background_tasks={}",

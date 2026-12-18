@@ -186,6 +186,6 @@ deployment:
     core: "host"            # host | docker
     browser: "host"         # host | docker
     ml_worker: "docker"     # host | docker
-    t3_bridge: "auto"       # auto (on in docker mode, off in hybrid) | host | disabled
+    t3_bridge: "auto"       # auto (on in docker mode or if local `t3` CLI is installed) | host | disabled
   autostart: false          # true = install/enable systemd (Linux) or launchd (macOS) units
   data_dir: ""              # empty = ~/.local/share/engram for host-mode state/logs/venvs

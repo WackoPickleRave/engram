@@ -6,8 +6,10 @@ import importlib.util
 import io
 import logging
 import os
+import shutil
 import threading
 import time
+import urllib.request
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +18,22 @@ from typing import Any
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+SILERO_TTS_RU_V4_URL = "https://models.silero.ai/models/tts/ru/v4_ru.pt"
+
+
+def _download_file_atomic(url: str, dest: Path, *, timeout_sec: float = 60.0) -> bool:
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with urllib.request.urlopen(url, timeout=timeout_sec) as resp, tmp.open("wb") as out:
+            shutil.copyfileobj(resp, out)
+        tmp.replace(dest)
+        return True
+    except Exception as exc:
+        logger.warning("Failed to download %s -> %s: %s", url, dest, exc)
+        tmp.unlink(missing_ok=True)
+        return False
 
 
 def resolve_tts_num_threads() -> int:
@@ -103,17 +121,22 @@ class SileroTTS:
             if self._models_dir is not None:
                 self._models_dir.mkdir(parents=True, exist_ok=True)
                 local_pt = self._models_dir / "v4_ru.pt"
+                if not local_pt.is_file():
+                    logger.info("Downloading Silero TTS v4_ru weights to %s ...", local_pt)
+                    _download_file_atomic(SILERO_TTS_RU_V4_URL, local_pt, timeout_sec=60.0)
                 if local_pt.is_file():
                     self._model = torch.package.PackageImporter(str(local_pt)).load_pickle(
                         "tts_models", "model"
                     )
                     self._model.to(torch.device("cpu"))
                     return self._model
+                torch.hub.set_dir(str(self._models_dir / "torch_hub"))
             model, _ = torch.hub.load(
                 repo_or_dir="snakers4/silero-models",
                 model="silero_tts",
                 language="ru",
                 speaker="v4_ru",
+                trust_repo=True,
             )
             model.to(torch.device("cpu"))
             self._model = model

@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from deploy.cli.config_store import (
     DeploymentConfig,
@@ -19,14 +20,22 @@ from deploy.cli.config_store import (
 
 class DeploymentTopologyTests(unittest.TestCase):
     def test_hybrid_default_topology(self) -> None:
-        dep = parse_deployment_config({})
-        self.assertEqual(dep.mode, "hybrid")
-        self.assertEqual(dep.host_services(), ["browser", "core"])
-        self.assertEqual(
-            dep.docker_services(),
-            ["music-assistant", "engram-qdrant", "engram-bark", "engram-ml-worker"],
-        )
-        self.assertFalse(dep.t3_bridge_enabled())
+        with patch("deploy.cli.config_store.has_local_t3_cli", return_value=False):
+            dep = parse_deployment_config({})
+            self.assertEqual(dep.mode, "hybrid")
+            self.assertEqual(dep.host_services(), ["browser", "core"])
+            self.assertEqual(
+                dep.docker_services(),
+                ["music-assistant", "engram-qdrant", "engram-bark", "engram-ml-worker"],
+            )
+            self.assertFalse(dep.t3_bridge_enabled())
+
+    def test_hybrid_enables_t3_bridge_auto_when_t3_cli_installed(self) -> None:
+        with patch("deploy.cli.config_store.has_local_t3_cli", return_value=True):
+            dep = parse_deployment_config({})
+            self.assertEqual(dep.mode, "hybrid")
+            self.assertTrue(dep.t3_bridge_enabled())
+            self.assertEqual(dep.host_services(), ["browser", "t3-bridge", "core"])
 
     def test_docker_mode_enables_t3_bridge_auto(self) -> None:
         dep = parse_deployment_config({"deployment": {"mode": "docker"}})

@@ -176,7 +176,7 @@ export function App() {
   return (
     <div
       className={`relative ${
-        isViewportFill ? "h-dvh overflow-hidden" : "min-h-dvh"
+        isViewportFill ? "viewport-fill-shell overflow-x-clip" : "min-h-dvh"
       }`}
     >
       <LedBackground
@@ -187,7 +187,7 @@ export function App() {
       {/* Main Platinum Console Shell */}
       <div
         className={`relative z-10 flex flex-col ${
-          isViewportFill ? "h-dvh overflow-hidden" : "min-h-dvh"
+          isViewportFill ? "viewport-fill-shell overflow-hidden" : "min-h-dvh"
         }`}
       >
         <AppShellHeader

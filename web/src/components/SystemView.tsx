@@ -37,7 +37,6 @@ const DEFAULT_DIALOGUE: DialogueSettings = {
 export type SystemSubTab =
   | "voice_audio"
   | "browser_cast"
-  | "credentials"
   | "services_account"
   | "logs";
 
@@ -82,6 +81,13 @@ export function SystemView({
   const [codexErr, setCodexErr] = useState("");
   const [voiceFeedback, setVoiceFeedback] = useState("");
 
+  const [barkConfigured, setBarkConfigured] = useState(false);
+  const [barkServerUrl, setBarkServerUrl] = useState("");
+  const [barkKeyInput, setBarkKeyInput] = useState("");
+  const [barkBusy, setBarkBusy] = useState(false);
+  const [barkFeedback, setBarkFeedback] = useState("");
+  const [barkFeedbackError, setBarkFeedbackError] = useState(false);
+
   const [dialogue, setDialogue] = useState<DialogueSettings>(DEFAULT_DIALOGUE);
   const [dialogueFeedback, setDialogueFeedback] = useState("");
 
@@ -104,6 +110,75 @@ export function SystemView({
   useEffect(() => {
     setTokenInput(token);
   }, [token]);
+
+  const loadBarkStatus = useCallback(async () => {
+    if (isDemoActive) return;
+    const res = await apiFetch<{
+      ok?: boolean;
+      configured?: boolean;
+      server_url?: string;
+    }>("/api/notify/status", { demoMode, onUnauthorized });
+    if (res.ok && res.data) {
+      setBarkConfigured(Boolean(res.data.configured));
+      setBarkServerUrl(res.data.server_url || "");
+    }
+  }, [demoMode, isDemoActive, onUnauthorized]);
+
+  useEffect(() => {
+    if (subTab === "services_account") {
+      void loadBarkStatus();
+    }
+  }, [subTab, loadBarkStatus]);
+
+  const saveBarkKey = async (nextKey: string) => {
+    if (barkBusy || isDemoActive) return;
+    setBarkBusy(true);
+    setBarkFeedback("");
+    setBarkFeedbackError(false);
+    const res = await apiFetch<{ ok?: boolean; configured?: boolean; error?: string }>(
+      "/api/notify/settings",
+      {
+        method: "POST",
+        body: { device_key: nextKey.trim() },
+        demoMode,
+        onUnauthorized,
+      }
+    );
+    setBarkBusy(false);
+    if (res.ok && res.data?.ok) {
+      const configured = Boolean(res.data.configured);
+      setBarkConfigured(configured);
+      setBarkKeyInput("");
+      setBarkFeedback(configured ? "Токен Bark сохранён" : "Токен Bark очищен");
+      onRefreshStatus();
+    } else if (!res.unauthorized) {
+      setBarkFeedbackError(true);
+      setBarkFeedback(res.data?.error || res.error || "Не удалось сохранить токен Bark");
+    }
+  };
+
+  const sendBarkTest = async () => {
+    if (barkBusy || isDemoActive) return;
+    setBarkBusy(true);
+    setBarkFeedback("");
+    setBarkFeedbackError(false);
+    const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/notify/send", {
+      method: "POST",
+      body: {
+        title: "ENGRAM",
+        body: "Тестовое уведомление Bark работает!",
+      },
+      demoMode,
+      onUnauthorized,
+    });
+    setBarkBusy(false);
+    if (res.ok && res.data?.ok) {
+      setBarkFeedback("Тестовое уведомление отправлено на телефон");
+    } else if (!res.unauthorized) {
+      setBarkFeedbackError(true);
+      setBarkFeedback(res.data?.error || res.error || "Не удалось отправить уведомление");
+    }
+  };
 
   const loadDialogue = useCallback(async () => {
     const res = await apiFetch<{ settings?: DialogueSettings }>("/api/dialogue/settings", {
@@ -334,7 +409,6 @@ export function SystemView({
           tabs={[
             { value: "voice_audio", label: "Голос и Аудио" },
             { value: "browser_cast", label: "Браузер & Cast" },
-            { value: "credentials", label: "Пароли" },
             { value: "services_account", label: "Сервисы и Аккаунт" },
             { value: "logs", label: "Логи" },
           ]}
@@ -343,14 +417,6 @@ export function SystemView({
 
       {subTab === "browser_cast" && (
         <BrowserView
-          demoMode={demoMode}
-          isDemoActive={isDemoActive}
-          onUnauthorized={onUnauthorized}
-        />
-      )}
-
-      {subTab === "credentials" && (
-        <CredentialsView
           demoMode={demoMode}
           isDemoActive={isDemoActive}
           onUnauthorized={onUnauthorized}
@@ -699,9 +765,11 @@ export function SystemView({
       )}
 
       {subTab === "services_account" && (
-        <div className="grid grid-cols-1 gap-[var(--page-gap)] lg:grid-cols-2">
-          {/* Codex Auth & Operator Token */}
-          <Card
+        <div className="grid grid-cols-1 items-start gap-[var(--page-gap)] lg:grid-cols-2">
+          {/* Left column: Codex Auth, Bark Push Notifications, and Site Credentials Vault */}
+          <div className="flex flex-col gap-[var(--page-gap)]">
+            {/* Codex Auth & Operator Token */}
+            <Card
             label="ДОСТУП И АВТОРИЗАЦИЯ"
             title="Codex (ChatGPT) и токен"
             action={
@@ -832,6 +900,96 @@ export function SystemView({
               )}
             </div>
           </Card>
+
+            {/* Bark iPhone/Phone Push Notifications */}
+            <Card
+              label="УВЕДОМЛЕНИЯ"
+              title="Пуш-уведомления (Bark)"
+              action={
+                <Badge tone={barkConfigured ? "positive" : "neutral"} led>
+                  {barkConfigured ? "Настроен" : "Не настроен"}
+                </Badge>
+              }
+            >
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (barkKeyInput.trim()) void saveBarkKey(barkKeyInput);
+                }}
+                className="space-y-2.5"
+                autoComplete="off"
+              >
+                <Input
+                  label="Bark Device Key"
+                  type="password"
+                  value={barkKeyInput}
+                  onChange={setBarkKeyInput}
+                  placeholder={
+                    barkConfigured
+                      ? "•••••••• (введите новый, чтобы заменить)"
+                      : "Ключ устройства из приложения Bark"
+                  }
+                  hint={
+                    barkServerUrl
+                      ? `Сервер: ${barkServerUrl} (прокси /bark)`
+                      : "Скопируйте ключ устройства из приложения Bark на телефоне"
+                  }
+                  disabled={isDemoActive || barkBusy}
+                  autoComplete="off"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="s"
+                    disabled={isDemoActive || barkBusy || !barkKeyInput.trim()}
+                  >
+                    Сохранить
+                  </Button>
+                  {barkConfigured && (
+                    <>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="s"
+                        disabled={isDemoActive || barkBusy}
+                        onClick={() => void sendBarkTest()}
+                      >
+                        Тест
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="s"
+                        disabled={isDemoActive || barkBusy}
+                        onClick={() => void saveBarkKey("")}
+                      >
+                        Очистить
+                      </Button>
+                    </>
+                  )}
+                </div>
+                {barkFeedback && (
+                  <div
+                    className={`text-xs font-medium ${
+                      barkFeedbackError ? "text-[var(--negative)]" : "text-[var(--positive)]"
+                    }`}
+                    aria-live="polite"
+                  >
+                    {barkFeedback}
+                  </div>
+                )}
+              </form>
+            </Card>
+
+            {/* Browser Credentials Vault */}
+            <CredentialsView
+              embedded
+              demoMode={demoMode}
+              isDemoActive={isDemoActive}
+              onUnauthorized={onUnauthorized}
+            />
+          </div>
 
           {/* Services Health, Station 2 & System Config */}
           <Card

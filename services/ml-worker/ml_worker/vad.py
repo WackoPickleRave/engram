@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import shutil
+import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
@@ -12,6 +14,10 @@ from typing import Any
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+SILERO_VAD_ONNX_URL = (
+    "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
+)
 
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 512  # 32 ms @ 16 kHz
@@ -90,6 +96,7 @@ class SileroVADEngine:
         no_speech_timeout_sec: float = 6.0,
         max_utterance_sec: float = 45.0,
         max_sessions: int = 4,
+        auto_download: bool = True,
     ) -> None:
         self._models_dir = models_dir
         self._threshold = threshold
@@ -98,6 +105,7 @@ class SileroVADEngine:
         self._no_speech_timeout_ms = no_speech_timeout_sec * 1000.0
         self._max_utterance_ms = max_utterance_sec * 1000.0
         self._max_sessions = max(1, max_sessions)
+        self._auto_download = auto_download
 
         self._session: Any | None = None
         self._input_names: set[str] = set()
@@ -118,6 +126,20 @@ class SileroVADEngine:
         if self._models_dir is None:
             return
         model_path = self._models_dir / "silero_vad.onnx"
+        if not model_path.is_file() and self._auto_download:
+            tmp_path = model_path.with_suffix(".onnx.tmp")
+            try:
+                model_path.parent.mkdir(parents=True, exist_ok=True)
+                logger.info("Downloading Silero VAD ONNX weights to %s ...", model_path)
+                with (
+                    urllib.request.urlopen(SILERO_VAD_ONNX_URL, timeout=30.0) as resp,
+                    tmp_path.open("wb") as out,
+                ):
+                    shutil.copyfileobj(resp, out)
+                tmp_path.replace(model_path)
+            except Exception as exc:
+                logger.warning("Failed to download Silero VAD ONNX (%s); using energy fallback.", exc)
+                tmp_path.unlink(missing_ok=True)
         if not model_path.is_file():
             logger.info(
                 "Silero VAD ONNX weights not found at %s; using RMS energy fallback.",

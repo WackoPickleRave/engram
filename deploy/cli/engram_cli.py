@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -774,40 +775,188 @@ def cmd_restart(args: argparse.Namespace) -> int:
     return cmd_up(args)
 
 
-def _git_head_sha() -> str | None:
+_SEMVER_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$")
+
+
+def parse_semver_tag(tag: str) -> tuple[int, int, int, str] | None:
+    """Parse a release tag like `v0.2.1` or `0.2.1-rc1` into (major, minor, patch, prerelease)."""
+    m = _SEMVER_TAG_RE.match(tag.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4) or "")
+
+
+def select_latest_release_tag(tags: list[str]) -> str | None:
+    """Return the highest stable semver tag (preferring non-prerelease tags)."""
+    stable: list[tuple[tuple[int, int, int], str]] = []
+    prerelease: list[tuple[tuple[int, int, int, str], str]] = []
+    for raw in tags:
+        tag = raw.strip()
+        parsed = parse_semver_tag(tag)
+        if not parsed:
+            continue
+        major, minor, patch, pre = parsed
+        if not pre:
+            stable.append(((major, minor, patch), tag))
+        else:
+            prerelease.append(((major, minor, patch, pre), tag))
+    if stable:
+        stable.sort(key=lambda item: item[0])
+        return stable[-1][1]
+    if prerelease:
+        prerelease.sort(key=lambda item: item[0])
+        return prerelease[-1][1]
+    return None
+
+
+def resolve_requested_tag(requested: str, tags: list[str]) -> str | None:
+    """Match a user-supplied release version (`0.2.0` or `v0.2.0`) against available git tags."""
+    cleaned = requested.strip()
+    if not cleaned:
+        return None
+    tag_set = {t.strip() for t in tags if t.strip()}
+    if cleaned in tag_set:
+        return cleaned
+    if not cleaned.startswith("v") and f"v{cleaned}" in tag_set:
+        return f"v{cleaned}"
+    if cleaned.startswith("v") and cleaned[1:] in tag_set:
+        return cleaned[1:]
+    return None
+
+
+def _git_output(git_args: list[str], *, cwd: Path = REPO_ROOT) -> tuple[int, str]:
     res = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=str(REPO_ROOT),
+        ["git", *git_args],
+        cwd=str(cwd),
         capture_output=True,
         text=True,
         check=False,
     )
-    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+    return res.returncode, res.stdout.strip()
+
+
+def _git_head_sha(*, cwd: Path = REPO_ROOT) -> str | None:
+    rc, out = _git_output(["rev-parse", "HEAD"], cwd=cwd)
+    return out if rc == 0 and out else None
+
+
+def _git_is_dirty(*, cwd: Path = REPO_ROOT) -> bool:
+    rc, out = _git_output(["status", "--porcelain"], cwd=cwd)
+    return rc == 0 and bool(out)
+
+
+def _git_default_branch(*, cwd: Path = REPO_ROOT) -> str:
+    rc, ref = _git_output(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], cwd=cwd)
+    if rc == 0 and ref:
+        return ref.removeprefix("origin/")
+    for candidate in ("main", "master"):
+        rc_c, _ = _git_output(["show-ref", "--verify", "--quiet", f"refs/remotes/origin/{candidate}"], cwd=cwd)
+        if rc_c == 0:
+            return candidate
+    return "main"
+
+
+def _git_update_checkout(
+    *,
+    version: str | None = None,
+    nightly: bool = False,
+    cwd: Path = REPO_ROOT,
+) -> tuple[int, str]:
+    """Fetch origin and switch repo to latest release tag, specific release tag, or nightly branch.
+
+    Returns (exit_code, human_label).
+    """
+    if _git_is_dirty(cwd=cwd):
+        print(
+            "ERROR: Working tree has uncommitted changes. Commit or stash them first, "
+            "or re-run with `--no-pull`.",
+            file=sys.stderr,
+        )
+        return 1, ""
+
+    print("[update] Fetching tags and branches from origin...")
+    res = run_cmd(["git", "fetch", "--tags", "--prune", "origin"], cwd=cwd, check=False)
+    if res.returncode != 0:
+        print("ERROR: `git fetch --tags --prune origin` failed.", file=sys.stderr)
+        return res.returncode, ""
+
+    if nightly:
+        branch = _git_default_branch(cwd=cwd)
+        remote_ref = f"origin/{branch}"
+        print(f"[update] Switching to nightly ({remote_ref})...")
+        rc_local, _ = _git_output(["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=cwd)
+        if rc_local == 0:
+            res = run_cmd(["git", "checkout", branch], cwd=cwd, check=False)
+            if res.returncode != 0:
+                return res.returncode, ""
+            res = run_cmd(["git", "merge", "--ff-only", remote_ref], cwd=cwd, check=False)
+            if res.returncode != 0:
+                print(
+                    f"ERROR: Cannot fast-forward `{branch}` to `{remote_ref}`. "
+                    "Resolve branch divergence or re-run with `--no-pull`.",
+                    file=sys.stderr,
+                )
+                return res.returncode, ""
+        else:
+            res = run_cmd(["git", "checkout", "-B", branch, remote_ref], cwd=cwd, check=False)
+            if res.returncode != 0:
+                return res.returncode, ""
+        return 0, f"nightly ({remote_ref})"
+
+    rc_tags, raw_tags = _git_output(["tag", "-l"], cwd=cwd)
+    tags = [line.strip() for line in raw_tags.splitlines() if line.strip()] if rc_tags == 0 else []
+
+    if version:
+        target_tag = resolve_requested_tag(version, tags)
+        if not target_tag:
+            recent = sorted(
+                (t for t in tags if parse_semver_tag(t) is not None),
+                key=lambda t: parse_semver_tag(t) or (0, 0, 0, ""),
+                reverse=True,
+            )[:5]
+            hint = f" Available releases: {', '.join(recent)}" if recent else ""
+            print(f"ERROR: Release tag `{version}` not found.{hint}", file=sys.stderr)
+            return 1, ""
+        label = f"release {target_tag}"
+    else:
+        target_tag = select_latest_release_tag(tags)
+        if not target_tag:
+            print(
+                "ERROR: No release tags found in repository. Use `./engram update --nightly` "
+                "to track the default branch.",
+                file=sys.stderr,
+            )
+            return 1, ""
+        label = f"latest release {target_tag}"
+
+    print(f"[update] Checking out {label}...")
+    res = run_cmd(["git", "checkout", "--detach", f"refs/tags/{target_tag}"], cwd=cwd, check=False)
+    if res.returncode != 0:
+        return res.returncode, ""
+    return 0, label
 
 
 def cmd_update(args: argparse.Namespace) -> int:
     if not args.no_pull:
         if not shutil.which("git"):
-            print("ERROR: `git` is not installed. Run with `--no-pull` to skip git pull.", file=sys.stderr)
+            print("ERROR: `git` is not installed. Run with `--no-pull` to skip git update.", file=sys.stderr)
             return 1
         if not (REPO_ROOT / ".git").exists():
-            print(f"ERROR: {REPO_ROOT} is not a git repository. Run with `--no-pull` to skip git pull.", file=sys.stderr)
+            print(f"ERROR: {REPO_ROOT} is not a git repository. Run with `--no-pull` to skip git update.", file=sys.stderr)
             return 1
 
         old_head = _git_head_sha()
-        print("[update] Pulling latest changes (git pull --ff-only)...")
-        res = run_cmd(["git", "pull", "--ff-only"], cwd=REPO_ROOT, check=False)
-        if res.returncode != 0:
-            print(
-                "ERROR: `git pull --ff-only` failed. Commit/stash local changes or resolve branch divergence, "
-                "or re-run with `--no-pull`.",
-                file=sys.stderr,
-            )
-            return res.returncode
+        rc, label = _git_update_checkout(
+            version=getattr(args, "version", None),
+            nightly=bool(getattr(args, "nightly", False)),
+            cwd=REPO_ROOT,
+        )
+        if rc != 0:
+            return rc
 
         new_head = _git_head_sha()
         if old_head and new_head and old_head != new_head:
-            print(f"[update] Updated {old_head[:7]} -> {new_head[:7]}; reloading CLI...")
+            print(f"[update] Updated to {label} ({old_head[:7]} -> {new_head[:7]}); reloading CLI...")
             reexec_argv = [sys.executable, str(REPO_ROOT / "engram")]
             if args.config:
                 reexec_argv.extend(["--config", args.config])
@@ -821,6 +970,8 @@ def cmd_update(args: argparse.Namespace) -> int:
             if args.pull_images:
                 reexec_argv.append("--pull-images")
             os.execv(sys.executable, reexec_argv)
+        elif new_head:
+            print(f"[update] Already on {label} ({new_head[:7]}).")
 
     host = HostInfo.detect()
     config_path = _resolve_config_path(args.config)
@@ -1073,13 +1224,70 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 0 if ok_all else 1
 
 
+def _format_cli_help() -> str:
+    return (
+        "ENGRAM CLI — unified setup, update, and service management tool.\n"
+        "\n"
+        "Usage:\n"
+        "  ./engram [--config PATH] <command> [options]\n"
+        "  ./engram help [command]\n"
+        "\n"
+        "Setup & Configuration:\n"
+        "  setup          Interactive deployment wizard (hybrid/Docker, autostart, build)\n"
+        "  configure      Interactive engram.yaml wizard (Station IP, ports, Codex model)\n"
+        "  install-cli    Symlink ./engram -> ~/.local/bin/engram\n"
+        "\n"
+        "Service Management:\n"
+        "  up             Start Docker infrastructure and configured host services\n"
+        "  down           Stop host services and Docker infrastructure\n"
+        "  restart        Restart all ENGRAM services\n"
+        "  status         Show status and endpoints of all host and Docker services\n"
+        "  logs [svc]     View logs for a service (core, browser, ml-worker, t3-bridge, or Docker)\n"
+        "  docker-up      Start only the Docker subset for the current mode\n"
+        "  docker-down    Stop only the Docker subset for the current mode\n"
+        "  run <svc>      Run a single host service in the foreground (for systemd/launchd)\n"
+        "\n"
+        "Updates & Releases:\n"
+        "  update                         Update to the latest stable release (tag vX.Y.Z)\n"
+        "  update --version <vX.Y.Z>      Install a specific release version (`v` prefix optional)\n"
+        "  update --nightly               Install latest nightly build from main/master\n"
+        "    Extra flags: --no-pull, --no-build, --no-restart, --install-apt, --pull-images\n"
+        "\n"
+        "Build & Diagnostics:\n"
+        "  build          Build Rust binaries, Web UI (web/dist), and host Python venvs\n"
+        "  doctor         Check dependencies, config, binaries, and Station 2 connectivity\n"
+        "\n"
+        "Yandex Station 2 (over SSH):\n"
+        "  station setup       Provisioning wizard (backup, stat shim, Pulsar, CamillaDSP, SSH)\n"
+        "  station status      Inspect firmware, OTA guard, Pulsar, CamillaDSP, and LAN ports\n"
+        "  station camilladsp  Build and deploy CamillaDSP + room-calibrator onto Station 2\n"
+        "  station harden-ssh  Check or remove Dropbear -B (blank password) flag\n"
+        "  station rollback    Roll back Station 2 changes (--camilladsp / --pulsar / --stat-shim)\n"
+        "\n"
+        "Help:\n"
+        "  help [command] Show this overview or detailed flags for a specific command\n"
+        "\n"
+        "Examples:\n"
+        "  ./engram status\n"
+        "  ./engram update\n"
+        "  ./engram update --version 0.2.0\n"
+        "  ./engram update --nightly\n"
+        "  ./engram logs core -f\n"
+        "  ./engram help update\n"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="engram",
         description="ENGRAM unified CLI: interactive setup, hybrid/Docker orchestration, and host runners.",
     )
     parser.add_argument("--config", default=None, help="Path to engram.yaml (default: ./engram.yaml)")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", required=False)
+
+    p_help = sub.add_parser("help", help="Show overview of all commands or detailed help for one command")
+    p_help.add_argument("topic", nargs="?", default=None, help="Optional command name (e.g. update, station, setup)")
+    p_help.set_defaults(func=lambda a: _cmd_help(parser, sub, getattr(a, "topic", None)))
 
     p_setup = sub.add_parser("setup", help="Interactive setup wizard (hybrid vs Docker, autostart, build)")
     p_setup.add_argument("--non-interactive", action="store_true", help="Apply CLI flags without prompting")
@@ -1110,9 +1318,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_update = sub.add_parser(
         "update",
-        help="Pull latest code from git, rebuild host/Docker components, and restart services",
+        help="Update to the latest release (or --version / --nightly), rebuild components, and restart services",
     )
-    p_update.add_argument("--no-pull", action="store_true", help="Skip `git pull --ff-only`")
+    target_group = p_update.add_mutually_exclusive_group()
+    target_group.add_argument(
+        "--version",
+        "-v",
+        default=None,
+        help="Install a specific release tag (e.g. v0.2.0 or 0.2.0)",
+    )
+    target_group.add_argument(
+        "--nightly",
+        "--main",
+        "--master",
+        dest="nightly",
+        action="store_true",
+        help="Install latest nightly build from the default branch (origin/main or origin/master)",
+    )
+    p_update.add_argument("--no-pull", action="store_true", help="Skip fetching/checking out from git")
     p_update.add_argument("--no-build", action="store_true", help="Skip rebuilding host binaries, Web UI, and Docker images")
     p_update.add_argument("--no-restart", action="store_true", help="Skip restarting services after update/build")
     p_update.add_argument("--install-apt", action="store_true", help="Also install Ubuntu/Debian apt prerequisites before building")
@@ -1218,10 +1441,30 @@ def _configure_interactive_stdin() -> None:
         pass
 
 
+def _cmd_help(
+    parser: argparse.ArgumentParser,
+    subparsers_action: argparse._SubParsersAction,
+    topic: str | None,
+) -> int:
+    if topic:
+        target = subparsers_action.choices.get(topic)
+        if target is None:
+            print(f"ERROR: Unknown command `{topic}`.\n", file=sys.stderr)
+            print(_format_cli_help(), end="")
+            return 1
+        target.print_help()
+        return 0
+    print(_format_cli_help(), end="")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_interactive_stdin()
     parser = build_parser()
     args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        print(_format_cli_help(), end="")
+        return 0
     try:
         return int(args.func(args))
     except KeyboardInterrupt:

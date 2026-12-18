@@ -1520,7 +1520,7 @@ export function ConsoleView({
               ) : (
                 <form
                   onSubmit={(e) => void handleChatSubmit(e)}
-                  className="flex items-center gap-1.5 sm:gap-2"
+                  className="flex items-stretch gap-1.5 sm:gap-2"
                 >
                   {webVoice.status === "speaking" ? (
                     <Button
@@ -1529,6 +1529,8 @@ export function ConsoleView({
                       size="s"
                       onClick={webVoice.stopPlayback}
                       aria-label="Остановить озвучку"
+                      style={{ height: "auto" }}
+                      className="shrink-0 min-h-[38px] sm:min-h-[40px]"
                     >
                       Стоп
                     </Button>
@@ -1543,7 +1545,7 @@ export function ConsoleView({
                           : "Сказать голосом (Push-to-Talk, ответ на этом устройстве)"
                       }
                       aria-label="Записать голосовое сообщение"
-                      className="flex h-[36px] w-[36px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border transition-colors disabled:cursor-not-allowed disabled:opacity-50 sm:h-[40px] sm:w-[40px]"
+                      className="flex h-[38px] w-[38px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border transition-colors disabled:cursor-not-allowed disabled:opacity-50 sm:h-[40px] sm:w-[40px]"
                       style={{
                         background:
                           webVoice.status === "processing"
@@ -1576,7 +1578,7 @@ export function ConsoleView({
                     disabled={chatSending || webVoice.status === "processing"}
                     enterKeyHint="send"
                     aria-label="Сообщение в чат"
-                    className="andeus-field min-h-[36px] flex-1 !text-[16px] sm:min-h-[40px] sm:!text-[14px]"
+                    className="andeus-field h-[38px] flex-1 !py-0 !text-[16px] sm:h-[40px] sm:!text-[14px]"
                   />
                   <Button
                     type="submit"
@@ -1585,6 +1587,8 @@ export function ConsoleView({
                     icon="arrow-up"
                     disabled={!chatDraft.trim() || chatSending || webVoice.status === "processing"}
                     aria-label="Отправить сообщение"
+                    style={{ height: "auto" }}
+                    className="shrink-0 min-h-[38px] sm:min-h-[40px]"
                   >
                     <span className="hidden sm:inline">Отправить</span>
                   </Button>

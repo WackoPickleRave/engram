@@ -65,6 +65,14 @@ class HostInfo:
         )
 
 
+def has_local_t3_cli() -> bool:
+    """Return True if the `t3` CLI is installed locally on this host."""
+    if shutil.which("t3"):
+        return True
+    home = Path.home()
+    return (home / ".local" / "bin" / "t3").is_file() or (home / ".t3" / "bin" / "t3").is_file()
+
+
 @dataclass
 class DeploymentConfig:
     mode: str = "hybrid"
@@ -85,8 +93,8 @@ class DeploymentConfig:
             return True
         if self.t3_bridge == "disabled":
             return False
-        # auto: needed only when engram-core runs inside Docker
-        return self.effective_core() == "docker"
+        # auto: enable in Docker mode or whenever the `t3` CLI is installed locally on the host
+        return self.effective_core() == "docker" or has_local_t3_cli()
 
     def effective_core(self) -> str:
         return "docker" if self.mode == "docker" else self.core
@@ -187,7 +195,7 @@ def render_deployment_yaml_block(cfg: DeploymentConfig) -> str:
         f'    core: "{cfg.core}"            # host | docker\n'
         f'    browser: "{cfg.browser}"         # host | docker\n'
         f'    ml_worker: "{cfg.ml_worker}"     # host | docker\n'
-        f'    t3_bridge: "{cfg.t3_bridge}"       # auto (on in docker mode, off in hybrid) | host | disabled\n'
+        f'    t3_bridge: "{cfg.t3_bridge}"       # auto (on in docker mode or if local `t3` CLI is installed) | host | disabled\n'
         f"  autostart: {autostart_str}          # true = install/enable systemd (Linux) or launchd (macOS) units\n"
         f'  data_dir: "{data_dir_escaped}"              # empty = ~/.local/share/engram for host-mode state/logs/venvs\n'
     )

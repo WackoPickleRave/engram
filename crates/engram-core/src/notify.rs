@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -5,7 +7,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::config::BarkConfig;
+use crate::config::{BarkConfig, SecretString};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,16 +61,33 @@ pub trait PhoneNotifier: Send + Sync {
     fn server_url(&self) -> &str;
     fn default_group(&self) -> &str;
     fn notify_background_tasks(&self) -> bool;
+    fn update_device_key(&self, _device_key: String) -> anyhow::Result<()> {
+        anyhow::bail!("Updating device key is not supported by this provider")
+    }
     async fn send(&self, notification: &PhoneNotification) -> anyhow::Result<()>;
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BarkPersistedSettings {
+    device_key: String,
 }
 
 pub struct BarkNotifier {
     config: BarkConfig,
+    device_key: RwLock<SecretString>,
+    settings_file: Option<PathBuf>,
     client: Client,
 }
 
 impl BarkNotifier {
     pub fn new(config: BarkConfig) -> anyhow::Result<Self> {
+        Self::new_with_settings_file(config, None)
+    }
+
+    pub fn new_with_settings_file(
+        config: BarkConfig,
+        settings_file: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         let timeout_sec = if config.timeout_sec.is_finite() && config.timeout_sec > 0.0 {
             config.timeout_sec.clamp(1.0, 60.0)
         } else {
@@ -77,7 +96,50 @@ impl BarkNotifier {
         let client = Client::builder()
             .timeout(Duration::from_secs_f64(timeout_sec))
             .build()?;
-        Ok(Self { config, client })
+
+        let mut initial_key = config.device_key.clone();
+        if let Some(ref path) = settings_file {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(parsed) = serde_json::from_str::<BarkPersistedSettings>(&raw) {
+                    initial_key = SecretString::secret(parsed.device_key.trim().to_string());
+                }
+            }
+        }
+
+        Ok(Self {
+            config,
+            device_key: RwLock::new(initial_key),
+            settings_file,
+            client,
+        })
+    }
+
+    fn current_device_key(&self) -> String {
+        self.device_key
+            .read()
+            .map(|g| g.expose().trim().to_string())
+            .unwrap_or_default()
+    }
+
+    fn persist_device_key(&self, key: &str) -> anyhow::Result<()> {
+        let Some(ref path) = self.settings_file else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let payload = serde_json::to_vec_pretty(&BarkPersistedSettings {
+            device_key: key.to_string(),
+        })?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, &payload)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, path)?;
+        Ok(())
     }
 
     pub fn push_endpoint(&self) -> String {
@@ -85,7 +147,8 @@ impl BarkNotifier {
     }
 
     pub fn build_payload(&self, notification: &PhoneNotification) -> anyhow::Result<Value> {
-        if !self.config.is_configured() {
+        let device_key = self.current_device_key();
+        if self.config.server_url.trim().is_empty() || device_key.is_empty() {
             anyhow::bail!(
                 "Bark notifier is not configured (set BARK_SERVER_URL and BARK_DEVICE_KEY)"
             );
@@ -103,7 +166,7 @@ impl BarkNotifier {
             .unwrap_or("ENGRAM");
 
         let mut payload = json!({
-            "device_key": self.config.device_key.expose().trim(),
+            "device_key": device_key,
             "title": title,
             "body": body,
             "level": notification.level.as_bark_str(),
@@ -175,7 +238,7 @@ impl PhoneNotifier for BarkNotifier {
     }
 
     fn is_configured(&self) -> bool {
-        self.config.is_configured()
+        !self.config.server_url.trim().is_empty() && !self.current_device_key().is_empty()
     }
 
     fn server_url(&self) -> &str {
@@ -188,6 +251,15 @@ impl PhoneNotifier for BarkNotifier {
 
     fn notify_background_tasks(&self) -> bool {
         self.config.notify_background_tasks
+    }
+
+    fn update_device_key(&self, device_key: String) -> anyhow::Result<()> {
+        let trimmed = device_key.trim().to_string();
+        self.persist_device_key(&trimmed)?;
+        if let Ok(mut guard) = self.device_key.write() {
+            *guard = SecretString::secret(trimmed);
+        }
+        Ok(())
     }
 
     async fn send(&self, notification: &PhoneNotification) -> anyhow::Result<()> {
@@ -468,5 +540,40 @@ mod tests {
         assert!(msg.body.contains("Что включить?"));
         assert!(msg.body.contains("• Вариант А"));
         assert!(msg.body.contains("• Вариант Б"));
+    }
+
+    #[test]
+    fn test_bark_device_key_update_and_persistence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings_path = tmp.path().join("bark_settings.json");
+
+        let notifier = BarkNotifier::new_with_settings_file(
+            sample_config("http://127.0.0.1:8085", ""),
+            Some(settings_path.clone()),
+        )
+        .unwrap();
+        assert!(!notifier.is_configured());
+
+        notifier.update_device_key("  bark-live-key  ".to_string()).unwrap();
+        assert!(notifier.is_configured());
+        let payload = notifier
+            .build_payload(&PhoneNotification {
+                body: "hello".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(payload["device_key"], "bark-live-key");
+
+        // Reloading from disk picks up the saved device key
+        let reloaded = BarkNotifier::new_with_settings_file(
+            sample_config("http://127.0.0.1:8085", ""),
+            Some(settings_path.clone()),
+        )
+        .unwrap();
+        assert!(reloaded.is_configured());
+
+        // Clearing persists empty key
+        reloaded.update_device_key("".to_string()).unwrap();
+        assert!(!reloaded.is_configured());
     }
 }

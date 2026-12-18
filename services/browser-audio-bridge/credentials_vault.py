@@ -41,6 +41,14 @@ MAX_NOTE_LEN = 500
 ACTION_TIMEOUT_MS = 1500
 SUBMIT_TIMEOUT_SEC = 3
 LOGIN_TYPES = {"text", "email", "tel", "url", "number"}
+# Common multi-label public suffixes that must never act as wildcard parent domains.
+_PUBLIC_SUFFIXES = frozenset({
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.ru", "net.ru", "org.ru", "spb.ru", "msk.ru",
+    "com.ua", "com.au", "co.jp", "co.kr", "com.br", "com.cn", "com.tr", "com.pl",
+    "github.io", "pages.dev", "vercel.app", "netlify.app",
+    "herokuapp.com", "appspot.com", "web.app", "firebaseapp.com",
+})
 _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _URL_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
 
@@ -96,7 +104,7 @@ def _covering_domains(host: str) -> Iterator[str]:
         return
     while "." in host:
         _, _, host = host.partition(".")
-        if "." in host and _ip_address(host) is None:
+        if "." in host and _ip_address(host) is None and host not in _PUBLIC_SUFFIXES:
             yield host
 
 
@@ -288,7 +296,7 @@ def _parse_domain(body: dict) -> str | None:
     if raw is None:
         return None
     domain = normalize_host(raw)
-    if domain is None:
+    if domain is None or domain in _PUBLIC_SUFFIXES:
         raise VaultValidationError("invalid_domain")
     return domain
 

@@ -30,6 +30,20 @@ function formatUpdated(value: string | null): string {
   return Number.isNaN(d.getTime()) ? "" : d.toLocaleString("ru-RU", { dateStyle: "short", timeStyle: "short" });
 }
 
+function normalizeHostPreview(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) || trimmed.startsWith("//")
+      ? trimmed
+      : `//${trimmed}`;
+    const host = new URL(withScheme, "https://placeholder.invalid").hostname;
+    return host.toLowerCase().replace(/\.$/, "");
+  } catch {
+    return trimmed.toLowerCase().replace(/\.$/, "");
+  }
+}
+
 interface Draft {
   id: string | null;
   domain: string;
@@ -45,10 +59,12 @@ export function CredentialsView({
   demoMode,
   isDemoActive,
   onUnauthorized,
+  embedded = false,
 }: {
   demoMode: boolean;
   isDemoActive: boolean;
   onUnauthorized: () => void;
+  embedded?: boolean;
 }) {
   const [entries, setEntries] = useState<BrowserCredential[]>([]);
   const [loaded, setLoaded] = useState(false);
@@ -64,6 +80,7 @@ export function CredentialsView({
   const [checkUrl, setCheckUrl] = useState("");
   const [checkResult, setCheckResult] = useState<BrowserCredentialMatch | null>(null);
   const [checkError, setCheckError] = useState("");
+  const [showEmbeddedTools, setShowEmbeddedTools] = useState(false);
 
   const load = useCallback(async () => {
     if (isDemoActive) {
@@ -95,7 +112,8 @@ export function CredentialsView({
   };
 
   const domainChanged = Boolean(
-    draft?.id && draft.domain.trim().toLowerCase() !== draft.originalDomain.toLowerCase()
+    draft?.id &&
+      normalizeHostPreview(draft.domain) !== normalizeHostPreview(draft.originalDomain)
   );
 
   const saveDraft = async (e?: React.FormEvent) => {
@@ -170,19 +188,38 @@ export function CredentialsView({
   const matchedIds = new Set((checkResult?.entries || []).map((x) => x.id));
 
   return (
-    <div className="grid grid-cols-1 gap-[var(--page-gap)] lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+    <div
+      className={
+        embedded
+          ? "flex flex-col gap-[var(--page-gap)]"
+          : "grid grid-cols-1 gap-[var(--page-gap)] lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]"
+      }
+    >
       <Card
         label="СЕЙФ УЧЁТНЫХ ДАННЫХ"
+        title={embedded ? "Пароли для сайтов" : undefined}
         action={
-          <Button
-            variant="primary"
-            size="s"
-            icon="plus"
-            disabled={isDemoActive}
-            onClick={() => setDraft({ ...EMPTY_DRAFT })}
-          >
-            Добавить
-          </Button>
+          <div className="flex items-center gap-1.5">
+            {embedded && (
+              <Button
+                variant="secondary"
+                size="s"
+                icon="search"
+                onClick={() => setShowEmbeddedTools((v) => !v)}
+              >
+                {showEmbeddedTools ? "Скрыть" : "Проверка"}
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              size="s"
+              icon="plus"
+              disabled={isDemoActive}
+              onClick={() => setDraft({ ...EMPTY_DRAFT })}
+            >
+              Добавить
+            </Button>
+          </div>
         }
       >
         <div className="space-y-2">
@@ -239,8 +276,50 @@ export function CredentialsView({
             </div>
           ))}
         </div>
+        {embedded && showEmbeddedTools && (
+          <div className="mt-3 space-y-2 border-t border-[var(--border-hair)] pt-3">
+            <form onSubmit={runCheck} className="flex flex-wrap items-center gap-2">
+              <div className="min-w-0 flex-1">
+                <Input
+                  placeholder="https://git.example.com/login"
+                  value={checkUrl}
+                  onChange={setCheckUrl}
+                  disabled={isDemoActive}
+                />
+              </div>
+              <Button
+                type="submit"
+                variant="secondary"
+                size="s"
+                icon="search"
+                disabled={isDemoActive || !checkUrl.trim()}
+              >
+                Проверить
+              </Button>
+            </form>
+            {checkError && <div className="text-xs text-[var(--text-3)]">{checkError}</div>}
+            {checkResult && (
+              <div className="text-xs text-[var(--text-2)]">
+                {checkResult.matched_domain ? (
+                  <>
+                    <span className="font-semibold text-[var(--text-1)]">{checkResult.host}</span> →{" "}
+                    <span className="font-semibold text-[var(--text-1)]">{checkResult.matched_domain}</span>:{" "}
+                    {(checkResult.entries || []).map((x) => x.login).join(", ")}
+                    {(checkResult.entries || []).length > 1 && " (Codex спросит, какой логин использовать)"}
+                  </>
+                ) : (
+                  <>Для {checkResult.host} записей нет — Codex попросит войти вручную через noVNC.</>
+                )}
+              </div>
+            )}
+            <div className="text-[11px] text-[var(--text-3)]">
+              Домен покрывает поддомены; пароли вводит сам браузерный мост только на совпадающем домене и нигде не показывает.
+            </div>
+          </div>
+        )}
       </Card>
 
+      {!embedded && (
       <div className="flex flex-col gap-[var(--page-gap)]">
         <Card label="ПРОВЕРКА АДРЕСА">
           <form onSubmit={runCheck} className="space-y-2">
@@ -280,6 +359,7 @@ export function CredentialsView({
           </ul>
         </Card>
       </div>
+      )}
 
       <Dialog
         open={Boolean(draft)}
