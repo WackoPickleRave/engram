@@ -512,6 +512,15 @@ pub trait StationBridge: Send + Sync + 'static {
     ) -> bool;
 }
 
+#[derive(Debug, Clone)]
+pub enum WebVoiceOutEvent {
+    State { state: String },
+    AudioStart { sample_rate: u32 },
+    AudioChunk(Vec<u8>),
+    AudioEnd,
+    AudioAbort,
+}
+
 #[async_trait]
 pub trait AudioClipPublisher: Send + Sync + 'static {
     fn create_stream_clip(&self, sample_rate: u32) -> (String, String);
@@ -613,6 +622,10 @@ struct FsmInner {
     current_turn_native_choices: Option<TranscriptChoices>,
     current_turn_speak: bool,
     web_reply_waiter: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
+    web_live_tx: Option<mpsc::UnboundedSender<WebVoiceOutEvent>>,
+    web_live_session_id: Option<u64>,
+    web_live_next_id: u64,
+    web_playback_done_tx: Option<tokio::sync::oneshot::Sender<bool>>,
     current_llm_directive: Option<LlmDirective>,
     current_user_act: UserDialogueAct,
     current_is_local_command: bool,
@@ -764,6 +777,10 @@ impl DialogueFsm {
                 current_turn_native_choices: None,
                 current_turn_speak: true,
                 web_reply_waiter: None,
+                web_live_tx: None,
+                web_live_session_id: None,
+                web_live_next_id: 0,
+                web_playback_done_tx: None,
                 current_llm_directive: None,
                 current_user_act: UserDialogueAct::ConversationalOrConfirmation,
                 current_is_local_command: false,
@@ -1927,6 +1944,77 @@ impl DialogueFsm {
         );
         if prev != new_state {
             info!("Dialogue FSM: {} -> {}", prev.as_str(), new_state.as_str());
+            if let Some(tx) = &g.web_live_tx {
+                let _ = tx.send(WebVoiceOutEvent::State {
+                    state: new_state.as_str().to_ascii_lowercase(),
+                });
+            }
+        }
+    }
+
+    async fn is_web_live_active(&self) -> bool {
+        self.inner.lock().await.web_live_tx.is_some()
+    }
+
+    async fn publish_stream_start(
+        &self,
+        sample_rate: u32,
+    ) -> (String, String, Option<tokio::sync::oneshot::Receiver<bool>>) {
+        let mut g = self.inner.lock().await;
+        if let Some(tx) = g.web_live_tx.clone() {
+            let cid = format!("web:{}", Uuid::new_v4().simple());
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            if let Some(prev) = g.web_playback_done_tx.take() {
+                let _ = prev.send(false);
+            }
+            g.web_playback_done_tx = Some(done_tx);
+            let _ = tx.send(WebVoiceOutEvent::AudioStart { sample_rate });
+            return (cid, String::new(), Some(done_rx));
+        }
+        drop(g);
+        let (cid, url) = self.audio_publisher.create_stream_clip(sample_rate);
+        (cid, url, None)
+    }
+
+    async fn publish_stream_chunk(&self, clip_id: &str, pcm16: Vec<u8>) {
+        if clip_id.starts_with("web:") {
+            let web_tx = self.inner.lock().await.web_live_tx.clone();
+            if let Some(tx) = web_tx {
+                let _ = tx.send(WebVoiceOutEvent::AudioChunk(pcm16));
+            }
+            return;
+        }
+        self.audio_publisher.push_pcm_chunk(clip_id, pcm16).await;
+    }
+
+    async fn publish_stream_finish(&self, clip_id: &str) {
+        if clip_id.starts_with("web:") {
+            let web_tx = self.inner.lock().await.web_live_tx.clone();
+            if let Some(tx) = web_tx {
+                let _ = tx.send(WebVoiceOutEvent::AudioEnd);
+            }
+            return;
+        }
+        self.audio_publisher.finish_clip(clip_id).await;
+    }
+
+    async fn publish_stream_abort(&self, clip_id: &str) {
+        if clip_id.starts_with("web:") {
+            let mut g = self.inner.lock().await;
+            if let Some(tx) = &g.web_live_tx {
+                let _ = tx.send(WebVoiceOutEvent::AudioAbort);
+            }
+            if let Some(done_tx) = g.web_playback_done_tx.take() {
+                let _ = done_tx.send(false);
+            }
+            return;
+        }
+        self.audio_publisher.abort_clip(clip_id).await;
+    }
+
+    async fn send_station_stt_end(&self, text: &str) {
+        if !self.is_web_live_active().await {
+            self.station.send_stt_end(text).await;
         }
     }
 
@@ -2059,11 +2147,14 @@ impl DialogueFsm {
         abort_watchdog: bool,
         reason: Option<CloseReason>,
     ) {
-        let need_rt_idle_teardown = {
+        let (need_rt_idle_teardown, is_web_live) = {
             let mut g = self.inner.lock().await;
             Self::cancel_followup_locked(&mut g);
             if abort_watchdog {
                 Self::cancel_realtime_watchdog_locked(&mut g);
+            }
+            if let Some(done_tx) = g.web_playback_done_tx.take() {
+                let _ = done_tx.send(false);
             }
             if g.process_audio_task
                 .as_ref()
@@ -2109,16 +2200,19 @@ impl DialogueFsm {
             }
             self.sync_dialogue_metrics_locked(&g);
             self.transition_locked(&mut g, FsmState::Idle, None);
-            Self::has_active_realtime_locked(&g)
+            let need_rt = Self::has_active_realtime_locked(&g)
                 && !g
                     .realtime_idle_task
                     .as_ref()
-                    .is_some_and(|h| !h.is_finished())
+                    .is_some_and(|h| !h.is_finished());
+            (need_rt, g.web_live_tx.is_some())
         };
         self.state_store.clear_active_turn();
-        self.set_ducking(false).await;
-        self.station.send_run_end().await;
-        self.station.set_wake_sound(true).await;
+        if !is_web_live {
+            self.set_ducking(false).await;
+            self.station.send_run_end().await;
+            self.station.set_wake_sound(true).await;
+        }
         if need_rt_idle_teardown && self.state() == FsmState::Idle {
             if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
                 this.schedule_realtime_idle_teardown().await;
@@ -2365,16 +2459,124 @@ impl DialogueFsm {
             self.arm_realtime_watchdog(false).await;
         }
 
-        self.set_ducking(true).await;
-        if is_wake_word {
-            // Pulsar has already played spotter_start.mp3 on the wake-word; suppress
-            // further wake_sound chimes for the duration of this dialogue session.
-            self.station.set_wake_sound(false).await;
+        if !self.is_web_live_active().await {
+            self.set_ducking(true).await;
+            if is_wake_word {
+                // Pulsar has already played spotter_start.mp3 on the wake-word; suppress
+                // further wake_sound chimes for the duration of this dialogue session.
+                self.station.set_wake_sound(false).await;
+            }
         }
         Some(0)
     }
 
+    /// Start a full-duplex live microphone session from the Web UI (same pipeline as Station 2).
+    /// While active, Station 2 stays silent and all assistant audio streams to the returned channel.
+    pub async fn start_web_live_session(
+        self: &Arc<Self>,
+    ) -> (u64, mpsc::UnboundedReceiver<WebVoiceOutEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session_id = {
+            let mut g = self.inner.lock().await;
+            g.web_live_next_id = g.web_live_next_id.saturating_add(1);
+            let sid = g.web_live_next_id;
+            if let Some(prev_done) = g.web_playback_done_tx.take() {
+                let _ = prev_done.send(false);
+            }
+            g.web_live_tx = Some(tx.clone());
+            g.web_live_session_id = Some(sid);
+            sid
+        };
+        let _ = self.handle_wake_or_start(false).await;
+        let current_state = self.state().as_str().to_ascii_lowercase();
+        let _ = tx.send(WebVoiceOutEvent::State {
+            state: current_state,
+        });
+        (session_id, rx)
+    }
+
+    /// Stop an active Web UI live microphone session and cleanly return FSM to Idle.
+    pub async fn stop_web_live_session(self: &Arc<Self>, session_id: u64) {
+        let is_owner = {
+            let mut g = self.inner.lock().await;
+            if g.web_live_session_id != Some(session_id) {
+                return;
+            }
+            g.web_live_tx = None;
+            g.web_live_session_id = None;
+            if let Some(done_tx) = g.web_playback_done_tx.take() {
+                let _ = done_tx.send(false);
+            }
+            true
+        };
+        if !is_owner {
+            return;
+        }
+        self.abort_active_response(true, true).await;
+        self.return_to_idle().await;
+        self.after_return_to_idle_realtime().await;
+    }
+
+    /// Feed a 16 kHz mono PCM16 audio frame from the active Web UI live microphone session.
+    pub async fn handle_web_audio_frame(
+        self: &Arc<Self>,
+        session_id: u64,
+        pcm16_frame: &[u8],
+    ) {
+        let (owned, is_idle) = {
+            let g = self.inner.lock().await;
+            (g.web_live_session_id == Some(session_id), g.state == FsmState::Idle)
+        };
+        if !owned {
+            return;
+        }
+        // If FSM returned to Idle while the user still has the live mic toggle ON,
+        // automatically resume Listening on the first non-silent audio frame.
+        if is_idle {
+            if pcm16_frame_peak(pcm16_frame) < 120 {
+                return;
+            }
+            let _ = self.handle_wake_or_start(false).await;
+        }
+        self.handle_audio_frame_inner(pcm16_frame).await;
+    }
+
+    /// Notify FSM that the browser has finished playing the streamed assistant audio.
+    pub async fn notify_web_playback_done(&self, session_id: u64) {
+        let mut g = self.inner.lock().await;
+        if g.web_live_session_id != Some(session_id) {
+            return;
+        }
+        if let Some(tx) = g.web_playback_done_tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Trigger an explicit barge-in from the Web UI live mic (stop playback and resume Listening).
+    pub async fn interrupt_web_live_session(self: &Arc<Self>, session_id: u64) {
+        {
+            let g = self.inner.lock().await;
+            if g.web_live_session_id != Some(session_id) {
+                return;
+            }
+        }
+        let _ = self.handle_wake_or_start(false).await;
+    }
+
+    fn resume_web_live_listening(self: Arc<Self>) -> BoxFuture<()> {
+        Box::pin(async move {
+            let _ = self.handle_wake_or_start(false).await;
+        })
+    }
+
     pub async fn handle_audio_frame(self: &Arc<Self>, pcm16_frame: &[u8]) {
+        if self.is_web_live_active().await {
+            return;
+        }
+        self.handle_audio_frame_inner(pcm16_frame).await;
+    }
+
+    async fn handle_audio_frame_inner(self: &Arc<Self>, pcm16_frame: &[u8]) {
         let (rt_input_gain, rt_agc_max_gain, rt_noise_gate_peak) = {
             let vc = self.voice_config.lock().await;
             (
@@ -2480,7 +2682,7 @@ impl DialogueFsm {
                             g.audio_buffer.clear();
                         }
                     }
-                    self.station.send_stt_end("").await;
+                    self.send_station_stt_end("").await;
                     self.return_to_idle().await;
                     self.after_return_to_idle_realtime().await;
                     return;
@@ -2573,7 +2775,7 @@ impl DialogueFsm {
 
         match action {
             FrameAction::ReturnIdle => {
-                self.station.send_stt_end("").await;
+                self.send_station_stt_end("").await;
                 self.return_to_idle().await;
                 self.after_return_to_idle_realtime().await;
             }
@@ -2581,7 +2783,7 @@ impl DialogueFsm {
                 let _ = self.ml.vad_reset(&sid.to_string()).await;
             }
             FrameAction::Transcribe(raw_audio) => {
-                self.station.send_stt_end("").await;
+                self.send_station_stt_end("").await;
                 self.spawn_process_recorded_audio(raw_audio, snap_seq).await;
             }
         }
@@ -2779,7 +2981,7 @@ impl DialogueFsm {
         abort_join_handle_if_not_current(prev_tts_task);
         abort_join_handle_if_not_current(rt_ann_to_abort);
         if let Some(cid) = rt_clip_to_abort {
-            self.audio_publisher.abort_clip(&cid).await;
+            self.publish_stream_abort(&cid).await;
         }
 
         match action {
@@ -2826,7 +3028,7 @@ impl DialogueFsm {
                 }
             }
             StopAction::Transcribe(raw_audio, expected_seq) => {
-                self.station.send_stt_end("").await;
+                self.send_station_stt_end("").await;
                 self.spawn_process_recorded_audio(raw_audio, expected_seq)
                     .await;
             }
@@ -4329,7 +4531,8 @@ impl DialogueFsm {
     ) {
         let mut current_clip_id: Option<String> = None;
 
-        if self.streaming_single_http {
+        let use_streaming = self.streaming_single_http || self.is_web_live_active().await;
+        if use_streaming {
             let mut clip_id_opt: Option<String> = None;
             while let Some(item) = phrase_rx.recv().await {
                 let Some(phrase) = item else {
@@ -4351,15 +4554,16 @@ impl DialogueFsm {
                     break;
                 }
                 if clip_id_opt.is_none() {
-                    let (cid, url) = self
-                        .audio_publisher
-                        .create_stream_clip(tts_audio.sample_rate);
+                    let (cid, url, web_done_rx) = self
+                        .publish_stream_start(tts_audio.sample_rate)
+                        .await;
                     clip_id_opt = Some(cid.clone());
                     current_clip_id = Some(cid.clone());
                     let expect_follow_up = {
                         let mut g = self.inner.lock().await;
                         if g.turn_seq != epoch {
-                            self.audio_publisher.abort_clip(&cid).await;
+                            drop(g);
+                            self.publish_stream_abort(&cid).await;
                             return;
                         }
                         g.active_clip_id = Some(cid.clone());
@@ -4377,27 +4581,25 @@ impl DialogueFsm {
                     let this = Arc::clone(&self);
                     let p_clone = phrase.clone();
                     let handle = tokio::spawn(async move {
-                        this.dispatch_announce(&url, &p_clone, expect_follow_up, epoch)
+                        this.dispatch_announce(&url, &p_clone, expect_follow_up, epoch, web_done_rx)
                             .await;
                     });
                     self.inner.lock().await.announce_task = Some(handle);
                 }
                 if let Some(cid) = clip_id_opt.as_deref() {
-                    self.audio_publisher
-                        .push_pcm_chunk(cid, tts_audio.pcm16)
-                        .await;
+                    self.publish_stream_chunk(cid, tts_audio.pcm16).await;
                 }
             }
 
             if let Some(cid) = clip_id_opt {
                 if self.inner.lock().await.turn_seq == epoch {
-                    self.audio_publisher.finish_clip(&cid).await;
+                    self.publish_stream_finish(&cid).await;
                     let ann_task = self.inner.lock().await.announce_task.take();
                     if let Some(h) = ann_task {
                         let _ = h.await;
                     }
                 } else {
-                    self.audio_publisher.abort_clip(&cid).await;
+                    self.publish_stream_abort(&cid).await;
                 }
             } else {
                 let should_idle = {
@@ -4491,7 +4693,7 @@ impl DialogueFsm {
 
     async fn recover_pipeline_error(self: &Arc<Self>, clip_id: Option<&str>, epoch: u64) {
         if let Some(cid) = clip_id {
-            self.audio_publisher.abort_clip(cid).await;
+            self.publish_stream_abort(cid).await;
         }
         let ann = self.inner.lock().await.announce_task.take();
         abort_and_await_if_not_current(ann).await;
@@ -4511,14 +4713,21 @@ impl DialogueFsm {
         text: &str,
         start_conversation: bool,
         epoch: u64,
+        web_done_rx: Option<tokio::sync::oneshot::Receiver<bool>>,
     ) {
-        if start_conversation {
-            self.station.set_wake_sound(false).await;
-        }
-        let ok = self
-            .station
-            .announce(url, text, start_conversation, Duration::from_secs(60))
-            .await;
+        let ok = if let Some(rx) = web_done_rx {
+            match tokio::time::timeout(Duration::from_secs(90), rx).await {
+                Ok(Ok(done)) => done,
+                _ => false,
+            }
+        } else {
+            if start_conversation {
+                self.station.set_wake_sound(false).await;
+            }
+            self.station
+                .announce(url, text, start_conversation, Duration::from_secs(60))
+                .await
+        };
         if self.inner.lock().await.turn_seq != epoch {
             return;
         }
@@ -4584,6 +4793,13 @@ impl DialogueFsm {
             self.sync_dialogue_metrics_locked(&g);
             dec
         };
+
+        if self.is_web_live_active().await {
+            // While the Web UI live mic toggle is ON, immediately resume Listening after
+            // the browser finishes playing the response so the user can keep talking naturally.
+            tokio::spawn(Arc::clone(self).resume_web_live_listening());
+            return;
+        }
 
         if decision.should_continue {
             let recycle_stale = {
@@ -4704,11 +4920,14 @@ impl DialogueFsm {
             if let Some(waiter) = g.web_reply_waiter.take() {
                 let _ = waiter.send(Err("interrupted".to_string()));
             }
+            if let Some(done_tx) = g.web_playback_done_tx.take() {
+                let _ = done_tx.send(false);
+            }
             (clip_id, tts_task, ann_task, audio_task, thread_id, turn_id)
         };
 
         if let Some(cid) = clip_id {
-            self.audio_publisher.abort_clip(&cid).await;
+            self.publish_stream_abort(&cid).await;
         }
         self.state_store.clear_active_turn();
         abort_and_await_if_not_current(audio_task).await;
@@ -4740,7 +4959,8 @@ impl DialogueFsm {
             };
             (entered, ep)
         };
-        if entered_speaking {
+        let is_web_live = self.is_web_live_active().await;
+        if entered_speaking && !is_web_live {
             self.set_ducking(true).await;
         }
 
@@ -4759,37 +4979,72 @@ impl DialogueFsm {
             }
         };
 
-        let (clip_id, url) = self
-            .audio_publisher
-            .create_static_wav_clip(&tts_audio.pcm16, tts_audio.sample_rate);
-        {
-            let mut g = self.inner.lock().await;
-            if g.turn_seq != epoch || (entered_speaking && g.state != FsmState::Speaking) {
-                drop(g);
-                self.audio_publisher.abort_clip(&clip_id).await;
-                return false;
+        let result = if is_web_live {
+            let (clip_id, _, web_rx_opt) = self.publish_stream_start(tts_audio.sample_rate).await;
+            {
+                let mut g = self.inner.lock().await;
+                if g.turn_seq != epoch || (entered_speaking && g.state != FsmState::Speaking) {
+                    drop(g);
+                    self.publish_stream_abort(&clip_id).await;
+                    return false;
+                }
+                g.active_clip_id = Some(clip_id.clone());
             }
-            g.active_clip_id = Some(clip_id.clone());
-        }
-
-        if start_conversation {
-            self.station.set_wake_sound(false).await;
-        }
-        let result = self
-            .station
-            .announce(&url, text, start_conversation, Duration::from_secs(60))
-            .await;
-
-        let should_idle = {
-            let mut g = self.inner.lock().await;
-            if g.active_clip_id.as_deref() == Some(clip_id.as_str()) {
-                g.active_clip_id = None;
+            self.publish_stream_chunk(&clip_id, tts_audio.pcm16).await;
+            self.publish_stream_finish(&clip_id).await;
+            let ok = if let Some(web_rx) = web_rx_opt {
+                match tokio::time::timeout(Duration::from_secs(60), web_rx).await {
+                    Ok(Ok(done)) => done,
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let should_idle = {
+                let mut g = self.inner.lock().await;
+                if g.active_clip_id.as_deref() == Some(clip_id.as_str()) {
+                    g.active_clip_id = None;
+                }
+                entered_speaking && g.state == FsmState::Speaking && g.turn_seq == epoch
+            };
+            if should_idle {
+                self.return_to_idle().await;
             }
-            entered_speaking && g.state == FsmState::Speaking && g.turn_seq == epoch
+            return ok;
+        } else {
+            let (clip_id, url) = self
+                .audio_publisher
+                .create_static_wav_clip(&tts_audio.pcm16, tts_audio.sample_rate);
+            {
+                let mut g = self.inner.lock().await;
+                if g.turn_seq != epoch || (entered_speaking && g.state != FsmState::Speaking) {
+                    drop(g);
+                    self.audio_publisher.abort_clip(&clip_id).await;
+                    return false;
+                }
+                g.active_clip_id = Some(clip_id.clone());
+            }
+
+            if start_conversation {
+                self.station.set_wake_sound(false).await;
+            }
+            let res = self
+                .station
+                .announce(&url, text, start_conversation, Duration::from_secs(60))
+                .await;
+
+            let should_idle = {
+                let mut g = self.inner.lock().await;
+                if g.active_clip_id.as_deref() == Some(clip_id.as_str()) {
+                    g.active_clip_id = None;
+                }
+                entered_speaking && g.state == FsmState::Speaking && g.turn_seq == epoch
+            };
+            if should_idle {
+                self.return_to_idle().await;
+            }
+            res
         };
-        if should_idle {
-            self.return_to_idle().await;
-        }
         result
     }
 
@@ -5536,7 +5791,7 @@ impl DialogueFsm {
                         let action_name = cmd.action.clone();
                         abort_join_handle_if_not_current(ann);
                         if let Some(cid) = cid {
-                            self.audio_publisher.abort_clip(&cid).await;
+                            self.publish_stream_abort(&cid).await;
                         }
                         self.state_store.add_transcript(
                             "user",
@@ -5549,7 +5804,7 @@ impl DialogueFsm {
                         if let Some(cb) = &self.on_earcon {
                             cb(earcon).await;
                         }
-                        self.station.send_stt_end(&trimmed).await;
+                        self.send_station_stt_end(&trimmed).await;
                         // Stop the active WebRTC session so Realtime cannot race to invoke
                         // Codex MCP and double-execute or speak over the local command.
                         self.shutdown_realtime_inner(None, true, true, true).await;
@@ -5770,7 +6025,7 @@ impl DialogueFsm {
                         if !stay_followup {
                             abort_and_await_if_not_current(ann).await;
                             if let Some(cid) = cid {
-                                self.audio_publisher.abort_clip(&cid).await;
+                                self.publish_stream_abort(&cid).await;
                             }
                             if let Some(ack) = ack_phrase {
                                 let _ = self.speak_one_shot(&ack, false).await;
@@ -6007,38 +6262,42 @@ impl DialogueFsm {
                             proactive_from_idle,
                         } => {
                             if proactive_from_idle {
-                                self.set_ducking(true).await;
+                                if !self.is_web_live_active().await {
+                                    self.set_ducking(true).await;
+                                }
                             } else {
                                 if let Some(ut) = &user_text_to_record {
                                     self.state_store.add_transcript("user", ut, None);
                                 }
-                                self.station
-                                    .send_stt_end(user_text_to_record.as_deref().unwrap_or(""))
-                                    .await;
+                                self.send_station_stt_end(
+                                    user_text_to_record.as_deref().unwrap_or(""),
+                                )
+                                .await;
                             }
                             let pcm16_24k = downsample_48k_to_24k_pcm16_bytes(&pcm16_48k);
-                            let (cid, url) =
-                                self.audio_publisher.create_stream_clip(REALTIME_STREAM_SAMPLE_RATE);
+                            let (cid, url, web_done_rx) =
+                                self.publish_stream_start(REALTIME_STREAM_SAMPLE_RATE).await;
                             {
                                 let mut g = self.inner.lock().await;
                                 if g.turn_seq != epoch {
-                                    self.audio_publisher.abort_clip(&cid).await;
+                                    drop(g);
+                                    self.publish_stream_abort(&cid).await;
                                     continue;
                                 }
                                 g.active_clip_id = Some(cid.clone());
                             }
                             active_clip_id = Some(cid.clone());
-                            self.audio_publisher.push_pcm_chunk(&cid, pcm16_24k).await;
+                            self.publish_stream_chunk(&cid, pcm16_24k).await;
                             let this = Arc::clone(self);
                             let handle = tokio::spawn(async move {
-                                this.dispatch_announce(&url, "", expect_follow_up, epoch)
+                                this.dispatch_announce(&url, "", expect_follow_up, epoch, web_done_rx)
                                     .await;
                             });
                             self.inner.lock().await.announce_task = Some(handle);
                         }
                         AudioAction::PushChunk(cid) => {
                             let pcm16_24k = downsample_48k_to_24k_pcm16_bytes(&pcm16_48k);
-                            self.audio_publisher.push_pcm_chunk(&cid, pcm16_24k).await;
+                            self.publish_stream_chunk(&cid, pcm16_24k).await;
                         }
                     }
                 }
@@ -6387,12 +6646,12 @@ impl DialogueFsm {
                     }
                     if cid_to_finish.is_none() && ann_task.is_none() {
                         if self.inner.lock().await.state != FsmState::Idle {
-                            self.station.send_stt_end("").await;
+                            self.send_station_stt_end("").await;
                         }
                         self.return_to_idle().await;
                     } else {
                         if let Some(cid) = cid_to_finish {
-                            self.audio_publisher.finish_clip(&cid).await;
+                            self.publish_stream_finish(&cid).await;
                         }
                         if let Some(h) = ann_task {
                             let _ = h.await;
@@ -6455,19 +6714,19 @@ impl DialogueFsm {
                             }
                             if !has_active {
                                 if let Some(cid) = outer_cid {
-                                    self.audio_publisher.abort_clip(&cid).await;
+                                    self.publish_stream_abort(&cid).await;
                                 }
                                 continue;
                             }
                             if let Some(cid) = outer_cid {
-                                self.audio_publisher.abort_clip(&cid).await;
+                                self.publish_stream_abort(&cid).await;
                                 if inner_cid.as_deref() != Some(cid.as_str()) {
                                     if let Some(icid) = inner_cid {
-                                        self.audio_publisher.abort_clip(&icid).await;
+                                        self.publish_stream_abort(&icid).await;
                                     }
                                 }
                             } else if let Some(icid) = inner_cid {
-                                self.audio_publisher.abort_clip(&icid).await;
+                                self.publish_stream_abort(&icid).await;
                             }
                             abort_and_await_if_not_current(ann_task).await;
                             self.state_store.clear_active_turn();
@@ -6526,14 +6785,14 @@ impl DialogueFsm {
                     }
                     warn!("Codex realtime fatal session error: {msg}");
                     if let Some(cid) = outer_cid {
-                        self.audio_publisher.abort_clip(&cid).await;
+                        self.publish_stream_abort(&cid).await;
                         if inner_cid.as_deref() != Some(cid.as_str()) {
                             if let Some(icid) = inner_cid {
-                                self.audio_publisher.abort_clip(&icid).await;
+                                self.publish_stream_abort(&icid).await;
                             }
                         }
                     } else if let Some(icid) = inner_cid {
-                        self.audio_publisher.abort_clip(&icid).await;
+                        self.publish_stream_abort(&icid).await;
                     }
                     abort_and_await_if_not_current(ann_task).await;
                     if should_fallback {
@@ -6628,17 +6887,17 @@ impl DialogueFsm {
                     }
                     if let Some(cid) = outer_cid {
                         if should_fallback {
-                            self.audio_publisher.finish_clip(&cid).await;
+                            self.publish_stream_finish(&cid).await;
                         } else {
-                            self.audio_publisher.abort_clip(&cid).await;
+                            self.publish_stream_abort(&cid).await;
                             if inner_cid.as_deref() != Some(cid.as_str()) {
                                 if let Some(icid) = inner_cid {
-                                    self.audio_publisher.abort_clip(&icid).await;
+                                    self.publish_stream_abort(&icid).await;
                                 }
                             }
                         }
                     } else if let Some(icid) = inner_cid {
-                        self.audio_publisher.abort_clip(&icid).await;
+                        self.publish_stream_abort(&icid).await;
                     }
                     if should_fallback {
                         self.fallback_realtime_to_local(&msg, epoch, true, false)
@@ -6734,7 +6993,7 @@ impl DialogueFsm {
                 warn!(
                     "Falling back to local STT+TTS pipeline while keeping connected WebRTC session alive: {reason}"
                 );
-                self.station.send_stt_end("").await;
+                self.send_station_stt_end("").await;
                 self.spawn_process_recorded_audio(raw_audio, expected_seq)
                     .await;
             } else {
@@ -6751,7 +7010,7 @@ impl DialogueFsm {
         if should_run {
             warn!("Falling back to local STT+TTS pipeline: {reason}");
             self.inner.lock().await.realtime_reconnect_pending = true;
-            self.station.send_stt_end("").await;
+            self.send_station_stt_end("").await;
             self.spawn_process_recorded_audio(raw_audio, expected_seq)
                 .await;
         } else {

@@ -47,10 +47,19 @@ function VolumeSvg({ muted = false, size = 15 }: { muted?: boolean; size?: numbe
   );
 }
 
-function formatRecTime(sec: number): string {
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return `${m}:${s < 10 ? "0" : ""}${s}`;
+function liveVoiceLabel(status: string): string {
+  switch (status) {
+    case "connecting":
+      return "Подключение…";
+    case "listening":
+      return "Слушаю…";
+    case "thinking":
+      return "Думаю…";
+    case "speaking":
+      return "Говорю…";
+    default:
+      return "Микрофон активен";
+  }
 }
 
 export function ConsoleView({
@@ -1169,7 +1178,7 @@ export function ConsoleView({
                                   type="button"
                                   onClick={() => void webVoice.speakEntryText(entry.id, entry.text)}
                                   title={
-                                    webVoice.playingEntryId === entry.id && webVoice.status === "speaking"
+                                    webVoice.playingEntryId === entry.id
                                       ? "Остановить озвучку"
                                       : "Прослушать на этом устройстве"
                                   }
@@ -1177,14 +1186,14 @@ export function ConsoleView({
                                   className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[10px] transition-colors hover:bg-white/10 hover:text-[var(--screen-ink)]"
                                   style={{
                                     color:
-                                      webVoice.playingEntryId === entry.id && webVoice.status === "speaking"
+                                      webVoice.playingEntryId === entry.id
                                         ? "var(--screen-orange)"
                                         : undefined,
                                   }}
                                 >
                                   <VolumeSvg size={12} />
                                   <span>
-                                    {webVoice.playingEntryId === entry.id && webVoice.status === "speaking"
+                                    {webVoice.playingEntryId === entry.id
                                       ? "Стоп"
                                       : "Озвучить"}
                                   </span>
@@ -1479,7 +1488,7 @@ export function ConsoleView({
                 </div>
               )}
 
-              {webVoice.status === "recording" ? (
+              {webVoice.isLive ? (
                 <div
                   className="flex items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1.5"
                   style={{
@@ -1490,30 +1499,35 @@ export function ConsoleView({
                   <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-1)]">
                     <span
                       className="h-2.5 w-2.5 animate-pulse rounded-full"
-                      style={{ background: "var(--negative)" }}
+                      style={{
+                        background:
+                          webVoice.status === "speaking"
+                            ? "var(--positive)"
+                            : webVoice.status === "thinking"
+                              ? "var(--signal-orange)"
+                              : "var(--negative)",
+                      }}
                     />
-                    <span>Запись…</span>
-                    <span className="tabular font-mono text-[var(--text-2)]">
-                      {formatRecTime(webVoice.elapsedSec)}
-                    </span>
+                    <span>{liveVoiceLabel(webVoice.status)}</span>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="s"
-                      onClick={webVoice.cancelRecording}
-                    >
-                      Отмена
-                    </Button>
+                    {webVoice.status === "speaking" && (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="s"
+                        onClick={webVoice.interruptLive}
+                      >
+                        Перебить
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       variant="primary"
                       size="s"
-                      icon="arrow-up"
-                      onClick={webVoice.stopAndSend}
+                      onClick={webVoice.stopLiveMic}
                     >
-                      Отправить
+                      Выкл
                     </Button>
                   </div>
                 </div>
@@ -1522,7 +1536,7 @@ export function ConsoleView({
                   onSubmit={(e) => void handleChatSubmit(e)}
                   className="flex items-stretch gap-1.5 sm:gap-2"
                 >
-                  {webVoice.status === "speaking" ? (
+                  {webVoice.playingEntryId ? (
                     <Button
                       type="button"
                       variant="secondary"
@@ -1537,28 +1551,15 @@ export function ConsoleView({
                   ) : (
                     <button
                       type="button"
-                      disabled={isDemoActive || chatSending || webVoice.status === "processing"}
-                      onClick={() => void webVoice.startRecording()}
-                      title={
-                        webVoice.status === "processing"
-                          ? "Распознавание и подготовка ответа…"
-                          : "Сказать голосом (Push-to-Talk, ответ на этом устройстве)"
-                      }
-                      aria-label="Записать голосовое сообщение"
-                      className="flex h-[38px] w-[38px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border transition-colors disabled:cursor-not-allowed disabled:opacity-50 sm:h-[40px] sm:w-[40px]"
+                      disabled={isDemoActive || chatSending}
+                      onClick={webVoice.toggleLiveMic}
+                      title="Включить микрофон (живой диалог как на Станции, звук на этом устройстве)"
+                      aria-label="Включить микрофон"
+                      className="flex h-[38px] w-[38px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border transition-colors hover:border-[var(--signal-orange)] hover:text-[var(--signal-orange)] disabled:cursor-not-allowed disabled:opacity-50 sm:h-[40px] sm:w-[40px]"
                       style={{
-                        background:
-                          webVoice.status === "processing"
-                            ? "var(--accent-tint)"
-                            : "var(--surface-raised)",
-                        borderColor:
-                          webVoice.status === "processing"
-                            ? "var(--signal-orange)"
-                            : "var(--border-ink)",
-                        color:
-                          webVoice.status === "processing"
-                            ? "var(--signal-orange)"
-                            : "var(--text-1)",
+                        background: "var(--surface-raised)",
+                        borderColor: "var(--border-ink)",
+                        color: "var(--text-1)",
                         boxShadow: "var(--shadow-control)",
                       }}
                     >
@@ -1570,12 +1571,8 @@ export function ConsoleView({
                     type="text"
                     value={chatDraft}
                     onChange={(e) => setChatDraft(e.target.value)}
-                    placeholder={
-                      webVoice.status === "processing"
-                        ? "Обработка голоса…"
-                        : "Написать ENGRAM…"
-                    }
-                    disabled={chatSending || webVoice.status === "processing"}
+                    placeholder="Написать ENGRAM…"
+                    disabled={chatSending}
                     enterKeyHint="send"
                     aria-label="Сообщение в чат"
                     className="andeus-field h-[38px] flex-1 !py-0 !text-[16px] sm:h-[40px] sm:!text-[14px]"
@@ -1585,7 +1582,7 @@ export function ConsoleView({
                     variant="primary"
                     size="m"
                     icon="arrow-up"
-                    disabled={!chatDraft.trim() || chatSending || webVoice.status === "processing"}
+                    disabled={!chatDraft.trim() || chatSending}
                     aria-label="Отправить сообщение"
                     style={{ height: "auto" }}
                     className="shrink-0 min-h-[38px] sm:min-h-[40px]"

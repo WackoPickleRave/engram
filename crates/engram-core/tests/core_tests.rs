@@ -9898,3 +9898,111 @@ async fn test_handle_stop_abort_cancels_thinking_state() {
 
     codex.stop().await;
 }
+
+#[tokio::test]
+async fn test_web_live_voice_routes_audio_to_browser_and_keeps_station_silent() {
+    use engram_core::dialogue::fsm::WebVoiceOutEvent;
+
+    let store = StateStore::new(false);
+    let transport = InMemoryMockCodexTransport::new(false);
+    let codex = CodexRpcClient::new(
+        CodexConfig {
+            mock_mode: false,
+            ..CodexConfig::default()
+        },
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+    );
+    codex.start().await.unwrap();
+
+    let ml = FakeMl::new(
+        vec![VadDecision {
+            state: VadState::SpeechEnded,
+            speech_prob: 0.1,
+            should_finalize: true,
+            reason: "silence_end".into(),
+        }],
+        "привет тест",
+    );
+    let station = SpyStation::new(Duration::ZERO);
+    let publisher = SpyPublisher::new();
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
+        Arc::clone(&codex),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    let (session_id, mut out_rx) = fsm.start_web_live_session().await;
+    assert_eq!(fsm.state(), FsmState::Listening);
+
+    // Station 2 audio frames must be ignored while web live mic is active
+    fsm.handle_audio_frame(&vec![42u8; 3200]).await;
+    assert_eq!(fsm.state(), FsmState::Listening);
+
+    // Browser PCM16 frame triggers Local VAD -> STT -> Codex -> streaming TTS over WebVoiceOutEvent
+    fsm.handle_web_audio_frame(session_id, &vec![42u8; 3200]).await;
+    let wait_turn = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < wait_turn && fsm.voice_thread_id().await.is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(fsm.state(), FsmState::Thinking);
+
+    transport
+        .emit_delta("thr_1", "trn_1", "Привет! Я тебя слышу в реальном времени.")
+        .await;
+    transport.emit_completed("thr_1", "trn_1", None).await;
+
+    let mut saw_audio_start = false;
+    let mut saw_audio_chunk = false;
+    let mut saw_audio_end = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_audio_end {
+        match tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await {
+            Ok(Some(WebVoiceOutEvent::AudioStart { sample_rate })) => {
+                assert!(sample_rate > 0);
+                saw_audio_start = true;
+            }
+            Ok(Some(WebVoiceOutEvent::AudioChunk(bytes))) => {
+                if !bytes.is_empty() {
+                    saw_audio_chunk = true;
+                }
+            }
+            Ok(Some(WebVoiceOutEvent::AudioEnd)) => {
+                saw_audio_end = true;
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+
+    assert!(saw_audio_start, "Expected AudioStart event for web client");
+    assert!(saw_audio_chunk, "Expected streamed PCM16 chunk for web client");
+    assert!(saw_audio_end, "Expected AudioEnd event for web client");
+    assert!(
+        station.announces.lock().await.is_empty(),
+        "Station 2 must stay completely silent during web live session"
+    );
+
+    // Browser finishes playback -> FSM automatically resumes Listening while live mic is ON
+    fsm.notify_web_playback_done(session_id).await;
+    let wait_listen = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < wait_listen && fsm.state() != FsmState::Listening {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(fsm.state(), FsmState::Listening);
+
+    // Turning off the live mic cleanly returns FSM to Idle
+    fsm.stop_web_live_session(session_id).await;
+    assert_eq!(fsm.state(), FsmState::Idle);
+
+    codex.stop().await;
+}

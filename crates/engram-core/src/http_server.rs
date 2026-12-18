@@ -50,7 +50,7 @@ use crate::config::{
     save_voice_settings, AppConfig, BrowserMusicService, DialogueRuntimeSettings,
     MediaPlaybackMode, MediaPlaybackSettings, VoicePipelineMode, VoiceSettings,
 };
-use crate::dialogue::fsm::{AudioClipPublisher, DialogueFsm, FsmState};
+use crate::dialogue::fsm::{AudioClipPublisher, DialogueFsm, FsmState, WebVoiceOutEvent};
 use crate::led_frame_hub::{LedFrameHub, LedFrameSubscription, LED_FRAME_BYTES};
 use crate::log_buffer::{
     demo_log_entries, filter_log_entries, LogBuffer, LogQueryFilter, LogSeverity,
@@ -691,6 +691,7 @@ impl EngramHttpServer {
             .route("/api/led/stream", get(handle_led_stream))
             .route("/api/activity/stream", get(handle_activity_stream))
             .route("/api/browser/vnc/ws", get(handle_browser_vnc_ws))
+            .route("/api/dialogue/voice/ws", get(handle_dialogue_voice_ws))
             .route("/bark", any(handle_bark_proxy))
             .route("/bark/", any(handle_bark_proxy))
             .route("/bark/{*path}", any(handle_bark_proxy))
@@ -2272,6 +2273,125 @@ async fn handle_dialogue_voice_clip(
         wav_bytes,
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct DialogueVoiceWsQuery {
+    token: Option<String>,
+}
+
+async fn handle_dialogue_voice_ws(
+    State(state): State<ServerAppState>,
+    headers: HeaderMap,
+    Query(q): Query<DialogueVoiceWsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !is_same_origin_ws(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "origin_forbidden" })),
+        )
+            .into_response();
+    }
+
+    let expected = state.config.server.admin_token.expose().trim().to_string();
+    let authorized = is_bearer_authorized(&headers, &expected)
+        || q.token
+            .as_deref()
+            .map(|t| token_matches(&expected, t.trim()))
+            .unwrap_or(false);
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"))],
+            Json(json!({ "ok": false, "error": "unauthorized" })),
+        )
+            .into_response();
+    }
+
+    let fsm_opt = state.dialogue_fsm.read().await.clone();
+    let Some(fsm) = fsm_opt else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "dialogue_fsm_unavailable" })),
+        )
+            .into_response();
+    };
+
+    ws.max_message_size(256 * 1024)
+        .on_upgrade(move |socket| async move {
+            run_dialogue_voice_ws(socket, fsm).await;
+        })
+}
+
+async fn run_dialogue_voice_ws(socket: AxumWebSocket, fsm: Arc<DialogueFsm>) {
+    let (session_id, mut out_rx) = fsm.start_web_live_session().await;
+    info!(session_id, "Web live voice WebSocket session started");
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let mut send_task = tokio::spawn(async move {
+        while let Some(ev) = out_rx.recv().await {
+            let msg = match ev {
+                WebVoiceOutEvent::State { state } => {
+                    AxumWsMessage::Text(json!({ "type": "state", "state": state }).to_string().into())
+                }
+                WebVoiceOutEvent::AudioStart { sample_rate } => AxumWsMessage::Text(
+                    json!({ "type": "audio_start", "sample_rate": sample_rate })
+                        .to_string()
+                        .into(),
+                ),
+                WebVoiceOutEvent::AudioChunk(pcm16) => AxumWsMessage::Binary(pcm16.into()),
+                WebVoiceOutEvent::AudioEnd => {
+                    AxumWsMessage::Text(json!({ "type": "audio_end" }).to_string().into())
+                }
+                WebVoiceOutEvent::AudioAbort => {
+                    AxumWsMessage::Text(json!({ "type": "audio_abort" }).to_string().into())
+                }
+            };
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+        let _ = ws_tx.send(AxumWsMessage::Close(None)).await;
+    });
+
+    loop {
+        tokio::select! {
+            _ = &mut send_task => {
+                // Outgoing channel closed (superseded by a newer web live session) or WS write failed.
+                break;
+            }
+            next_msg = ws_rx.next() => {
+                match next_msg {
+                    Some(Ok(AxumWsMessage::Binary(bytes))) => {
+                        if !bytes.is_empty() {
+                            fsm.handle_web_audio_frame(session_id, &bytes).await;
+                        }
+                    }
+                    Some(Ok(AxumWsMessage::Text(text))) => {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                            match val.get("type").and_then(|v| v.as_str()) {
+                                Some("playback_done") => {
+                                    fsm.notify_web_playback_done(session_id).await;
+                                }
+                                Some("interrupt") => {
+                                    fsm.interrupt_web_live_session(session_id).await;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(AxumWsMessage::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+
+    send_task.abort();
+    fsm.stop_web_live_session(session_id).await;
+    info!(session_id, "Web live voice WebSocket session closed");
 }
 
 #[derive(Debug, Deserialize)]
