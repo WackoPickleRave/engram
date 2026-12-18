@@ -26,6 +26,15 @@ ENGRAM работает на **Linux (`x86_64` / `aarch64`)** и **macOS (Apple 
 - Запускает все 6 сервисов в Docker (`docker-compose.yml` + на Linux `docker-compose.linux.yml` с `network_mode: host` для `engram-core`), а на хосте автоматически поднимает `engram-t3-bridge` (если не отключён).
 - Авторизация Codex внутри Docker-режима: `make codex-login`.
 
+### Сейф учётных данных для браузера
+- `./secrets/credentials.toml` — папка `secrets/` в `.gitignore` и `.dockerignore`, права на файл `600`. В Docker bind-mount **только** в `browser-audio-bridge` (`/var/lib/engram/credentials`); в `engram-core` (где работает Codex) её нет. Изменения из админки (**«Система → Пароли»**) сразу пишутся в этот файл, а ручные правки файла сразу видны в админке (комментарии при сохранении из админки не сохраняются).
+- `make up` сам создаёт `./secrets` (`make secrets-dir`). Если запускаете `docker compose` напрямую на Linux, создайте папку заранее от своего пользователя: иначе Docker создаст её от root, и мост (uid 1000) не сможет сохранять записи (в логах будет предупреждение).
+- Мост, запущенный вне Docker (режим `hybrid`), использует тот же `./secrets/credentials.toml` в корне репозитория (переопределяется `BROWSER_CREDENTIALS_FILE`). Изоляции от Codex в этом режиме нет: процессы работают под одним пользователем.
+- Пароли не возвращаются ни одним API: Codex получает только домен и логин, а пароль вводит в поле сам мост (`browser_credentials_fill`). Файл не зашифрован — бэкапьте его как секрет.
+
+> [!IMPORTANT]
+> Задайте `server.web.admin_token` в `engram.yaml`: без него API сейфа, как и остальная админка, доступен без авторизации всем, у кого есть доступ к веб-порту.
+
 ---
 
 ## 2. Полезные команды

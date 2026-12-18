@@ -1,4 +1,4 @@
-.PHONY: help setup doctor status sync-compose-env check-config config config-linux config-hybrid up up-linux down down-linux logs logs-linux ps ps-linux codex-login test clippy compile benchmark hygiene secrets-check
+.PHONY: help setup doctor status sync-compose-env check-config config config-linux config-hybrid up up-linux down down-linux logs logs-linux ps ps-linux codex-login test clippy compile benchmark hygiene secrets-check secrets-dir
 
 COMPOSE_ENV := .engram.compose.env
 COMPOSE := docker compose --env-file $(COMPOSE_ENV)
@@ -31,6 +31,7 @@ help:
 	@echo "  make benchmark          Measure local CPU/ONNX VAD/STT/TTS latencies"
 	@echo "  make hygiene            Check tracked files for accidental secrets/LAN IPs"
 	@echo "  make secrets-check      Alias for make hygiene"
+	@echo "  make secrets-dir        Create gitignored ./secrets (browser credentials vault)"
 
 setup:
 	./engram setup
@@ -41,7 +42,10 @@ doctor:
 status:
 	./engram status
 
-sync-compose-env:
+secrets-dir:
+	@mkdir -p secrets
+
+sync-compose-env: secrets-dir
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)"
 
 check-config:

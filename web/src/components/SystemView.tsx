@@ -13,6 +13,7 @@ import {
   Tabs,
 } from "@/andeus";
 import { BrowserView } from "@/components/BrowserView";
+import { CredentialsView } from "@/components/CredentialsView";
 import { LogsView } from "@/components/LogsView";
 import { apiFetch } from "@/lib/api";
 import { fmtDuration, formatClock } from "@/lib/format";
@@ -36,6 +37,7 @@ const DEFAULT_DIALOGUE: DialogueSettings = {
 export type SystemSubTab =
   | "voice_audio"
   | "browser_cast"
+  | "credentials"
   | "services_account"
   | "logs";
 
@@ -332,6 +334,7 @@ export function SystemView({
           tabs={[
             { value: "voice_audio", label: "Голос и Аудио" },
             { value: "browser_cast", label: "Браузер & Cast" },
+            { value: "credentials", label: "Пароли" },
             { value: "services_account", label: "Сервисы и Аккаунт" },
             { value: "logs", label: "Логи" },
           ]}
@@ -340,6 +343,14 @@ export function SystemView({
 
       {subTab === "browser_cast" && (
         <BrowserView
+          demoMode={demoMode}
+          isDemoActive={isDemoActive}
+          onUnauthorized={onUnauthorized}
+        />
+      )}
+
+      {subTab === "credentials" && (
+        <CredentialsView
           demoMode={demoMode}
           isDemoActive={isDemoActive}
           onUnauthorized={onUnauthorized}

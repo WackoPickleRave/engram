@@ -16,6 +16,9 @@ engram.local.yaml
 !engram.example.yaml
 node_modules/
 backups/
+# Browser credentials vault (passwords) — NEVER commit
+secrets/
+credentials.toml
 data/skills/
 *.log
 *.tsbuildinfo

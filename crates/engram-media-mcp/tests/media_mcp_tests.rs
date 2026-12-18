@@ -111,6 +111,8 @@ async fn test_media_mcp_initialize_list_and_tools_call() {
             "media_search_and_play",
             "media_play_url",
             "media_play_browser_audio",
+            "browser_credentials_find",
+            "browser_credentials_fill",
             "media_control",
             "media_now_playing",
             "music_artist_profile",

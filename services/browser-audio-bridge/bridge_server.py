@@ -40,6 +40,15 @@ from cast_controller import (
     validate_rfc1918_ip,
 )
 from cdp_proxy import create_cdp_proxy_app
+from credentials_vault import (
+    CredentialFiller,
+    create_entry,
+    credential_error,
+    delete_entry,
+    find_credentials,
+    list_entries,
+    update_entry,
+)
 from config_yaml import apply_yaml_config
 
 logger = logging.getLogger("browser_audio_bridge")
@@ -1536,6 +1545,12 @@ async def _bridge_security_middleware(
     if (is_vnc or is_browser_mutating) and req.headers.get("Origin", "").strip():
         return web.json_response({"ok": False, "error": "origin_forbidden"}, status=403)
 
+    # Pages loaded in this very browser can reach the bridge on localhost, so the
+    # credentials API refuses anything that carries an Origin header (even empty).
+    is_credentials_api = path == "/browser/credentials" or path.startswith("/browser/credentials/")
+    if is_credentials_api and "Origin" in req.headers:
+        return web.json_response({"ok": False, "error": "origin_forbidden"}, status=403)
+
     if is_browser_api or is_vnc or is_cast_api:
         expected = os.environ.get("ENGRAM_ADMIN_TOKEN", "").strip()
         if expected:
@@ -1566,6 +1581,7 @@ def create_app(
         pulse_sink_inputs_checker=pulse_sink_inputs_checker,
     )
     cast_mgr = cast_manager or CastManager()
+    credential_filler = CredentialFiller()
     app = web.Application(
         middlewares=[_bridge_security_middleware],
         client_max_size=2 * 1024 * 1024,
@@ -1575,6 +1591,45 @@ def create_app(
     novnc_root = Path(
         novnc_dir if novnc_dir is not None else os.environ.get("NOVNC_WEB_DIR", "/usr/share/novnc")
     )
+
+    def _credentials_response(status: int, result: dict) -> web.Response:
+        return web.json_response(result, status=status, headers={"Cache-Control": "no-store"})
+
+    async def _credentials_json_body(req: web.Request) -> tuple[object, web.Response | None]:
+        # JSON-only bodies block HTML-form CSRF (forms cannot send application/json).
+        if req.content_type != "application/json":
+            return None, _credentials_response(*credential_error(415, "unsupported_media_type"))
+        try:
+            return await req.json(), None
+        except (ValueError, LookupError):
+            return None, _credentials_response(*credential_error(400, "invalid_request"))
+
+    async def handle_credentials_match(req: web.Request) -> web.Response:
+        return _credentials_response(*find_credentials(req.query.get("url", "")))
+
+    async def handle_credentials_fill(req: web.Request) -> web.Response:
+        body, error = await _credentials_json_body(req)
+        if error is not None:
+            return error
+        entry_id = body.get("id") if isinstance(body, dict) else None
+        field_name = body.get("field") if isinstance(body, dict) else None
+        if not isinstance(entry_id, str) or not entry_id or field_name not in ("login", "password"):
+            return _credentials_response(*credential_error(400, "invalid_request"))
+        return _credentials_response(*await credential_filler.fill(entry_id, field_name))
+
+    async def handle_credentials_list(_req: web.Request) -> web.Response:
+        return _credentials_response(*list_entries())
+
+    async def handle_credentials_create(req: web.Request) -> web.Response:
+        body, error = await _credentials_json_body(req)
+        return error or _credentials_response(*create_entry(body))
+
+    async def handle_credentials_update(req: web.Request) -> web.Response:
+        body, error = await _credentials_json_body(req)
+        return error or _credentials_response(*update_entry(req.match_info["entry_id"], body))
+
+    async def handle_credentials_delete(req: web.Request) -> web.Response:
+        return _credentials_response(*delete_entry(req.match_info["entry_id"]))
 
     async def handle_healthz(_req: web.Request) -> web.Response:
         ok, detail = await mgr.check_pulse_health()
@@ -2329,6 +2384,12 @@ def create_app(
     app.router.add_post("/browser/restart", handle_browser_restart)
     app.router.add_get("/browser/clipboard", handle_browser_clipboard_get)
     app.router.add_post("/browser/clipboard", handle_browser_clipboard_post)
+    app.router.add_get("/browser/credentials/match", handle_credentials_match)
+    app.router.add_post("/browser/credentials/fill", handle_credentials_fill)
+    app.router.add_get("/browser/credentials/entries", handle_credentials_list)
+    app.router.add_post("/browser/credentials/entries", handle_credentials_create)
+    app.router.add_put("/browser/credentials/entries/{entry_id}", handle_credentials_update)
+    app.router.add_delete("/browser/credentials/entries/{entry_id}", handle_credentials_delete)
     app.router.add_get("/vnc/ws", handle_vnc_ws)
     app.router.add_get("/vnc", handle_vnc_static)
     app.router.add_get("/vnc/", handle_vnc_static)

@@ -5,6 +5,8 @@ engram.yaml
 engram.local.yaml
 .engram.compose.env
 backups/
+secrets/
+**/credentials.toml
 
 # Version control & local environments
 .git/

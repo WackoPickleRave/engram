@@ -17,6 +17,15 @@ PROFILES_DIR="${BROWSER_PROFILES_DIR:-/var/lib/engram/browser-profiles}"
 mkdir -p "${PROFILES_DIR}"
 chmod 700 "${PROFILES_DIR}"
 
+# Credentials vault folder (host ./secrets bind mount, mounted only into this container).
+# A bind mount may be owned by the host user, so never abort startup here.
+CREDENTIALS_FILE="${BROWSER_CREDENTIALS_FILE:-/var/lib/engram/credentials/credentials.toml}"
+CREDENTIALS_DIR="$(dirname "${CREDENTIALS_FILE}")"
+mkdir -p "${CREDENTIALS_DIR}" 2>/dev/null || true
+if [ ! -w "${CREDENTIALS_DIR}" ]; then
+  echo "WARNING: credentials folder ${CREDENTIALS_DIR} is not writable by uid $(id -u); saving passwords from the admin UI will fail (run 'make secrets-dir' or chown the host ./secrets folder)." >&2
+fi
+
 PULSE_SOCK="${XDG_RUNTIME_DIR}/native"
 PULSE_SINK_NAME="${PULSE_SINK:-engram_browser}"
 INTERNAL_CDP_PORT="${BROWSER_CDP_INTERNAL_PORT:-9223}"

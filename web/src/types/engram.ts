@@ -279,6 +279,23 @@ export interface CastStreamSettings {
   audio_output: "station" | "cast";
 }
 
+/** Browser credentials vault entry. The password is write-only and never returned. */
+export interface BrowserCredential {
+  id: string;
+  domain: string;
+  login: string;
+  note: string | null;
+  updated_at: string | null;
+}
+
+export interface BrowserCredentialMatch {
+  ok: boolean;
+  host?: string;
+  matched_domain?: string | null;
+  entries?: BrowserCredential[];
+  error?: string;
+}
+
 export interface CastDevice {
   id?: string;
   name: string;

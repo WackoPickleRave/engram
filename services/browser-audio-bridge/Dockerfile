@@ -80,8 +80,8 @@ RUN set -eux; \
 
 RUN groupadd --gid 1000 bridge \
     && useradd --uid 1000 --gid bridge --create-home --shell /bin/bash bridge \
-    && mkdir -p /app /tmp/pulse-engram /var/lib/engram/browser-profiles \
-    && chown -R bridge:bridge /app /tmp/pulse-engram /var/lib/engram/browser-profiles \
+    && mkdir -p /app /tmp/pulse-engram /var/lib/engram/browser-profiles /var/lib/engram/credentials \
+    && chown -R bridge:bridge /app /tmp/pulse-engram /var/lib/engram/browser-profiles /var/lib/engram/credentials \
     && chmod 700 /var/lib/engram/browser-profiles
 
 WORKDIR /app
@@ -92,6 +92,7 @@ COPY bridge_server.py /app/bridge_server.py
 COPY cast_controller.py /app/cast_controller.py
 COPY cdp_proxy.py /app/cdp_proxy.py
 COPY config_yaml.py /app/config_yaml.py
+COPY credentials_vault.py /app/credentials_vault.py
 COPY entrypoint.sh /app/entrypoint.sh
 
 RUN chmod +x /app/entrypoint.sh && chown -R bridge:bridge /app

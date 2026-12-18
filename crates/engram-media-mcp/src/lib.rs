@@ -70,6 +70,29 @@ pub fn tools_spec() -> Value {
             }
         },
         {
+            "name": "browser_credentials_find",
+            "description": "Find saved logins and account notes for a URL or domain in the shared browser's credentials vault.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" }
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "browser_credentials_fill",
+            "description": "Fill a saved credential in the shared browser: focus the field first via playwright-cli click; field=password also submits the form (Enter) and clears the field afterwards.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "field": { "type": "string", "enum": ["login", "password"] }
+                },
+                "required": ["id", "field"]
+            }
+        },
+        {
             "name": "media_control",
             "description": "Control current playback and volume on Station 2.",
             "inputSchema": {
@@ -372,6 +395,24 @@ impl MediaMcpServer {
                 let url = args.get("url").and_then(|v| v.as_str());
                 let label = args.get("label").and_then(|v| v.as_str());
                 self.client.play_browser_audio(action, url, label).await
+            }
+            "browser_credentials_find" => {
+                let url = args
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("Missing required argument 'url'"))?;
+                self.client.browser_credentials_find(url).await
+            }
+            "browser_credentials_fill" => {
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("Missing required argument 'id'"))?;
+                let field = args
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("Missing required argument 'field'"))?;
+                self.client.browser_credentials_fill(id, field).await
             }
             "media_control" => {
                 let action = args

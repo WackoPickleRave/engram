@@ -807,6 +807,42 @@ impl MediaServiceClient {
         }))
     }
 
+    pub async fn browser_credentials_find(&self, url: &str) -> Result<Value> {
+        let req = self
+            .client
+            .get(format!("{}/browser/credentials/match", self.bridge_url))
+            .query(&[("url", url)]);
+        self.browser_credentials_request(req).await
+    }
+
+    pub async fn browser_credentials_fill(&self, id: &str, field: &str) -> Result<Value> {
+        let req = self
+            .client
+            .post(format!("{}/browser/credentials/fill", self.bridge_url))
+            .json(&json!({ "id": id, "field": field }));
+        self.browser_credentials_request(req).await
+    }
+
+    async fn browser_credentials_request(&self, req: reqwest::RequestBuilder) -> Result<Value> {
+        let mut req = req.timeout(Duration::from_secs(10));
+        if !self.admin_token.is_empty() {
+            req = req.bearer_auth(&self.admin_token);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|_| anyhow!("Browser credentials bridge request failed"))?;
+        let status = resp.status();
+        match resp.json::<Value>().await {
+            Ok(data) => Ok(data),
+            Err(_) => Ok(json!({
+                "ok": false,
+                "error": "invalid_bridge_response",
+                "status": status.as_u16(),
+            })),
+        }
+    }
+
     async fn fetch_bridge_status(&self) -> Option<Value> {
         let resp = self
             .client

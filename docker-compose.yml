@@ -103,6 +103,9 @@ services:
     volumes:
       - ${ENGRAM_CONFIG_FILE:-./engram.yaml}:/etc/engram/engram.yaml:ro
       - browser_profiles:/var/lib/engram/browser-profiles
+      # Browser credentials vault: gitignored host folder ./secrets (credentials.toml),
+      # bind-mounted ONLY here (never into engram-core/Codex). UI edits land in the host file.
+      - ${ENGRAM_SECRETS_DIR:-./secrets}:/var/lib/engram/credentials
     ports:
       # Loopback-only HTTP control & stream (CDP port 9222 stays strictly on internal Docker network)
       - "127.0.0.1:${BROWSER_BRIDGE_HOST_PORT:-18098}:8098"
@@ -113,6 +116,7 @@ services:
       BROWSER_CDP_PORT: "9222"
       PULSE_SINK: "engram_browser"
       BROWSER_PROFILES_DIR: "/var/lib/engram/browser-profiles"
+      BROWSER_CREDENTIALS_FILE: "/var/lib/engram/credentials/credentials.toml"
       DISPLAY: ":99"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8098/healthz"]
