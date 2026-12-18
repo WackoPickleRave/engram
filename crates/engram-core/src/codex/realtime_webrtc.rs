@@ -137,6 +137,7 @@ pub struct OpusFrameEncoder {
     noise_gate_peak: u16,
     agc_hold_samples_16k: usize,
     pending_first_speech_48k: Option<usize>,
+    bypass_agc: bool,
 }
 
 impl OpusFrameEncoder {
@@ -184,7 +185,22 @@ impl OpusFrameEncoder {
             noise_gate_peak: sanitized_noise_gate,
             agc_hold_samples_16k: 0,
             pending_first_speech_48k: None,
+            bypass_agc: false,
         })
+    }
+
+    /// Enable or disable Station-2 AGC bypass (used for browser/Web Live Voice mics
+    /// that already provide full-scale normalized PCM16 via `getUserMedia`).
+    pub fn set_bypass_agc(&mut self, bypass: bool) {
+        if self.bypass_agc != bypass {
+            self.bypass_agc = bypass;
+            self.agc_hold_samples_16k = 0;
+            self.current_gain = if bypass { 1.0 } else { self.input_gain };
+        }
+    }
+
+    pub fn is_bypass_agc(&self) -> bool {
+        self.bypass_agc
     }
 
     pub fn input_gain(&self) -> f32 {
@@ -247,13 +263,17 @@ impl OpusFrameEncoder {
         self.last_sample_16k = None;
         self.pending_first_speech_48k = None;
         self.agc_hold_samples_16k = 0;
-        self.current_gain = self.input_gain;
+        self.current_gain = if self.bypass_agc { 1.0 } else { self.input_gain };
     }
 
     pub fn push_pcm16_16k(&mut self, pcm16_bytes: &[u8]) {
         const TARGET_PEAK: f32 = 10_000.0;
         const MIN_GAIN: f32 = 1.0;
-        let noise_gate_peak = self.noise_gate_peak;
+        let noise_gate_peak = if self.bypass_agc {
+            self.noise_gate_peak.max(250)
+        } else {
+            self.noise_gate_peak
+        };
         let hold_consonant_floor = (noise_gate_peak / 2).max(1);
 
         let samples_16k = pcm16_le_bytes_to_i16(pcm16_bytes);
@@ -270,7 +290,9 @@ impl OpusFrameEncoder {
             self.pending_first_speech_48k = Some(self.pending_48k.len());
         }
 
-        let effective_gain = if self.agc_max_gain > 1.0 + f32::EPSILON {
+        let effective_gain = if self.bypass_agc {
+            1.0
+        } else if self.agc_max_gain > 1.0 + f32::EPSILON {
             let max_gain = self.agc_max_gain.max(self.input_gain);
             let base_gain = self.input_gain.clamp(0.5, max_gain);
             let applied_gain = if frame_peak >= noise_gate_peak {
@@ -475,6 +497,7 @@ impl SendErrorRateLimiter {
 enum AudioLoopMsg {
     Pcm16(Vec<u8>),
     ClearPending,
+    SetBypassAgc(bool),
 }
 
 /// Headless WebRTC v3 session for `codex app-server` realtime voice.
@@ -699,6 +722,13 @@ impl RealtimeWebRtcSession {
         }
     }
 
+    /// Toggle Station-2 AGC bypass on the Opus encoder (true for browser/Web Live Voice mics).
+    pub fn set_bypass_agc(&self, bypass: bool) {
+        if self.is_alive() {
+            let _ = self.audio_tx.send(AudioLoopMsg::SetBypassAgc(bypass));
+        }
+    }
+
     /// Codex Realtime v3 rejects `response.cancel` with `Invalid value: 'response.cancel'`
     /// and tears down the WebRTC session, so local audio suppression (`realtime_ignore_audio_until`)
     /// and playback abort are used instead of sending a DataChannel cancel command.
@@ -776,6 +806,9 @@ impl RealtimeWebRtcSession {
                             enc.clear_pending();
                             pending_bg.store(0, Ordering::SeqCst);
                             clear_bg.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Some(AudioLoopMsg::SetBypassAgc(bypass)) => {
+                            enc.set_bypass_agc(bypass);
                         }
                         None => break,
                     }
@@ -1188,6 +1221,7 @@ async fn run_webrtc_loop(
             match msg {
                 AudioLoopMsg::Pcm16(pcm) => encoder.push_pcm16_16k(&pcm),
                 AudioLoopMsg::ClearPending => encoder.clear_pending(),
+                AudioLoopMsg::SetBypassAgc(bypass) => encoder.set_bypass_agc(bypass),
             }
         }
 
@@ -1216,6 +1250,9 @@ async fn run_webrtc_loop(
                                 match msg {
                                     AudioLoopMsg::Pcm16(pcm) => encoder.push_pcm16_16k(&pcm),
                                     AudioLoopMsg::ClearPending => encoder.clear_pending(),
+                                    AudioLoopMsg::SetBypassAgc(bypass) => {
+                                        encoder.set_bypass_agc(bypass)
+                                    }
                                 }
                             }
                             let dropped_silence = encoder
@@ -2365,5 +2402,49 @@ mod tests {
 
         assert!(session.is_alive());
         session.shutdown().await;
+    }
+
+    #[test]
+    fn test_opus_encoder_bypass_agc_keeps_unity_gain_for_web_mic() {
+        let mut enc = OpusFrameEncoder::with_agc_and_noise_gate(3.0, 48.0, 55).unwrap();
+        assert!(!enc.is_bypass_agc());
+
+        // Typical browser/phone mic background hum (peak = 200 > Station 2 noise_gate_peak = 55)
+        let web_room_noise: Vec<i16> = (0..320)
+            .map(|i| if i % 2 == 0 { 200 } else { -200 })
+            .collect();
+        let web_noise_bytes = i16_to_pcm16_le_bytes(&web_room_noise);
+
+        // With AGC bypass enabled (Web Live Voice), encoder stays at unity gain (1.0)
+        // so browser room noise is never boosted 48x into speech-level noise.
+        enc.set_bypass_agc(true);
+        assert!(enc.is_bypass_agc());
+        enc.push_pcm16_16k(&web_noise_bytes);
+        assert!(
+            (enc.current_gain() - 1.0).abs() < 1e-4,
+            "bypass_agc must keep gain at 1.0, got {}",
+            enc.current_gain()
+        );
+        let max_out_bypass = enc
+            .pending_48k
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_out_bypass <= 250,
+            "bypass_agc must not amplify browser background noise, got peak={max_out_bypass}"
+        );
+
+        // Disabling bypass restores Station 2 AGC for quiet VQE audio.
+        enc.clear_pending();
+        enc.set_bypass_agc(false);
+        assert!(!enc.is_bypass_agc());
+        enc.push_pcm16_16k(&web_noise_bytes);
+        assert!(
+            enc.current_gain() > 10.0,
+            "Station 2 AGC should boost peak=200 when bypass_agc=false, got {}",
+            enc.current_gain()
+        );
     }
 }

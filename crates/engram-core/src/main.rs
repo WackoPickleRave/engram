@@ -377,15 +377,15 @@ async fn main() -> anyhow::Result<()> {
     let fsm_for_idle = Arc::clone(&fsm);
     let fsm_for_speak = Arc::clone(&fsm);
     let store_for_speak = state_store.clone();
-    let notifications = Arc::new(GentleNotificationQueue::new(
+    let notifications = Arc::new(GentleNotificationQueue::new_with_target(
         Arc::new(move || fsm_for_state.state()),
         Arc::new(move || fsm_for_idle.idle_since()),
-        Arc::new(move |phrase| {
+        Arc::new(move |phrase, target| {
             let f = Arc::clone(&fsm_for_speak);
             let st = store_for_speak.clone();
             Box::pin(async move {
                 st.add_transcript("assistant", &phrase, None);
-                f.speak_one_shot(&phrase, false).await
+                f.speak_one_shot_for_target(&phrase, false, target).await
             })
         }),
         config.dialogue.notify_idle_silence_sec,
@@ -425,8 +425,12 @@ async fn main() -> anyhow::Result<()> {
     let task_manager = BackgroundTaskManager::new(
         Arc::clone(&codex),
         state_store.clone(),
-        Some(Arc::new(move |tid, title, status, summary| {
-            notif_for_tasks.enqueue(tid, title, status, summary);
+        None,
+    )
+    .await;
+    task_manager
+        .set_targeted_notify(Arc::new(move |tid, title, status, summary, target| {
+            notif_for_tasks.enqueue_with_target(tid, title, status, summary, target);
             if phone_for_tasks.is_configured() && phone_for_tasks.notify_background_tasks() {
                 let notifier = Arc::clone(&phone_for_tasks);
                 let msg = engram_core::notify::format_task_phone_notification(
@@ -438,9 +442,8 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
-        })),
-    )
-    .await;
+        }))
+        .await;
 
     let tm_req = Arc::clone(&task_manager);
     let tm_res = Arc::clone(&task_manager);
@@ -471,21 +474,22 @@ async fn main() -> anyhow::Result<()> {
             config.t3.bridge_url.clone(),
             config.t3.bridge_token.expose().to_string(),
             config.t3.watch_poll_interval_sec,
-            Arc::new(move |wid, title, status, summary| {
-                notif_for_t3.enqueue(wid, title, status, summary);
-                if phone_for_t3.is_configured() && phone_for_t3.notify_background_tasks() {
-                    let notifier = Arc::clone(&phone_for_t3);
-                    let msg = engram_core::notify::format_task_phone_notification(
-                        title, status, summary,
-                    );
-                    tokio::spawn(async move {
-                        if let Err(err) = notifier.send(&msg).await {
-                            warn!("Failed to mirror T3 watch notification to phone: {err}");
-                        }
-                    });
-                }
-            }),
+            Arc::new(|_, _, _, _| {}),
         )
+        .with_targeted_notify(Arc::new(move |wid, title, status, summary, target| {
+            notif_for_t3.enqueue_with_target(wid, title, status, summary, target);
+            if phone_for_t3.is_configured() && phone_for_t3.notify_background_tasks() {
+                let notifier = Arc::clone(&phone_for_t3);
+                let msg = engram_core::notify::format_task_phone_notification(
+                    title, status, summary,
+                );
+                tokio::spawn(async move {
+                    if let Err(err) = notifier.send(&msg).await {
+                        warn!("Failed to mirror T3 watch notification to phone: {err}");
+                    }
+                });
+            }
+        }))
         .with_state_store(state_store.clone()),
     );
     t3_watch.start().await;

@@ -8,6 +8,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::codex::rpc_client::{describe_started_item, CodexRpcClient};
+use crate::dialogue::fsm::ResponseAudioTarget;
 use crate::state::{
     complete_thinking_step, iso_utc, tail_utf8_bytes, truncate_utf8_bytes, unix_ms_now,
     BackgroundTaskRecord, StateStore, TaskEventRef, ThinkingStep, ThinkingStepKind,
@@ -19,6 +20,8 @@ pub const WORKER_INSTRUCTIONS: &str = "Ты фоновый агент ENGRAM. В
     для мягкого голосового уведомления владельца.";
 
 pub type NotifyCallback = Arc<dyn Fn(&str, &str, &str, &str) + Send + Sync>;
+pub type TargetedNotifyCallback =
+    Arc<dyn Fn(&str, &str, &str, &str, ResponseAudioTarget) + Send + Sync>;
 
 #[derive(Clone)]
 struct WorkerRuntime {
@@ -26,6 +29,7 @@ struct WorkerRuntime {
     title: String,
     prompt: String,
     cwd: Option<String>,
+    audio_target: ResponseAudioTarget,
     thread_id: Option<String>,
     turn_id: Option<String>,
     status: String,
@@ -47,6 +51,7 @@ struct TaskManagerInner {
     thread_to_task: HashMap<String, String>,
     spawn_tasks: HashMap<String, JoinHandle<()>>,
     on_notify: Option<NotifyCallback>,
+    on_notify_targeted: Option<TargetedNotifyCallback>,
 }
 
 pub struct BackgroundTaskManager {
@@ -69,6 +74,7 @@ impl BackgroundTaskManager {
                 thread_to_task: HashMap::new(),
                 spawn_tasks: HashMap::new(),
                 on_notify,
+                on_notify_targeted: None,
             })),
         });
 
@@ -228,9 +234,25 @@ impl BackgroundTaskManager {
         );
     }
 
-    async fn emit_notification(&self, task_id: &str, title: &str, status: &str, summary: &str) {
-        let cb = self.inner.lock().await.on_notify.clone();
-        if let Some(f) = cb {
+    pub async fn set_targeted_notify(&self, cb: TargetedNotifyCallback) {
+        self.inner.lock().await.on_notify_targeted = Some(cb);
+    }
+
+    async fn emit_notification(
+        &self,
+        task_id: &str,
+        title: &str,
+        status: &str,
+        summary: &str,
+        audio_target: ResponseAudioTarget,
+    ) {
+        let (targeted, legacy) = {
+            let g = self.inner.lock().await;
+            (g.on_notify_targeted.clone(), g.on_notify.clone())
+        };
+        if let Some(f) = targeted {
+            f(task_id, title, status, summary, audio_target);
+        } else if let Some(f) = legacy {
             f(task_id, title, status, summary);
         }
     }
@@ -240,6 +262,17 @@ impl BackgroundTaskManager {
         title: &str,
         prompt: &str,
         cwd: Option<String>,
+    ) -> Value {
+        self.spawn_with_target(title, prompt, cwd, ResponseAudioTarget::Station)
+            .await
+    }
+
+    pub async fn spawn_with_target(
+        self: &Arc<Self>,
+        title: &str,
+        prompt: &str,
+        cwd: Option<String>,
+        audio_target: ResponseAudioTarget,
     ) -> Value {
         let task_id = format!("worker_{}", &Uuid::new_v4().simple().to_string()[..8]);
         let clean_title = if title.trim().is_empty() {
@@ -253,6 +286,7 @@ impl BackgroundTaskManager {
             title: clean_title.clone(),
             prompt: prompt.to_string(),
             cwd,
+            audio_target,
             thread_id: None,
             turn_id: None,
             status: "running".to_string(),
@@ -371,11 +405,22 @@ impl BackgroundTaskManager {
             w.approval_id = None;
             w.summary = format!("Не удалось запустить задачу: {err_msg}");
             self.sync_store(w);
-            (w.task_id.clone(), w.title.clone(), w.summary.clone())
+            (
+                w.task_id.clone(),
+                w.title.clone(),
+                w.summary.clone(),
+                w.audio_target,
+            )
         };
         self.emit_task_transcript(&notify_args.0, &notify_args.1, "failed", Some(&notify_args.2));
-        self.emit_notification(&notify_args.0, &notify_args.1, "failed", &notify_args.2)
-            .await;
+        self.emit_notification(
+            &notify_args.0,
+            &notify_args.1,
+            "failed",
+            &notify_args.2,
+            notify_args.3,
+        )
+        .await;
     }
 
     pub fn list_tasks(&self, include_completed: bool) -> Vec<BackgroundTaskRecord> {
@@ -455,7 +500,7 @@ impl BackgroundTaskManager {
     }
 
     pub async fn cancel(&self, task_id: &str) -> Value {
-        let (thread_id, turn_id, title, summary) = {
+        let (thread_id, turn_id, title, summary, audio_target) = {
             let mut g = self.inner.lock().await;
             let Some(w) = g.workers.get_mut(task_id) else {
                 return json!({ "ok": false, "error": "task_not_found", "task_id": task_id });
@@ -479,6 +524,7 @@ impl BackgroundTaskManager {
                 w.turn_id.clone(),
                 w.title.clone(),
                 w.summary.clone(),
+                w.audio_target,
             );
             if let Some(h) = g.spawn_tasks.remove(task_id) {
                 h.abort();
@@ -495,7 +541,7 @@ impl BackgroundTaskManager {
         }
 
         self.emit_task_transcript(task_id, &title, "cancelled", Some(&summary));
-        self.emit_notification(task_id, &title, "cancelled", &summary)
+        self.emit_notification(task_id, &title, "cancelled", &summary, audio_target)
             .await;
         json!({ "ok": true, "task_id": task_id, "status": "cancelled" })
     }
@@ -534,12 +580,18 @@ impl BackgroundTaskManager {
                 duration_ms: None,
             });
             self.sync_store(w);
-            (w.task_id.clone(), w.title.clone())
+            (w.task_id.clone(), w.title.clone(), w.audio_target)
         };
         let msg = format!("Нужно подтверждение: {action}");
         self.emit_task_transcript(&notify_info.0, &notify_info.1, "waiting_approval", Some(&msg));
-        self.emit_notification(&notify_info.0, &notify_info.1, "waiting_approval", &msg)
-            .await;
+        self.emit_notification(
+            &notify_info.0,
+            &notify_info.1,
+            "waiting_approval",
+            &msg,
+            notify_info.2,
+        )
+        .await;
         true
     }
 
@@ -790,6 +842,7 @@ impl BackgroundTaskManager {
                 w.title.clone(),
                 w.status.clone(),
                 w.summary.clone(),
+                w.audio_target,
             )
         };
         self.emit_task_transcript(
@@ -803,12 +856,13 @@ impl BackgroundTaskManager {
             &notify_args.1,
             &notify_args.2,
             &notify_args.3,
+            notify_args.4,
         )
         .await;
     }
 
     async fn on_codex_disconnected(&self, reason: &str) {
-        let failed_notifications: Vec<(String, String, String)> = {
+        let failed_notifications: Vec<(String, String, String, ResponseAudioTarget)> = {
             let mut g = self.inner.lock().await;
             for (_, h) in g.spawn_tasks.drain() {
                 h.abort();
@@ -823,14 +877,19 @@ impl BackgroundTaskManager {
                     w.current_step = Some("Соединение с Codex потеряно".to_string());
                     w.summary = format!("Ошибка: {reason}");
                     self.sync_store(w);
-                    out.push((w.task_id.clone(), w.title.clone(), w.summary.clone()));
+                    out.push((
+                        w.task_id.clone(),
+                        w.title.clone(),
+                        w.summary.clone(),
+                        w.audio_target,
+                    ));
                 }
             }
             out
         };
-        for (task_id, title, summary) in failed_notifications {
+        for (task_id, title, summary, audio_target) in failed_notifications {
             self.emit_task_transcript(&task_id, &title, "failed", Some(&summary));
-            self.emit_notification(&task_id, &title, "failed", &summary)
+            self.emit_notification(&task_id, &title, "failed", &summary, audio_target)
                 .await;
         }
     }

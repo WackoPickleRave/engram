@@ -9,10 +9,11 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
-use crate::dialogue::fsm::FsmState;
+use crate::dialogue::fsm::{FsmState, ResponseAudioTarget};
 
 pub type SpeakFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 pub type SpeakFn = Arc<dyn Fn(String) -> SpeakFuture + Send + Sync>;
+pub type TargetedSpeakFn = Arc<dyn Fn(String, ResponseAudioTarget) -> SpeakFuture + Send + Sync>;
 pub type FsmStateGetter = Arc<dyn Fn() -> FsmState + Send + Sync>;
 pub type IdleSinceGetter = Arc<dyn Fn() -> Instant + Send + Sync>;
 
@@ -24,6 +25,7 @@ pub struct PendingNotification {
     pub summary: String,
     pub priority: u8, // 0 = urgent (failed / waiting_approval), 1 = normal
     pub enqueued_at: Instant,
+    pub audio_target: ResponseAudioTarget,
 }
 
 struct QueueState {
@@ -34,7 +36,7 @@ struct QueueState {
 pub struct GentleNotificationQueue {
     get_fsm_state: FsmStateGetter,
     get_idle_since: IdleSinceGetter,
-    speak_fn: SpeakFn,
+    speak_fn: TargetedSpeakFn,
     idle_silence: Duration,
     coalesce_window: Duration,
     max_queue_size: usize,
@@ -50,6 +52,25 @@ impl GentleNotificationQueue {
         get_fsm_state: FsmStateGetter,
         get_idle_since: IdleSinceGetter,
         speak_fn: SpeakFn,
+        idle_silence_sec: f64,
+        coalesce_window_sec: f64,
+        max_queue_size: usize,
+    ) -> Self {
+        let targeted: TargetedSpeakFn = Arc::new(move |phrase, _target| (speak_fn)(phrase));
+        Self::new_with_target(
+            get_fsm_state,
+            get_idle_since,
+            targeted,
+            idle_silence_sec,
+            coalesce_window_sec,
+            max_queue_size,
+        )
+    }
+
+    pub fn new_with_target(
+        get_fsm_state: FsmStateGetter,
+        get_idle_since: IdleSinceGetter,
+        speak_fn: TargetedSpeakFn,
         idle_silence_sec: f64,
         coalesce_window_sec: f64,
         max_queue_size: usize,
@@ -98,6 +119,17 @@ impl GentleNotificationQueue {
     }
 
     pub fn enqueue(&self, task_id: &str, title: &str, status: &str, summary: &str) {
+        self.enqueue_with_target(task_id, title, status, summary, ResponseAudioTarget::Station);
+    }
+
+    pub fn enqueue_with_target(
+        &self,
+        task_id: &str,
+        title: &str,
+        status: &str,
+        summary: &str,
+        audio_target: ResponseAudioTarget,
+    ) {
         let now = Instant::now();
         let priority = if status == "failed" || status == "waiting_approval" {
             0
@@ -111,6 +143,7 @@ impl GentleNotificationQueue {
             summary: summary.to_string(),
             priority,
             enqueued_at: now,
+            audio_target,
         };
 
         {
@@ -277,7 +310,22 @@ impl GentleNotificationQueue {
             }
             return false;
         }
-        let _ = (self.speak_fn)(phrase).await;
+        let mut target_order: Vec<ResponseAudioTarget> = Vec::new();
+        let mut by_target: HashMap<ResponseAudioTarget, Vec<PendingNotification>> = HashMap::new();
+        for item in batch {
+            if !by_target.contains_key(&item.audio_target) {
+                target_order.push(item.audio_target);
+            }
+            by_target.entry(item.audio_target).or_default().push(item);
+        }
+        for target in target_order {
+            if let Some(items) = by_target.remove(&target) {
+                let phrase = Self::format_batch_phrase(&items);
+                if !phrase.is_empty() {
+                    let _ = (self.speak_fn)(phrase, target).await;
+                }
+            }
+        }
         true
     }
 

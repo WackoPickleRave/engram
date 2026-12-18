@@ -215,7 +215,10 @@ const REALTIME_PROACTIVE_POST_DELEGATION_WINDOW_SEC: u64 = 15;
 /// within a second or two of the last transcript/speech activity. If nothing arrives for
 /// this long, the session is treated as stalled and the turn falls back to local STT+TTS
 /// instead of leaving the user in silence until Codex closes the session (~30s).
-const REALTIME_TRANSCRIPT_RESPONSE_STALL_MIN_SEC: u64 = 8;
+const REALTIME_TRANSCRIPT_RESPONSE_STALL_MIN_SEC: u64 = 12;
+/// Minimum response wait after speech ends when WebRTC is already connected and no
+/// transcript delta has arrived yet (only applied when `vad_no_speech_timeout_sec >= 1.0`).
+const REALTIME_CONNECTED_NO_RESPONSE_MIN_SEC: u64 = 10;
 /// Watchdog fallback reason for a realtime turn that was transcribed but never answered.
 /// Such a session is wedged, so it is recycled instead of kept alive for the next turn.
 const REALTIME_TRANSCRIPT_STALL_REASON: &str = "realtime_transcript_no_response_timeout";
@@ -540,6 +543,21 @@ pub type BgApprovalRequestCallback =
 pub type BgApprovalResolvedCallback =
     Arc<dyn Fn(String, bool) -> BoxFuture<()> + Send + Sync>;
 
+/// Where voice audio for a turn, delegation, or background task is allowed to play.
+///
+/// Requests that originated outside Station 2 (Web Live Voice, Web Chat, Web Push-to-Talk)
+/// must never fall back to the Station 2 speaker if the originating client disconnects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResponseAudioTarget {
+    /// Originated from Station 2 (or explicit station announce).
+    Station,
+    /// Originated from a specific Web Live Voice WebSocket session (`session_id`).
+    /// Audio plays only while that exact session is still connected; otherwise nowhere.
+    WebLive(u64),
+    /// Silent / text-only / HTTP-returned audio (Web Chat, Web Push-to-Talk). Never plays on Station 2.
+    None,
+}
+
 const VOICE_THREAD_COMPACT_TIMEOUT_SEC: u64 = 90;
 
 struct FsmInner {
@@ -595,6 +613,8 @@ struct FsmInner {
     realtime_suppress_until_turn_done: bool,
     realtime_stale_response_in_flight: bool,
     realtime_connected: bool,
+    realtime_connected_at: Option<Instant>,
+    realtime_consecutive_no_response: u32,
     realtime_turn_active: bool,
     realtime_local_fallback_active: bool,
     realtime_response_started: bool,
@@ -614,6 +634,7 @@ struct FsmInner {
     realtime_turn_delegated: bool,
     realtime_proactive_allowed_until: Option<Instant>,
     realtime_proactive_turn: bool,
+    realtime_delegation_target: ResponseAudioTarget,
     realtime_session_gen: u64,
     policy: DialogueContinuationPolicy,
     session_state: DialogueSessionState,
@@ -621,6 +642,8 @@ struct FsmInner {
     choice_filter: ChoiceBlockFilter,
     current_turn_native_choices: Option<TranscriptChoices>,
     current_turn_speak: bool,
+    turn_audio_target: ResponseAudioTarget,
+    last_user_audio_target: ResponseAudioTarget,
     web_reply_waiter: Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
     web_live_tx: Option<mpsc::UnboundedSender<WebVoiceOutEvent>>,
     web_live_session_id: Option<u64>,
@@ -751,6 +774,8 @@ impl DialogueFsm {
                 realtime_suppress_until_turn_done: false,
                 realtime_stale_response_in_flight: false,
                 realtime_connected: false,
+                realtime_connected_at: None,
+                realtime_consecutive_no_response: 0,
                 realtime_turn_active: false,
                 realtime_local_fallback_active: false,
                 realtime_response_started: false,
@@ -769,6 +794,7 @@ impl DialogueFsm {
                 realtime_turn_delegated: false,
                 realtime_proactive_allowed_until: None,
                 realtime_proactive_turn: false,
+                realtime_delegation_target: ResponseAudioTarget::Station,
                 realtime_session_gen: 0,
                 policy: initial_policy,
                 session_state: DialogueSessionState::default(),
@@ -776,6 +802,8 @@ impl DialogueFsm {
                 choice_filter: ChoiceBlockFilter::new(),
                 current_turn_native_choices: None,
                 current_turn_speak: true,
+                turn_audio_target: ResponseAudioTarget::Station,
+                last_user_audio_target: ResponseAudioTarget::Station,
                 web_reply_waiter: None,
                 web_live_tx: None,
                 web_live_session_id: None,
@@ -1219,6 +1247,8 @@ impl DialogueFsm {
         g.realtime_ignore_audio_until = None;
         g.realtime_suppress_until_turn_done = false;
         g.realtime_stale_response_in_flight = false;
+        g.realtime_connected_at = None;
+        g.realtime_consecutive_no_response = 0;
         g.realtime_turn_active = false;
         g.realtime_response_started = false;
         g.realtime_speech_detected = false;
@@ -1956,24 +1986,91 @@ impl DialogueFsm {
         self.inner.lock().await.web_live_tx.is_some()
     }
 
-    async fn publish_stream_start(
+    /// Audio target of the most recent user interaction (Station 2, a specific Web Live
+    /// Voice session, or silent Web Chat/Voice). Used by background tasks and watches so
+    /// completions never play on Station 2 if the user asked from another device.
+    pub async fn last_user_audio_target(&self) -> ResponseAudioTarget {
+        self.inner.lock().await.last_user_audio_target
+    }
+
+    fn current_web_live_target_locked(g: &FsmInner) -> Option<ResponseAudioTarget> {
+        g.web_live_session_id
+            .filter(|_| g.web_live_tx.is_some())
+            .map(ResponseAudioTarget::WebLive)
+    }
+
+    fn can_deliver_audio_locked(g: &FsmInner, target: ResponseAudioTarget) -> bool {
+        match target {
+            ResponseAudioTarget::Station => true,
+            ResponseAudioTarget::WebLive(sid) => {
+                g.web_live_session_id == Some(sid) && g.web_live_tx.is_some()
+            }
+            ResponseAudioTarget::None => false,
+        }
+    }
+
+    /// Resolve a deferred audio target (proactive delegation reply, background task, T3 watch,
+    /// approval prompt):
+    /// - `Station` routes to an active Web Live session if one is currently open (keeping
+    ///   Station 2 silent while Web Live Mic is on), otherwise to Station 2.
+    /// - `WebLive(_)` routes to whichever Web Live session is currently open on the user's
+    ///   device (including if they unlocked and re-opened Live Mic), or `None` if closed —
+    ///   NEVER falling back to Station 2.
+    /// - `None` stays `None`.
+    fn resolve_deferred_audio_target_locked(
+        g: &FsmInner,
+        target: ResponseAudioTarget,
+    ) -> ResponseAudioTarget {
+        match target {
+            ResponseAudioTarget::Station => {
+                Self::current_web_live_target_locked(g).unwrap_or(ResponseAudioTarget::Station)
+            }
+            ResponseAudioTarget::WebLive(_) => {
+                Self::current_web_live_target_locked(g).unwrap_or(ResponseAudioTarget::None)
+            }
+            ResponseAudioTarget::None => ResponseAudioTarget::None,
+        }
+    }
+
+    async fn publish_stream_start_for_target(
         &self,
         sample_rate: u32,
-    ) -> (String, String, Option<tokio::sync::oneshot::Receiver<bool>>) {
-        let mut g = self.inner.lock().await;
-        if let Some(tx) = g.web_live_tx.clone() {
-            let cid = format!("web:{}", Uuid::new_v4().simple());
-            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-            if let Some(prev) = g.web_playback_done_tx.take() {
-                let _ = prev.send(false);
+        target: ResponseAudioTarget,
+    ) -> Option<(String, String, Option<tokio::sync::oneshot::Receiver<bool>>)> {
+        match target {
+            ResponseAudioTarget::None => None,
+            ResponseAudioTarget::WebLive(sid) => {
+                let mut g = self.inner.lock().await;
+                if g.web_live_session_id == Some(sid) {
+                    if let Some(tx) = g.web_live_tx.clone() {
+                        let cid = format!("web:{}", Uuid::new_v4().simple());
+                        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                        if let Some(prev) = g.web_playback_done_tx.take() {
+                            let _ = prev.send(false);
+                        }
+                        g.web_playback_done_tx = Some(done_tx);
+                        let _ = tx.send(WebVoiceOutEvent::AudioStart { sample_rate });
+                        return Some((cid, String::new(), Some(done_rx)));
+                    }
+                }
+                info!(
+                    session_id = sid,
+                    "Suppressing streamed voice audio: originating web live session is disconnected"
+                );
+                None
             }
-            g.web_playback_done_tx = Some(done_tx);
-            let _ = tx.send(WebVoiceOutEvent::AudioStart { sample_rate });
-            return (cid, String::new(), Some(done_rx));
+            ResponseAudioTarget::Station => {
+                if let Some(web_target) = {
+                    let g = self.inner.lock().await;
+                    Self::current_web_live_target_locked(&g)
+                } {
+                    return Box::pin(self.publish_stream_start_for_target(sample_rate, web_target))
+                        .await;
+                }
+                let (cid, url) = self.audio_publisher.create_stream_clip(sample_rate);
+                Some((cid, url, None))
+            }
         }
-        drop(g);
-        let (cid, url) = self.audio_publisher.create_stream_clip(sample_rate);
-        (cid, url, None)
     }
 
     async fn publish_stream_chunk(&self, clip_id: &str, pcm16: Vec<u8>) {
@@ -2430,6 +2527,11 @@ impl DialogueFsm {
             g.utterance_started_at = Some(Instant::now());
             g.response_started_at = None;
             g.pending_stt_ms = None;
+            let target = Self::current_web_live_target_locked(&g)
+                .unwrap_or(ResponseAudioTarget::Station);
+            g.turn_audio_target = target;
+            g.last_user_audio_target = target;
+            g.realtime_delegation_target = target;
             g.realtime_turn_active = realtime_ready;
             g.realtime_local_fallback_active = false;
             g.realtime_response_started = false;
@@ -2485,6 +2587,9 @@ impl DialogueFsm {
             }
             g.web_live_tx = Some(tx.clone());
             g.web_live_session_id = Some(sid);
+            if let Some(sess) = &g.realtime_session {
+                sess.set_bypass_agc(true);
+            }
             sid
         };
         let _ = self.handle_wake_or_start(false).await;
@@ -2495,26 +2600,121 @@ impl DialogueFsm {
         (session_id, rx)
     }
 
-    /// Stop an active Web UI live microphone session and cleanly return FSM to Idle.
+    /// Stop an active Web UI live microphone session.
+    ///
+    /// If Codex is currently thinking (`Thinking` or `realtime_delegation_in_flight`), Codex is
+    /// NOT interrupted — the turn continues silently in the background so its tools complete and
+    /// its text reply is saved to the transcript without ever speaking on Station 2.
     pub async fn stop_web_live_session(self: &Arc<Self>, session_id: u64) {
-        let is_owner = {
+        enum TeardownMode {
+            NotOwner,
+            ConvertThinkingToSilent {
+                clip_id: Option<String>,
+                tts_task: Option<JoinHandle<()>>,
+                ann_task: Option<JoinHandle<()>>,
+            },
+            ReturnIdle {
+                interrupt_codex: bool,
+                was_ducked: bool,
+            },
+        }
+
+        let mode = {
             let mut g = self.inner.lock().await;
             if g.web_live_session_id != Some(session_id) {
-                return;
+                TeardownMode::NotOwner
+            } else {
+                g.web_live_tx = None;
+                g.web_live_session_id = None;
+                if let Some(sess) = &g.realtime_session {
+                    sess.set_bypass_agc(false);
+                }
+                if let Some(done_tx) = g.web_playback_done_tx.take() {
+                    let _ = done_tx.send(false);
+                }
+                if g.state == FsmState::Thinking {
+                    g.current_turn_speak = false;
+                    g.turn_audio_target = ResponseAudioTarget::None;
+                    if let Some(tx) = g.phrase_tx.take() {
+                        let _ = tx.send(None);
+                    }
+                    TeardownMode::ConvertThinkingToSilent {
+                        clip_id: g.active_clip_id.take(),
+                        tts_task: g.tts_worker_task.take(),
+                        ann_task: g.announce_task.take(),
+                    }
+                } else {
+                    let keep_delegation_alive = g.realtime_delegation_in_flight;
+                    TeardownMode::ReturnIdle {
+                        interrupt_codex: !keep_delegation_alive,
+                        was_ducked: g.ducked,
+                    }
+                }
             }
-            g.web_live_tx = None;
-            g.web_live_session_id = None;
-            if let Some(done_tx) = g.web_playback_done_tx.take() {
-                let _ = done_tx.send(false);
-            }
-            true
         };
-        if !is_owner {
-            return;
+
+        match mode {
+            TeardownMode::NotOwner => {}
+            TeardownMode::ConvertThinkingToSilent {
+                clip_id,
+                tts_task,
+                ann_task,
+            } => {
+                if let Some(cid) = clip_id {
+                    self.publish_stream_abort(&cid).await;
+                }
+                abort_and_await_if_not_current(tts_task).await;
+                abort_and_await_if_not_current(ann_task).await;
+            }
+            TeardownMode::ReturnIdle {
+                interrupt_codex,
+                was_ducked,
+            } => {
+                self.abort_active_response(interrupt_codex, true).await;
+                if was_ducked {
+                    self.return_to_idle().await;
+                } else {
+                    // Web live session never ducked or started a Station 2 voice run; transition
+                    // to Idle cleanly without sending extraneous run_end RPCs to Station 2.
+                    let need_rt_idle = {
+                        let mut g = self.inner.lock().await;
+                        Self::cancel_followup_locked(&mut g);
+                        Self::cancel_realtime_watchdog_locked(&mut g);
+                        g.realtime_turn_active = false;
+                        g.realtime_local_fallback_active = false;
+                        g.realtime_response_started = false;
+                        g.realtime_speech_detected = false;
+                        g.realtime_last_speech_at = None;
+                        g.realtime_speech_gate.reset();
+                        g.realtime_audio_frames = 0;
+                        g.realtime_raw_peak = 0;
+                        g.realtime_user_transcript.clear();
+                        g.realtime_user_recorded = false;
+                        g.realtime_local_cmd_handled = false;
+                        g.realtime_turn_delegated = false;
+                        g.realtime_proactive_turn = false;
+                        g.phrase_tx = None;
+                        g.assistant_full_text.clear();
+                        g.session_state.turn_count = 0;
+                        g.session_state.consecutive_rejected = 0;
+                        self.sync_dialogue_metrics_locked(&g);
+                        self.transition_locked(&mut g, FsmState::Idle, None);
+                        Self::has_active_realtime_locked(&g)
+                            && !g
+                                .realtime_idle_task
+                                .as_ref()
+                                .is_some_and(|h| !h.is_finished())
+                    };
+                    if interrupt_codex {
+                        self.state_store.clear_active_turn();
+                    }
+                    if need_rt_idle && self.state() == FsmState::Idle {
+                        self.schedule_realtime_idle_teardown().await;
+                    }
+                }
+                self.after_return_to_idle_realtime().await;
+            }
         }
-        self.abort_active_response(true, true).await;
-        self.return_to_idle().await;
-        self.after_return_to_idle_realtime().await;
     }
 
     /// Feed a 16 kHz mono PCM16 audio frame from the active Web UI live microphone session.
@@ -2531,9 +2731,9 @@ impl DialogueFsm {
             return;
         }
         // If FSM returned to Idle while the user still has the live mic toggle ON,
-        // automatically resume Listening on the first non-silent audio frame.
+        // automatically resume Listening on the first non-silent audio frame above room hum.
         if is_idle {
-            if pcm16_frame_peak(pcm16_frame) < 120 {
+            if pcm16_frame_peak(pcm16_frame) < 300 {
                 return;
             }
             let _ = self.handle_wake_or_start(false).await;
@@ -2616,11 +2816,16 @@ impl DialogueFsm {
                 let frame_peak = pcm16_frame_peak(pcm16_frame);
                 g.realtime_audio_frames = g.realtime_audio_frames.saturating_add(1);
                 g.realtime_raw_peak = g.realtime_raw_peak.max(frame_peak);
+                let (gate_gain, gate_agc_max, gate_noise_peak) = if g.web_live_tx.is_some() {
+                    (1.0, 1.0, rt_noise_gate_peak.max(250))
+                } else {
+                    (rt_input_gain, rt_agc_max_gain, rt_noise_gate_peak)
+                };
                 if g.realtime_speech_gate.push_frame(
                     pcm16_frame,
-                    rt_input_gain,
-                    rt_agc_max_gain,
-                    rt_noise_gate_peak,
+                    gate_gain,
+                    gate_agc_max,
+                    gate_noise_peak,
                 ) {
                     g.realtime_speech_detected = true;
                     g.realtime_last_speech_at = Some(Instant::now());
@@ -3378,7 +3583,8 @@ impl DialogueFsm {
                 .as_deref()
                 .unwrap_or("Пожалуйста!");
             info!("Tier 3 brief closing ack '{ack}' on '{cleaned}'");
-            let _ = self.speak_one_shot(ack, false).await;
+            let ack_target = self.inner.lock().await.turn_audio_target;
+            let _ = self.speak_one_shot_for_target(ack, false, ack_target).await;
             self.return_to_idle_with_reason(Some(close_reason)).await;
             self.after_return_to_idle_realtime().await;
             return;
@@ -3548,6 +3754,13 @@ impl DialogueFsm {
 
         {
             let mut g = self.inner.lock().await;
+            let target = if speak {
+                Self::current_web_live_target_locked(&g).unwrap_or(ResponseAudioTarget::Station)
+            } else {
+                ResponseAudioTarget::None
+            };
+            g.turn_audio_target = target;
+            g.last_user_audio_target = target;
             g.session_state.turn_count += 1;
             g.session_state.consecutive_rejected = 0;
             g.current_is_local_command = false;
@@ -3761,12 +3974,13 @@ impl DialogueFsm {
     }
 
     async fn handle_codex_turn_error(self: &Arc<Self>, epoch: u64, err_msg: &str) {
-        let (is_current, was_silent_turn, web_waiter) = {
+        let (is_current, was_silent_turn, turn_target, web_waiter) = {
             let mut g = self.inner.lock().await;
             let is_cur = g.turn_seq == epoch;
             let silent = !g.current_turn_speak;
+            let target = g.turn_audio_target;
             let waiter = if is_cur { g.web_reply_waiter.take() } else { None };
-            (is_cur, silent, waiter)
+            (is_cur, silent, target, waiter)
         };
         if !is_current {
             info!("Ignoring error from stale turn epoch {epoch}: {err_msg}");
@@ -3779,9 +3993,10 @@ impl DialogueFsm {
         self.abort_active_response(false, false).await;
         if !was_silent_turn {
             let _ = self
-                .speak_one_shot(
+                .speak_one_shot_for_target(
                     "Не удалось связаться с ядром Codex. Проверьте статус на панели.",
                     false,
+                    turn_target,
                 )
                 .await;
         }
@@ -4449,6 +4664,7 @@ impl DialogueFsm {
         if schedule_maintenance {
             if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
                 this.schedule_voice_thread_maintenance().await;
+                this.after_return_to_idle_realtime().await;
             }
         }
 
@@ -4531,15 +4747,33 @@ impl DialogueFsm {
     ) {
         let mut current_clip_id: Option<String> = None;
 
-        let use_streaming = self.streaming_single_http || self.is_web_live_active().await;
+        let target = self.inner.lock().await.turn_audio_target;
+        if target == ResponseAudioTarget::None {
+            let should_idle = {
+                let g = self.inner.lock().await;
+                g.turn_seq == epoch && matches!(g.state, FsmState::Thinking | FsmState::Speaking)
+            };
+            if should_idle {
+                self.return_to_idle().await;
+                self.after_return_to_idle_realtime().await;
+            }
+            return;
+        }
+
+        let use_streaming =
+            self.streaming_single_http || matches!(target, ResponseAudioTarget::WebLive(_));
         if use_streaming {
             let mut clip_id_opt: Option<String> = None;
+            let mut audio_suppressed = false;
             while let Some(item) = phrase_rx.recv().await {
                 let Some(phrase) = item else {
                     break;
                 };
                 if self.inner.lock().await.turn_seq != epoch {
                     break;
+                }
+                if audio_suppressed {
+                    continue;
                 }
                 let tts_audio = match self.synthesize_with_metrics(&phrase).await {
                     Ok(a) => a,
@@ -4554,9 +4788,13 @@ impl DialogueFsm {
                     break;
                 }
                 if clip_id_opt.is_none() {
-                    let (cid, url, web_done_rx) = self
-                        .publish_stream_start(tts_audio.sample_rate)
-                        .await;
+                    let Some((cid, url, web_done_rx)) = self
+                        .publish_stream_start_for_target(tts_audio.sample_rate, target)
+                        .await
+                    else {
+                        audio_suppressed = true;
+                        continue;
+                    };
                     clip_id_opt = Some(cid.clone());
                     current_clip_id = Some(cid.clone());
                     let expect_follow_up = {
@@ -4783,7 +5021,7 @@ impl DialogueFsm {
                 &g.session_state,
                 g.current_is_local_command,
             );
-            if was_proactive {
+            if was_proactive || g.turn_audio_target != ResponseAudioTarget::Station {
                 dec.should_continue = false;
             }
             g.session_state.last_assistant_act = Some(assistant_act);
@@ -4795,8 +5033,15 @@ impl DialogueFsm {
         };
 
         if self.is_web_live_active().await {
-            // While the Web UI live mic toggle is ON, immediately resume Listening after
-            // the browser finishes playing the response so the user can keep talking naturally.
+            // Transition Speaking -> Idle before resuming Listening so handle_wake_or_start(false)
+            // enters Listening cleanly without triggering a false mid-speech barge-in abort.
+            {
+                let mut g = self.inner.lock().await;
+                if g.state == FsmState::Speaking && expected_epoch.is_none_or(|ep| g.turn_seq == ep)
+                {
+                    self.transition_locked(&mut g, FsmState::Idle, None);
+                }
+            }
             tokio::spawn(Arc::clone(self).resume_web_live_listening());
             return;
         }
@@ -4943,24 +5188,53 @@ impl DialogueFsm {
     }
 
     pub async fn speak_one_shot(&self, text: &str, start_conversation: bool) -> bool {
+        let target = {
+            let g = self.inner.lock().await;
+            Self::current_web_live_target_locked(&g).unwrap_or(ResponseAudioTarget::Station)
+        };
+        self.speak_one_shot_for_target(text, start_conversation, target)
+            .await
+    }
+
+    pub async fn speak_one_shot_for_target(
+        &self,
+        text: &str,
+        start_conversation: bool,
+        target: ResponseAudioTarget,
+    ) -> bool {
         let tts_text = crate::dialogue::tts_normalizer::normalize_for_tts(text);
         if tts_text.is_empty() {
             return false;
         }
-        let (entered_speaking, epoch) = {
+        let (resolved_target, entered_speaking, epoch) = {
             let mut g = self.inner.lock().await;
-            let entered = g.state == FsmState::Idle;
-            let ep = if entered {
-                let ep = self.bump_turn_seq_locked(&mut g);
-                self.transition_locked(&mut g, FsmState::Speaking, None);
-                ep
+            let eff = Self::resolve_deferred_audio_target_locked(&g, target);
+            if !Self::can_deliver_audio_locked(&g, eff) {
+                (ResponseAudioTarget::None, false, g.turn_seq)
             } else {
-                g.turn_seq
-            };
-            (entered, ep)
+                let entered = g.state == FsmState::Idle;
+                let ep = if entered {
+                    let ep = self.bump_turn_seq_locked(&mut g);
+                    self.transition_locked(&mut g, FsmState::Speaking, None);
+                    ep
+                } else {
+                    g.turn_seq
+                };
+                (eff, entered, ep)
+            }
         };
-        let is_web_live = self.is_web_live_active().await;
-        if entered_speaking && !is_web_live {
+        if resolved_target == ResponseAudioTarget::None {
+            if let ResponseAudioTarget::WebLive(sid) = target {
+                info!(
+                    session_id = sid,
+                    "Suppressing one-shot voice playback: no active web live session"
+                );
+            }
+            return false;
+        }
+        let target = resolved_target;
+        let is_station = target == ResponseAudioTarget::Station;
+        if entered_speaking && is_station {
             self.set_ducking(true).await;
         }
 
@@ -4979,8 +5253,20 @@ impl DialogueFsm {
             }
         };
 
-        let result = if is_web_live {
-            let (clip_id, _, web_rx_opt) = self.publish_stream_start(tts_audio.sample_rate).await;
+        let result = if !is_station {
+            let Some((clip_id, _, web_rx_opt)) = self
+                .publish_stream_start_for_target(tts_audio.sample_rate, target)
+                .await
+            else {
+                let should_idle = {
+                    let g = self.inner.lock().await;
+                    entered_speaking && g.state == FsmState::Speaking && g.turn_seq == epoch
+                };
+                if should_idle {
+                    self.return_to_idle().await;
+                }
+                return false;
+            };
             {
                 let mut g = self.inner.lock().await;
                 if g.turn_seq != epoch || (entered_speaking && g.state != FsmState::Speaking) {
@@ -5197,19 +5483,22 @@ impl DialogueFsm {
             self.state_store
                 .create_approval(&req.command, initiator, timeout_sec, None);
 
-        let (prev_state, new_session_id) = {
+        let (prev_state, new_session_id, approval_target) = {
             let mut g = self.inner.lock().await;
             let prev = g.state;
+            let target = g.last_user_audio_target;
             let sid = Uuid::new_v4();
             g.active_approval_id = Some(record.approval_id.clone());
             g.audio_buffer.clear();
             g.session_id = sid;
             g.utterance_finalized = false;
             self.transition_locked(&mut g, FsmState::AwaitingApproval, None);
-            (prev, sid)
+            (prev, sid, target)
         };
         let _ = self.ml.vad_reset(&new_session_id.to_string()).await;
-        self.set_ducking(true).await;
+        if approval_target == ResponseAudioTarget::Station {
+            self.set_ducking(true).await;
+        }
 
         let appr_step_id = format!("appr-{}", record.approval_id);
         if is_voice_main {
@@ -5234,7 +5523,13 @@ impl DialogueFsm {
         );
         self.state_store.add_transcript("assistant", &prompt, None);
 
-        let _ = self.speak_one_shot(&prompt, true).await;
+        let _ = self
+            .speak_one_shot_for_target(
+                &prompt,
+                approval_target == ResponseAudioTarget::Station,
+                approval_target,
+            )
+            .await;
 
         let (approved, reason) = match tokio::time::timeout(timeout_dur, rx).await {
             Ok(Ok(true)) => (true, "approved".to_string()),
@@ -5275,7 +5570,9 @@ impl DialogueFsm {
             let cancel_msg = "Не подтверждено, действие отменено.";
             self.state_store
                 .add_transcript("assistant", cancel_msg, None);
-            let _ = self.speak_one_shot(cancel_msg, false).await;
+            let _ = self
+                .speak_one_shot_for_target(cancel_msg, false, approval_target)
+                .await;
         }
 
         let keep_thinking = {
@@ -5380,6 +5677,9 @@ impl DialogueFsm {
                     return false;
                 };
                 let mut g = self.inner.lock().await;
+                if g.web_live_tx.is_some() {
+                    session.set_bypass_agc(true);
+                }
                 g.realtime_session_gen = g.realtime_session_gen.wrapping_add(1);
                 let session_gen = g.realtime_session_gen;
                 let this = Arc::clone(self);
@@ -5636,6 +5936,8 @@ impl DialogueFsm {
                             true
                         } else {
                             g.realtime_connected = true;
+                            g.realtime_connected_at = Some(Instant::now());
+                            g.realtime_consecutive_no_response = 0;
                             g.realtime_reconnect_attempts = 0;
                             g.realtime_reconnect_pending = false;
                             false
@@ -5667,6 +5969,7 @@ impl DialogueFsm {
                                         );
                                     }
                                     g.realtime_speech_detected = true;
+                                    g.realtime_consecutive_no_response = 0;
                                     g.realtime_transcript_activity_at = Some(Instant::now());
                                     if !g.realtime_stale_response_in_flight {
                                         g.realtime_ignore_audio_until = None;
@@ -5727,6 +6030,7 @@ impl DialogueFsm {
                             }
                             if g.realtime_turn_active && !trimmed.is_empty() {
                                 g.realtime_speech_detected = true;
+                                g.realtime_consecutive_no_response = 0;
                                 g.realtime_transcript_activity_at = Some(Instant::now());
                                 if !g.realtime_stale_response_in_flight {
                                     g.realtime_ignore_audio_until = None;
@@ -6028,7 +6332,10 @@ impl DialogueFsm {
                                 self.publish_stream_abort(&cid).await;
                             }
                             if let Some(ack) = ack_phrase {
-                                let _ = self.speak_one_shot(&ack, false).await;
+                                let ack_target = self.inner.lock().await.turn_audio_target;
+                                let _ = self
+                                    .speak_one_shot_for_target(&ack, false, ack_target)
+                                    .await;
                             }
                             if self.inner.lock().await.turn_seq == close_epoch {
                                 self.return_to_idle_with_reason(close_reason).await;
@@ -6135,6 +6442,7 @@ impl DialogueFsm {
                             user_text_to_record: Option<String>,
                             expect_follow_up: bool,
                             proactive_from_idle: bool,
+                            target: ResponseAudioTarget,
                         },
                         PushChunk(String),
                     }
@@ -6163,15 +6471,31 @@ impl DialogueFsm {
                             }
                             let can_start = g.realtime_turn_active
                                 || Self::can_proactive_from_idle_locked(&mut g, now);
-                            if suppressed || !can_start || peak < NON_SILENCE_PEAK_THRESHOLD {
+                            let proactive_from_idle =
+                                !g.realtime_turn_active && g.state == FsmState::Idle;
+                            let target = if proactive_from_idle {
+                                Self::resolve_deferred_audio_target_locked(
+                                    &g,
+                                    g.realtime_delegation_target,
+                                )
+                            } else {
+                                g.turn_audio_target
+                            };
+                            let target_deliverable = Self::can_deliver_audio_locked(&g, target);
+                            if peak >= NON_SILENCE_PEAK_THRESHOLD {
+                                g.realtime_consecutive_no_response = 0;
+                            }
+                            if suppressed
+                                || !can_start
+                                || !target_deliverable
+                                || peak < NON_SILENCE_PEAK_THRESHOLD
+                            {
                                 AudioAction::Skip
                             } else {
                                 Self::clear_realtime_pending_audio_locked(&g);
                                 g.realtime_ignore_audio_until = None;
                                 g.realtime_suppress_until_turn_done = false;
                                 g.realtime_stale_response_in_flight = false;
-                                let proactive_from_idle =
-                                    !g.realtime_turn_active && g.state == FsmState::Idle;
                                 if proactive_from_idle {
                                     if !g.realtime_delegation_in_flight {
                                         g.realtime_proactive_allowed_until = None;
@@ -6227,7 +6551,9 @@ impl DialogueFsm {
                                     None
                                 };
                                 self.transition_locked(&mut g, FsmState::Speaking, None);
-                                let expect_follow_up = if proactive_from_idle {
+                                let expect_follow_up = if proactive_from_idle
+                                    || target != ResponseAudioTarget::Station
+                                {
                                     false
                                 } else {
                                     g.policy
@@ -6243,6 +6569,7 @@ impl DialogueFsm {
                                     user_text_to_record,
                                     expect_follow_up,
                                     proactive_from_idle,
+                                    target,
                                 }
                             }
                         } else if let Some(cid) = active_clip_id.clone() {
@@ -6260,9 +6587,10 @@ impl DialogueFsm {
                             user_text_to_record,
                             expect_follow_up,
                             proactive_from_idle,
+                            target,
                         } => {
                             if proactive_from_idle {
-                                if !self.is_web_live_active().await {
+                                if target == ResponseAudioTarget::Station {
                                     self.set_ducking(true).await;
                                 }
                             } else {
@@ -6275,8 +6603,22 @@ impl DialogueFsm {
                                 .await;
                             }
                             let pcm16_24k = downsample_48k_to_24k_pcm16_bytes(&pcm16_48k);
-                            let (cid, url, web_done_rx) =
-                                self.publish_stream_start(REALTIME_STREAM_SAMPLE_RATE).await;
+                            let Some((cid, url, web_done_rx)) = self
+                                .publish_stream_start_for_target(
+                                    REALTIME_STREAM_SAMPLE_RATE,
+                                    target,
+                                )
+                                .await
+                            else {
+                                let should_idle = {
+                                    let g = self.inner.lock().await;
+                                    g.turn_seq == epoch && g.state == FsmState::Speaking
+                                };
+                                if should_idle {
+                                    self.return_to_idle().await;
+                                }
+                                continue;
+                            };
                             {
                                 let mut g = self.inner.lock().await;
                                 if g.turn_seq != epoch {
@@ -6328,6 +6670,8 @@ impl DialogueFsm {
                                     "Codex realtime DelegationStarted received"
                                 );
                                 g.realtime_delegation_in_flight = true;
+                                g.realtime_consecutive_no_response = 0;
+                                g.realtime_delegation_target = g.turn_audio_target;
                                 g.realtime_delegation_started_at
                                     .get_or_insert_with(Instant::now);
                                 g.realtime_turn_delegated = true;
@@ -6514,7 +6858,8 @@ impl DialogueFsm {
                             } else if !(g.realtime_response_started
                                 || (g.realtime_turn_active && g.state != FsmState::FollowUp)
                                 || (Self::can_proactive_from_idle_locked(&mut g, now)
-                                    && !g.assistant_full_text.trim().is_empty()))
+                                    && (!g.assistant_full_text.trim().is_empty()
+                                        || !final_text.trim().is_empty())))
                             {
                                 (false, None)
                             } else {
@@ -7202,12 +7547,24 @@ impl DialogueFsm {
                         let audio_frames = g.realtime_audio_frames;
                         let has_buffered_audio = audio_bytes >= 3200;
                         let raw_peak = pcm16_frame_peak(&g.audio_buffer).max(g.realtime_raw_peak);
-                        let effective_gain = realtime_effective_gain(
-                            raw_peak,
-                            input_gain,
-                            agc_max_gain,
-                            noise_gate_peak,
-                        );
+                        let is_web_live = g.web_live_tx.is_some();
+                        let effective_noise_gate = if is_web_live {
+                            noise_gate_peak.max(250)
+                        } else {
+                            noise_gate_peak
+                        };
+                        let vad_probe_min_peak =
+                            SILERO_VAD_PROBE_MIN_PEAK.max(effective_noise_gate);
+                        let effective_gain = if is_web_live {
+                            1.0
+                        } else {
+                            realtime_effective_gain(
+                                raw_peak,
+                                input_gain,
+                                agc_max_gain,
+                                noise_gate_peak,
+                            )
+                        };
                         let boosted_peak = apply_soft_gain(
                             raw_peak.min(i16::MAX as u16) as i16,
                             effective_gain,
@@ -7220,7 +7577,7 @@ impl DialogueFsm {
                         if !has_speech {
                             if fallback_enabled
                                 && has_buffered_audio
-                                && raw_peak >= SILERO_VAD_PROBE_MIN_PEAK
+                                && raw_peak >= vad_probe_min_peak
                             {
                                 StepOutcome::ProbeVad {
                                     audio: g.audio_buffer.clone(),
@@ -7299,16 +7656,29 @@ impl DialogueFsm {
                                     }
                                 }
                             } else {
-                                let since_last_speech = g
-                                    .realtime_last_speech_at
+                                let response_wait_window = if realtime_connected && timeout_sec >= 1.0
+                                {
+                                    stall_window.max(Duration::from_secs(
+                                        REALTIME_CONNECTED_NO_RESPONSE_MIN_SEC,
+                                    ))
+                                } else {
+                                    stall_window
+                                };
+                                let connected_during_turn =
+                                    g.realtime_connected_at.filter(|t| *t >= watchdog_started_at);
+                                let last_activity = [g.realtime_last_speech_at, connected_during_turn]
+                                    .into_iter()
+                                    .flatten()
+                                    .max();
+                                let since_last_speech = last_activity
                                     .map(|t| t.elapsed())
-                                    .unwrap_or(stall_window);
-                                if since_last_speech < stall_window
+                                    .unwrap_or(response_wait_window);
+                                if since_last_speech < response_wait_window
                                     && watchdog_started_at.elapsed() < max_cap
                                     && matches!(g.state, FsmState::Listening | FsmState::FollowUp)
                                 {
                                     StepOutcome::Sleep(
-                                        stall_window
+                                        response_wait_window
                                             .saturating_sub(since_last_speech)
                                             .max(Duration::from_millis(10)),
                                     )
@@ -7320,7 +7690,7 @@ impl DialogueFsm {
                                     } else {
                                         "realtime_connected_no_response_timeout".to_string()
                                     };
-                                    if raw_peak >= SILERO_VAD_PROBE_MIN_PEAK {
+                                    if raw_peak >= vad_probe_min_peak {
                                         StepOutcome::ProbeVad {
                                             audio: g.audio_buffer.clone(),
                                             audio_bytes,
@@ -7367,7 +7737,7 @@ impl DialogueFsm {
                             } else {
                                 format!("Codex realtime response timeout ({timeout_sec}s)")
                             };
-                            if raw_peak >= SILERO_VAD_PROBE_MIN_PEAK
+                            if raw_peak >= vad_probe_min_peak
                                 && g.realtime_user_transcript.trim().is_empty()
                             {
                                 StepOutcome::ProbeVad {
@@ -7505,7 +7875,19 @@ impl DialogueFsm {
                         realtime_connected,
                         "Codex realtime watchdog fired (from_stop={from_stop}, timeout={timeout_sec}s): {reason}; falling back to local STT+TTS"
                     );
-                    let keep_session = reason != REALTIME_TRANSCRIPT_STALL_REASON;
+                    let mut keep_session = reason != REALTIME_TRANSCRIPT_STALL_REASON;
+                    if reason == "realtime_connected_no_response_timeout" {
+                        let mut g = this.inner.lock().await;
+                        g.realtime_consecutive_no_response =
+                            g.realtime_consecutive_no_response.saturating_add(1);
+                        if g.realtime_consecutive_no_response >= 2 {
+                            warn!(
+                                consecutive = g.realtime_consecutive_no_response,
+                                "Recycling wedged Codex realtime WebRTC session after consecutive no-response timeouts"
+                            );
+                            keep_session = false;
+                        }
+                    }
                     this.fallback_realtime_to_local(&reason, epoch, false, keep_session)
                         .await;
                 }

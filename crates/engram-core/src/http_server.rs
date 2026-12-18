@@ -2761,7 +2761,13 @@ async fn handle_task_spawn(
     };
     let title = body.title.unwrap_or_else(|| "Фоновая задача".to_string());
     let prompt = body.prompt.unwrap_or_default();
-    let res = mgr.spawn(&title, &prompt, body.cwd).await;
+    let audio_target = match state.dialogue_fsm.read().await.clone() {
+        Some(fsm) => fsm.last_user_audio_target().await,
+        None => crate::dialogue::fsm::ResponseAudioTarget::Station,
+    };
+    let res = mgr
+        .spawn_with_target(&title, &prompt, body.cwd, audio_target)
+        .await;
     Json(res).into_response()
 }
 
@@ -2810,7 +2816,11 @@ async fn handle_t3_watch_register(
             .into_response();
     };
     let subject = body.subject.unwrap_or_else(|| "Задача в T3 Code".to_string());
-    let watch_id = mgr.register(body.thread_id, body.run_id, subject);
+    let audio_target = match state.dialogue_fsm.read().await.clone() {
+        Some(fsm) => fsm.last_user_audio_target().await,
+        None => crate::dialogue::fsm::ResponseAudioTarget::Station,
+    };
+    let watch_id = mgr.register_with_target(body.thread_id, body.run_id, subject, audio_target);
     Json(json!({ "ok": true, "watch_id": watch_id })).into_response()
 }
 

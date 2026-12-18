@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use tracing::debug;
 use uuid::Uuid;
 
+use crate::dialogue::fsm::ResponseAudioTarget;
 use crate::state::{
     iso_utc, truncate_utf8_bytes, StateStore, T3WatchRecord, TaskEventRef, TranscriptKind,
 };
@@ -17,6 +18,8 @@ use crate::state::{
 const WATCH_TTL: Duration = Duration::from_secs(30 * 60);
 
 pub type T3NotifyFn = Arc<dyn Fn(&str, &str, &str, &str) + Send + Sync>;
+pub type T3TargetedNotifyFn =
+    Arc<dyn Fn(&str, &str, &str, &str, ResponseAudioTarget) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct T3WatchSummary {
@@ -36,6 +39,7 @@ struct T3WatchEntry {
     expires_at: Instant,
     created_utc: String,
     expires_utc: String,
+    audio_target: ResponseAudioTarget,
 }
 
 pub struct T3WatchManager {
@@ -46,6 +50,7 @@ pub struct T3WatchManager {
     watches: Arc<Mutex<Vec<T3WatchEntry>>>,
     wake: Arc<Notify>,
     on_notify: T3NotifyFn,
+    on_notify_targeted: Option<T3TargetedNotifyFn>,
     state_store: Option<StateStore>,
     worker: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
@@ -71,9 +76,15 @@ impl T3WatchManager {
             watches: Arc::new(Mutex::new(Vec::new())),
             wake: Arc::new(Notify::new()),
             on_notify,
+            on_notify_targeted: None,
             state_store: None,
             worker: tokio::sync::Mutex::new(None),
         }
+    }
+
+    pub fn with_targeted_notify(mut self, cb: T3TargetedNotifyFn) -> Self {
+        self.on_notify_targeted = Some(cb);
+        self
     }
 
     pub fn with_state_store(mut self, state_store: StateStore) -> Self {
@@ -148,6 +159,16 @@ impl T3WatchManager {
         run_id: Option<String>,
         subject: String,
     ) -> String {
+        self.register_with_target(thread_id, run_id, subject, ResponseAudioTarget::Station)
+    }
+
+    pub fn register_with_target(
+        &self,
+        thread_id: String,
+        run_id: Option<String>,
+        subject: String,
+        audio_target: ResponseAudioTarget,
+    ) -> String {
         let watch_id = format!("t3w-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let now = Instant::now();
         let now_utc = Utc::now();
@@ -166,6 +187,7 @@ impl T3WatchManager {
             expires_at: now + WATCH_TTL,
             created_utc,
             expires_utc,
+            audio_target,
         };
         {
             let mut guard = self.watches.lock().unwrap();
@@ -252,7 +274,17 @@ impl T3WatchManager {
                         format!("{title} — {preview}"),
                         Some(preview.clone()),
                     );
-                    (self.on_notify)(&entry.watch_id, &title, watch_status, &preview);
+                    if let Some(ref targeted) = self.on_notify_targeted {
+                        targeted(
+                            &entry.watch_id,
+                            &title,
+                            watch_status,
+                            &preview,
+                            entry.audio_target,
+                        );
+                    } else {
+                        (self.on_notify)(&entry.watch_id, &title, watch_status, &preview);
+                    }
                 }
                 Ok(None) => {}
                 Err(err) => {

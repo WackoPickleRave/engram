@@ -10006,3 +10006,343 @@ async fn test_web_live_voice_routes_audio_to_browser_and_keeps_station_silent() 
 
     codex.stop().await;
 }
+
+#[tokio::test]
+async fn test_web_live_disconnect_never_plays_on_station_for_proactive_or_background_notifications() {
+    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::config::{VoiceConfig, VoicePipelineMode};
+    use engram_core::dialogue::fsm::ResponseAudioTarget;
+    use engram_core::dialogue::notifications::GentleNotificationQueue;
+
+    let store = StateStore::new(false);
+    let transport = InMemoryMockCodexTransport::new(false);
+    let codex = CodexRpcClient::new(
+        CodexConfig {
+            mock_mode: false,
+            ..CodexConfig::default()
+        },
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+    );
+    codex.start().await.unwrap();
+
+    let station = SpyStation::new(Duration::ZERO);
+    let publisher = SpyPublisher::new();
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&codex),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    fsm.configure_voice(VoiceConfig {
+        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        codex_realtime_idle_timeout_sec: 15.0,
+        ..VoiceConfig::default()
+    })
+    .await;
+    let _ = fsm.ensure_voice_thread().await.unwrap();
+
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    fsm.attach_realtime_event_stream_for_test(ev_rx).await;
+    ev_tx.send(RealtimeEvent::Connected).unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // 1. User starts a Web Live Voice session (e.g. from phone)
+    let (session_id, _out_rx) = fsm.start_web_live_session().await;
+    assert_eq!(
+        fsm.last_user_audio_target().await,
+        ResponseAudioTarget::WebLive(session_id)
+    );
+
+    // Codex starts delegating a task while the web session is active
+    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // 2. User locks their phone -> WebSocket disconnects
+    fsm.stop_web_live_session(session_id).await;
+    assert_eq!(fsm.state(), FsmState::Idle);
+    assert_eq!(
+        fsm.last_user_audio_target().await,
+        ResponseAudioTarget::WebLive(session_id),
+        "last_user_audio_target must stay pinned to the originating WebLive session after disconnect"
+    );
+
+    // 3. Delegation finishes and Codex Realtime sends proactive audio while FSM is Idle
+    ev_tx
+        .send(RealtimeEvent::AssistantAudioChunk {
+            pcm16_48k: vec![4u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            peak: 2400,
+        })
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "Ответ готов после блокировки телефона.".to_string(),
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    assert_eq!(fsm.state(), FsmState::Idle);
+    assert!(
+        station.announces.lock().await.is_empty(),
+        "Proactive reply for a disconnected WebLive session must NEVER play on Station 2"
+    );
+
+    // 4. Background task spawned during that WebLive session completes later via GentleNotificationQueue
+    let fsm_for_state = Arc::clone(&fsm);
+    let fsm_for_idle = Arc::clone(&fsm);
+    let fsm_for_speak = Arc::clone(&fsm);
+    let store_for_speak = store.clone();
+    let notif = Arc::new(GentleNotificationQueue::new_with_target(
+        Arc::new(move || fsm_for_state.state()),
+        Arc::new(move || fsm_for_idle.idle_since()),
+        Arc::new(move |phrase, target| {
+            let f = Arc::clone(&fsm_for_speak);
+            let st = store_for_speak.clone();
+            Box::pin(async move {
+                st.add_transcript("assistant", &phrase, None);
+                f.speak_one_shot_for_target(&phrase, false, target).await
+            })
+        }),
+        0.0,
+        0.0,
+        8,
+    ));
+    notif.enqueue_with_target(
+        "worker_web_1",
+        "Проверка логов",
+        "completed",
+        "Готово",
+        ResponseAudioTarget::WebLive(session_id),
+    );
+    notif.enqueue_with_target(
+        "worker_chat_1",
+        "Чат задача",
+        "completed",
+        "Готово",
+        ResponseAudioTarget::None,
+    );
+    assert!(notif.flush_if_ready().await);
+    assert!(
+        station.announces.lock().await.is_empty(),
+        "Background task notifications from WebLive (disconnected) or Web Chat must NEVER play on Station 2"
+    );
+
+    // Transcripts must still be recorded for the user to read when unlocking their device
+    let snap = store.snapshot(None, None, false);
+    let transcripts = snap["dialogue"]["transcript"].as_array().unwrap();
+    assert!(
+        transcripts.iter().any(|t| {
+            t["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("Ответ готов после блокировки телефона."))
+        }),
+        "Proactive reply text must still be recorded in transcript when audio is suppressed"
+    );
+    assert!(
+        transcripts.iter().any(|t| {
+            t["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("Проверка логов"))
+        }),
+        "Background task summary must still be saved to transcript"
+    );
+
+    fsm.shutdown_realtime(None).await;
+    codex.stop().await;
+}
+
+#[tokio::test]
+async fn test_web_live_disconnect_during_thinking_preserves_codex_turn_and_silences_station() {
+    let store = StateStore::new(false);
+    let transport = InMemoryMockCodexTransport::new(false);
+    let codex = CodexRpcClient::new(
+        CodexConfig {
+            mock_mode: false,
+            ..CodexConfig::default()
+        },
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+    );
+    codex.start().await.unwrap();
+
+    let ml = FakeMl::new(
+        vec![VadDecision {
+            state: VadState::SpeechEnded,
+            speech_prob: 0.1,
+            should_finalize: true,
+            reason: "silence_end".into(),
+        }],
+        "сделай ревью кода",
+    );
+    let station = SpyStation::new(Duration::ZERO);
+    let publisher = SpyPublisher::new();
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
+        Arc::clone(&codex),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    let (session_id, out_rx) = fsm.start_web_live_session().await;
+    drop(out_rx);
+    fsm.handle_web_audio_frame(session_id, &vec![200u8; 3200]).await;
+
+    for _ in 0..60 {
+        if fsm.state() == FsmState::Thinking && fsm.active_turn_id().await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(fsm.state(), FsmState::Thinking);
+    let tid = fsm.voice_thread_id().await.expect("voice_thread_id");
+    let turn_id = fsm.active_turn_id().await.expect("active_turn_id");
+
+    // User locks their phone while Codex is still Thinking
+    fsm.stop_web_live_session(session_id).await;
+
+    // Codex must NOT have received turn/interrupt!
+    let interrupted = transport
+        .sent
+        .lock()
+        .await
+        .iter()
+        .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("turn/interrupt"));
+    assert!(
+        !interrupted,
+        "Locking phone during Thinking must NOT interrupt the in-flight Codex turn"
+    );
+
+    // Codex finishes thinking and emits the reply
+    transport
+        .emit_delta(&tid, &turn_id, "Ревью завершено, всё чисто.")
+        .await;
+    transport.emit_completed(&tid, &turn_id, None).await;
+
+    for _ in 0..40 {
+        if fsm.state() == FsmState::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(fsm.state(), FsmState::Idle);
+    assert!(
+        station.announces.lock().await.is_empty(),
+        "Reply completed after phone lock must NEVER play on Station 2"
+    );
+
+    let snap = store.snapshot(None, None, false);
+    let transcripts = snap["dialogue"]["transcript"].as_array().unwrap();
+    assert!(
+        transcripts.iter().any(|t| {
+            t["role"] == "assistant"
+                && t["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Ревью завершено, всё чисто."))
+        }),
+        "Completed reply must still be saved to chat transcript"
+    );
+
+    codex.stop().await;
+}
+
+#[tokio::test]
+async fn test_realtime_watchdog_skips_silero_vad_fallback_below_noise_gate_peak() {
+    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::config::{VoiceConfig, VoicePipelineMode};
+
+    let store = StateStore::new(false);
+    let transport = InMemoryMockCodexTransport::new(false);
+    let codex = CodexRpcClient::new(
+        CodexConfig {
+            mock_mode: false,
+            ..CodexConfig::default()
+        },
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+    );
+    codex.start().await.unwrap();
+
+    // Even if Silero VAD would falsely confirm speech, audio below noise_gate_peak=55
+    // must return to Idle without probing Silero VAD or falling back to local STT+TTS.
+    let ml = FakeMl::new(
+        vec![VadDecision {
+            state: VadState::Speaking,
+            speech_prob: 0.9,
+            should_finalize: false,
+            reason: "false_positive_hum".into(),
+        }],
+        "ложное срабатывание",
+    );
+    let station = SpyStation::new(Duration::ZERO);
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
+        Arc::clone(&codex),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    fsm.configure_voice(VoiceConfig {
+        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        vad_no_speech_timeout_sec: 0.06,
+        codex_realtime_fallback_local: true,
+        codex_realtime_noise_gate_peak: 55,
+        ..VoiceConfig::default()
+    })
+    .await;
+
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    fsm.attach_realtime_event_stream_for_test(ev_rx).await;
+    ev_tx.send(RealtimeEvent::Connected).unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Room silence with raw_peak = 30 (< noise_gate_peak = 55)
+    let quiet_samples: Vec<i16> = vec![30i16; 3200];
+    let mut quiet_bytes = Vec::with_capacity(quiet_samples.len() * 2);
+    for s in quiet_samples {
+        quiet_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    fsm.begin_realtime_turn_for_test(&quiet_bytes).await;
+    assert_eq!(fsm.state(), FsmState::Listening);
+
+    for _ in 0..40 {
+        if fsm.state() == FsmState::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(fsm.state(), FsmState::Idle);
+    assert_eq!(
+        ml.stt_calls.load(Ordering::SeqCst),
+        0,
+        "Room silence below noise_gate_peak must NOT trigger local STT fallback"
+    );
+    assert!(
+        store.snapshot(None, None, false)["voice"]["realtime_last_fallback_reason"].is_null(),
+        "Room silence below noise_gate_peak must NOT set realtime_last_fallback_reason"
+    );
+
+    fsm.shutdown_realtime(None).await;
+    codex.stop().await;
+}
