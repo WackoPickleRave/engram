@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 # Thin local CPU/ONNX ML worker (VAD, STT, TTS) for linux/arm64 (Linux server + Apple Silicon), zero CUDA.
 FROM --platform=$TARGETPLATFORM python:3.11-slim-bookworm
 
