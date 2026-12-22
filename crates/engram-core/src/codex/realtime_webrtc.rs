@@ -56,8 +56,8 @@ pub enum RealtimeEvent {
     AssistantTranscriptDone(String),
     AssistantAudioChunk { pcm16_48k: Vec<u8>, peak: u16 },
     AssistantTurnDone(String),
-    DelegationStarted,
-    DelegationFailed,
+    DelegationStarted { step_id: String },
+    DelegationFailed { step_id: String },
     StepStarted {
         step_id: String,
         kind: ThinkingStepKind,
@@ -522,7 +522,6 @@ impl RealtimeWebRtcSession {
     pub async fn start(
         codex: Arc<CodexRpcClient>,
         thread_id: String,
-        voice: Option<String>,
         prompt: Option<String>,
         input_gain: f32,
         agc_max_gain: f32,
@@ -532,7 +531,6 @@ impl RealtimeWebRtcSession {
         Self::start_with_connect_timeout(
             codex,
             thread_id,
-            voice,
             prompt,
             input_gain,
             agc_max_gain,
@@ -547,7 +545,6 @@ impl RealtimeWebRtcSession {
     pub async fn start_with_connect_timeout(
         codex: Arc<CodexRpcClient>,
         thread_id: String,
-        _voice: Option<String>,
         prompt: Option<String>,
         input_gain: f32,
         agc_max_gain: f32,
@@ -1121,7 +1118,9 @@ fn forward_codex_notification(
                         seen_delegations.pop_front();
                     }
                     seen_delegations.push_back(parsed.step_id.clone());
-                    let _ = event_tx.send(RealtimeEvent::DelegationStarted);
+                    let _ = event_tx.send(RealtimeEvent::DelegationStarted {
+                        step_id: parsed.step_id.clone(),
+                    });
                 }
                 if let Some(rtxt) = parsed.reasoning_text {
                     let _ = event_tx.send(RealtimeEvent::ReasoningDelta(rtxt));
@@ -1139,7 +1138,9 @@ fn forward_codex_notification(
                 if parsed.is_delegation {
                     seen_delegations.retain(|id| id != &parsed.step_id);
                     if parsed.is_failed {
-                        let _ = event_tx.send(RealtimeEvent::DelegationFailed);
+                        let _ = event_tx.send(RealtimeEvent::DelegationFailed {
+                            step_id: parsed.step_id.clone(),
+                        });
                     }
                 }
                 if let Some(rtxt) = parsed.reasoning_text {
@@ -1866,7 +1867,10 @@ mod tests {
             &alive,
             &mut seen_delegations,
         );
-        assert!(matches!(rx.try_recv().unwrap(), RealtimeEvent::DelegationStarted));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            RealtimeEvent::DelegationStarted { step_id } if step_id == "item-ho-1"
+        ));
         match rx.try_recv().unwrap() {
             RealtimeEvent::StepStarted { step_id, label, detail, .. } => {
                 assert_eq!(step_id, "item-ho-1");
@@ -1895,7 +1899,10 @@ mod tests {
             &alive,
             &mut seen_delegations,
         );
-        assert!(matches!(rx.try_recv().unwrap(), RealtimeEvent::DelegationFailed));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            RealtimeEvent::DelegationFailed { step_id } if step_id == "item-ho-1"
+        ));
         assert!(matches!(
             rx.try_recv().unwrap(),
             RealtimeEvent::StepCompleted { step_id, is_failed: true, .. } if step_id == "item-ho-1"
@@ -1916,7 +1923,10 @@ mod tests {
             &alive,
             &mut seen_delegations,
         );
-        assert!(matches!(rx.try_recv().unwrap(), RealtimeEvent::DelegationStarted));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            RealtimeEvent::DelegationStarted { step_id } if step_id == "item-tia-1"
+        ));
         assert!(matches!(
             rx.try_recv().unwrap(),
             RealtimeEvent::StepStarted { step_id, label, .. }
@@ -1936,7 +1946,10 @@ mod tests {
             &alive,
             &mut seen_delegations,
         );
-        assert!(matches!(rx.try_recv().unwrap(), RealtimeEvent::DelegationFailed));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            RealtimeEvent::DelegationFailed { step_id } if step_id == "item-tia-1"
+        ));
         assert!(matches!(
             rx.try_recv().unwrap(),
             RealtimeEvent::StepCompleted { step_id, is_failed: true, .. } if step_id == "item-tia-1"
@@ -2508,7 +2521,6 @@ mod tests {
         let session = RealtimeWebRtcSession::start_with_connect_timeout(
             Arc::clone(&client),
             "thr-race".to_string(),
-            None,
             None,
             3.0,
             24.0,

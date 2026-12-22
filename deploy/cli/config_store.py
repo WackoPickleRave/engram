@@ -435,8 +435,14 @@ def build_host_core_env(
     env.setdefault("MEDIA_SETTINGS_FILE", str(state_dir / "media_settings.json"))
     env.setdefault("BROWSER_CAST_FILE", str(state_dir / "browser_cast.json"))
     env.setdefault("DIALOGUE_SETTINGS_FILE", str(state_dir / "dialogue_settings.json"))
-    env.setdefault("CODEX_VOICE_THREAD_FILE", str(state_dir / "voice_thread.json"))
-    env.setdefault("MEMORY_SEMANTIC_CACHE_FILE", str(state_dir / "semantic_memory_cache.json"))
+    if not env.get("VOICE_THREAD_FILE", "").strip() and _is_container_default_path(
+        _dig(yaml_data, "codex", "voice_thread", "file"), ("/var/lib/engram",)
+    ):
+        env.setdefault("CODEX_VOICE_THREAD_FILE", str(state_dir / "voice_thread.json"))
+    if not env.get("SEMANTIC_MEMORY_CACHE_FILE", "").strip() and _is_container_default_path(
+        _dig(yaml_data, "memory", "semantic_cache_file"), ("/var/lib/engram",)
+    ):
+        env.setdefault("MEMORY_SEMANTIC_CACHE_FILE", str(state_dir / "semantic_memory_cache.json"))
 
     return env
 

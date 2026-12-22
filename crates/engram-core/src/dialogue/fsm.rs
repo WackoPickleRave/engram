@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -107,7 +107,9 @@ const LOCAL_DIALOGUE_DIRECTIVE_PROMPT: &str = "\
 - [[D:ASK]] — если ты задаёшь прямой вопрос или ждёшь уточнения от пользователя.\n\
 - [[D:CONT]] — обычный информативный ответ в живом диалоге (пользователь может продолжить разговор).\n\
 - [[D:END]] — пользователь явно попрощался или диалог полностью завершён; ответь лаконично (1–4 слова), например: «[[D:END]] Пожалуйста!» или «[[D:END]] До связи!».\n\
-- Не добавляй в конце ответов шаблонные фразы вроде «Чем ещё могу помочь?» или «Если что — обращайся».\n\n\
+- Не добавляй в конце ответов шаблонные фразы вроде «Чем ещё могу помочь?» или «Если что — обращайся».";
+
+const WEB_CHAT_CHOICES_PROMPT: &str = "\
 Интерактивный выбор в чате ENGRAM (поддерживается интерфейсом приложения):\n\
 - Интерфейс чата ENGRAM умеет показывать нативные интерактивные кнопки выбора прямо под сообщением (и поле для своего ответа). НИКОГДА не говори, что не можешь показать кнопки выбора.\n\
 - Если пользователь просит предложить выбор ИЛИ ты сам предлагаешь выбрать один из 2–5 вариантов (действие, фильм, маршрут, настройку, аккаунт, уточнение), ОБЯЗАТЕЛЬНО добавь в самом конце ответа JSON-блок:\n\
@@ -130,16 +132,18 @@ fn assemble_voice_instructions(
 ) -> String {
     let mut out = if include_local_directives {
         format!(
-            "{}\n\n{}\n\n{}",
+            "{}\n\n{}\n\n{}\n\n{}",
             main_instructions.trim(),
             build_media_routing_instructions(settings),
             LOCAL_DIALOGUE_DIRECTIVE_PROMPT,
+            WEB_CHAT_CHOICES_PROMPT,
         )
     } else {
         format!(
-            "{}\n\n{}",
+            "{}\n\n{}\n\n{}",
             main_instructions.trim(),
             build_media_routing_instructions(settings),
+            WEB_CHAT_CHOICES_PROMPT,
         )
     };
     if let Some(prof) = profile.map(str::trim).filter(|s| !s.is_empty()) {
@@ -232,14 +236,6 @@ const REALTIME_MEDIA_CONTROL_GUARD: &str = "\
 pub fn build_realtime_voice_prompt(
     base_prompt: &str,
     settings: MediaPlaybackSettings,
-) -> String {
-    assemble_realtime_voice_prompt(base_prompt, settings)
-}
-
-pub fn build_realtime_voice_prompt_from_dir(
-    base_prompt: &str,
-    settings: MediaPlaybackSettings,
-    _skills_dir: &Path,
 ) -> String {
     assemble_realtime_voice_prompt(base_prompt, settings)
 }
@@ -688,11 +684,11 @@ struct FsmInner {
     realtime_user_recorded: bool,
     realtime_local_cmd_handled: bool,
     realtime_delegation_in_flight: bool,
+    realtime_active_delegation_ids: HashSet<String>,
     realtime_delegation_started_at: Option<Instant>,
     realtime_delegation_completed_at: Option<Instant>,
     realtime_turn_delegated: bool,
     realtime_proactive_allowed_until: Option<Instant>,
-    realtime_proactive_turn: bool,
     realtime_filler_turn: bool,
     realtime_delegation_target: ResponseAudioTarget,
     realtime_session_gen: u64,
@@ -852,11 +848,11 @@ impl DialogueFsm {
                 realtime_user_recorded: false,
                 realtime_local_cmd_handled: false,
                 realtime_delegation_in_flight: false,
+                realtime_active_delegation_ids: HashSet::new(),
                 realtime_delegation_started_at: None,
                 realtime_delegation_completed_at: None,
                 realtime_turn_delegated: false,
                 realtime_proactive_allowed_until: None,
-                realtime_proactive_turn: false,
                 realtime_filler_turn: false,
                 realtime_delegation_target: ResponseAudioTarget::Station,
                 realtime_session_gen: 0,
@@ -1326,11 +1322,11 @@ impl DialogueFsm {
         g.realtime_user_recorded = false;
         g.realtime_local_cmd_handled = false;
         g.realtime_delegation_in_flight = false;
+        g.realtime_active_delegation_ids.clear();
         g.realtime_delegation_started_at = None;
         g.realtime_delegation_completed_at = None;
         g.realtime_turn_delegated = false;
         g.realtime_proactive_allowed_until = None;
-        g.realtime_proactive_turn = false;
         g.realtime_filler_turn = false;
         g.current_turn_delegation_ms = None;
         let event_task = g.realtime_event_task.take();
@@ -1563,7 +1559,6 @@ impl DialogueFsm {
             g.realtime_turn_delegated = false;
             g.realtime_delegation_completed_at = None;
             g.realtime_proactive_allowed_until = None;
-            g.realtime_proactive_turn = false;
             g.realtime_filler_turn = false;
             g.current_turn_delegation_ms = None;
             g.assistant_full_text.clear();
@@ -1819,7 +1814,6 @@ impl DialogueFsm {
             .start_thread_with_options(
                 &instructions,
                 None,
-                None,
                 working_model,
                 voice_service_tier,
             )
@@ -1946,6 +1940,9 @@ impl DialogueFsm {
                 let mut g = self.inner.lock().await;
                 Self::clear_stale_compacting_locked(&mut g);
                 let ok = Self::can_run_voice_thread_maintenance_locked(&g, Instant::now())
+                    && !Self::has_active_realtime_locked(&g)
+                    && g.realtime_session.is_none()
+                    && g.realtime_event_task.is_none()
                     && g.voice_thread_id.as_deref() == Some(tid.as_str());
                 if ok && matches!(action, VoiceThreadAction::Compact(_)) {
                     g.voice_thread_compacting = true;
@@ -2454,7 +2451,6 @@ impl DialogueFsm {
             g.realtime_user_recorded = false;
             g.realtime_local_cmd_handled = false;
             g.realtime_turn_delegated = false;
-            g.realtime_proactive_turn = false;
             g.realtime_filler_turn = false;
             g.assistant_full_text.clear();
             g.pending_stt_ms = None;
@@ -2532,8 +2528,8 @@ impl DialogueFsm {
                 }
                 g.realtime_turn_delegated = false;
                 g.realtime_delegation_completed_at = None;
-                g.realtime_proactive_turn = false;
                 g.realtime_filler_turn = false;
+                g.voice_thread_compact_turn_pending = false;
                 let has_rt = Self::has_active_realtime_locked(&g);
                 if has_rt {
                     Self::clear_realtime_pending_audio_locked(&g);
@@ -2573,6 +2569,7 @@ impl DialogueFsm {
             Self::cancel_followup_locked(&mut g);
             Self::cancel_realtime_idle_locked(&mut g);
             Self::cancel_voice_thread_maintenance_locked(&mut g);
+            g.voice_thread_compact_turn_pending = false;
             self.bump_turn_seq_locked(&mut g);
             let sid = Uuid::new_v4();
             g.session_id = sid;
@@ -2612,11 +2609,11 @@ impl DialogueFsm {
                     && Self::has_active_realtime_locked(&g);
                 Self::clear_realtime_pending_audio_locked(&g);
                 g.realtime_delegation_in_flight = false;
+                g.realtime_active_delegation_ids.clear();
                 g.realtime_delegation_started_at = None;
                 g.realtime_delegation_completed_at = None;
                 g.realtime_turn_delegated = false;
                 g.realtime_proactive_allowed_until = None;
-                g.realtime_proactive_turn = false;
                 g.realtime_filler_turn = false;
                 g.current_turn_delegation_ms = None;
                 g.realtime_turn_active = false;
@@ -2737,7 +2734,6 @@ impl DialogueFsm {
             g.realtime_turn_delegated = false;
             g.realtime_delegation_completed_at = None;
             g.realtime_proactive_allowed_until = None;
-            g.realtime_proactive_turn = false;
             g.realtime_filler_turn = false;
             g.current_turn_delegation_ms = None;
             g.assistant_full_text.clear();
@@ -2888,7 +2884,6 @@ impl DialogueFsm {
                         g.realtime_user_recorded = false;
                         g.realtime_local_cmd_handled = false;
                         g.realtime_turn_delegated = false;
-                        g.realtime_proactive_turn = false;
                         g.realtime_filler_turn = false;
                         g.phrase_tx = None;
                         g.assistant_full_text.clear();
@@ -3274,11 +3269,11 @@ impl DialogueFsm {
                     g.realtime_user_recorded = false;
                     g.realtime_local_cmd_handled = false;
                     g.realtime_delegation_in_flight = false;
+                    g.realtime_active_delegation_ids.clear();
                     g.realtime_delegation_started_at = None;
                     g.realtime_delegation_completed_at = None;
                     g.realtime_turn_delegated = false;
                     g.realtime_proactive_allowed_until = None;
-                    g.realtime_proactive_turn = false;
                     g.realtime_filler_turn = false;
                     g.current_turn_delegation_ms = None;
                     g.realtime_pending_audio.clear();
@@ -4420,6 +4415,9 @@ impl DialogueFsm {
         }
         if Self::is_realtime_handling_codex_locked(&g) {
             g.realtime_delegation_in_flight = true;
+            if g.realtime_response_started || g.state == FsmState::Speaking {
+                g.realtime_filler_turn = true;
+            }
             g.realtime_delegation_started_at
                 .get_or_insert_with(Instant::now);
             g.realtime_turn_delegated = true;
@@ -4611,6 +4609,9 @@ impl DialogueFsm {
                 false
             } else if Self::is_realtime_handling_codex_locked(&g) {
                 g.realtime_delegation_in_flight = true;
+                if g.realtime_response_started || g.state == FsmState::Speaking {
+                    g.realtime_filler_turn = true;
+                }
                 g.realtime_delegation_started_at
                     .get_or_insert_with(Instant::now);
                 g.realtime_turn_delegated = true;
@@ -4744,6 +4745,7 @@ impl DialogueFsm {
             if (g.voice_thread_compacting || g.voice_thread_compact_turn_pending)
                 && g.state == FsmState::Idle
                 && g.active_turn_id.is_none()
+                && !g.realtime_delegation_in_flight
             {
                 let was_compacting = g.voice_thread_compacting;
                 g.voice_thread_compact_turn_pending = false;
@@ -4759,6 +4761,7 @@ impl DialogueFsm {
                     .take()
                     .map(|t| t.elapsed().as_secs_f64() * 1000.0);
                 g.realtime_delegation_in_flight = false;
+                g.realtime_active_delegation_ids.clear();
                 g.realtime_delegation_completed_at = Some(Instant::now());
                 g.current_turn_delegation_ms = delegation_ms;
                 g.realtime_turn_delegated = true;
@@ -5233,7 +5236,6 @@ impl DialogueFsm {
             } else {
                 (g.assistant_full_text.clone(), g.current_llm_directive)
             };
-            let _was_proactive = std::mem::take(&mut g.realtime_proactive_turn);
             let was_filler = std::mem::take(&mut g.realtime_filler_turn);
             let delegation_in_flight = g.realtime_delegation_in_flight;
             let assistant_act = g.policy.classify_assistant_utterance(&assistant_text);
@@ -5878,22 +5880,14 @@ impl DialogueFsm {
         };
 
         let settings = self.state_store.media_playback_settings();
-        let skills_dir = self.skills_dir.read().unwrap().clone();
-        let prompt = Some(build_realtime_voice_prompt_from_dir(
+        let prompt = Some(build_realtime_voice_prompt(
             &voice_cfg.codex_realtime_prompt,
             settings,
-            &skills_dir,
         ));
-        let voice = if voice_cfg.codex_realtime_voice.trim().is_empty() {
-            None
-        } else {
-            Some(voice_cfg.codex_realtime_voice.clone())
-        };
 
         match RealtimeWebRtcSession::start(
             Arc::clone(&self.codex),
             thread_id,
-            voice,
             prompt,
             voice_cfg.codex_realtime_input_gain,
             voice_cfg.codex_realtime_agc_max_gain,
@@ -6292,11 +6286,11 @@ impl DialogueFsm {
                                         g.realtime_turn_active = false;
                                         g.realtime_response_started = false;
                                         g.realtime_delegation_in_flight = false;
+                                        g.realtime_active_delegation_ids.clear();
                                         g.realtime_delegation_started_at = None;
                                         g.realtime_delegation_completed_at = None;
                                         g.realtime_turn_delegated = false;
                                         g.realtime_proactive_allowed_until = None;
-                                        g.realtime_proactive_turn = false;
                                         g.realtime_filler_turn = false;
                                         g.realtime_transcript_activity_at = None;
                                         g.realtime_user_transcript_done = false;
@@ -6760,7 +6754,6 @@ impl DialogueFsm {
                                     }
                                     Self::cancel_followup_locked(&mut g);
                                 }
-                                g.realtime_proactive_turn = proactive_from_idle;
                                 g.realtime_filler_turn = g.realtime_delegation_in_flight;
                                 g.realtime_response_started = true;
                                 g.utterance_finalized = true;
@@ -6895,7 +6888,7 @@ impl DialogueFsm {
                         }
                     }
                 }
-                RealtimeEvent::DelegationStarted => {
+                RealtimeEvent::DelegationStarted { step_id } => {
                     let (stale, tid) = {
                         let mut g = self.inner.lock().await;
                         if g.realtime_session_gen != session_gen {
@@ -6918,10 +6911,16 @@ impl DialogueFsm {
                                     .map(|t| t.elapsed().as_millis() as u64);
                                 info!(
                                     turn_seq = g.turn_seq,
+                                    step_id = %step_id,
                                     elapsed_ms = ?elapsed_ms,
                                     "Codex realtime DelegationStarted received"
                                 );
+                                g.realtime_active_delegation_ids.insert(step_id);
                                 g.realtime_delegation_in_flight = true;
+                                if g.realtime_response_started || g.state == FsmState::Speaking {
+                                    g.realtime_filler_turn = true;
+                                }
+                                g.voice_thread_compact_turn_pending = false;
                                 g.realtime_consecutive_no_response = 0;
                                 g.realtime_delegation_target = g.turn_audio_target;
                                 g.realtime_delegation_started_at
@@ -6943,30 +6942,38 @@ impl DialogueFsm {
                         self.state_store.ensure_active_turn(&tid, "thinking");
                     }
                 }
-                RealtimeEvent::DelegationFailed => {
+                RealtimeEvent::DelegationFailed { step_id } => {
                     let (stale, should_schedule_maint) = {
                         let mut g = self.inner.lock().await;
                         if g.realtime_session_gen != session_gen {
                             (true, false)
-                        } else if g.active_turn_id.is_none() {
+                        } else if !g.realtime_active_delegation_ids.remove(&step_id) {
+                            debug!(
+                                turn_seq = g.turn_seq,
+                                step_id = %step_id,
+                                "Ignoring DelegationFailed for unknown or stale step_id"
+                            );
+                            (false, false)
+                        } else if g.realtime_active_delegation_ids.is_empty()
+                            && g.active_turn_id.is_none()
+                        {
                             warn!(
                                 turn_seq = g.turn_seq,
+                                step_id = %step_id,
                                 was_in_flight = g.realtime_delegation_in_flight,
                                 "Codex realtime DelegationFailed received; clearing delegation state"
                             );
                             g.realtime_delegation_in_flight = false;
                             g.realtime_delegation_started_at = None;
-                            g.realtime_delegation_completed_at = None;
-                            g.realtime_turn_delegated = false;
-                            g.realtime_proactive_allowed_until = None;
                             g.realtime_filler_turn = false;
-                            g.current_turn_delegation_ms = None;
                             (false, g.state == FsmState::Idle)
                         } else {
                             debug!(
                                 turn_seq = g.turn_seq,
+                                step_id = %step_id,
+                                remaining_active = g.realtime_active_delegation_ids.len(),
                                 active_turn_id = ?g.active_turn_id,
-                                "Ignoring DelegationFailed while active Codex turn is running"
+                                "Keeping delegation in-flight after DelegationFailed"
                             );
                             (false, false)
                         }
@@ -7332,11 +7339,11 @@ impl DialogueFsm {
                                         g.realtime_user_recorded = false;
                                         g.realtime_local_cmd_handled = false;
                                         g.realtime_delegation_in_flight = false;
+                                        g.realtime_active_delegation_ids.clear();
                                         g.realtime_delegation_started_at = None;
                                         g.realtime_delegation_completed_at = None;
                                         g.realtime_turn_delegated = false;
                                         g.realtime_proactive_allowed_until = None;
-                                        g.realtime_proactive_turn = false;
                                         g.realtime_filler_turn = false;
                                         g.current_turn_delegation_ms = None;
                                         g.audio_buffer.clear();
@@ -7589,11 +7596,11 @@ impl DialogueFsm {
             g.realtime_user_recorded = false;
             g.realtime_local_cmd_handled = false;
             g.realtime_delegation_in_flight = false;
+            g.realtime_active_delegation_ids.clear();
             g.realtime_delegation_started_at = None;
             g.realtime_delegation_completed_at = None;
             g.realtime_turn_delegated = false;
             g.realtime_proactive_allowed_until = None;
-            g.realtime_proactive_turn = false;
             g.realtime_filler_turn = false;
             g.current_turn_delegation_ms = None;
             g.utterance_finalized = true;
@@ -7690,6 +7697,7 @@ impl DialogueFsm {
                         continue;
                     }
                     g.realtime_delegation_in_flight = false;
+                    g.realtime_active_delegation_ids.clear();
                     g.realtime_delegation_started_at = None;
                 }
                 if g.realtime_proactive_allowed_until

@@ -342,7 +342,6 @@ impl BackgroundTaskManager {
             .start_thread_with_options(
                 WORKER_INSTRUCTIONS,
                 cwd.as_deref(),
-                Some(json!({ "role": "background_worker", "task_id": task_id })),
                 working_model,
                 None,
             )

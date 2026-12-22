@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -320,11 +320,7 @@ impl MemoryConsolidator {
     async fn run_gpt_extraction(&self, prompt: &str) -> anyhow::Result<String> {
         let thread_id = self
             .codex
-            .start_thread(
-                MEMORY_CONSOLIDATOR_INSTRUCTIONS,
-                None,
-                Some(json!({ "role": "memory_consolidator" })),
-            )
+            .start_thread(MEMORY_CONSOLIDATOR_INSTRUCTIONS, None)
             .await?;
 
         let (done_tx, done_rx) = oneshot::channel();

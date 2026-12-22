@@ -530,7 +530,7 @@ async fn test_codex_rpc_lifecycle_tool_progress_and_approvals() {
     assert!(client.start().await.unwrap());
     assert!(client.is_authenticated());
 
-    let tid = client.start_thread("voice", None, None).await.unwrap();
+    let tid = client.start_thread("voice", None).await.unwrap();
     assert_eq!(tid, "thr_1");
     let turn_id = client.start_turn(&tid, "Скажи привет", None).await.unwrap();
     assert_eq!(turn_id, "trn_1");
@@ -846,7 +846,7 @@ async fn test_codex_full_permissions_never_auto_approval_and_thread_params() {
         )
         .await;
 
-    let _thread_id = client.start_thread("You are ENGRAM.", None, None).await.unwrap();
+    let _thread_id = client.start_thread("You are ENGRAM.", None).await.unwrap();
 
     // 1. commandExecution -> immediate accept
     transport.push_server_message(json!({
@@ -989,7 +989,7 @@ async fn test_codex_full_permissions_never_auto_approval_and_thread_params() {
         Some(Arc::clone(&transport_or) as Arc<dyn CodexTransport>),
     );
     client_or.start().await.unwrap();
-    let _ = client_or.start_thread("hi", None, None).await.unwrap();
+    let _ = client_or.start_thread("hi", None).await.unwrap();
     let sent_or = transport_or.sent.lock().await;
     let init_or = sent_or
         .iter()
@@ -3445,7 +3445,11 @@ async fn test_realtime_followup_cancellation_and_idle_reset() {
     // Active realtime session in Idle accepts proactive post-delegation audio without send_stt_end
     let announces_before = station.announces.lock().await.len();
     let stt_ends_before = station.stt_ends.load(Ordering::SeqCst);
-    ev_tx2.send(RealtimeEvent::DelegationStarted).unwrap();
+    ev_tx2
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-1".to_string(),
+        })
+        .unwrap();
     ev_tx2
         .send(RealtimeEvent::AssistantAudioChunk {
             pcm16_48k: vec![1u8; 1920],
@@ -8512,7 +8516,11 @@ async fn test_realtime_abort_after_audio_stops_session_and_blocks_orphan_reply()
     fsm.handle_audio_frame(&pcm_frame).await;
 
     // Also simulate delegation already started before abort=true so we verify turn/interrupt
-    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-test".to_string(),
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let run_ends_before = station.run_ends.load(Ordering::SeqCst);
@@ -8755,7 +8763,11 @@ async fn test_realtime_local_command_does_not_double_execute_with_delegation() {
     fsm.attach_realtime_event_stream_for_test(ev_rx1).await;
     fsm.begin_realtime_turn_for_test(&[]).await;
     ev_tx1.send(RealtimeEvent::Connected).unwrap();
-    ev_tx1.send(RealtimeEvent::DelegationStarted).unwrap();
+    ev_tx1
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-1".to_string(),
+        })
+        .unwrap();
     ev_tx1
         .send(RealtimeEvent::UserTranscriptDone("Потише".to_string()))
         .unwrap();
@@ -8784,7 +8796,9 @@ async fn test_realtime_local_command_does_not_double_execute_with_delegation() {
         .send(RealtimeEvent::UserTranscriptDone("Потише".to_string()))
         .unwrap();
     // Simulate racing Realtime events queued right behind UserTranscriptDone
-    let _ = ev_tx2.send(RealtimeEvent::DelegationStarted);
+    let _ = ev_tx2.send(RealtimeEvent::DelegationStarted {
+        step_id: "del-2".to_string(),
+    });
     let _ = ev_tx2.send(RealtimeEvent::AssistantAudioChunk {
         pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
         peak: 2000,
@@ -8925,7 +8939,11 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
 
     // 2. Legitimate proactive reply after DelegationStarted speaks with start_conversation=false
     //    and returns to IDLE (never FollowUp)
-    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-test".to_string(),
+        })
+        .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantTranscriptDelta(
             "Проверил статус, всё работает.".to_string(),
@@ -9649,7 +9667,11 @@ async fn test_realtime_late_user_transcript_after_fast_mcp_delegation_does_not_d
     fsm.begin_realtime_turn_for_test(&[]).await;
 
     // 1. Fast LAN MCP delegation starts and completes BEFORE UserTranscriptDone arrives
-    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-test".to_string(),
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(15)).await;
     transport.emit_completed("thr_1", "turn_fast_mcp", None).await;
     tokio::time::sleep(Duration::from_millis(15)).await;
@@ -9766,7 +9788,11 @@ async fn test_realtime_proactive_window_reset_on_new_turn_and_sync_reply_and_idl
     ev_tx.send(RealtimeEvent::Connected).unwrap();
     assert_eq!(fsm.handle_wake_or_start(true).await, Some(0));
 
-    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-test".to_string(),
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
     transport.emit_completed("thr_1", "turn_sync", None).await;
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -10080,7 +10106,11 @@ async fn test_web_live_disconnect_never_plays_on_station_for_proactive_or_backgr
     );
 
     // Codex starts delegating a task while the web session is active
-    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-test".to_string(),
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(15)).await;
 
     // 2. User locks their phone -> WebSocket disconnects
@@ -10388,7 +10418,6 @@ async fn test_codex_thread_start_resume_payloads_realtime_start_and_config_toml_
         .start_thread_with_options(
             "You are ENGRAM.",
             None,
-            Some(json!({ "role": "voice_main" })),
             Some("gpt-6.3-astra"),
             Some("fast"),
         )
@@ -10554,7 +10583,11 @@ async fn test_realtime_fast_delegation_race_preserves_proactive_window_and_recor
         .unwrap();
 
     // 1. Delegation starts, then Realtime plays a filler phrase on Station 2.
-    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-fast".to_string(),
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(15)).await;
     ev_tx
         .send(RealtimeEvent::AssistantTranscriptDelta(
@@ -10808,7 +10841,8 @@ async fn test_warm_webrtc_idle_compaction_tears_down_compacts_and_rewarms() {
 #[tokio::test]
 async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set() {
     use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
-    use engram_core::config::{VoiceConfig, VoicePipelineMode};
+    use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
+    use engram_core::dialogue::policy::DialogueMode;
     use engram_core::dialogue::thread_lifecycle::VoiceThreadAction;
 
     let store = StateStore::new(false);
@@ -10847,6 +10881,11 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
         ..VoiceConfig::default()
     })
     .await;
+    fsm.set_dialogue_settings(DialogueRuntimeSettings {
+        mode: DialogueMode::Off,
+        ..DialogueRuntimeSettings::default()
+    })
+    .await;
     let tid = fsm.ensure_voice_thread().await.unwrap();
 
     // Record one prior completed turn so turns_since_compact >= 1 in Part A and Part B.
@@ -10874,8 +10913,12 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
     tokio::time::sleep(Duration::from_millis(15)).await;
 
     // Part A: No Codex turn (active_turn_id == None).
-    // DelegationStarted blocks idle maintenance; DelegationFailed clears it immediately.
-    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    // DelegationStarted blocks idle maintenance; stale/mismatched DelegationFailed must NOT clear it.
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-a1".to_string(),
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(15)).await;
     assert_eq!(
         fsm.run_voice_thread_maintenance_now().await,
@@ -10883,10 +10926,52 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
         "maintenance must be blocked while realtime_delegation_in_flight is true"
     );
 
-    ev_tx.send(RealtimeEvent::DelegationFailed).unwrap();
+    ev_tx
+        .send(RealtimeEvent::DelegationFailed {
+            step_id: "del-stale".to_string(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(
+        fsm.run_voice_thread_maintenance_now().await,
+        VoiceThreadAction::None,
+        "stale/mismatched step_id must NOT clear active delegation"
+    );
+
+    // Matching DelegationFailed clears realtime_delegation_in_flight while preserving
+    // realtime_proactive_allowed_until so Realtime's spoken error/apology from Idle can play.
+    ev_tx
+        .send(RealtimeEvent::DelegationFailed {
+            step_id: "del-a1".to_string(),
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    // Spontaneous audio chunk in Idle must now be dropped (delegation state cleared immediately).
+    ev_tx
+        .send(RealtimeEvent::AssistantAudioChunk {
+            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            peak: 2200,
+        })
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "Не удалось выполнить запрос.".to_string(),
+        ))
+        .unwrap();
+    for _ in 0..40 {
+        if station.announces.lock().await.len() == 1 && fsm.state() == FsmState::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        station.announces.lock().await.len(),
+        1,
+        "realtime_proactive_allowed_until must stay preserved on DelegationFailed so spoken error plays"
+    );
+
+    // Because realtime_delegation_in_flight was cleared, that single spoken apology consumed
+    // realtime_proactive_allowed_until and a subsequent unsolicited audio chunk in Idle is dropped.
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
             pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
@@ -10894,16 +10979,21 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
         })
         .unwrap();
     tokio::time::sleep(Duration::from_millis(25)).await;
-    assert!(
-        station.announces.lock().await.is_empty(),
-        "DelegationFailed with no active Codex turn must immediately clear realtime_delegation_in_flight"
+    assert_eq!(
+        station.announces.lock().await.len(),
+        1,
+        "subsequent spontaneous audio in Idle must be dropped after delegation failure cleared in-flight state"
     );
 
     // Part B: When active_turn_id IS already set, DelegationFailed must NOT clear realtime_delegation_in_flight.
     // First arm delegation_in_flight while idle, then start a Codex turn so active_turn_id is Some(...).
-    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-b1".to_string(),
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(15)).await;
-    fsm.handle_text_message("Проверь задачу", false)
+    fsm.handle_text_message("Проверь задачу", true)
         .await
         .unwrap();
     for _ in 0..40 {
@@ -10914,7 +11004,11 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
     }
     let active_turn = fsm.active_turn_id().await.expect("expected active_turn_id");
 
-    ev_tx.send(RealtimeEvent::DelegationFailed).unwrap();
+    ev_tx
+        .send(RealtimeEvent::DelegationFailed {
+            step_id: "del-b1".to_string(),
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(25)).await;
 
     // Complete the active text turn so FSM returns to Idle.
@@ -10935,13 +11029,41 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
         "DelegationFailed must NOT clear realtime_delegation_in_flight when active_turn_id is set"
     );
 
-    // Now that active_turn_id is None, a subsequent DelegationFailed unblocks maintenance immediately.
-    ev_tx.send(RealtimeEvent::DelegationFailed).unwrap();
+    // Now that active_turn_id is None, a matching DelegationFailed clears in-flight state,
+    // and once the spoken apology consumes the proactive window, maintenance unblocks immediately.
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-b2".to_string(),
+        })
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::DelegationFailed {
+            step_id: "del-b2".to_string(),
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
+    ev_tx
+        .send(RealtimeEvent::AssistantAudioChunk {
+            pcm16_48k: vec![3u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            peak: 2200,
+        })
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "Ошибка делегирования.".to_string(),
+        ))
+        .unwrap();
+    for _ in 0..40 {
+        if station.announces.lock().await.len() == 2 && fsm.state() == FsmState::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(station.announces.lock().await.len(), 2);
     let action = fsm.run_voice_thread_maintenance_now().await;
     assert!(
         matches!(action, VoiceThreadAction::Compact(_)),
-        "expected Compact after DelegationFailed cleared in-flight state, got: {action:?}"
+        "expected Compact after DelegationFailed cleared in-flight state and apology played, got: {action:?}"
     );
 
     fsm.shutdown_realtime(None).await;
@@ -10985,7 +11107,7 @@ async fn test_voice_thread_settings_mode_switch_and_legacy_env_var_fallbacks() {
         "/tmp/canonical_semantic_cache.json".to_string(),
     );
     both_env.insert("CODEX_REASONING_SUMMARY".to_string(), "invalid".to_string());
-    let mut both_cfg = AppConfig::load_from_map(&both_env);
+    let both_cfg = AppConfig::load_from_map(&both_env);
     assert_eq!(
         both_cfg.memory.voice_thread_file,
         std::path::PathBuf::from("/tmp/canonical_voice_thread.json")
@@ -10994,11 +11116,14 @@ async fn test_voice_thread_settings_mode_switch_and_legacy_env_var_fallbacks() {
         both_cfg.memory.semantic_cache_file,
         std::path::PathBuf::from("/tmp/canonical_semantic_cache.json")
     );
-    // Invalid CODEX_REASONING_SUMMARY env var normalizes to default "concise",
-    // while validate_runtime() rejects an invalid struct value.
-    assert_eq!(both_cfg.codex.reasoning_summary, "concise");
-    both_cfg.codex.reasoning_summary = "invalid".to_string();
+    // Invalid CODEX_REASONING_SUMMARY env var is preserved (trimmed/lowercased) so
+    // validate_runtime() rejects typos consistently with approval_policy/sandbox_mode.
+    assert_eq!(both_cfg.codex.reasoning_summary, "invalid");
     assert!(both_cfg.validate_runtime().is_err());
+    both_env.insert("CODEX_REASONING_SUMMARY".to_string(), " DETAILED ".to_string());
+    let valid_cfg = AppConfig::load_from_map(&both_env);
+    assert_eq!(valid_cfg.codex.reasoning_summary, "detailed");
+    assert!(valid_cfg.validate_runtime().is_ok());
 
     // 2. VoiceThreadSettings tracks pipeline_mode: switching Local -> CodexRealtime
     //    forces ensure_voice_thread to start a fresh thread without local-only directives.
@@ -11057,8 +11182,118 @@ async fn test_voice_thread_settings_mode_switch_and_legacy_env_var_fallbacks() {
         .as_str()
         .unwrap_or("");
     assert!(local_instr.contains("[[D:ASK]]"));
+    assert!(local_instr.contains("[[CHOICES:"));
     assert!(!rt_instr.contains("[[D:ASK]]"));
+    assert!(rt_instr.contains("[[CHOICES:"));
 
     drop(sent);
+    codex.stop().await;
+}
+
+#[tokio::test]
+async fn test_realtime_filler_audio_before_delegation_started_marks_filler_turn() {
+    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
+    use engram_core::dialogue::policy::DialogueMode;
+
+    let store = StateStore::new(false);
+    let transport = InMemoryMockCodexTransport::new(false);
+    let codex = CodexRpcClient::new(
+        CodexConfig {
+            mock_mode: false,
+            ..CodexConfig::default()
+        },
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+    );
+    codex.start().await.unwrap();
+
+    let station = SpyStation::new(Duration::from_millis(80));
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&codex),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    fsm.configure_voice(VoiceConfig {
+        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        codex_realtime_idle_timeout_sec: 10.0,
+        ..VoiceConfig::default()
+    })
+    .await;
+    fsm.set_dialogue_settings(DialogueRuntimeSettings {
+        mode: DialogueMode::Continuous,
+        follow_up_min_sec: 0.15,
+        follow_up_base_sec: 0.15,
+        follow_up_ask_bonus_sec: 0.0,
+        follow_up_max_sec: 0.20,
+        ..DialogueRuntimeSettings::default()
+    })
+    .await;
+    let tid = fsm.ensure_voice_thread().await.unwrap();
+
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    fsm.attach_realtime_event_stream_for_test(ev_rx).await;
+    fsm.begin_realtime_turn_for_test(&[]).await;
+    ev_tx.send(RealtimeEvent::Connected).unwrap();
+    ev_tx
+        .send(RealtimeEvent::UserTranscriptDone(
+            "Проверь почту".to_string(),
+        ))
+        .unwrap();
+
+    // Filler audio starts BEFORE DelegationStarted arrives.
+    ev_tx
+        .send(RealtimeEvent::AssistantAudioChunk {
+            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            peak: 2200,
+        })
+        .unwrap();
+    for _ in 0..20 {
+        if fsm.state() == FsmState::Speaking {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fsm.state(), FsmState::Speaking);
+
+    // DelegationStarted arrives mid-filler, then delegation completes before filler ends.
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-late-start".to_string(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    transport
+        .emit_completed(&tid, "turn_fast_late_start", None)
+        .await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "Сейчас проверю.".to_string(),
+        ))
+        .unwrap();
+    for _ in 0..40 {
+        if fsm.state() == FsmState::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        fsm.state(),
+        FsmState::Idle,
+        "filler audio arriving before DelegationStarted must still mark realtime_filler_turn and return to Idle"
+    );
+
+    fsm.shutdown_realtime(None).await;
     codex.stop().await;
 }

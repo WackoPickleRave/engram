@@ -1017,19 +1017,9 @@ impl AppConfig {
                     .unwrap_or_else(|| DEFAULT_CODEX_WORKING_MODEL.to_string()),
                 voice_service_tier: get_str("CODEX_VOICE_SERVICE_TIER", ""),
                 interactive_effort: get_str("CODEX_INTERACTIVE_EFFORT", "low"),
-                reasoning_summary: {
-                    let raw = get_str("CODEX_REASONING_SUMMARY", DEFAULT_CODEX_REASONING_SUMMARY);
-                    normalize_codex_reasoning_summary(&raw)
-                        .map(str::to_string)
-                        .unwrap_or_else(|| {
-                            tracing::warn!(
-                                "Invalid CODEX_REASONING_SUMMARY={raw:?}; expected one of: {}; defaulting to '{}'",
-                                VALID_CODEX_REASONING_SUMMARIES.join(", "),
-                                DEFAULT_CODEX_REASONING_SUMMARY
-                            );
-                            DEFAULT_CODEX_REASONING_SUMMARY.to_string()
-                        })
-                },
+                reasoning_summary: get_str("CODEX_REASONING_SUMMARY", DEFAULT_CODEX_REASONING_SUMMARY)
+                    .trim()
+                    .to_ascii_lowercase(),
                 approval_policy: get_str("CODEX_APPROVAL_POLICY", "never"),
                 sandbox_mode: get_str("CODEX_SANDBOX_MODE", "danger-full-access"),
                 tool_progress_feedback_sec: get_f64("CODEX_TOOL_PROGRESS_SEC", 3.0),

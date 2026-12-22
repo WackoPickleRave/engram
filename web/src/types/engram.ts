@@ -195,6 +195,7 @@ export interface StatusSnapshot {
     latencies?: {
       stt_ms?: number | null;
       llm_first_token_ms?: number | null;
+      delegation_ms?: number | null;
       tts_first_audio_ms?: number | null;
       total_ms?: number | null;
       updated_at?: string | null;

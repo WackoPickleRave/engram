@@ -1009,13 +1009,8 @@ impl CodexRpcClient {
         Value::Object(cfg)
     }
 
-    pub async fn start_thread(
-        &self,
-        instructions: &str,
-        cwd: Option<&str>,
-        metadata: Option<Value>,
-    ) -> Result<String> {
-        self.start_thread_with_options(instructions, cwd, metadata, None, None)
+    pub async fn start_thread(&self, instructions: &str, cwd: Option<&str>) -> Result<String> {
+        self.start_thread_with_options(instructions, cwd, None, None)
             .await
     }
 
@@ -1023,7 +1018,6 @@ impl CodexRpcClient {
         &self,
         instructions: &str,
         cwd: Option<&str>,
-        _metadata: Option<Value>,
         model: Option<&str>,
         service_tier: Option<&str>,
     ) -> Result<String> {
@@ -2815,7 +2809,7 @@ mod tests {
         client.start().await.expect("start");
 
         let _ = client
-            .start_thread_with_options("voice", None, None, Some("gpt-6-luna"), Some("fast"))
+            .start_thread_with_options("voice", None, Some("gpt-6-luna"), Some("fast"))
             .await;
         let _ = client
             .start_turn_with_options(

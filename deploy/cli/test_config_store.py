@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -118,6 +119,35 @@ class DeploymentTopologyTests(unittest.TestCase):
             self.assertEqual(env["MEMORY_SEMANTIC_CACHE_FILE"], str(state_dir / "semantic_memory_cache.json"))
             self.assertNotIn("VOICE_THREAD_FILE", env)
             self.assertNotIn("SEMANTIC_MEMORY_CACHE_FILE", env)
+
+    def test_build_host_core_env_respects_custom_yaml_and_legacy_env_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "state"
+            cfg_path = Path(tmp) / "engram.yaml"
+            cfg_path.write_text("station:\n  ip: '127.0.0.1'\n", encoding="utf-8")
+            dep = DeploymentConfig(mode="hybrid", data_dir=str(data_dir))
+
+            # Custom host paths in engram.yaml must NOT be shadowed by default env vars.
+            custom_yaml = {
+                "codex": {"voice_thread": {"file": "/custom/host/voice_thread.json"}},
+                "memory": {"semantic_cache_file": "/custom/host/semantic_cache.json"},
+            }
+            with patch.dict(os.environ, {}, clear=True):
+                env_custom = build_host_core_env(cfg_path, custom_yaml, dep)
+            self.assertNotIn("CODEX_VOICE_THREAD_FILE", env_custom)
+            self.assertNotIn("MEMORY_SEMANTIC_CACHE_FILE", env_custom)
+
+            # Legacy env vars must NOT be shadowed by canonical defaults.
+            legacy_env = {
+                "VOICE_THREAD_FILE": "/legacy/voice_thread.json",
+                "SEMANTIC_MEMORY_CACHE_FILE": "/legacy/semantic_cache.json",
+            }
+            with patch.dict(os.environ, legacy_env, clear=True):
+                env_legacy = build_host_core_env(cfg_path, {}, dep)
+            self.assertEqual(env_legacy["VOICE_THREAD_FILE"], "/legacy/voice_thread.json")
+            self.assertEqual(env_legacy["SEMANTIC_MEMORY_CACHE_FILE"], "/legacy/semantic_cache.json")
+            self.assertNotIn("CODEX_VOICE_THREAD_FILE", env_legacy)
+            self.assertNotIn("MEMORY_SEMANTIC_CACHE_FILE", env_legacy)
 
     def test_update_yaml_scalars_updates_nested_keys_and_preserves_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
