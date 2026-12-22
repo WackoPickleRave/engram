@@ -143,7 +143,7 @@
             "input_gain": { "type": "number", "minimum": 0.5, "maximum": 8.0, "default": 3.0 },
             "agc_max_gain": { "type": "number", "minimum": 1.0, "maximum": 64.0, "default": 48.0 },
             "noise_gate_peak": { "type": "integer", "minimum": 1, "maximum": 4000, "default": 55 },
-            "output_gain": { "type": "number", "minimum": 0.5, "maximum": 6.0, "default": 2.5 },
+            "output_gain": { "type": "number", "minimum": 0.5, "maximum": 6.0, "default": 3.5 },
             "prompt": { "type": "string" }
           }
         },

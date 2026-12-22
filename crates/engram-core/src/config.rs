@@ -385,7 +385,7 @@ impl Default for VoiceConfig {
             codex_realtime_input_gain: 3.0,
             codex_realtime_agc_max_gain: 48.0,
             codex_realtime_noise_gate_peak: crate::codex::realtime_webrtc::DEFAULT_NOISE_GATE_PEAK,
-            codex_realtime_output_gain: 2.5,
+            codex_realtime_output_gain: 3.5,
             voice_settings_file: PathBuf::from("/var/lib/engram/data/voice_settings.json"),
         }
     }
@@ -1078,7 +1078,7 @@ impl AppConfig {
                     "CODEX_REALTIME_NOISE_GATE_PEAK",
                     crate::codex::realtime_webrtc::DEFAULT_NOISE_GATE_PEAK,
                 )),
-                codex_realtime_output_gain: get_f64("CODEX_REALTIME_OUTPUT_GAIN", 2.5)
+                codex_realtime_output_gain: get_f64("CODEX_REALTIME_OUTPUT_GAIN", 3.5)
                     .clamp(0.5, 6.0) as f32,
                 voice_settings_file: PathBuf::from(get_str(
                     "VOICE_SETTINGS_FILE",

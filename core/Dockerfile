@@ -7,6 +7,7 @@ COPY web/package.json ./
 RUN npm install --no-audit --no-fund
 COPY web/index.html web/tsconfig.json web/vite.config.ts ./
 COPY web/src ./src
+COPY docs /docs
 RUN npm run build
 
 FROM --platform=$TARGETPLATFORM rust:1.93-slim-bookworm AS builder

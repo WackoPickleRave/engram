@@ -8,12 +8,16 @@ function Tabs({ tabs = [], value, defaultValue, onChange, style }) {
   return (
     <div
       role="tablist"
+      className="andeus-tabs"
       style={{
         display: 'flex',
         alignItems: 'flex-end',
         gap: 2,
-        borderBottom: '1px solid var(--border-ink)',
-        padding: '0 8px',
+        boxShadow: 'inset 0 -1px 0 var(--border-ink)',
+        padding: '4px 8px 0',
+        overflowX: 'auto',
+        overflowY: 'hidden',
+        scrollbarWidth: 'none',
         ...style,
       }}
     >
@@ -33,7 +37,6 @@ function Tabs({ tabs = [], value, defaultValue, onChange, style }) {
             }}
             style={{
               position: 'relative',
-              top: 1,
               height: on ? 30 : 27,
               padding: '0 14px',
               border: '1px solid var(--border-ink)',
@@ -46,6 +49,8 @@ function Tabs({ tabs = [], value, defaultValue, onChange, style }) {
               display: 'inline-flex',
               alignItems: 'center',
               gap: 6,
+              whiteSpace: 'nowrap',
+              flexShrink: 0,
             }}
           >
             {l}

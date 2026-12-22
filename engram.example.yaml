@@ -83,7 +83,7 @@ voice:
     input_gain: 3.0
     agc_max_gain: 48.0
     noise_gate_peak: 55
-    output_gain: 2.5
+    output_gain: 3.5
     prompt: ""
   ml_worker:
     url: ""                 # empty = compose topology default

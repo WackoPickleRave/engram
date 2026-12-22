@@ -1,0 +1,297 @@
+# Справочник конфигурации ENGRAM (`engram.yaml`)
+
+Этот документ описывает все параметры `engram.yaml`, их соответствие переменным окружения, значения по умолчанию, допустимые диапазоны и влияние на поведение системы.
+
+## Приоритет источников конфигурации
+
+При запуске `engram-core` значения объединяются в следующем порядке (каждый следующий уровень перекрывает предыдущий):
+
+1. **Топологические значения по умолчанию** от Docker Compose / CLI (`ENGRAM_DEFAULT_<KEY>`).
+2. **Файл `engram.yaml`** (валидируется по схеме `engram.schema.json`). Путь задаётся через `ENGRAM_CONFIG`, иначе ищется в стандартных путях.
+3. **Явные переменные окружения ОС** (непустые значения имеют высший приоритет; для `SENDSPIN_PREFERRED_FORMAT` допускается и пустая строка, чтобы сбросить формат).
+
+> **Примечание:** настройки, изменённые через веб-интерфейс (режим голосового контура, диалог, режим медиа), сохраняются в JSON-файлах состояния (`voice_settings.json`, `dialogue_settings.json`, `media_settings.json`) и имеют приоритет над стартовым значением из `engram.yaml`.
+
+### Применение изменений и проверка
+
+После правки `engram.yaml`:
+
+```bash
+make check-config
+```
+
+Для перезапуска:
+- **Hybrid-режим (Linux + `autostart: true`):** `systemctl --user restart engram-core.service` (если менялись только параметры `engram-core`, Docker перезапускать не нужно).
+- **Любой режим / изменение Docker-параметров:** `./engram restart`.
+
+---
+
+## `station` — Яндекс Станция 2 (Pulsar / ESPHome API)
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `station.ip` | `STATION_IP` | `""` | string | LAN IP или локальный хостнейм Станции 2 (например, `192.168.x.x` или `station2.lan`). |
+| `station.mac` | `STATION_MAC` | `""` | string | MAC-адрес Станции 2 (используется для идентификации и шаблонов). |
+| `station.esphome_port` | `STATION_ESPHOME_PORT` | `6053` | int `1–65535` | Порт ESPHome Native API на Pulsar. |
+| `station.noise_psk` | `STATION_ESPHOME_NOISE_PSK` | `""` | string (base64) | Необязательный Noise PSK для шифрования канала ESPHome API. |
+| `station.reconnect_min_sec` | `STATION_RECONNECT_MIN_SEC` | `1.0` | float `>= 0.1` | Начальная задержка перед переподключением к Станции при обрыве связи. |
+| `station.reconnect_max_sec` | `STATION_RECONNECT_MAX_SEC` | `30.0` | float `>= 0.1` | Максимальная задержка экспоненциального backoff при переподключении. |
+| `station.mock_mode` | `ENGRAM_STATION_MOCK` | `false` | bool | Включает эмуляцию Станции без реального подключения по сети. |
+| `station.room_correction.url` | `STATION_ROOM_CORRECTION_URL` | `""` | string (URL) | Адрес HTTP-сервера CamillaDSP / room-calibrator на Станции (например, `http://station2.lan:1235`). Пусто — функция отключена. |
+| `station.room_correction.timeout_secs` | `STATION_ROOM_CORRECTION_TIMEOUT_SECS` | `90` | int `>= 1` | Таймаут HTTP-запросов к room-calibrator (включая замеры/пересчёт фильтров). |
+
+---
+
+## `server` — HTTP-сервер, веб-интерфейс и announce URL
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `server.log_level` | `ENGRAM_LOG_LEVEL` | `"INFO"` | `TRACE`, `DEBUG`, `INFO`, `WARN`, `ERROR` | Уровень логирования `engram-core`. |
+| `server.demo_mode` | `ENGRAM_DEMO_MODE` | `false` | bool | Запускает интерфейс и API в демонстрационном режиме (отключает проверку `announce.public_host`). |
+| `server.tts.bind_host` | `ENGRAM_HOST` | `"0.0.0.0"` | string | Интерфейс, на котором слушает HTTP-сервер раздачи TTS WAV и Cast-потоков. |
+| `server.tts.port` | `ENGRAM_TTS_HTTP_PORT` | `8095` | int `1–65535` | Внутренний порт слушателя TTS/аудио. |
+| `server.tts.public_port` | `ENGRAM_PUBLIC_PORT` | `18095` | int `1–65535` | Внешний порт слушателя TTS/аудио на хосте (должен быть доступен со Станции 2). |
+| `server.tts.clip_ttl_sec` | `ENGRAM_TTS_CLIP_TTL_SEC` | `60.0` | float `>= 1` | Время жизни временных сгенерированных TTS-клипов в памяти/буфере. |
+| `server.web.bind_host` | `ENGRAM_ADMIN_BIND_HOST` / `ENGRAM_ADMIN_HOST` | `"0.0.0.0"` (YAML) / `"127.0.0.1"` (code) | string | Интерфейс единого веб-порта (Web UI, Backend API и reverse proxy для Bark). |
+| `server.web.port` | `ENGRAM_ADMIN_HTTP_PORT` | `8099` | int `1–65535` | Внутренний порт веб-сервера. |
+| `server.web.public_port` | `ENGRAM_ADMIN_PUBLIC_PORT` | `18099` (YAML/schema) / `server.web.port` (code) | int `1–65535` | Внешний порт на хосте. Можно указать `80`, чтобы открывать `http://engram.lan/` без порта. |
+| `server.web.public_url` | `ENGRAM_ADMIN_PUBLIC_URL` | `""` | string (URL) | Публичный адрес для ссылок в интерактивных push-уведомлениях (например, `http://engram.lan/`). |
+| `server.web.admin_token` | `ENGRAM_ADMIN_TOKEN` | `""` | string (secret) | Необязательный Bearer-токен для защиты изменяющих `/api/*` маршрутов. Пусто — без авторизации (для доверенной LAN). |
+| `server.announce.public_base_url` | `ANNOUNCE_PUBLIC_BASE_URL` | `""` | string (URL) | Полный базовый URL, по которому Станция 2 забирает TTS/Cast аудио. Если задан, перекрывает `public_host` + `public_port`. |
+| `server.announce.public_host` | `ANNOUNCE_PUBLIC_HOST` | `""` | string | LAN IP или локальное имя сервера, доступное со Станции 2. Обязательно вне `demo_mode`, если задан `station.ip`. |
+| `server.announce.public_port` | `ANNOUNCE_PUBLIC_PORT` | `18095` | int `1–65535` | Порт для формирования announce URL (если не задан, наследует `server.tts.public_port`). |
+
+---
+
+## `notifications.bark` — Push-уведомления на телефон
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `notifications.bark.server_url` | `BARK_SERVER_URL` | `""` (встроенный) / `http://engram-bark:8080` | string (URL) | Адрес upstream Bark-сервера. Пусто — встроенный `engram-bark`, либо облачный `https://api.day.app`. |
+| `notifications.bark.public_hosts` | `BARK_PUBLIC_HOST` | `[]` | string[] | Список доменов, которые на едином веб-порту проксируются напрямую на корень Bark (например, `["bark.engram.lan"]`). |
+| `notifications.bark.device_key` | `BARK_DEVICE_KEY` | `""` | string (secret) | Ключ устройства из приложения Bark на iOS. |
+| `notifications.bark.default_group` | `BARK_DEFAULT_GROUP` | `"ENGRAM"` | string | Имя группы уведомлений по умолчанию в Bark. |
+| `notifications.bark.default_sound` | `BARK_DEFAULT_SOUND` | `""` | string | Имя звука уведомления в Bark (пусто — системный по умолчанию). |
+| `notifications.bark.notify_background_tasks` | `BARK_NOTIFY_BACKGROUND_TASKS` | `true` | bool | Отправлять ли Bark-уведомления о завершении/ошибках фоновых задач. |
+| `notifications.bark.timeout_sec` | `BARK_TIMEOUT_SEC` | `10.0` | float `1–60` | Таймаут HTTP-запроса при отправке push-уведомления (ограничивается в `1.0..=60.0`). |
+| `notifications.bark.host_port` | `BARK_HOST_PORT` | `8085` | int `1–65535` | Loopback-порт контейнера `engram-bark` в режиме `docker-compose.linux.yml`. |
+
+---
+
+## `voice` — Голосовой контур (Local и Codex Realtime)
+
+### Общие настройки `voice`
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `voice.pipeline_mode` | `VOICE_PIPELINE_MODE` | `"local"` | `local`, `codex_realtime` | `local` — локальный контур VAD → STT → Codex → TTS через `ml-worker`. `codex_realtime` — потоковое голосовое общение напрямую через WebRTC v3 (`codex app-server`). Переключается и в UI (`Система → Голос и Аудио`). |
+| `voice.models_dir` | `ENGRAM_MODELS_DIR` | `"/var/lib/engram/models"` | string (path) | Каталог с локальными ML-моделями (VAD/STT/TTS/embeddings). |
+| `voice.settings_file` | `VOICE_SETTINGS_FILE` | `"/var/lib/engram/data/voice_settings.json"` | string (path) | Файл сохранения выбранного в UI `pipeline_mode`. |
+
+### `voice.vad` — Детектор речи (Silero VAD, режим `local`)
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `voice.vad.threshold` | `VAD_THRESHOLD` | `0.5` | float `0–1` | Порог вероятности речи. Выше — меньше ложных срабатываний на шум, но тихая речь может обрезаться. |
+| `voice.vad.min_speech_ms` | `VAD_MIN_SPEECH_MS` | `150` | int `>= 1` | Минимальная длительность речи (мс), чтобы считать её началом высказывания. |
+| `voice.vad.silence_end_ms` | `VAD_SILENCE_END_MS` | `700` | int `>= 1` | Пауза тишины (мс), после которой фраза считается завершённой. |
+| `voice.vad.no_speech_timeout_sec` | `VAD_NO_SPEECH_TIMEOUT_SEC` | `6.0` | float `>= 0.5` | Сколько ждать начала речи после активации, прежде чем закрыть окно. |
+| `voice.vad.max_utterance_sec` | `VAD_MAX_UTTERANCE_SEC` | `45.0` | float `>= 1` | Максимальная длительность одной непрерывной реплики пользователя. |
+| `voice.vad.max_sessions` | `VAD_MAX_SESSIONS` | `4` | int `>= 1` | Лимит одновременных VAD-сессий в `ml-worker`. |
+
+### `voice.stt` — Распознавание речи (режим `local`)
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `voice.stt.engine` | `STT_ENGINE` | `"gigaam_onnx"` | `gigaam_onnx`, `faster_whisper` | Движок распознавания речи. `gigaam_onnx` быстрее на CPU для русского языка; `faster_whisper` универсальнее. |
+| `voice.stt.model` | `STT_MODEL` | `"v2_ctc"` | string | Идентификатор модели STT (для выбранного движка). |
+| `voice.stt.quantization` | `STT_QUANTIZATION` | `"int8"` | `int8`, `none` | Квантование весов STT для ускорения инференса на CPU без GPU. |
+
+### `voice.tts` — Синтез речи (режим `local`)
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `voice.tts.engine` | `TTS_ENGINE` | `"silero"` | `silero`, `piper` | Движок локального синтеза речи. |
+| `voice.tts.speaker` | `TTS_SPEAKER` | `"baya"` | string | Имя голоса/спикера (для Silero, например `baya`, `xenia`, `aidar`). |
+| `voice.tts.sample_rate` | `TTS_SAMPLE_RATE` | `24000` | int `>= 8000` | Частота дискретизации синтезированного WAV (Гц). |
+| `voice.tts.num_threads` | `TTS_NUM_THREADS` | `null` | int `>= 1` или `null` | Число CPU-потоков для TTS (`null` = авто, `min(4, cpu_count)`). |
+| `voice.tts.streaming_single_http` | `TTS_STREAMING_SINGLE_HTTP` | `true` | bool | Стримить ответ по предложениям в рамках одного HTTP-соединения для снижения задержки первого слова. |
+
+### `voice.realtime` — Codex Realtime (WebRTC v3)
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `voice.realtime.voice` | `CODEX_REALTIME_VOICE` | `"marin"` | string | Имя голоса Realtime-сессии (список доступных возвращает `codex app-server`). |
+| `voice.realtime.fallback_local` | `CODEX_REALTIME_FALLBACK_LOCAL` | `true` | bool | При сбое WebRTC автоматически переключаться на локальный контур STT/TTS. |
+| `voice.realtime.idle_timeout_sec` | `CODEX_REALTIME_IDLE_TIMEOUT_SEC` | `600.0` | float `>= 1` | Время простоя, после которого неактивная WebRTC-сессия закрывается. |
+| `voice.realtime.input_gain` | `CODEX_REALTIME_INPUT_GAIN` | `3.0` | float `0.5–8.0` | Базовое усиление **микрофона** (сигнала со Станции в ChatGPT). На громкость ответа не влияет. Не-конечные значения сбрасываются на `3.0`. |
+| `voice.realtime.agc_max_gain` | `CODEX_REALTIME_AGC_MAX_GAIN` | `48.0` | float `1.0–64.0` | Потолок автоматической регулировки усиления (AGC) микрофона. Помогает слышать тихую речь издалека. |
+| `voice.realtime.noise_gate_peak` | `CODEX_REALTIME_NOISE_GATE_PEAK` | `55` | int `1–4000` | Порог пиковой амплитуды PCM16 для шумоподавления микрофона (значения `0` заменяются на `55`). |
+| `voice.realtime.output_gain` | `CODEX_REALTIME_OUTPUT_GAIN` | `3.5` | float `0.5–6.0` | **Громкость голоса ответа** Codex Realtime. Применяется в `OpusFrameDecoder` после декодирования через мягкий лимитер (`apply_soft_gain`: линейно до `0.85` шкалы, выше — плавное `tanh`-сжатие без жёсткого клиппинга). Сырой пик для детекции тишины считается **до** усиления. |
+| `voice.realtime.prompt` | `CODEX_REALTIME_PROMPT` | встроенный русский промпт | string | Системная инструкция для голосовой Realtime-сессии. Если пусто — используется встроенный шаблон. |
+
+> **Как сделать голос ChatGPT громче?**
+> Увеличьте именно `voice.realtime.output_gain` (например, до `4.0–5.0`, максимум `6.0`) и перезапустите `engram-core`. Параметр `loudness_leveling` (CamillaDSP) временно обходится только во время нативного дакинга Pulsar (`DuckingMode::PulsarNative`), но не при активном дакинге BrowserBridge/Cast.
+
+### `voice.ml_worker` — Python ML-воркер (`:8093`)
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `voice.ml_worker.url` | `ML_WORKER_URL` | `""` / `http://engram-ml-worker:8093` | string (URL) | Адрес `services/ml-worker`. Пусто — адрес подставляется автоматически по топологии Compose/CLI. |
+| `voice.ml_worker.timeout_sec` | `ML_WORKER_TIMEOUT_SEC` | `60.0` | float `>= 1` | Общий таймаут запросов к `ml-worker` (STT/TTS/embeddings). |
+| `voice.ml_worker.vad_timeout_sec` | `ML_WORKER_VAD_TIMEOUT_SEC` | `5.0` | float `>= 0.5` | Короткий таймаут для частых VAD-вызовов. |
+| `voice.ml_worker.mock_mode` | `ENGRAM_ML_MOCK` | `false` | bool | Включает заглушки вместо загрузки ML-моделей. |
+| `voice.ml_worker.skip_warmup` | `ML_WORKER_SKIP_WARMUP` | `false` | bool | Пропускает прогрев моделей при старте `ml-worker` (быстрее старт, но медленнее первый запрос). |
+
+---
+
+## `codex` — OpenAI Codex App Server и скиллы
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `codex.transport` | `CODEX_TRANSPORT` | `"stdio"` | `stdio`, `ws` | Транспорт до `codex app-server`: локальный подпроцесс (`stdio`) или WebSocket (`ws`). |
+| `codex.bin` | `CODEX_BIN` | `"codex"` | string | Путь или имя исполняемого файла Codex CLI. |
+| `codex.workdir` | `CODEX_WORKDIR` | `"/workspace"` | string (path) | Рабочая директория агента Codex. |
+| `codex.home` | `CODEX_HOME` | `"/var/lib/engram/codex"` | string (path) | Каталог состояния и авторизации `codex login`. |
+| `codex.skills_host_dir` | — (CLI/Compose) | `"./data/skills"` | string (path) | Хостовый каталог персональных скиллов (сидируется из `./core/skills`, не попадает в git). |
+| `codex.skills_dir` | `ENGRAM_SKILLS_DIR` | `"/var/lib/engram/skills"` | string (path) | Путь к каталогу скиллов, который читает `engram-core` в рантайме. |
+| `codex.ws_url` | `CODEX_WS_URL` | `""` | string (URL) | WebSocket URL при `transport: "ws"`. |
+| `codex.ws_bearer_token` | `CODEX_WS_BEARER_TOKEN` | `""` | string (secret) | Bearer-токен для WebSocket-подключения к `codex app-server`. |
+| `codex.working_model` | `CODEX_WORKING_MODEL` | `"gpt-6.3-astra"` | string | Основная агентская модель Codex (треды, инструменты, локальный голос и делегирование из Realtime). |
+| `codex.voice_model` | `CODEX_VOICE_MODEL` | — | string (deprecated) | Устаревший алиас; используется только как fallback, если не задан `working_model`. |
+| `codex.voice_service_tier` | `CODEX_VOICE_SERVICE_TIER` | `""` | string | Необязательный service tier для голосовых запросов (например, `"fast"`). |
+| `codex.interactive_effort` | `CODEX_INTERACTIVE_EFFORT` | `"low"` | `low`, `medium`, `high` | Уровень reasoning effort для интерактивных голосовых ответов (ниже = быстрее первый ответ). |
+| `codex.reasoning_summary` | `CODEX_REASONING_SUMMARY` | `"concise"` | `none`, `concise`, `auto`, `detailed` | Формат сводки рассуждений, отображаемой в веб-консоли. |
+| `codex.approval_policy` | `CODEX_APPROVAL_POLICY` | `"never"` | `never`, `on-request`, `untrusted` | Политика подтверждения действий/команд со стороны Codex. |
+| `codex.sandbox_mode` | `CODEX_SANDBOX_MODE` | `"danger-full-access"` | `danger-full-access`, `workspace-write`, `read-only` | Режим песочницы инструментов Codex. |
+| `codex.tool_progress_feedback_sec` | `CODEX_TOOL_PROGRESS_SEC` | `3.0` | float `>= 0` | Задержка (с) перед голосовой/UI-индикацией прогресса, если инструмент выполняется долго. |
+| `codex.approval_timeout_sec` | `CODEX_APPROVAL_TIMEOUT_SEC` | `30.0` | float `>= 1` | Таймаут ожидания подтверждения tool-call внутри клиента Codex. |
+| `codex.mock_mode` | `ENGRAM_CODEX_MOCK` | `false` | bool | Включает mock-режим Codex без реального вызова `codex app-server`. |
+| `codex.playwright_cli_enabled` | `PLAYWRIGHT_CLI_ENABLED` | `true` | bool | Разрешает агенту автоматизацию общего браузера через `playwright-cli`. |
+
+### `codex.voice_thread` — Обслуживание голосового треда
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `codex.voice_thread.compact_tokens` | `CODEX_VOICE_THREAD_COMPACT_TOKENS` | `35000` | int `>= 0` | Порог токенов для компактного сжатия истории голосового треда. |
+| `codex.voice_thread.compact_turns` | `CODEX_VOICE_THREAD_COMPACT_TURNS` | `12` | int `>= 0` | Порог числа ходов для компактного сжатия треда. |
+| `codex.voice_thread.rotate_max_tokens` | `CODEX_VOICE_THREAD_ROTATE_MAX_TOKENS` | `75000` | int `>= 0` | Порог токенов, после которого создаётся новый голосовой тред (с сохранением памяти в Obsidian/Qdrant). |
+| `codex.voice_thread.rotate_max_turns` | `CODEX_VOICE_THREAD_ROTATE_MAX_TURNS` | `35` | int `>= 0` | Максимальное число ходов в одном голосовом треде до ротации. |
+| `codex.voice_thread.rotate_max_age_hours` | `CODEX_VOICE_THREAD_ROTATE_MAX_AGE_HOURS` | `24` | int `>= 0` | Максимальный возраст голосового треда (часы) до ротации. |
+| `codex.voice_thread.maintenance_idle_sec` | `CODEX_VOICE_THREAD_MAINTENANCE_IDLE_SEC` | `15.0` | float `0–600` | Пауза простоя после ответа перед запуском compaction/ротации, чтобы не тормозить диалог. |
+| `codex.voice_thread.file` | `CODEX_VOICE_THREAD_FILE` | `"/var/lib/engram/data/voice_thread.json"` | string (path) | Файл хранения текущего `voice_thread_id` (также поддерживается legacy `VOICE_THREAD_FILE`). |
+
+---
+
+## `dialogue` — FSM диалога и голосовые уведомления
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `dialogue.follow_up_timeout_sec` | `FOLLOW_UP_TIMEOUT_SEC` | `5.5` (YAML/schema) / `4.0` (code fallback) | float `>= 0` | Базовое окно ожидания продолжения диалога без слова активации. |
+| `dialogue.approval_timeout_sec` | `APPROVAL_TIMEOUT_SEC` | `15.0` | float `>= 1` | Таймаут голосового подтверждения опасного/важного действия в FSM. |
+| `dialogue.notify_idle_silence_sec` | `NOTIFY_IDLE_SILENCE_SEC` | `1.5` | float `>= 0` | Сколько тишины в `IDLE` выждать перед произнесением фонового уведомления. |
+| `dialogue.notify_coalesce_window_sec` | `NOTIFY_COALESCE_WINDOW_SEC` | `12.0` | float `>= 0` | Окно группировки нескольких близких уведомлений в одну реплику. |
+| `dialogue.notify_max_queue_size` | `NOTIFY_MAX_QUEUE_SIZE` | `32` | int `>= 1` | Максимальная длина очереди ожидающих голосовых уведомлений. |
+| `dialogue.settings_file` | `DIALOGUE_SETTINGS_FILE` | `"/var/lib/engram/data/dialogue_settings.json"` | string (path) | Файл с настройками непрерывного диалога из веб-UI. |
+
+---
+
+## `media` — Музыка, Browser Audio Bridge, кэш и дискавери
+
+### Общие настройки `media`
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `media.duck_volume` | `MEDIA_DUCK_VOLUME` | `20` | int `0–100` | Уровень приглушения фона (%) во время речи ассистента для BrowserBridge/Cast. На самой Станции Pulsar дополнительно дакит Sendspin нативно (до `0.15`). |
+| `media.playback_mode` | `MEDIA_PLAYBACK_MODE` | `"link"` | `link`, `browser` | `link` — воспроизведение через Music Assistant и ссылки. `browser` — воспроизведение в общем Chromium + захват звука через `browser-audio-bridge`. |
+| `media.browser_music_service` | `BROWSER_MUSIC_SERVICE` | `"youtube_music"` | string | Сервис по умолчанию в режиме `browser` (например, `youtube_music`). |
+| `media.settings_file` | `MEDIA_SETTINGS_FILE` | `"/var/lib/engram/data/media_settings.json"` | string (path) | Файл сохранения настроек воспроизведения из веб-UI. |
+| `media.cast_file` | `BROWSER_CAST_FILE` | `"/var/lib/engram/data/browser_cast.json"` | string (path) | Файл состояния привязки Google Cast устройств. |
+
+### `media.music_assistant`
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `media.music_assistant.url` | `MUSIC_ASSISTANT_URL` | `""` / `http://music-assistant:8095` | string (URL) | Адрес Music Assistant API. |
+| `media.music_assistant.token` | `MUSIC_ASSISTANT_TOKEN` | `""` | string (secret) | Токен API MA (если пусто — авто-bootstrap через `auth_file`). |
+| `media.music_assistant.auth_file` | `MUSIC_ASSISTANT_AUTH_FILE` | `"/var/lib/engram/data/ma_auth.json"` | string (path) | Файл кэшированной авторизации Music Assistant. |
+| `media.music_assistant.player_name` | `MUSIC_ASSISTANT_PLAYER_NAME` | `"Яндекс Станция 2"` | string | Имя целевого плеера Станции в Music Assistant. |
+| `media.music_assistant.sendspin_preferred_format` | `SENDSPIN_PREFERRED_FORMAT` | `"opus:48000:16:2"` | string | Предпочитаемый формат Sendspin-потока. Пустая строка `""` оставляет формат MA по умолчанию. |
+| `media.music_assistant.host_port` | `MUSIC_ASSISTANT_HOST_PORT` | `8096` | int `1–65535` | Порт на хосте в bridge-режиме (macOS); в Linux host-net MA слушает родной `8095`. |
+| `media.music_assistant.log_level` | `MUSIC_ASSISTANT_LOG_LEVEL` | `"info"` | string | Уровень логирования контейнера Music Assistant. |
+
+### `media.browser_bridge`
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `media.browser_bridge.url` | `BROWSER_AUDIO_BRIDGE_URL` | `""` / `http://browser-audio-bridge:8098` | string (URL) | HTTP API сервиса `browser-audio-bridge`. |
+| `media.browser_bridge.stream_url` | `BROWSER_AUDIO_STREAM_URL` | `""` | string (URL) | Необязательное переопределение URL аудиопотока для Станции. |
+| `media.browser_bridge.cdp_endpoint` | `BROWSER_CDP_ENDPOINT` | `""` | string (URL) | Chrome DevTools Protocol адрес общего браузера (автоматически выбирается по топологии). |
+| `media.browser_bridge.host_port` | `BROWSER_BRIDGE_HOST_PORT` | `18098` | int `1–65535` | Порт `browser-audio-bridge` на хосте. |
+| `media.browser_bridge.idle_stop_sec` | `BROWSER_AUDIO_IDLE_STOP_SEC` | `180` | int `>= 0` | Через сколько секунд тишины останавливать захват аудио (`0` — не останавливать). |
+| `media.browser_bridge.max_streams` | `BRIDGE_MAX_STREAMS` | `2` | int `>= 1` | Максимум одновременных аудио/стрим-сессий. |
+| `media.browser_bridge.xvfb_resolution` | `XVFB_RESOLUTION` | `"1920x1080x24"` | string | Разрешение виртуального дисплея Xvfb для общего Chromium. |
+| `media.browser_bridge.window_size` | `BROWSER_WINDOW_SIZE` | `"1920,1080"` | string | Размер окна Chromium (`width,height`). |
+| `media.browser_bridge.no_sandbox` | `BROWSER_NO_SANDBOX` | `false` | bool | Запуск Chromium с `--no-sandbox` (используется только если окружение требует этого). |
+
+### `media.cache` и `media.discovery`
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `media.cache.dir` | `MEDIA_CACHE_DIR` | `"/var/lib/engram/data/media_cache"` | string (path) | Каталог локального кэша медиафайлов. |
+| `media.cache.max_bytes` | `MEDIA_CACHE_MAX_BYTES` | `1073741824` (1 GiB) | int `>= 0` | Максимальный размер медиа-кэша в байтах. |
+| `media.cache.base_url` | `MEDIA_CACHE_BASE_URL` | `""` / `http://engram-core:8095` | string (URL) | Базовый URL для раздачи закэшированных медиафайлов. |
+| `media.discovery.musicbrainz_base_url` | `MUSICBRAINZ_BASE_URL` | `"https://musicbrainz.org/ws/2"` | string (URL) | Базовый URL MusicBrainz API. |
+| `media.discovery.listenbrainz_api_url` | `LISTENBRAINZ_API_URL` | `"https://api.listenbrainz.org/1"` | string (URL) | Базовый URL ListenBrainz API. |
+| `media.discovery.listenbrainz_labs_url` | `LISTENBRAINZ_LABS_URL` | `"https://labs.api.listenbrainz.org"` | string (URL) | Базовый URL ListenBrainz Labs API (рекомендации/схожие треки). |
+| `media.discovery.cache_dir` | `MUSIC_KNOWLEDGE_CACHE_DIR` | `"/var/lib/engram/data/music_knowledge_cache"` | string (path) | Каталог кэша музыкальной базы знаний. |
+| `media.discovery.user_agent` | `MUSIC_KNOWLEDGE_USER_AGENT` | `"ENGRAM-Media-MCP/0.1.0 ..."` | string | Заголовок User-Agent для запросов к MusicBrainz. |
+| `media.discovery.listenbrainz_token` | `LISTENBRAINZ_TOKEN` | `""` | string (secret) | Необязательный токен ListenBrainz. |
+| `media.discovery.lastfm_api_key` | `LASTFM_API_KEY` | `""` | string (secret) | Необязательный API-ключ Last.fm для доп. метаданных и похожести. |
+
+---
+
+## `memory` — Долгосрочная память (Obsidian + Qdrant)
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `memory.obsidian_vault_path` | `OBSIDIAN_VAULT_PATH` | `"/var/lib/engram/vault"` | string (path) | Путь к vault внутри `engram-core`/контейнера. |
+| `memory.obsidian_vault_volume` | `OBSIDIAN_VAULT_VOLUME` | `"engram_vault"` | string | Имя именованного Docker-тома или путь на хосте (например, `/home/user/ObsidianVault`). |
+| `memory.local_embedding_model` | `LOCAL_EMBEDDING_MODEL` | `"Xenova/multilingual-e5-small"` | string | Локальная модель эмбеддингов для семантического поиска памяти. |
+| `memory.hf_home` | `HF_HOME` | `"/var/lib/engram/models/hf"` | string (path) | Каталог кэша Hugging Face моделей. |
+| `memory.xdg_cache_home` | `XDG_CACHE_HOME` | `"/var/lib/engram/models/xdg"` | string (path) | XDG-кэш для моделей/рантайма. |
+| `memory.semantic_cache_file` | `MEMORY_SEMANTIC_CACHE_FILE` | `"/var/lib/engram/data/semantic_memory_cache.json"` | string (path) | Файл кэша семантической памяти (поддерживается legacy `SEMANTIC_MEMORY_CACHE_FILE`). |
+| `memory.consolidate_idle_sec` | `MEMORY_CONSOLIDATE_IDLE_SEC` | `35.0` | float `1–600` | Пауза простоя перед консолидацией свежих реплик в граф памяти. |
+| `memory.consolidate_max_turns` | `MEMORY_CONSOLIDATE_MAX_TURNS` | `8` | int `1–50` | Максимум ходов за один цикл консолидации. |
+| `memory.qdrant.url` | `QDRANT_URL` | `""` / `http://engram-qdrant:6333` | string (URL) | Адрес векторной БД Qdrant. |
+| `memory.qdrant.collection` | `QDRANT_COLLECTION` | `"engram_memory"` | string | Имя коллекции Qdrant. |
+| `memory.qdrant.api_key` | `QDRANT_API_KEY` | `""` | string (secret) | Необязательный API-ключ Qdrant. |
+| `memory.qdrant.mock_mode` | `QDRANT_MOCK` | `false` | bool | Включает in-memory mock вместо живого Qdrant. |
+
+---
+
+## `integrations.t3` — Мост к T3 Code
+
+| Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
+| --- | --- | --- | --- | --- |
+| `integrations.t3.bridge_url` | `T3_BRIDGE_URL` | `""` / `http://host.docker.internal:18100` | string (URL) | Адрес локального T3 Code bridge. |
+| `integrations.t3.bridge_token` | `T3_BRIDGE_TOKEN` | `""` | string (secret) | Токен аутентификации моста T3 Code. |
+| `integrations.t3.connect_timeout_ms` | `T3_BRIDGE_CONNECT_TIMEOUT_MS` | `2500` | int `>= 100` | Таймаут установки соединения (мс). |
+| `integrations.t3.request_timeout_ms` | `T3_BRIDGE_REQUEST_TIMEOUT_MS` | `30000` | int `>= 100` | Таймаут HTTP-запроса к мосту (мс). |
+| `integrations.t3.watch_poll_interval_sec` | `T3_WATCH_POLL_INTERVAL_SEC` | `5` | int `>= 1` | Интервал опроса состояния наблюдаемых тредов T3 (сек). |
+
+---
+
+## `deployment` — Топология запуска (`./engram`)
+
+Параметры этой секции используются CLI `./engram` и не мапятся напрямую в env-переменные `engram-core`.
+
+| Ключ YAML | По умолчанию | Допустимые значения | Описание и логика |
+| --- | --- | --- | --- |
+| `deployment.mode` | `"hybrid"` | `hybrid`, `docker` | `hybrid` — `engram-core` и `codex` работают на хосте, инфраструктура в Docker. `docker` — полный стек в Docker Compose. |
+| `deployment.services.core` | `"host"` | `host`, `docker` | Где запускается `engram-core`. |
+| `deployment.services.browser` | `"host"` | `host`, `docker` | Где запускается общий браузер / `browser-audio-bridge`. |
+| `deployment.services.ml_worker` | `"docker"` | `host`, `docker` | Где запускается `ml-worker`. |
+| `deployment.services.t3_bridge` | `"auto"` | `auto`, `host`, `disabled` | `auto` — включается в `docker`-режиме или если на хосте найден `t3` CLI. |
+| `deployment.autostart` | `false` | bool | При `true` устанавливает/включает автозапуск через `systemd --user` (Linux) или `launchd` (macOS). |
+| `deployment.data_dir` | `""` | string (path) | Базовый каталог данных/логов/venv для host-сервисов. Пусто — `~/.local/share/engram`. |

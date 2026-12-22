@@ -6,15 +6,37 @@ import { ConsoleView } from "@/components/ConsoleView";
 import { TasksView } from "@/components/TasksView";
 import { MemoryView } from "@/components/MemoryView";
 import { SkillsView } from "@/components/SkillsView";
-import { SystemView, type SystemSubTab } from "@/components/SystemView";
+import {
+  SystemView,
+  type SystemMobileView,
+  type SystemSubTab,
+} from "@/components/SystemView";
 import { useEngramCore } from "@/hooks/useEngramCore";
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { apiFetch } from "@/lib/api";
 import type { NavTabId } from "@/types/engram";
 
+export function isViewportFillLayout(
+  activeTab: NavTabId,
+  systemSubTab: SystemSubTab,
+  isMobile: boolean,
+  systemMobileView: SystemMobileView
+): boolean {
+  return (
+    activeTab === "console" ||
+    (activeTab === "system" &&
+      systemSubTab === "logs" &&
+      (!isMobile || systemMobileView === "detail"))
+  );
+}
+
 export function App() {
+  const isMobile = useIsMobile();
+  const prevIsMobileRef = useRef(isMobile);
   const [activeTab, setActiveTab] = useState<NavTabId>("console");
   const [consoleMobileTab, setConsoleMobileTab] = useState<"chat" | "media">("chat");
   const [systemSubTab, setSystemSubTab] = useState<SystemSubTab>("voice_audio");
+  const [systemMobileView, setSystemMobileView] = useState<SystemMobileView>("menu");
   const [skillsReloadRecommended, setSkillsReloadRecommended] = useState(false);
   const [skillsDirty, setSkillsDirty] = useState(false);
   const [choiceAlert, setChoiceAlert] = useState<{
@@ -27,10 +49,19 @@ export function App() {
 
   const handleUnauthorizedNav = useCallback(() => {
     setSystemSubTab("services_account");
+    setSystemMobileView("detail");
     setActiveTab("system");
   }, []);
 
   const core = useEngramCore({ onUnauthorized: handleUnauthorizedNav });
+
+  // Keep active System subsection open when resizing/rotating desktop -> mobile
+  useEffect(() => {
+    if (!prevIsMobileRef.current && isMobile && activeTab === "system") {
+      setSystemMobileView("detail");
+    }
+    prevIsMobileRef.current = isMobile;
+  }, [isMobile, activeTab]);
 
   // Notify when a new interactive choice arrives (from Codex requestUserInput or assistant [[CHOICES:...]])
   useEffect(() => {
@@ -133,7 +164,13 @@ export function App() {
   }, []);
 
   const handleSelectTab = (next: NavTabId) => {
-    if (next === activeTab) return;
+    if (next === activeTab) {
+      if (next === "system") {
+        setSystemMobileView("menu");
+        window.scrollTo?.(0, 0);
+      }
+      return;
+    }
     if (activeTab === "skills" && skillsDirty) {
       if (
         !window.confirm(
@@ -142,6 +179,9 @@ export function App() {
       ) {
         return;
       }
+    }
+    if (next === "system") {
+      setSystemMobileView("menu");
     }
     setActiveTab(next);
   };
@@ -165,9 +205,12 @@ export function App() {
       core.statusSnap?.codex?.authenticated === false &&
       !core.isDemoActive);
 
-  const isConsoleTab = activeTab === "console";
-  const isViewportFill =
-    isConsoleTab || (activeTab === "system" && systemSubTab === "logs");
+  const isViewportFill = isViewportFillLayout(
+    activeTab,
+    systemSubTab,
+    isMobile,
+    systemMobileView
+  );
   const hasDesktopAlert = Boolean(
     core.stale || core.activitySseDisconnectedBanner || choiceAlert
   );
@@ -187,7 +230,7 @@ export function App() {
       {/* Main Platinum Console Shell */}
       <div
         className={`relative z-10 flex flex-col ${
-          isViewportFill ? "viewport-fill-shell overflow-hidden" : "min-h-dvh"
+          isViewportFill ? "viewport-fill-shell overflow-clip" : "min-h-dvh"
         }`}
       >
         <AppShellHeader
@@ -318,10 +361,12 @@ export function App() {
           className={`mx-auto w-full max-w-[1360px] flex-1 px-[var(--page-gap)] sm:px-6 ${
             hasAnyAlert
               ? "pt-[var(--page-gap)]"
-              : "pt-safe md:pt-[var(--page-gap)]"
+              : activeTab === "system"
+                ? "pt-0 md:pt-[var(--page-gap)]"
+                : "pt-safe md:pt-[var(--page-gap)]"
           } ${
             isViewportFill
-              ? "pb-mobile-nav flex min-h-0 flex-col overflow-hidden"
+              ? "pb-mobile-nav flex min-h-0 flex-col overflow-clip"
               : "pb-16 md:pb-8"
           }`}
         >
@@ -348,7 +393,8 @@ export function App() {
               onOpenTasks={() => handleSelectTab("tasks")}
               onOpenAccount={() => {
                 setSystemSubTab("services_account");
-                handleSelectTab("system");
+                setSystemMobileView("detail");
+                setActiveTab("system");
               }}
               onSendMedia={(p) => void core.sendMediaControl(p)}
               onResolveApproval={(id, ok, by) => void core.resolveApproval(id, ok, by)}
@@ -395,6 +441,10 @@ export function App() {
             <SystemView
               initialSubTab={systemSubTab}
               onSubTabChange={setSystemSubTab}
+              mobileView={systemMobileView}
+              onMobileViewChange={setSystemMobileView}
+              hasTopAlert={hasAnyAlert}
+              authRequiredBanner={core.authRequiredBanner}
               statusSnap={core.statusSnap}
               demoMode={core.demoMode}
               isDemoActive={core.isDemoActive}

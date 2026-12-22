@@ -1,5 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AudioLines,
+  BookOpen,
+  ChevronLeft,
+  ChevronRight,
+  MonitorPlay,
+  ServerCog,
+  Terminal,
+} from "lucide-react";
+import {
   Badge,
   Button,
   Card,
@@ -14,8 +23,10 @@ import {
 } from "@/andeus";
 import { BrowserView } from "@/components/BrowserView";
 import { CredentialsView } from "@/components/CredentialsView";
+import { DocsView } from "@/components/DocsView";
 import { LogsView } from "@/components/LogsView";
 import { MessengersView } from "@/components/MessengersView";
+import { useIsMobile } from "@/hooks/useIsMobile";
 import { apiFetch } from "@/lib/api";
 import { fmtDuration, formatClock } from "@/lib/format";
 import type {
@@ -39,11 +50,26 @@ export type SystemSubTab =
   | "voice_audio"
   | "browser_cast"
   | "services_account"
-  | "logs";
+  | "logs"
+  | "docs";
+
+export type SystemMobileView = "menu" | "detail";
+
+const SYSTEM_TABS: Array<{ value: SystemSubTab; label: string }> = [
+  { value: "voice_audio", label: "Голос и Аудио" },
+  { value: "browser_cast", label: "Браузер & Cast" },
+  { value: "services_account", label: "Сервисы и Аккаунт" },
+  { value: "logs", label: "Логи" },
+  { value: "docs", label: "Документация" },
+];
 
 export function SystemView({
   initialSubTab = "voice_audio",
   onSubTabChange,
+  mobileView,
+  onMobileViewChange,
+  hasTopAlert = false,
+  authRequiredBanner = false,
   statusSnap,
   demoMode,
   isDemoActive,
@@ -56,6 +82,10 @@ export function SystemView({
 }: {
   initialSubTab?: SystemSubTab;
   onSubTabChange?: (next: SystemSubTab) => void;
+  mobileView?: SystemMobileView;
+  onMobileViewChange?: (next: SystemMobileView) => void;
+  hasTopAlert?: boolean;
+  authRequiredBanner?: boolean;
   statusSnap: StatusSnapshot | null;
   demoMode: boolean;
   isDemoActive: boolean;
@@ -66,15 +96,36 @@ export function SystemView({
   onUnauthorized: () => void;
   onRefreshStatus: () => void;
 }) {
+  const isMobile = useIsMobile();
   const [subTab, setSubTab] = useState<SystemSubTab>(initialSubTab);
+  const [innerMobileView, setInnerMobileView] = useState<SystemMobileView>("menu");
+  const currentMobileView = mobileView ?? innerMobileView;
+  const showMobileMenu = isMobile && currentMobileView === "menu";
+  const showMobileDetail = isMobile && currentMobileView === "detail";
 
   useEffect(() => {
     setSubTab(initialSubTab);
   }, [initialSubTab]);
 
+  const setMobileView = (next: SystemMobileView) => {
+    if (mobileView === undefined) setInnerMobileView(next);
+    onMobileViewChange?.(next);
+  };
+
   const handleSubTabChange = (next: SystemSubTab) => {
     setSubTab(next);
     onSubTabChange?.(next);
+  };
+
+  const handleOpenMobileSection = (next: SystemSubTab) => {
+    handleSubTabChange(next);
+    setMobileView("detail");
+    window.scrollTo?.(0, 0);
+  };
+
+  const handleBackToMobileMenu = () => {
+    setMobileView("menu");
+    window.scrollTo?.(0, 0);
   };
 
   const [tokenInput, setTokenInput] = useState(token);
@@ -126,10 +177,10 @@ export function SystemView({
   }, [demoMode, isDemoActive, onUnauthorized]);
 
   useEffect(() => {
-    if (subTab === "services_account") {
+    if (subTab === "services_account" && !showMobileMenu) {
       void loadBarkStatus();
     }
-  }, [subTab, loadBarkStatus]);
+  }, [subTab, showMobileMenu, loadBarkStatus]);
 
   const saveBarkKey = async (nextKey: string) => {
     if (barkBusy || isDemoActive) return;
@@ -391,32 +442,218 @@ export function SystemView({
       : dlgSnap?.last_close_reason || dialogue.mode;
 
   const services = statusSnap?.services || [];
+  const servicesOkCount = services.filter((s) => s.status === "ok").length;
+  const servicesNeedsAttention =
+    authRequiredBanner ||
+    (Boolean(codex) && codex?.authenticated === false && !isDemoActive);
+
+  const dialogueModeShort =
+    dialogue.mode === "continuous"
+      ? "непрерывный"
+      : dialogue.mode === "question_only"
+        ? "вопросы"
+        : "выкл";
+  const voiceSubtitle = `${
+    voiceMode === "codex_realtime" ? "Codex Realtime" : "Локальный"
+  } · диалог: ${dialogueModeShort}${rc?.enabled ? " · DSP" : ""}`;
+
+  const servicesSubtitle = authRequiredBanner
+    ? "Требуется токен оператора"
+    : codex?.authenticated === false && !isDemoActive
+      ? "Codex: требуется вход"
+      : services.length > 0
+        ? `${codex?.authenticated ? "Codex активен" : "Codex"} · ${servicesOkCount}/${services.length} сервисов`
+        : "Codex, Bark и сервисы";
+
+  const activeSectionTitle =
+    SYSTEM_TABS.find((t) => t.value === subTab)?.label ?? "Система";
+
+  const mobileMenuItems: Array<{
+    value: SystemSubTab;
+    label: string;
+    subtitle: string;
+    IconComp: React.ComponentType<{ className?: string; "aria-hidden"?: boolean }>;
+    attention?: boolean;
+  }> = [
+    {
+      value: "voice_audio",
+      label: "Голос и Аудио",
+      subtitle: voiceSubtitle,
+      IconComp: AudioLines,
+    },
+    {
+      value: "browser_cast",
+      label: "Браузер & Cast",
+      subtitle: "Chromium, noVNC и Google Cast",
+      IconComp: MonitorPlay,
+    },
+    {
+      value: "services_account",
+      label: "Сервисы и Аккаунт",
+      subtitle: servicesSubtitle,
+      IconComp: ServerCog,
+      attention: servicesNeedsAttention,
+    },
+    {
+      value: "logs",
+      label: "Логи",
+      subtitle: "Поток логов ядра и сервисов",
+      IconComp: Terminal,
+    },
+    {
+      value: "docs",
+      label: "Документация",
+      subtitle: "Справочник engram.yaml и docs/",
+      IconComp: BookOpen,
+    },
+  ];
+
+  const isLogsFill = subTab === "logs" && !showMobileMenu;
+  const mobileBarStyle: React.CSSProperties = {
+    background: "var(--surface-panel)",
+    borderColor: "var(--border-1)",
+    boxShadow: "0 1px 0 rgba(255,255,255,0.65)",
+    top: hasTopAlert ? "env(safe-area-inset-top)" : 0,
+    paddingTop: hasTopAlert ? 0 : "env(safe-area-inset-top)",
+  };
 
   return (
     <div
       className={
-        subTab === "logs"
-          ? "flex min-h-0 flex-1 flex-col gap-[var(--page-gap)] overflow-hidden"
+        isLogsFill
+          ? "flex min-h-0 flex-1 flex-col gap-[var(--page-gap)] md:overflow-hidden"
           : "flex flex-col gap-[var(--page-gap)]"
       }
     >
-      {/* Sub-navigation Tabs */}
-      <div
-        className={`overflow-x-auto ${subTab === "logs" ? "shrink-0" : ""}`}
-      >
-        <Tabs
-          value={subTab}
-          onChange={(v) => handleSubTabChange(v as SystemSubTab)}
-          tabs={[
-            { value: "voice_audio", label: "Голос и Аудио" },
-            { value: "browser_cast", label: "Браузер & Cast" },
-            { value: "services_account", label: "Сервисы и Аккаунт" },
-            { value: "logs", label: "Логи" },
-          ]}
+      {/* Keep iOS status bar opaque during scroll when an alert strip sits above the sticky bar */}
+      {isMobile && hasTopAlert && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-x-0 top-0 z-30"
+          style={{
+            height: "env(safe-area-inset-top)",
+            background: "var(--surface-panel)",
+          }}
         />
-      </div>
+      )}
 
-      {subTab === "browser_cast" && (
+      {/* Desktop Sub-navigation Folder Tabs (>= md) */}
+      {!isMobile && (
+        <div className={subTab === "logs" ? "shrink-0" : ""}>
+          <Tabs
+            value={subTab}
+            onChange={(v) => handleSubTabChange(v as SystemSubTab)}
+            tabs={SYSTEM_TABS}
+          />
+        </div>
+      )}
+
+      {/* Mobile iOS Drill-down Menu (< md) */}
+      {showMobileMenu && (
+        <>
+          <div
+            className="sticky z-30 -mx-[var(--page-gap)] shrink-0 border-b px-3 sm:-mx-6 sm:px-6"
+            style={mobileBarStyle}
+          >
+            <div className="flex min-h-[44px] items-center justify-between gap-2">
+              <h1 className="truncate text-[17px] font-bold tracking-tight text-[var(--text-1)]">
+                Система
+              </h1>
+              {statusSnap?.station?.connected !== undefined && (
+                <Badge tone={statusSnap.station.connected ? "positive" : "accent"} led>
+                  {statusSnap.station.connected ? "В сети" : "Ожидание"}
+                </Badge>
+              )}
+            </div>
+          </div>
+
+          <nav
+            aria-label="Разделы системы"
+            className="overflow-hidden rounded-[var(--card-radius)] border border-[var(--border-1)] bg-[var(--surface-raised)]"
+            style={{ boxShadow: "var(--shadow-control)" }}
+          >
+            <div className="divide-y divide-[var(--border-hair)]">
+              {mobileMenuItems.map(({ value, label, subtitle, IconComp, attention }) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => handleOpenMobileSection(value)}
+                  className="flex min-h-[56px] w-full cursor-pointer items-center gap-3 px-3.5 py-2.5 text-left transition-colors active:bg-[var(--surface-panel)]"
+                >
+                  <span
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[7px] border"
+                    style={{
+                      background: attention ? "var(--accent-tint)" : "var(--surface-panel)",
+                      borderColor: attention ? "var(--signal-orange)" : "var(--border-hair)",
+                      color: attention ? "var(--signal-orange)" : "var(--text-1)",
+                    }}
+                  >
+                    <IconComp className="h-4 w-4" aria-hidden={true} />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[15px] leading-snug font-semibold text-[var(--text-1)]">
+                      {label}
+                    </span>
+                    <span
+                      className={`mt-0.5 block truncate text-xs ${
+                        attention
+                          ? "font-medium text-[var(--signal-orange)]"
+                          : "text-[var(--text-3)]"
+                      }`}
+                    >
+                      {subtitle}
+                    </span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-2">
+                    {attention && (
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ background: "var(--signal-orange)" }}
+                        aria-label="Требуется внимание"
+                      />
+                    )}
+                    <ChevronRight
+                      className="h-4 w-4 text-[var(--text-3)]"
+                      aria-hidden={true}
+                    />
+                  </span>
+                </button>
+              ))}
+            </div>
+          </nav>
+        </>
+      )}
+
+      {/* Mobile iOS Detail Sticky Header (< md) */}
+      {showMobileDetail && (
+        <div
+          className="sticky z-30 -mx-[var(--page-gap)] shrink-0 border-b sm:-mx-6"
+          style={mobileBarStyle}
+        >
+          <div className="flex min-h-[44px] items-center gap-2 px-1.5 sm:px-4">
+            <button
+              type="button"
+              onClick={handleBackToMobileMenu}
+              className="inline-flex min-h-[44px] min-w-[44px] shrink-0 cursor-pointer items-center gap-0.5 rounded-[6px] px-2 text-sm font-medium text-[var(--signal-orange)] active:bg-[var(--surface-raised)]"
+              aria-label="Назад к разделу Система"
+            >
+              <ChevronLeft className="-ml-1 h-5 w-5 shrink-0" aria-hidden={true} />
+              <span>Система</span>
+            </button>
+            <span
+              className="h-4 w-px shrink-0 bg-[var(--border-hair)]"
+              aria-hidden="true"
+            />
+            <h1 className="min-w-0 flex-1 truncate pr-2 text-sm font-semibold text-[var(--text-1)]">
+              {activeSectionTitle}
+            </h1>
+          </div>
+        </div>
+      )}
+
+      {!showMobileMenu && subTab === "docs" && <DocsView />}
+
+      {!showMobileMenu && subTab === "browser_cast" && (
         <BrowserView
           demoMode={demoMode}
           isDemoActive={isDemoActive}
@@ -424,7 +661,7 @@ export function SystemView({
         />
       )}
 
-      {subTab === "logs" && (
+      {!showMobileMenu && subTab === "logs" && (
         <LogsView
           demoMode={demoMode}
           isDemoActive={isDemoActive}
@@ -433,7 +670,7 @@ export function SystemView({
         />
       )}
 
-      {subTab === "voice_audio" && (
+      {!showMobileMenu && subTab === "voice_audio" && (
         <div className="grid grid-cols-1 gap-[var(--page-gap)] lg:grid-cols-2">
           {/* Voice & Continuous Dialogue */}
           <Card
@@ -765,7 +1002,7 @@ export function SystemView({
         </div>
       )}
 
-      {subTab === "services_account" && (
+      {!showMobileMenu && subTab === "services_account" && (
         <div className="grid grid-cols-1 items-start gap-[var(--page-gap)] lg:grid-cols-2">
           {/* Left column: Codex Auth, Bark Push Notifications, and Site Credentials Vault */}
           <div className="flex flex-col gap-[var(--page-gap)]">

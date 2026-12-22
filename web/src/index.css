@@ -15,7 +15,7 @@ body {
   font-family: var(--font-sans);
   background-color: var(--surface-body);
   color: var(--text-1);
-  overflow-x: hidden;
+  overflow-x: clip;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -153,6 +153,14 @@ body {
   background: rgba(100, 95, 87, 0.55);
 }
 
+.andeus-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.andeus-tabs [role="tab"]:focus-visible {
+  outline-offset: -2px;
+}
+
 /* Markdown inside black-glass Screen & paper cards */
 .engram-md p {
   margin: 0.35rem 0;
@@ -209,18 +217,100 @@ body {
 .engram-md pre code {
   padding: 0;
   background: transparent;
+  color: inherit;
 }
 .engram-md blockquote {
   margin: 0.4rem 0;
   padding-left: 0.75rem;
   border-left: 2px solid var(--signal-orange);
-  opacity: 0.88;
+  opacity: 0.92;
 }
+.engram-md h1,
 .engram-md h2,
 .engram-md h3,
 .engram-md h4 {
   font-weight: 600;
-  margin: 0.65rem 0 0.3rem;
+  scroll-margin-top: max(4.5rem, calc(52px + env(safe-area-inset-top)));
+}
+.engram-md h1 {
+  font-size: 1.25rem;
+  line-height: 1.3;
+  margin: 0 0 0.75rem;
+}
+.engram-md h2 {
+  font-size: 1.02rem;
+  line-height: 1.35;
+  margin: 1.25rem 0 0.45rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+.engram-md h3 {
+  font-size: 0.9rem;
+  line-height: 1.35;
+  margin: 0.9rem 0 0.35rem;
+}
+.engram-md h4 {
+  font-size: 0.84rem;
+  line-height: 1.35;
+  margin: 0.7rem 0 0.25rem;
+}
+.engram-md-paper h2 {
+  border-bottom-color: var(--border-hair);
+}
+.engram-md hr {
+  border: 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  margin: 1rem 0;
+}
+.engram-md-paper hr {
+  border-top-color: var(--border-hair);
+}
+.engram-md a {
+  color: var(--signal-orange);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.engram-md-table-wrap {
+  margin: 0.55rem 0 0.85rem;
+  overflow-x: auto;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.engram-md-paper .engram-md-table-wrap {
+  border-color: var(--border-hair);
+  background: var(--surface-raised);
+}
+.engram-md table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.76rem;
+  line-height: 1.45;
+}
+.engram-md th,
+.engram-md td {
+  padding: 0.45rem 0.6rem;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.engram-md-paper th,
+.engram-md-paper td {
+  border-bottom-color: var(--border-hair);
+}
+.engram-md tr:last-child td {
+  border-bottom: 0;
+}
+.engram-md th {
+  font-weight: 600;
+  white-space: nowrap;
+  background: rgba(255, 255, 255, 0.06);
+}
+.engram-md-paper th {
+  background: var(--platinum-100);
+  color: var(--text-1);
+}
+.engram-md td code {
+  white-space: nowrap;
 }
 .engram-md [data-wikilink] {
   color: var(--signal-orange);
