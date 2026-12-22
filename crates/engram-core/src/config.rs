@@ -1240,16 +1240,6 @@ pub const VALID_CODEX_SANDBOX_MODES: &[&str] =
 pub const DEFAULT_CODEX_REASONING_SUMMARY: &str = "concise";
 pub const VALID_CODEX_REASONING_SUMMARIES: &[&str] = &["none", "concise", "auto", "detailed"];
 
-pub fn normalize_codex_reasoning_summary(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "none" => Some("none"),
-        "concise" => Some("concise"),
-        "auto" => Some("auto"),
-        "detailed" => Some("detailed"),
-        _ => None,
-    }
-}
-
 pub fn validate_codex_reasoning_summary(summary: &str) -> Result<(), String> {
     if VALID_CODEX_REASONING_SUMMARIES.contains(&summary) {
         Ok(())

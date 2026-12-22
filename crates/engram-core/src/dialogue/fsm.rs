@@ -6965,7 +6965,6 @@ impl DialogueFsm {
                             );
                             g.realtime_delegation_in_flight = false;
                             g.realtime_delegation_started_at = None;
-                            g.realtime_filler_turn = false;
                             (false, g.state == FsmState::Idle)
                         } else {
                             debug!(

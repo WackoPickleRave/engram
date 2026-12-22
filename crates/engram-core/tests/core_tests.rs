@@ -11297,3 +11297,146 @@ async fn test_realtime_filler_audio_before_delegation_started_marks_filler_turn(
     fsm.shutdown_realtime(None).await;
     codex.stop().await;
 }
+
+#[tokio::test]
+async fn test_realtime_delegation_failed_mid_filler_preserves_proactive_error_reply() {
+    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
+    use engram_core::dialogue::policy::DialogueMode;
+
+    let store = StateStore::new(false);
+    let transport = InMemoryMockCodexTransport::new(false);
+    let codex = CodexRpcClient::new(
+        CodexConfig {
+            mock_mode: false,
+            ..CodexConfig::default()
+        },
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+    );
+    codex.start().await.unwrap();
+
+    let station = SpyStation::new(Duration::from_millis(80));
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&codex),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    fsm.configure_voice(VoiceConfig {
+        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        codex_realtime_idle_timeout_sec: 10.0,
+        ..VoiceConfig::default()
+    })
+    .await;
+    fsm.set_dialogue_settings(DialogueRuntimeSettings {
+        mode: DialogueMode::Continuous,
+        follow_up_min_sec: 0.15,
+        follow_up_base_sec: 0.15,
+        follow_up_ask_bonus_sec: 0.0,
+        follow_up_max_sec: 0.20,
+        ..DialogueRuntimeSettings::default()
+    })
+    .await;
+    let _tid = fsm.ensure_voice_thread().await.unwrap();
+
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    fsm.attach_realtime_event_stream_for_test(ev_rx).await;
+    fsm.begin_realtime_turn_for_test(&[]).await;
+    ev_tx.send(RealtimeEvent::Connected).unwrap();
+    ev_tx
+        .send(RealtimeEvent::UserTranscriptDone(
+            "Проверь статус сервера".to_string(),
+        ))
+        .unwrap();
+
+    // 1. Delegation starts and Realtime begins speaking a filler phrase.
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-mid-fail".to_string(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    ev_tx
+        .send(RealtimeEvent::AssistantAudioChunk {
+            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            peak: 2200,
+        })
+        .unwrap();
+    for _ in 0..20 {
+        if fsm.state() == FsmState::Speaking {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fsm.state(), FsmState::Speaking);
+
+    // 2. DelegationFailed arrives during filler playback BEFORE AssistantTurnDone.
+    ev_tx
+        .send(RealtimeEvent::DelegationFailed {
+            step_id: "del-mid-fail".to_string(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // 3. Filler finishes: must return to Idle (no premature FollowUp) and keep proactive window open.
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "Секунду, сейчас проверю.".to_string(),
+        ))
+        .unwrap();
+    for _ in 0..40 {
+        if fsm.state() == FsmState::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        fsm.state(),
+        FsmState::Idle,
+        "filler turn must return to Idle without premature FollowUp when DelegationFailed arrives mid-filler"
+    );
+    {
+        let anns = station.announces.lock().await;
+        assert_eq!(anns.len(), 1);
+        assert!(
+            !anns[0].2,
+            "filler announce must keep start_conversation=false"
+        );
+    }
+
+    // 4. Realtime's spoken error reply from Idle must still play (proactive window preserved).
+    ev_tx
+        .send(RealtimeEvent::AssistantAudioChunk {
+            pcm16_48k: vec![3u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            peak: 2400,
+        })
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "Не удалось проверить статус сервера.".to_string(),
+        ))
+        .unwrap();
+    for _ in 0..50 {
+        if station.announces.lock().await.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        station.announces.lock().await.len(),
+        2,
+        "proactive spoken error reply must still play after mid-filler DelegationFailed"
+    );
+
+    fsm.shutdown_realtime(None).await;
+    codex.stop().await;
+}
