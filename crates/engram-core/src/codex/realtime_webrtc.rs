@@ -1880,6 +1880,26 @@ mod tests {
             rx.try_recv().unwrap(),
             RealtimeEvent::StepStarted { step_id, .. } if step_id == "item-ho-1"
         ));
+        // Failed handoff completion must emit DelegationFailed + failed StepCompleted
+        forward_codex_notification(
+            RealtimeNotification::ItemCompleted {
+                thread_id: "t1".into(),
+                item: serde_json::json!({
+                    "id": "item-ho-1",
+                    "type": "handoff",
+                    "status": "failed"
+                }),
+            },
+            "t1",
+            &tx,
+            &alive,
+            &mut seen_delegations,
+        );
+        assert!(matches!(rx.try_recv().unwrap(), RealtimeEvent::DelegationFailed));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            RealtimeEvent::StepCompleted { step_id, is_failed: true, .. } if step_id == "item-ho-1"
+        ));
 
         // 1b. Canonical v3 turnInputAccepted + failed completion -> DelegationStarted / DelegationFailed
         forward_codex_notification(

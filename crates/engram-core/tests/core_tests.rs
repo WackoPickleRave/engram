@@ -449,7 +449,11 @@ impl CodexTransport for InMemoryMockCodexTransport {
                     self.emit_completed(&tid, &turn_id, None).await;
                 }
             }
-            Some("turn/steer") | Some("turn/interrupt") | Some("thread/realtime/start") | Some("thread/realtime/stop") => {
+            Some("turn/steer")
+            | Some("turn/interrupt")
+            | Some("thread/realtime/start")
+            | Some("thread/realtime/stop")
+            | Some("thread/compact/start") => {
                 self.push_server_message(json!({
                     "jsonrpc": "2.0", "id": req_id, "result": { "ok": true }
                 }));
@@ -10357,5 +10361,704 @@ async fn test_realtime_watchdog_skips_silero_vad_fallback_below_noise_gate_peak(
     );
 
     fsm.shutdown_realtime(None).await;
+    codex.stop().await;
+}
+
+#[tokio::test]
+async fn test_codex_thread_start_resume_payloads_realtime_start_and_config_toml_render() {
+    use engram_core::codex::rpc_client::RealtimeStartParams;
+
+    let transport = InMemoryMockCodexTransport::new(false);
+    let client = CodexRpcClient::new(
+        CodexConfig {
+            working_model: "gpt-6.3-astra".to_string(),
+            voice_service_tier: "fast".to_string(),
+            interactive_effort: "medium".to_string(),
+            reasoning_summary: "detailed".to_string(),
+            ..CodexConfig::default()
+        },
+        None,
+        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+    );
+    client.start().await.unwrap();
+
+    // 1. thread/start carries model, serviceTier, config.model_reasoning_effort/summary,
+    //    developerInstructions, and omits dead "instructions"/"metadata" fields.
+    let tid = client
+        .start_thread_with_options(
+            "You are ENGRAM.",
+            None,
+            Some(json!({ "role": "voice_main" })),
+            Some("gpt-6.3-astra"),
+            Some("fast"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tid, "thr_1");
+
+    // 2. thread/resume carries excludeTurns: true, model, serviceTier, config.*, developerInstructions.
+    let resumed = client
+        .resume_thread_with_options(
+            &tid,
+            "Resumed instructions.",
+            None,
+            Some("gpt-6.3-astra"),
+            Some("fast"),
+            Some("low"),
+            Some("concise"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed, "thr_1");
+
+    // 3. thread/realtime/start omits "voice" (voice is configured in config.toml [realtime]).
+    client
+        .realtime_start(RealtimeStartParams {
+            thread_id: tid.clone(),
+            sdp: "v=0\r\n".to_string(),
+            prompt: Some("Be concise.".to_string()),
+        })
+        .await
+        .unwrap();
+
+    {
+        let sent = transport.sent.lock().await;
+        let ts = sent
+            .iter()
+            .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/start"))
+            .expect("missing thread/start");
+        assert_eq!(ts["params"]["model"], "gpt-6.3-astra");
+        assert_eq!(ts["params"]["serviceTier"], "fast");
+        assert_eq!(ts["params"]["developerInstructions"], "You are ENGRAM.");
+        assert_eq!(ts["params"]["config"]["model_reasoning_effort"], "medium");
+        assert_eq!(ts["params"]["config"]["model_reasoning_summary"], "detailed");
+        assert!(ts["params"].get("instructions").is_none());
+        assert!(ts["params"].get("metadata").is_none());
+
+        let tr = sent
+            .iter()
+            .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/resume"))
+            .expect("missing thread/resume");
+        assert_eq!(tr["params"]["threadId"], "thr_1");
+        assert_eq!(tr["params"]["excludeTurns"], true);
+        assert_eq!(tr["params"]["model"], "gpt-6.3-astra");
+        assert_eq!(tr["params"]["serviceTier"], "fast");
+        assert_eq!(tr["params"]["developerInstructions"], "Resumed instructions.");
+        assert_eq!(tr["params"]["config"]["model_reasoning_effort"], "low");
+        assert_eq!(tr["params"]["config"]["model_reasoning_summary"], "concise");
+        assert!(tr["params"].get("instructions").is_none());
+        assert!(tr["params"].get("metadata").is_none());
+
+        let rt = sent
+            .iter()
+            .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/realtime/start"))
+            .expect("missing thread/realtime/start");
+        assert_eq!(rt["params"]["version"], "v3");
+        assert_eq!(rt["params"]["outputModality"], "audio");
+        assert_eq!(rt["params"]["transport"]["type"], "webrtc");
+        assert_eq!(rt["params"]["prompt"], "Be concise.");
+        assert!(
+            rt["params"].get("voice").is_none(),
+            "thread/realtime/start must not send legacy top-level 'voice'"
+        );
+    }
+
+    // 4. config.toml rendering includes [realtime]\nvoice = "..."
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("codex_home/config.toml");
+    let real_tpl = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../core/config/codex_config.toml.template");
+    let default_env = HashMap::new();
+    assert!(render_codex_config_toml(&real_tpl, &out, &default_env).unwrap());
+    let default_rendered = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        default_rendered.contains("[realtime]\nvoice = \"marin\""),
+        "expected default [realtime] voice in config.toml, got:\n{default_rendered}"
+    );
+
+    let custom_env = HashMap::from([(
+        "CODEX_REALTIME_VOICE".to_string(),
+        "cedar".to_string(),
+    )]);
+    assert!(render_codex_config_toml(&real_tpl, &out, &custom_env).unwrap());
+    let custom_rendered = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        custom_rendered.contains("[realtime]\nvoice = \"cedar\""),
+        "expected custom [realtime] voice in config.toml, got:\n{custom_rendered}"
+    );
+
+    client.stop().await;
+}
+
+#[tokio::test]
+async fn test_realtime_fast_delegation_race_preserves_proactive_window_and_records_delegation_ms() {
+    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
+    use engram_core::dialogue::policy::DialogueMode;
+
+    let store = StateStore::new(false);
+    let transport = InMemoryMockCodexTransport::new(false);
+    let codex = CodexRpcClient::new(
+        CodexConfig {
+            mock_mode: false,
+            ..CodexConfig::default()
+        },
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+    );
+    codex.start().await.unwrap();
+
+    // 80ms announce delay creates a deterministic window where on_codex_turn_completed
+    // arrives DURING filler playback before the filler announce finishes.
+    let station = SpyStation::new(Duration::from_millis(80));
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&codex),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    fsm.configure_voice(VoiceConfig {
+        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        codex_realtime_idle_timeout_sec: 10.0,
+        ..VoiceConfig::default()
+    })
+    .await;
+    fsm.set_dialogue_settings(DialogueRuntimeSettings {
+        mode: DialogueMode::Continuous,
+        follow_up_min_sec: 0.15,
+        follow_up_base_sec: 0.15,
+        follow_up_ask_bonus_sec: 0.0,
+        follow_up_max_sec: 0.20,
+        ..DialogueRuntimeSettings::default()
+    })
+    .await;
+    let tid = fsm.ensure_voice_thread().await.unwrap();
+    assert_eq!(tid, "thr_1");
+
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    fsm.attach_realtime_event_stream_for_test(ev_rx).await;
+    fsm.begin_realtime_turn_for_test(&[]).await;
+    ev_tx.send(RealtimeEvent::Connected).unwrap();
+    ev_tx
+        .send(RealtimeEvent::UserTranscriptDone(
+            "Проверь статус сервера".to_string(),
+        ))
+        .unwrap();
+
+    // 1. Delegation starts, then Realtime plays a filler phrase on Station 2.
+    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    ev_tx
+        .send(RealtimeEvent::AssistantTranscriptDelta(
+            "Секунду, сейчас проверю.".to_string(),
+        ))
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::AssistantAudioChunk {
+            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            peak: 2200,
+        })
+        .unwrap();
+    for _ in 0..20 {
+        if fsm.state() == FsmState::Speaking {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fsm.state(), FsmState::Speaking);
+
+    // 2. Fast delegation completes DURING filler playback!
+    transport
+        .emit_completed(&tid, "turn_fast_delegation", None)
+        .await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // 3. Filler turn finishes while Station 2 finishes playing the filler clip.
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "Секунду, сейчас проверю.".to_string(),
+        ))
+        .unwrap();
+    for _ in 0..40 {
+        if fsm.state() == FsmState::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        fsm.state(),
+        FsmState::Idle,
+        "filler turn must return to Idle and NOT enter premature FollowUp when delegation finished mid-filler"
+    );
+    {
+        let anns = station.announces.lock().await;
+        assert_eq!(anns.len(), 1);
+        assert!(
+            !anns[0].2,
+            "filler announce must keep start_conversation=false"
+        );
+    }
+
+    // 4. Astra's subsequent proactive real answer arrives -> must NOT be dropped
+    //    (realtime_proactive_allowed_until was preserved) and must open FollowUp afterward.
+    ev_tx
+        .send(RealtimeEvent::AssistantTranscriptDelta(
+            "Сервер работает штатно, нагрузка 12 процентов.".to_string(),
+        ))
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::AssistantAudioChunk {
+            pcm16_48k: vec![3u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            peak: 2400,
+        })
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "Сервер работает штатно, нагрузка 12 процентов.".to_string(),
+        ))
+        .unwrap();
+    for _ in 0..50 {
+        if station.announces.lock().await.len() == 2 && fsm.state() == FsmState::FollowUp {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    {
+        let anns = station.announces.lock().await;
+        assert_eq!(
+            anns.len(),
+            2,
+            "proactive real answer must play on Station 2 after filler"
+        );
+        assert!(
+            anns[1].2,
+            "FollowUp must open (start_conversation=true) after Astra's real answer"
+        );
+    }
+    assert_eq!(fsm.state(), FsmState::FollowUp);
+
+    // 5. delegation_ms is recorded while local llm_first_token_ms stays None.
+    let snap = store.snapshot(None, None, false);
+    let lat = &snap["dialogue"]["latencies"];
+    assert!(
+        lat["delegation_ms"].as_f64().is_some_and(|v| v >= 0.0),
+        "expected delegation_ms to be recorded, got: {lat}"
+    );
+    assert!(
+        lat["llm_first_token_ms"].is_null(),
+        "llm_first_token_ms must remain None for realtime delegation turns, got: {lat}"
+    );
+
+    fsm.shutdown_realtime(None).await;
+    codex.stop().await;
+}
+
+#[tokio::test]
+async fn test_warm_webrtc_idle_compaction_tears_down_compacts_and_rewarms() {
+    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::config::{VoiceConfig, VoicePipelineMode};
+
+    let store = StateStore::new(false);
+    let transport = InMemoryMockCodexTransport::new(false);
+    let codex = CodexRpcClient::new(
+        CodexConfig {
+            mock_mode: false,
+            voice_thread_compact_tokens: 1_000,
+            voice_thread_rotate_max_tokens: 50_000,
+            voice_thread_maintenance_idle_sec: 0.05,
+            ..CodexConfig::default()
+        },
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+    );
+    codex.start().await.unwrap();
+
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&codex),
+        SpyStation::new(Duration::ZERO),
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    fsm.configure_voice(VoiceConfig {
+        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        codex_realtime_idle_timeout_sec: 60.0,
+        ..VoiceConfig::default()
+    })
+    .await;
+    let tid = fsm.ensure_voice_thread().await.unwrap();
+    assert_eq!(tid, "thr_1");
+
+    // Record one completed turn on thr_1 before attaching warm WebRTC so turns_since_compact >= 1.
+    transport.emit_completed(&tid, "turn-prior-1", None).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Warm WebRTC stays connected in Idle
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    fsm.attach_realtime_event_stream_for_test(ev_rx).await;
+    ev_tx.send(RealtimeEvent::Connected).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(fsm.state(), FsmState::Idle);
+    assert_eq!(
+        store.snapshot(None, None, false)["voice"]["realtime_status"],
+        "connected"
+    );
+
+    // Token usage exceeds compact_tokens (1500 >= 1000)
+    transport.push_server_message(json!({
+        "jsonrpc": "2.0",
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": tid,
+            "turnId": "turn-usage-1",
+            "tokenUsage": {
+                "last": { "inputTokens": 1500, "cachedInputTokens": 0, "outputTokens": 100, "totalTokens": 1600 },
+                "total": { "inputTokens": 1500, "outputTokens": 100 }
+            }
+        }
+    }));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Schedule idle maintenance -> after 50ms, tears down WebRTC and runs thread/compact/start
+    fsm.schedule_voice_thread_maintenance().await;
+    let mut saw_compact = false;
+    for _ in 0..60 {
+        let sent = transport.sent.lock().await;
+        if sent
+            .iter()
+            .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/compact/start"))
+        {
+            saw_compact = true;
+            break;
+        }
+        drop(sent);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_compact,
+        "expected thread/compact/start after maintenance_idle_sec while warm WebRTC was idle; record={:?}, sent={:?}",
+        fsm.voice_thread_record().await,
+        transport.sent.lock().await.iter().filter_map(|m| m.get("method")).collect::<Vec<_>>()
+    );
+
+    {
+        let sent = transport.sent.lock().await;
+        let stop_idx = sent
+            .iter()
+            .position(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/realtime/stop"))
+            .expect("expected thread/realtime/stop before compaction");
+        let compact_idx = sent
+            .iter()
+            .position(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/compact/start"))
+            .expect("expected thread/compact/start");
+        assert!(
+            stop_idx < compact_idx,
+            "WebRTC must tear down cleanly (stop_idx={stop_idx}) before thread/compact/start (compact_idx={compact_idx})"
+        );
+    }
+
+    // Server signals compaction complete -> FSM resets token count and re-warms WebRTC
+    transport.push_server_message(json!({
+        "jsonrpc": "2.0",
+        "method": "thread/compacted",
+        "params": { "threadId": tid, "turnId": "turn-compact-1" }
+    }));
+    transport.emit_completed(&tid, "turn-compact-1", None).await;
+
+    let mut saw_rewarm = false;
+    for _ in 0..80 {
+        let sent = transport.sent.lock().await;
+        if sent
+            .iter()
+            .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/realtime/start"))
+        {
+            saw_rewarm = true;
+            break;
+        }
+        drop(sent);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_rewarm,
+        "expected WebRTC to re-warm via thread/realtime/start after compaction completes"
+    );
+    let rec = fsm.voice_thread_record().await.expect("voice_thread_record");
+    assert_eq!(rec.compaction_count, 1);
+    assert_eq!(rec.last_input_tokens, 0);
+
+    fsm.shutdown_realtime(None).await;
+    codex.stop().await;
+}
+
+#[tokio::test]
+async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set() {
+    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::config::{VoiceConfig, VoicePipelineMode};
+    use engram_core::dialogue::thread_lifecycle::VoiceThreadAction;
+
+    let store = StateStore::new(false);
+    let transport = InMemoryMockCodexTransport::new(false);
+    let codex = CodexRpcClient::new(
+        CodexConfig {
+            mock_mode: false,
+            voice_thread_compact_tokens: 1_000,
+            voice_thread_rotate_max_tokens: 50_000,
+            voice_thread_maintenance_idle_sec: 10.0,
+            ..CodexConfig::default()
+        },
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+    );
+    codex.start().await.unwrap();
+
+    let station = SpyStation::new(Duration::ZERO);
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&codex),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    fsm.configure_voice(VoiceConfig {
+        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        codex_realtime_idle_timeout_sec: 60.0,
+        ..VoiceConfig::default()
+    })
+    .await;
+    let tid = fsm.ensure_voice_thread().await.unwrap();
+
+    // Record one prior completed turn so turns_since_compact >= 1 in Part A and Part B.
+    transport.emit_completed(&tid, "turn-prior-0", None).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Seed high token count so we can observe maintenance gating cleanly
+    transport.push_server_message(json!({
+        "jsonrpc": "2.0",
+        "method": "thread/tokenUsage/updated",
+        "params": {
+            "threadId": tid,
+            "turnId": "turn-u",
+            "tokenUsage": {
+                "last": { "inputTokens": 1500, "cachedInputTokens": 0, "outputTokens": 50, "totalTokens": 1550 },
+                "total": { "inputTokens": 1500, "outputTokens": 50 }
+            }
+        }
+    }));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    fsm.attach_realtime_event_stream_for_test(ev_rx).await;
+    ev_tx.send(RealtimeEvent::Connected).unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Part A: No Codex turn (active_turn_id == None).
+    // DelegationStarted blocks idle maintenance; DelegationFailed clears it immediately.
+    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    assert_eq!(
+        fsm.run_voice_thread_maintenance_now().await,
+        VoiceThreadAction::None,
+        "maintenance must be blocked while realtime_delegation_in_flight is true"
+    );
+
+    ev_tx.send(RealtimeEvent::DelegationFailed).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Spontaneous audio chunk in Idle must now be dropped (delegation state cleared immediately).
+    ev_tx
+        .send(RealtimeEvent::AssistantAudioChunk {
+            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            peak: 2200,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(
+        station.announces.lock().await.is_empty(),
+        "DelegationFailed with no active Codex turn must immediately clear realtime_delegation_in_flight"
+    );
+
+    // Part B: When active_turn_id IS already set, DelegationFailed must NOT clear realtime_delegation_in_flight.
+    // First arm delegation_in_flight while idle, then start a Codex turn so active_turn_id is Some(...).
+    ev_tx.send(RealtimeEvent::DelegationStarted).unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    fsm.handle_text_message("Проверь задачу", false)
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        if fsm.active_turn_id().await.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let active_turn = fsm.active_turn_id().await.expect("expected active_turn_id");
+
+    ev_tx.send(RealtimeEvent::DelegationFailed).unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Complete the active text turn so FSM returns to Idle.
+    transport.emit_completed(&tid, &active_turn, None).await;
+    for _ in 0..40 {
+        if fsm.state() == FsmState::Idle && fsm.active_turn_id().await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(fsm.state(), FsmState::Idle);
+
+    // Because DelegationFailed arrived while active_turn_id was set, realtime_delegation_in_flight
+    // remained true and still blocks idle maintenance until cleared.
+    assert_eq!(
+        fsm.run_voice_thread_maintenance_now().await,
+        VoiceThreadAction::None,
+        "DelegationFailed must NOT clear realtime_delegation_in_flight when active_turn_id is set"
+    );
+
+    // Now that active_turn_id is None, a subsequent DelegationFailed unblocks maintenance immediately.
+    ev_tx.send(RealtimeEvent::DelegationFailed).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let action = fsm.run_voice_thread_maintenance_now().await;
+    assert!(
+        matches!(action, VoiceThreadAction::Compact(_)),
+        "expected Compact after DelegationFailed cleared in-flight state, got: {action:?}"
+    );
+
+    fsm.shutdown_realtime(None).await;
+    codex.stop().await;
+}
+
+#[tokio::test]
+async fn test_voice_thread_settings_mode_switch_and_legacy_env_var_fallbacks() {
+    use engram_core::config::{VoiceConfig, VoicePipelineMode};
+
+    // 1. Legacy env var fallback: VOICE_THREAD_FILE & SEMANTIC_MEMORY_CACHE_FILE
+    let legacy_env = HashMap::from([
+        (
+            "VOICE_THREAD_FILE".to_string(),
+            "/tmp/legacy_voice_thread.json".to_string(),
+        ),
+        (
+            "SEMANTIC_MEMORY_CACHE_FILE".to_string(),
+            "/tmp/legacy_semantic_cache.json".to_string(),
+        ),
+    ]);
+    let legacy_cfg = AppConfig::load_from_map(&legacy_env);
+    assert_eq!(
+        legacy_cfg.memory.voice_thread_file,
+        std::path::PathBuf::from("/tmp/legacy_voice_thread.json")
+    );
+    assert_eq!(
+        legacy_cfg.memory.semantic_cache_file,
+        std::path::PathBuf::from("/tmp/legacy_semantic_cache.json")
+    );
+    assert_eq!(legacy_cfg.codex.reasoning_summary, "concise");
+
+    // Canonical env vars take precedence over legacy names
+    let mut both_env = legacy_env.clone();
+    both_env.insert(
+        "CODEX_VOICE_THREAD_FILE".to_string(),
+        "/tmp/canonical_voice_thread.json".to_string(),
+    );
+    both_env.insert(
+        "MEMORY_SEMANTIC_CACHE_FILE".to_string(),
+        "/tmp/canonical_semantic_cache.json".to_string(),
+    );
+    both_env.insert("CODEX_REASONING_SUMMARY".to_string(), "invalid".to_string());
+    let mut both_cfg = AppConfig::load_from_map(&both_env);
+    assert_eq!(
+        both_cfg.memory.voice_thread_file,
+        std::path::PathBuf::from("/tmp/canonical_voice_thread.json")
+    );
+    assert_eq!(
+        both_cfg.memory.semantic_cache_file,
+        std::path::PathBuf::from("/tmp/canonical_semantic_cache.json")
+    );
+    // Invalid CODEX_REASONING_SUMMARY env var normalizes to default "concise",
+    // while validate_runtime() rejects an invalid struct value.
+    assert_eq!(both_cfg.codex.reasoning_summary, "concise");
+    both_cfg.codex.reasoning_summary = "invalid".to_string();
+    assert!(both_cfg.validate_runtime().is_err());
+
+    // 2. VoiceThreadSettings tracks pipeline_mode: switching Local -> CodexRealtime
+    //    forces ensure_voice_thread to start a fresh thread without local-only directives.
+    let store = StateStore::new(false);
+    let transport = InMemoryMockCodexTransport::new(false);
+    let codex = CodexRpcClient::new(
+        CodexConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+    );
+    codex.start().await.unwrap();
+
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&codex),
+        SpyStation::new(Duration::ZERO),
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    fsm.configure_voice(VoiceConfig {
+        pipeline_mode: VoicePipelineMode::Local,
+        ..VoiceConfig::default()
+    })
+    .await;
+    let tid_local = fsm.ensure_voice_thread().await.unwrap();
+    assert_eq!(tid_local, "thr_1");
+    // Same settings -> reuses existing thread
+    assert_eq!(fsm.ensure_voice_thread().await.unwrap(), "thr_1");
+
+    // Switching pipeline_mode -> VoiceThreadSettings differs -> starts a new thread
+    fsm.configure_voice(VoiceConfig {
+        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        ..VoiceConfig::default()
+    })
+    .await;
+    let tid_rt = fsm.ensure_voice_thread().await.unwrap();
+    assert_eq!(tid_rt, "thr_2");
+
+    let sent = transport.sent.lock().await;
+    let starts: Vec<&Value> = sent
+        .iter()
+        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/start"))
+        .collect();
+    assert_eq!(starts.len(), 2);
+    let local_instr = starts[0]["params"]["developerInstructions"]
+        .as_str()
+        .unwrap_or("");
+    let rt_instr = starts[1]["params"]["developerInstructions"]
+        .as_str()
+        .unwrap_or("");
+    assert!(local_instr.contains("[[D:ASK]]"));
+    assert!(!rt_instr.contains("[[D:ASK]]"));
+
+    drop(sent);
     codex.stop().await;
 }
