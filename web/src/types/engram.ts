@@ -289,6 +289,14 @@ export interface BrowserCredential {
   updated_at: string | null;
 }
 
+export interface MessengerEntry {
+  id: string;
+  name: string;
+  url: string;
+  note: string;
+  updated_at: string;
+}
+
 export interface BrowserCredentialMatch {
   ok: boolean;
   host?: string;

@@ -8,6 +8,7 @@ pub mod log_buffer;
 pub mod media_client;
 pub mod memory;
 pub mod memory_consolidator;
+pub mod messengers;
 pub mod ml_client;
 pub mod notify;
 pub mod t3_watch;

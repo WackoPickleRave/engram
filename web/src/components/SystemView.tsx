@@ -15,6 +15,7 @@ import {
 import { BrowserView } from "@/components/BrowserView";
 import { CredentialsView } from "@/components/CredentialsView";
 import { LogsView } from "@/components/LogsView";
+import { MessengersView } from "@/components/MessengersView";
 import { apiFetch } from "@/lib/api";
 import { fmtDuration, formatClock } from "@/lib/format";
 import type {
@@ -985,6 +986,13 @@ export function SystemView({
             {/* Browser Credentials Vault */}
             <CredentialsView
               embedded
+              demoMode={demoMode}
+              isDemoActive={isDemoActive}
+              onUnauthorized={onUnauthorized}
+            />
+
+            {/* Read-only Messengers List */}
+            <MessengersView
               demoMode={demoMode}
               isDemoActive={isDemoActive}
               onUnauthorized={onUnauthorized}

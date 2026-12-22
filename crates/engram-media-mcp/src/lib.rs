@@ -93,6 +93,11 @@ pub fn tools_spec() -> Value {
             }
         },
         {
+            "name": "messengers_list",
+            "description": "List configured messengers (name, URL, optional note) from the ENGRAM admin panel. Read-only: messengers may only be read, never written to or modified.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
             "name": "media_control",
             "description": "Control current playback and volume on Station 2.",
             "inputSchema": {
@@ -414,6 +419,7 @@ impl MediaMcpServer {
                     .ok_or_else(|| anyhow::anyhow!("Missing required argument 'field'"))?;
                 self.client.browser_credentials_fill(id, field).await
             }
+            "messengers_list" => self.client.messengers_list().await,
             "media_control" => {
                 let action = args
                     .get("action")

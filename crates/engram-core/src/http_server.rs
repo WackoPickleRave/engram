@@ -58,6 +58,9 @@ use crate::log_buffer::{
 };
 use crate::media_client::MediaClient;
 use crate::memory::{demo_memory_graph, demo_memory_note, read_vault_note, NoteReadError};
+use crate::messengers::{
+    default_messengers_file, MessengerError, MessengerInput, MessengersStore,
+};
 use crate::t3_watch::T3WatchManager;
 use crate::pulsar_bridge::{LedControlError, LedController, LedPatch, PulsarBridge};
 use crate::room_correction::{
@@ -356,6 +359,7 @@ struct ServerAppState {
     t3_watch: Arc<tokio::sync::RwLock<Option<Arc<T3WatchManager>>>>,
     phone_notifier: Arc<tokio::sync::RwLock<Option<Arc<dyn crate::notify::PhoneNotifier>>>>,
     cast_store: Arc<CastStore>,
+    messengers_store: Arc<MessengersStore>,
     room_correction: Arc<RoomCorrectionService>,
     led_frame_hub: Arc<LedFrameHub>,
     skills_manager: Arc<SkillsManager>,
@@ -398,6 +402,9 @@ impl EngramHttpServer {
         let cast_store = Arc::new(CastStore::load_or_default(
             cfg_arc.media.browser_cast_file.clone(),
         ));
+        let messengers_store = Arc::new(MessengersStore::load_or_default(
+            default_messengers_file(&cfg_arc.media.browser_cast_file),
+        ));
         let room_correction = Arc::new(RoomCorrectionService::from_config(
             &cfg_arc.station.room_correction_url,
             cfg_arc.station.room_correction_timeout_secs,
@@ -430,6 +437,7 @@ impl EngramHttpServer {
                 t3_watch: Arc::new(tokio::sync::RwLock::new(None)),
                 phone_notifier: Arc::new(tokio::sync::RwLock::new(default_phone_notifier)),
                 cast_store,
+                messengers_store,
                 room_correction,
                 led_frame_hub,
                 skills_manager,
@@ -612,6 +620,14 @@ impl EngramHttpServer {
                 "/api/browser/credentials/{id}",
                 axum::routing::put(handle_browser_credentials_update)
                     .delete(handle_browser_credentials_delete),
+            )
+            .route(
+                "/api/messengers",
+                get(handle_messengers_list).post(handle_messengers_create),
+            )
+            .route(
+                "/api/messengers/{id}",
+                axum::routing::put(handle_messengers_update).delete(handle_messengers_delete),
             )
             .route("/api/cast/state", get(handle_cast_state))
             .route("/api/cast/settings", post(handle_cast_settings))
@@ -4456,6 +4472,85 @@ async fn handle_browser_credentials_delete(
     proxy_bridge_json(&state.http_client, Method::DELETE, &url, None, token).await
 }
 
+fn messenger_error_response(err: MessengerError) -> Response {
+    let status = match err {
+        MessengerError::InvalidId
+        | MessengerError::InvalidName
+        | MessengerError::InvalidUrl
+        | MessengerError::InvalidNote => StatusCode::BAD_REQUEST,
+        MessengerError::DuplicateUrl => StatusCode::CONFLICT,
+        MessengerError::NotFound => StatusCode::NOT_FOUND,
+        MessengerError::WriteFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "ok": false, "error": err.code() }))).into_response()
+}
+
+async fn handle_messengers_list(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+) -> Response {
+    if browser_credentials_demo(&state, q.demo.as_deref()) {
+        return Json(json!({
+            "ok": true,
+            "entries": [],
+            "demo": true,
+        }))
+        .into_response();
+    }
+    let entries = state.messengers_store.list();
+    Json(json!({ "ok": true, "entries": entries })).into_response()
+}
+
+async fn handle_messengers_create(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+    body: Result<Json<MessengerInput>, JsonRejection>,
+) -> Response {
+    if browser_credentials_demo(&state, q.demo.as_deref()) {
+        return browser_credentials_demo_conflict();
+    }
+    let Ok(Json(input)) = body else {
+        return browser_credentials_bad_request("invalid_json");
+    };
+    match state.messengers_store.create(input) {
+        Ok(entry) => (StatusCode::CREATED, Json(json!({ "ok": true, "entry": entry })))
+            .into_response(),
+        Err(err) => messenger_error_response(err),
+    }
+}
+
+async fn handle_messengers_update(
+    State(state): State<ServerAppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<StatusQuery>,
+    body: Result<Json<MessengerInput>, JsonRejection>,
+) -> Response {
+    if browser_credentials_demo(&state, q.demo.as_deref()) {
+        return browser_credentials_demo_conflict();
+    }
+    let Ok(Json(input)) = body else {
+        return browser_credentials_bad_request("invalid_json");
+    };
+    match state.messengers_store.update(&id, input) {
+        Ok(entry) => Json(json!({ "ok": true, "entry": entry })).into_response(),
+        Err(err) => messenger_error_response(err),
+    }
+}
+
+async fn handle_messengers_delete(
+    State(state): State<ServerAppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<StatusQuery>,
+) -> Response {
+    if browser_credentials_demo(&state, q.demo.as_deref()) {
+        return browser_credentials_demo_conflict();
+    }
+    match state.messengers_store.delete(&id) {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => messenger_error_response(err),
+    }
+}
+
 async fn handle_browser_credentials_match(
     State(state): State<ServerAppState>,
     Query(q): Query<BrowserCredentialsMatchQuery>,
@@ -7677,5 +7772,108 @@ mod tests {
         // Reusable across multiple reads (supports "Replay" in Web UI)
         assert_eq!(reg.get_web_wav(&clip_id).unwrap().as_ref(), wav.as_slice());
         assert_eq!(reg.get_web_wav(&clip_id).unwrap().as_ref(), wav.as_slice());
+    }
+
+    #[tokio::test]
+    async fn messengers_routes_auth_demo_and_crud() {
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_token =
+            crate::config::SecretString::new("msg-admin-tok", "admin_token");
+        cfg.media.browser_cast_file = dir.path().join("browser_cast.json");
+        let app = EngramHttpServer::new(cfg, StateStore::new(false)).build_admin_router();
+
+        let send = |method: Method, uri: &str, body: Option<Value>, auth: bool| {
+            let app = app.clone();
+            let uri = uri.to_string();
+            async move {
+                let mut builder = Request::builder().method(method).uri(uri);
+                if auth {
+                    builder = builder.header(header::AUTHORIZATION, "Bearer msg-admin-tok");
+                }
+                let req = match body {
+                    Some(val) => builder
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(val.to_string()))
+                        .unwrap(),
+                    None => builder.body(Body::empty()).unwrap(),
+                };
+                app.oneshot(req).await.unwrap()
+            }
+        };
+
+        // Unauthenticated requests are rejected.
+        assert_eq!(
+            send(Method::GET, "/api/messengers", None, false).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Demo mode returns empty list on GET and blocks mutations.
+        let demo_get = send(Method::GET, "/api/messengers?demo=degraded", None, true).await;
+        assert_eq!(demo_get.status(), StatusCode::OK);
+        let demo_post = send(
+            Method::POST,
+            "/api/messengers?demo=degraded",
+            Some(json!({ "name": "Telegram", "url": "https://web.telegram.org" })),
+            true,
+        )
+        .await;
+        assert_eq!(demo_post.status(), StatusCode::CONFLICT);
+
+        // Create, reject duplicate, update, list, delete.
+        let created_resp = send(
+            Method::POST,
+            "/api/messengers",
+            Some(json!({ "name": "Telegram", "url": "web.telegram.org", "note": "main" })),
+            true,
+        )
+        .await;
+        assert_eq!(created_resp.status(), StatusCode::CREATED);
+        let created_bytes = axum::body::to_bytes(created_resp.into_body(), 16_384)
+            .await
+            .unwrap();
+        let created_json: Value = serde_json::from_slice(&created_bytes).unwrap();
+        let id = created_json["entry"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created_json["entry"]["url"], "https://web.telegram.org");
+
+        let dup = send(
+            Method::POST,
+            "/api/messengers",
+            Some(json!({ "name": "TG", "url": "https://WEB.TELEGRAM.ORG/" })),
+            true,
+        )
+        .await;
+        assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+        let invalid = send(
+            Method::POST,
+            "/api/messengers",
+            Some(json!({ "name": "Bad", "url": "javascript:alert(1)" })),
+            true,
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let updated = send(
+            Method::PUT,
+            &format!("/api/messengers/{id}"),
+            Some(json!({ "name": "Telegram A", "url": "https://web.telegram.org/a/", "note": "work" })),
+            true,
+        )
+        .await;
+        assert_eq!(updated.status(), StatusCode::OK);
+
+        let listed = send(Method::GET, "/api/messengers", None, true).await;
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed_bytes = axum::body::to_bytes(listed.into_body(), 16_384)
+            .await
+            .unwrap();
+        let listed_json: Value = serde_json::from_slice(&listed_bytes).unwrap();
+        assert_eq!(listed_json["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(listed_json["entries"][0]["name"], "Telegram A");
+
+        let deleted = send(Method::DELETE, &format!("/api/messengers/{id}"), None, true).await;
+        assert_eq!(deleted.status(), StatusCode::OK);
     }
 }

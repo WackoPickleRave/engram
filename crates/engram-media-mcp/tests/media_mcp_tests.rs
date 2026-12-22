@@ -113,6 +113,7 @@ async fn test_media_mcp_initialize_list_and_tools_call() {
             "media_play_browser_audio",
             "browser_credentials_find",
             "browser_credentials_fill",
+            "messengers_list",
             "media_control",
             "media_now_playing",
             "music_artist_profile",
@@ -1076,5 +1077,69 @@ async fn test_browser_audio_start_variants_and_ma_error_code_3_diagnostics() {
 
     ma_task.abort();
     br_task.abort();
+    core_task.abort();
+}
+
+#[tokio::test]
+async fn test_messengers_list_tool_routing() {
+    use axum::http::HeaderMap;
+
+    let core_app = Router::new().route(
+        "/api/messengers",
+        get(|headers: HeaderMap| async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert_eq!(auth, "Bearer msg-tok");
+            Json(json!({
+                "ok": true,
+                "entries": [
+                    {
+                        "id": "abc123",
+                        "name": "Telegram",
+                        "url": "https://web.telegram.org",
+                        "note": "personal",
+                        "updated_at": "2026-01-01T00:00:00Z"
+                    }
+                ]
+            }))
+        }),
+    );
+    let core_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let core_addr = core_listener.local_addr().unwrap();
+    let core_task = tokio::spawn(async move {
+        let _ = axum::serve(core_listener, core_app).await;
+    });
+
+    let client = Arc::new(
+        MediaServiceClient::new(
+            "http://127.0.0.1:1".into(),
+            String::new(),
+            "Station 2".into(),
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1/stream.wav".into(),
+        )
+        .unwrap()
+        .with_core_auth(format!("http://{core_addr}"), "msg-tok".into()),
+    );
+
+    let srv = MediaMcpServer::new(client);
+    let rpc = srv
+        .handle_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "messengers_list", "arguments": {} }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(rpc["result"]["isError"], false, "rpc failed: {rpc}");
+    let inner: Value =
+        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["ok"], true);
+    assert_eq!(inner["entries"][0]["name"], "Telegram");
+    assert_eq!(inner["entries"][0]["url"], "https://web.telegram.org");
+
     core_task.abort();
 }

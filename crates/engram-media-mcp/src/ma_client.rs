@@ -829,6 +829,11 @@ impl MediaServiceClient {
         self.browser_credentials_request(req).await
     }
 
+    pub async fn messengers_list(&self) -> Result<Value> {
+        self.core_cast_request(reqwest::Method::GET, "/api/messengers", None)
+            .await
+    }
+
     async fn browser_credentials_request(&self, req: reqwest::RequestBuilder) -> Result<Value> {
         let mut req = req.timeout(Duration::from_secs(10));
         if !self.admin_token.is_empty() {
