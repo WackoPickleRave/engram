@@ -103,6 +103,7 @@ codex:
   working_model: "gpt-6.3-astra"  # agentic/working Codex model (threads, tools, local voice & realtime delegation)
   voice_service_tier: ""    # e.g. "fast"
   interactive_effort: "low"
+  reasoning_summary: "concise" # none | concise | auto | detailed
   approval_policy: "never"  # never | on-request | untrusted
   sandbox_mode: "danger-full-access" # danger-full-access | workspace-write | read-only
   mock_mode: false

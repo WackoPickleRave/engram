@@ -336,7 +336,11 @@ impl MemoryConsolidator {
             },
         );
 
-        if let Err(err) = self.codex.start_turn(&thread_id, prompt, Some("low")).await {
+        if let Err(err) = self
+            .codex
+            .start_turn_with_summary(&thread_id, prompt, Some("low"), None, None, Some("none"))
+            .await
+        {
             self.in_flight.lock().await.remove(&thread_id);
             return Err(err);
         }

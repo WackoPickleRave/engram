@@ -263,6 +263,7 @@ pub struct CodexConfig {
     /// Empty string inherits the server default.
     pub voice_service_tier: String,
     pub interactive_effort: String,
+    pub reasoning_summary: String,
     pub approval_policy: String,
     pub sandbox_mode: String,
     pub tool_progress_feedback_sec: f64,
@@ -295,6 +296,7 @@ impl Default for CodexConfig {
             working_model: DEFAULT_CODEX_WORKING_MODEL.to_string(),
             voice_service_tier: String::new(),
             interactive_effort: "low".to_string(),
+            reasoning_summary: DEFAULT_CODEX_REASONING_SUMMARY.to_string(),
             approval_policy: "never".to_string(),
             sandbox_mode: "danger-full-access".to_string(),
             tool_progress_feedback_sec: 3.0,
@@ -1015,6 +1017,19 @@ impl AppConfig {
                     .unwrap_or_else(|| DEFAULT_CODEX_WORKING_MODEL.to_string()),
                 voice_service_tier: get_str("CODEX_VOICE_SERVICE_TIER", ""),
                 interactive_effort: get_str("CODEX_INTERACTIVE_EFFORT", "low"),
+                reasoning_summary: {
+                    let raw = get_str("CODEX_REASONING_SUMMARY", DEFAULT_CODEX_REASONING_SUMMARY);
+                    normalize_codex_reasoning_summary(&raw)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            tracing::warn!(
+                                "Invalid CODEX_REASONING_SUMMARY={raw:?}; expected one of: {}; defaulting to '{}'",
+                                VALID_CODEX_REASONING_SUMMARIES.join(", "),
+                                DEFAULT_CODEX_REASONING_SUMMARY
+                            );
+                            DEFAULT_CODEX_REASONING_SUMMARY.to_string()
+                        })
+                },
                 approval_policy: get_str("CODEX_APPROVAL_POLICY", "never"),
                 sandbox_mode: get_str("CODEX_SANDBOX_MODE", "danger-full-access"),
                 tool_progress_feedback_sec: get_f64("CODEX_TOOL_PROGRESS_SEC", 3.0),
@@ -1164,20 +1179,22 @@ impl AppConfig {
                     "XDG_CACHE_HOME",
                     "/var/lib/engram/models/xdg",
                 )),
-                voice_thread_file: PathBuf::from(get_str(
-                    "CODEX_VOICE_THREAD_FILE",
-                    "/var/lib/engram/data/voice_thread.json",
-                )),
+                voice_thread_file: PathBuf::from(
+                    get("CODEX_VOICE_THREAD_FILE")
+                        .or_else(|| get("VOICE_THREAD_FILE"))
+                        .unwrap_or("/var/lib/engram/data/voice_thread.json"),
+                ),
                 qdrant_url: get_str("QDRANT_URL", "http://engram-qdrant:6333"),
                 qdrant_collection: get_str("QDRANT_COLLECTION", "engram_memory"),
                 qdrant_api_key: SecretString::secret(get_str("QDRANT_API_KEY", "")),
                 qdrant_mock: get_bool("QDRANT_MOCK", false),
                 consolidate_idle_sec: get_f64("MEMORY_CONSOLIDATE_IDLE_SEC", 35.0).clamp(1.0, 600.0),
                 consolidate_max_turns: get_usize("MEMORY_CONSOLIDATE_MAX_TURNS", 8).clamp(1, 50),
-                semantic_cache_file: PathBuf::from(get_str(
-                    "MEMORY_SEMANTIC_CACHE_FILE",
-                    "/var/lib/engram/data/semantic_memory_cache.json",
-                )),
+                semantic_cache_file: PathBuf::from(
+                    get("MEMORY_SEMANTIC_CACHE_FILE")
+                        .or_else(|| get("SEMANTIC_MEMORY_CACHE_FILE"))
+                        .unwrap_or("/var/lib/engram/data/semantic_memory_cache.json"),
+                ),
             },
             t3: T3Config {
                 bridge_url: get_str("T3_BRIDGE_URL", "http://host.docker.internal:18100"),
@@ -1201,6 +1218,7 @@ impl AppConfig {
     pub fn validate_runtime(&self) -> Result<(), String> {
         validate_codex_approval_policy(&self.codex.approval_policy)?;
         validate_codex_sandbox_mode(&self.codex.sandbox_mode)?;
+        validate_codex_reasoning_summary(&self.codex.reasoning_summary)?;
         if !self.server.demo_mode
             && self.station.is_configured()
             && !self.server.is_announce_host_configured()
@@ -1229,6 +1247,30 @@ pub fn parse_bool(raw: &str) -> bool {
 pub const VALID_CODEX_APPROVAL_POLICIES: &[&str] = &["never", "on-request", "untrusted"];
 pub const VALID_CODEX_SANDBOX_MODES: &[&str] =
     &["danger-full-access", "workspace-write", "read-only"];
+pub const DEFAULT_CODEX_REASONING_SUMMARY: &str = "concise";
+pub const VALID_CODEX_REASONING_SUMMARIES: &[&str] = &["none", "concise", "auto", "detailed"];
+
+pub fn normalize_codex_reasoning_summary(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Some("none"),
+        "concise" => Some("concise"),
+        "auto" => Some("auto"),
+        "detailed" => Some("detailed"),
+        _ => None,
+    }
+}
+
+pub fn validate_codex_reasoning_summary(summary: &str) -> Result<(), String> {
+    if VALID_CODEX_REASONING_SUMMARIES.contains(&summary) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invalid CODEX_REASONING_SUMMARY {:?}; expected one of: {}",
+            summary,
+            VALID_CODEX_REASONING_SUMMARIES.join(", ")
+        ))
+    }
+}
 
 pub fn validate_codex_approval_policy(policy: &str) -> Result<(), String> {
     if VALID_CODEX_APPROVAL_POLICIES.contains(&policy) {
@@ -1280,6 +1322,7 @@ pub fn render_codex_config_toml(
     validate_codex_approval_policy(&approval_policy).map_err(anyhow::Error::msg)?;
     let sandbox_mode = env_or("CODEX_SANDBOX_MODE", "danger-full-access");
     validate_codex_sandbox_mode(&sandbox_mode).map_err(anyhow::Error::msg)?;
+    let realtime_voice = env_or("CODEX_REALTIME_VOICE", "marin");
 
     let admin_port = env_or("ENGRAM_ADMIN_HTTP_PORT", "8099");
     let core_url = env_or(
@@ -1316,6 +1359,7 @@ pub fn render_codex_config_toml(
     let replacements = [
         ("${CODEX_APPROVAL_POLICY}", toml_str(&approval_policy)),
         ("${CODEX_SANDBOX_MODE}", toml_str(&sandbox_mode)),
+        ("${CODEX_REALTIME_VOICE}", toml_str(&realtime_voice)),
         ("${ENGRAM_CORE_INTERNAL_URL}", toml_str(&core_url)),
         ("${MUSIC_ASSISTANT_URL}", toml_str(&ma_url)),
         ("${MUSIC_ASSISTANT_PLAYER_NAME}", toml_str(&ma_player)),

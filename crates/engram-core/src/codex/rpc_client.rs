@@ -122,7 +122,6 @@ pub struct StartedItemInfo {
 pub struct RealtimeStartParams {
     pub thread_id: String,
     pub sdp: String,
-    pub voice: Option<String>,
     pub prompt: Option<String>,
 }
 
@@ -964,9 +963,6 @@ impl CodexRpcClient {
                 "sdp": params.sdp,
             }
         });
-        if let Some(voice) = params.voice.filter(|v| !v.trim().is_empty()) {
-            payload["voice"] = Value::String(voice);
-        }
         if let Some(prompt) = params.prompt.filter(|p| !p.trim().is_empty()) {
             payload["prompt"] = Value::String(prompt);
         }
@@ -988,6 +984,31 @@ impl CodexRpcClient {
             .await
     }
 
+    fn build_thread_config(&self, effort: Option<&str>, reasoning_summary: Option<&str>) -> Value {
+        let eff = effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.config.interactive_effort.trim());
+        let sum = reasoning_summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.config.reasoning_summary.trim());
+        let mut cfg = serde_json::Map::new();
+        if !eff.is_empty() {
+            cfg.insert(
+                "model_reasoning_effort".to_string(),
+                Value::String(eff.to_string()),
+            );
+        }
+        if !sum.is_empty() {
+            cfg.insert(
+                "model_reasoning_summary".to_string(),
+                Value::String(sum.to_string()),
+            );
+        }
+        Value::Object(cfg)
+    }
+
     pub async fn start_thread(
         &self,
         instructions: &str,
@@ -1002,7 +1023,7 @@ impl CodexRpcClient {
         &self,
         instructions: &str,
         cwd: Option<&str>,
-        metadata: Option<Value>,
+        _metadata: Option<Value>,
         model: Option<&str>,
         service_tier: Option<&str>,
     ) -> Result<String> {
@@ -1015,17 +1036,17 @@ impl CodexRpcClient {
             "sandbox": self.config.sandbox_mode,
         });
         if !instructions.is_empty() {
-            params["instructions"] = Value::String(instructions.to_string());
             params["developerInstructions"] = Value::String(instructions.to_string());
-        }
-        if let Some(meta) = metadata {
-            params["metadata"] = meta;
         }
         if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
             params["model"] = Value::String(m.to_string());
         }
         if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
             params["serviceTier"] = Value::String(tier.to_string());
+        }
+        let thread_cfg = self.build_thread_config(None, None);
+        if thread_cfg.as_object().is_some_and(|m| !m.is_empty()) {
+            params["config"] = thread_cfg;
         }
         let res = self
             .request("thread/start", Some(params), Duration::from_secs(30))
@@ -1051,9 +1072,43 @@ impl CodexRpcClient {
         thread_id: &str,
         instructions: &str,
     ) -> Result<String> {
-        let mut params = json!({ "threadId": thread_id });
+        self.resume_thread_with_options(thread_id, instructions, None, None, None, None, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_thread_with_options(
+        &self,
+        thread_id: &str,
+        instructions: &str,
+        cwd: Option<&str>,
+        model: Option<&str>,
+        service_tier: Option<&str>,
+        effort: Option<&str>,
+        reasoning_summary: Option<&str>,
+    ) -> Result<String> {
+        let cwd_str = cwd
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.config.workdir.to_string_lossy().to_string());
+        let mut params = json!({
+            "threadId": thread_id,
+            "cwd": cwd_str,
+            "approvalPolicy": self.config.approval_policy,
+            "sandbox": self.config.sandbox_mode,
+            "excludeTurns": true,
+        });
         if !instructions.is_empty() {
             params["developerInstructions"] = Value::String(instructions.to_string());
+        }
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            params["model"] = Value::String(m.to_string());
+        }
+        if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
+            params["serviceTier"] = Value::String(tier.to_string());
+        }
+        let thread_cfg = self.build_thread_config(effort, reasoning_summary);
+        if thread_cfg.as_object().is_some_and(|m| !m.is_empty()) {
+            params["config"] = thread_cfg;
         }
         let res = self
             .request("thread/resume", Some(params), Duration::from_secs(30))
@@ -1095,12 +1150,32 @@ impl CodexRpcClient {
         model: Option<&str>,
         service_tier: Option<&str>,
     ) -> Result<String> {
-        let eff = effort.unwrap_or(&self.config.interactive_effort);
+        self.start_turn_with_summary(thread_id, user_text, effort, model, service_tier, None)
+            .await
+    }
+
+    pub async fn start_turn_with_summary(
+        &self,
+        thread_id: &str,
+        user_text: &str,
+        effort: Option<&str>,
+        model: Option<&str>,
+        service_tier: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<String> {
+        let eff = effort
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.config.interactive_effort);
+        let sum = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.config.reasoning_summary);
         let mut params = json!({
             "threadId": thread_id,
             "input": [{ "type": "text", "text": user_text }],
             "effort": eff,
-            "summary": "detailed",
+            "summary": sum,
         });
         if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
             params["model"] = Value::String(m.to_string());
@@ -2418,7 +2493,6 @@ mod tests {
             .realtime_start(RealtimeStartParams {
                 thread_id: "thr-1".to_string(),
                 sdp: "v=0\r\n".to_string(),
-                voice: Some("marin".to_string()),
                 prompt: Some("Отвечай кратко".to_string()),
             })
             .await
@@ -2481,7 +2555,7 @@ mod tests {
         assert_eq!(start_req["params"]["version"], "v3");
         assert_eq!(start_req["params"]["outputModality"], "audio");
         assert_eq!(start_req["params"]["transport"]["type"], "webrtc");
-        assert_eq!(start_req["params"]["voice"], "marin");
+        assert!(start_req["params"].get("voice").is_none());
     }
 
     #[test]
@@ -2597,7 +2671,7 @@ mod tests {
             .iter()
             .find(|v| v.get("method").and_then(|m| m.as_str()) == Some("turn/start"))
             .expect("turn/start payload");
-        assert_eq!(turn_start["params"]["summary"], "detailed");
+        assert_eq!(turn_start["params"]["summary"], "concise");
         assert_eq!(turn_start["params"]["effort"], "low");
 
         // Test describe_started_item & extract_tool_call_summary for webSearch / web_search / web_search_call
@@ -2765,6 +2839,14 @@ mod tests {
             .expect("thread/start");
         assert_eq!(thread_req["params"]["model"], "gpt-6-luna");
         assert_eq!(thread_req["params"]["serviceTier"], "fast");
+        assert_eq!(thread_req["params"]["developerInstructions"], "voice");
+        assert!(thread_req["params"].get("instructions").is_none());
+        assert!(thread_req["params"].get("metadata").is_none());
+        assert_eq!(thread_req["params"]["config"]["model_reasoning_effort"], "low");
+        assert_eq!(
+            thread_req["params"]["config"]["model_reasoning_summary"],
+            "concise"
+        );
 
         let turn_reqs: Vec<&Value> = sent
             .iter()

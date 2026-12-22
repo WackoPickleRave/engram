@@ -177,6 +177,7 @@
         "voice_model": { "type": "string", "deprecated": true },
         "voice_service_tier": { "type": "string" },
         "interactive_effort": { "type": "string", "enum": ["low", "medium", "high"], "default": "low" },
+        "reasoning_summary": { "type": "string", "enum": ["none", "concise", "auto", "detailed"], "default": "concise" },
         "approval_policy": { "type": "string", "enum": ["never", "on-request", "untrusted"], "default": "never" },
         "sandbox_mode": { "type": "string", "enum": ["danger-full-access", "workspace-write", "read-only"], "default": "danger-full-access" },
         "tool_progress_feedback_sec": { "type": "number", "minimum": 0 },

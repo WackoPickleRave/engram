@@ -363,7 +363,7 @@ async fn test_voice_thread_persistence_resume_fallback_and_reset() {
         .find(|(m, _)| m == "thread/start")
         .map(|(_, p)| p)
         .expect("thread/start should be called on resume failure");
-    let instructions = start_params["instructions"].as_str().unwrap();
+    let instructions = start_params["developerInstructions"].as_str().unwrap();
     assert!(instructions.contains("engram-memory-mcp"));
     assert!(instructions.contains("Хозяин предпочитает краткие ответы."));
 

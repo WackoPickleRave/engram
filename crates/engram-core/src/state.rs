@@ -164,6 +164,8 @@ pub struct LatencyMetrics {
     pub llm_first_token_ms: Option<f64>,
     pub tts_first_audio_ms: Option<f64>,
     pub total_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_ms: Option<f64>,
     pub updated_at: Option<String>,
 }
 
@@ -1415,6 +1417,32 @@ impl StateStore {
         g.latencies.llm_first_token_ms = llm_first_token_ms.map(round1);
         g.latencies.tts_first_audio_ms = tts_first_audio_ms.map(round1);
         g.latencies.total_ms = total_ms.map(round1);
+        g.latencies.delegation_ms = None;
+        g.latencies.updated_at = Some(iso_utc(None));
+    }
+
+    /// Record latency for a WebRTC Realtime turn while keeping local STT/LLM/TTS
+    /// fields `None` so the UI continues displaying WebRTC status.
+    pub fn set_realtime_turn_latencies(&self, total_ms: Option<f64>, delegation_ms: Option<f64>) {
+        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+        let mut g = self.inner.write().unwrap();
+        g.latencies.stt_ms = None;
+        g.latencies.llm_first_token_ms = None;
+        g.latencies.tts_first_audio_ms = None;
+        g.latencies.total_ms = total_ms.map(round1);
+        g.latencies.delegation_ms = delegation_ms.map(round1);
+        g.latencies.updated_at = Some(iso_utc(None));
+    }
+
+    /// Record completed Codex delegation latency on a WebRTC Realtime turn without
+    /// populating local STT/LLM/TTS fields.
+    pub fn record_delegation_latency(&self, delegation_ms: f64) {
+        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+        let mut g = self.inner.write().unwrap();
+        g.latencies.stt_ms = None;
+        g.latencies.llm_first_token_ms = None;
+        g.latencies.tts_first_audio_ms = None;
+        g.latencies.delegation_ms = Some(round1(delegation_ms));
         g.latencies.updated_at = Some(iso_utc(None));
     }
 
@@ -2199,6 +2227,7 @@ impl StateStore {
                     llm_first_token_ms: Some(940.0),
                     tts_first_audio_ms: Some(260.0),
                     total_ms: Some(2285.0),
+                    delegation_ms: None,
                     updated_at: Some(iso_utc(Some(now - ChronoDuration::seconds(15)))),
                 },
                 transcript: long_transcript,

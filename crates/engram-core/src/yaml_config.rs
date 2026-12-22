@@ -271,6 +271,8 @@ pub struct CodexYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interactive_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub approval_policy: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<String>,
@@ -661,6 +663,7 @@ impl YamlConfig {
             put_str(&mut map, "CODEX_WORKING_MODEL", &codex.working_model);
             put_str(&mut map, "CODEX_VOICE_SERVICE_TIER", &codex.voice_service_tier);
             put_str(&mut map, "CODEX_INTERACTIVE_EFFORT", &codex.interactive_effort);
+            put_str(&mut map, "CODEX_REASONING_SUMMARY", &codex.reasoning_summary);
             put_str(&mut map, "CODEX_APPROVAL_POLICY", &codex.approval_policy);
             put_str(&mut map, "CODEX_SANDBOX_MODE", &codex.sandbox_mode);
             put_display(&mut map, "CODEX_TOOL_PROGRESS_SEC", &codex.tool_progress_feedback_sec);

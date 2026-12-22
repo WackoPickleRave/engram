@@ -8876,10 +8876,14 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
         ..VoiceConfig::default()
     })
     .await;
-    // Continuous mode: normal turns would open FollowUp, so verifying start_conversation=false
-    // and Idle return proves proactive_from_idle explicitly disables follow-up.
+    // Continuous mode with short FollowUp window: filler/in-flight delegation disables follow-up,
+    // while a completed post-delegation reply on Station allows normal follow-up continuation.
     fsm.set_dialogue_settings(DialogueRuntimeSettings {
         mode: DialogueMode::Continuous,
+        follow_up_min_sec: 0.10,
+        follow_up_base_sec: 0.10,
+        follow_up_ask_bonus_sec: 0.0,
+        follow_up_max_sec: 0.12,
         ..DialogueRuntimeSettings::default()
     })
     .await;
@@ -8955,7 +8959,7 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
     );
 
     // 3. Long Codex delegation: tool executes past idle timeout, completes via on_codex_turn_completed,
-    //    and final answer arrives inside post-delegation window -> speaks with start_conversation=false.
+    //    and final answer arrives inside post-delegation window -> speaks with normal follow-up continuation.
     transport.emit_delta("thr_1", "turn_long", "running").await;
     tokio::time::sleep(Duration::from_millis(140)).await; // exceeds 0.08s idle timeout
     assert_eq!(
@@ -8978,7 +8982,7 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
         ))
         .unwrap();
     for _ in 0..40 {
-        if station.announces.lock().await.len() == 2 && fsm.state() == FsmState::Idle {
+        if station.announces.lock().await.len() == 2 && fsm.state() == FsmState::FollowUp {
             break;
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
@@ -8987,9 +8991,18 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
         let anns = station.announces.lock().await;
         assert_eq!(anns.len(), 2);
         assert!(
-            !anns[1].2,
-            "post-delegation proactive announce must force start_conversation=false"
+            anns[1].2,
+            "completed post-delegation Station reply should allow follow-up continuation"
         );
+    }
+    assert_eq!(fsm.state(), FsmState::FollowUp);
+
+    // Wait for short FollowUp window to expire cleanly back to Idle
+    for _ in 0..40 {
+        if fsm.state() == FsmState::Idle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
     assert_eq!(fsm.state(), FsmState::Idle);
 

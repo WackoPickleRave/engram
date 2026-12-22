@@ -8,6 +8,9 @@ sandbox_mode = ${CODEX_SANDBOX_MODE}
 [sandbox_workspace_write]
 network_access = true
 
+[realtime]
+voice = ${CODEX_REALTIME_VOICE}
+
 [mcp_servers.engram-media-mcp]
 command = "engram-media-mcp"
 args = ["--transport", "stdio"]

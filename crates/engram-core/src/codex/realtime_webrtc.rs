@@ -33,6 +33,7 @@ const BACKLOG_CATCHUP_THRESHOLD_FRAMES: usize = 3;
 const OPUS_FRAME_INTERVAL_MS: u64 = 20;
 const OPUS_BACKLOG_CATCHUP_INTERVAL_MS: u64 = 5;
 const AGC_HOLD_SAMPLES_16K: usize = 7_200; // 450 ms @ 16 kHz
+const MAX_SEEN_DELEGATION_IDS: usize = 64;
 
 /// Pace outgoing Opus frames at 4x (5 ms) while `pending_48k` holds more than
 /// 3 frames of backlog so cold-start buffering drains rapidly without sticky FIFO lag,
@@ -56,6 +57,7 @@ pub enum RealtimeEvent {
     AssistantAudioChunk { pcm16_48k: Vec<u8>, peak: u16 },
     AssistantTurnDone(String),
     DelegationStarted,
+    DelegationFailed,
     StepStarted {
         step_id: String,
         kind: ThinkingStepKind,
@@ -545,7 +547,7 @@ impl RealtimeWebRtcSession {
     pub async fn start_with_connect_timeout(
         codex: Arc<CodexRpcClient>,
         thread_id: String,
-        voice: Option<String>,
+        _voice: Option<String>,
         prompt: Option<String>,
         input_gain: f32,
         agc_max_gain: f32,
@@ -585,7 +587,6 @@ impl RealtimeWebRtcSession {
             .realtime_start(RealtimeStartParams {
                 thread_id: thread_id.clone(),
                 sdp: offer_sdp,
-                voice,
                 prompt,
             })
             .await?;
@@ -934,11 +935,16 @@ fn parse_realtime_item(item: &Value) -> Option<ParsedRealtimeStep> {
     let is_failed = matches!(status_str.as_str(), "failed" | "error" | "cancelled")
         || item.get("error").is_some_and(|v| !v.is_null());
 
-    if lower.contains("handoff") || lower.contains("delegation") {
+    if lower.contains("handoff")
+        || lower.contains("delegation")
+        || lower.contains("turninputaccepted")
+        || lower.contains("turn_input_accepted")
+    {
         let detail = item
             .get("goal")
             .or_else(|| item.get("arguments"))
             .or_else(|| item.get("input"))
+            .or_else(|| item.get("text"))
             .and_then(extract_arg_value_preview)
             .or_else(|| {
                 item.get("name")
@@ -1078,6 +1084,7 @@ fn forward_codex_notification(
     thread_id: &str,
     event_tx: &mpsc::UnboundedSender<RealtimeEvent>,
     alive: &AtomicBool,
+    seen_delegations: &mut VecDeque<String>,
 ) -> bool {
     if notif.thread_id() != thread_id {
         return false;
@@ -1107,7 +1114,13 @@ fn forward_codex_notification(
         RealtimeNotification::ItemStarted { item, .. }
         | RealtimeNotification::ItemAdded { item, .. } => {
             if let Some(parsed) = parse_realtime_item(&item) {
-                if parsed.is_delegation {
+                if parsed.is_delegation
+                    && !seen_delegations.iter().any(|id| id == &parsed.step_id)
+                {
+                    if seen_delegations.len() >= MAX_SEEN_DELEGATION_IDS {
+                        seen_delegations.pop_front();
+                    }
+                    seen_delegations.push_back(parsed.step_id.clone());
                     let _ = event_tx.send(RealtimeEvent::DelegationStarted);
                 }
                 if let Some(rtxt) = parsed.reasoning_text {
@@ -1123,6 +1136,12 @@ fn forward_codex_notification(
         }
         RealtimeNotification::ItemCompleted { item, .. } => {
             if let Some(parsed) = parse_realtime_item(&item) {
+                if parsed.is_delegation {
+                    seen_delegations.retain(|id| id != &parsed.step_id);
+                    if parsed.is_failed {
+                        let _ = event_tx.send(RealtimeEvent::DelegationFailed);
+                    }
+                }
                 if let Some(rtxt) = parsed.reasoning_text {
                     let _ = event_tx.send(RealtimeEvent::ReasoningDelta(rtxt));
                 }
@@ -1139,6 +1158,7 @@ fn forward_codex_notification(
             let _ = event_tx.send(RealtimeEvent::Error(message));
         }
         RealtimeNotification::Closed { reason, .. } => {
+            seen_delegations.clear();
             let _ = event_tx.send(RealtimeEvent::Closed(reason));
             alive.store(false, Ordering::SeqCst);
             return true;
@@ -1210,6 +1230,7 @@ async fn run_webrtc_loop(
     let mut next_frame_at: Option<Instant> = None;
     let mut rtp_ts: u64 = 0;
     let mut udp_buf = vec![0u8; 4096];
+    let mut seen_delegations = VecDeque::new();
 
     loop {
         if !alive.load(Ordering::SeqCst) {
@@ -1366,7 +1387,13 @@ async fn run_webrtc_loop(
         loop {
             match notif_rx.try_recv() {
                 Ok(notif) => {
-                    if forward_codex_notification(notif, &thread_id, &event_tx, &alive) {
+                    if forward_codex_notification(
+                        notif,
+                        &thread_id,
+                        &event_tx,
+                        &alive,
+                        &mut seen_delegations,
+                    ) {
                         return;
                     }
                 }
@@ -1415,7 +1442,13 @@ async fn run_webrtc_loop(
             notif_res = notif_rx.recv() => {
                 match notif_res {
                     Ok(notif) => {
-                        if forward_codex_notification(notif, &thread_id, &event_tx, &alive) {
+                        if forward_codex_notification(
+                            notif,
+                            &thread_id,
+                            &event_tx,
+                            &alive,
+                            &mut seen_delegations,
+                        ) {
                             return;
                         }
                     }
@@ -1802,8 +1835,23 @@ mod tests {
     fn test_forward_codex_notification_parses_steps_and_reasoning() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let alive = AtomicBool::new(true);
+        let mut seen_delegations = VecDeque::new();
 
-        // 1. handoff -> DelegationStarted + StepStarted
+        // 1. handoff -> DelegationStarted + StepStarted (deduped across ItemAdded/ItemStarted)
+        forward_codex_notification(
+            RealtimeNotification::ItemAdded {
+                thread_id: "t1".into(),
+                item: serde_json::json!({
+                    "id": "item-ho-1",
+                    "type": "handoff",
+                    "goal": "Найти расписание поездов"
+                }),
+            },
+            "t1",
+            &tx,
+            &alive,
+            &mut seen_delegations,
+        );
         forward_codex_notification(
             RealtimeNotification::ItemStarted {
                 thread_id: "t1".into(),
@@ -1816,6 +1864,7 @@ mod tests {
             "t1",
             &tx,
             &alive,
+            &mut seen_delegations,
         );
         assert!(matches!(rx.try_recv().unwrap(), RealtimeEvent::DelegationStarted));
         match rx.try_recv().unwrap() {
@@ -1826,6 +1875,52 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+        // Second notification for the same step_id must NOT emit a duplicate DelegationStarted
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            RealtimeEvent::StepStarted { step_id, .. } if step_id == "item-ho-1"
+        ));
+
+        // 1b. Canonical v3 turnInputAccepted + failed completion -> DelegationStarted / DelegationFailed
+        forward_codex_notification(
+            RealtimeNotification::ItemStarted {
+                thread_id: "t1".into(),
+                item: serde_json::json!({
+                    "id": "item-tia-1",
+                    "type": "turnInputAccepted",
+                    "text": "Проверь погоду"
+                }),
+            },
+            "t1",
+            &tx,
+            &alive,
+            &mut seen_delegations,
+        );
+        assert!(matches!(rx.try_recv().unwrap(), RealtimeEvent::DelegationStarted));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            RealtimeEvent::StepStarted { step_id, label, .. }
+                if step_id == "item-tia-1" && label == "Передача в Codex"
+        ));
+        forward_codex_notification(
+            RealtimeNotification::ItemCompleted {
+                thread_id: "t1".into(),
+                item: serde_json::json!({
+                    "id": "item-tia-1",
+                    "type": "turnInputAccepted",
+                    "status": "failed"
+                }),
+            },
+            "t1",
+            &tx,
+            &alive,
+            &mut seen_delegations,
+        );
+        assert!(matches!(rx.try_recv().unwrap(), RealtimeEvent::DelegationFailed));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            RealtimeEvent::StepCompleted { step_id, is_failed: true, .. } if step_id == "item-tia-1"
+        ));
 
         // 2. web_search_call started + completed
         forward_codex_notification(
@@ -1840,6 +1935,7 @@ mod tests {
             "t1",
             &tx,
             &alive,
+            &mut seen_delegations,
         );
         match rx.try_recv().unwrap() {
             RealtimeEvent::StepStarted { step_id, label, detail, .. } => {
@@ -1864,6 +1960,7 @@ mod tests {
             "t1",
             &tx,
             &alive,
+            &mut seen_delegations,
         );
         match rx.try_recv().unwrap() {
             RealtimeEvent::StepStarted { step_id, label, detail, .. } => {
@@ -1888,6 +1985,7 @@ mod tests {
             "t1",
             &tx,
             &alive,
+            &mut seen_delegations,
         );
         match rx.try_recv().unwrap() {
             RealtimeEvent::StepCompleted { step_id, label, is_failed, .. } => {
@@ -1911,6 +2009,7 @@ mod tests {
             "t1",
             &tx,
             &alive,
+            &mut seen_delegations,
         );
         match rx.try_recv().unwrap() {
             RealtimeEvent::ReasoningDelta(txt) => assert_eq!(txt, "Сначала проверю погоду."),
