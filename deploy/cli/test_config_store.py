@@ -113,6 +113,11 @@ class DeploymentTopologyTests(unittest.TestCase):
             self.assertTrue(env["CODEX_WORKDIR"].startswith(str(data_dir.resolve())))
             # Explicit custom host path must NOT be overridden by container remapping
             self.assertNotIn("OBSIDIAN_VAULT_PATH", env)
+            state_dir = data_dir.resolve() / "data"
+            self.assertEqual(env["CODEX_VOICE_THREAD_FILE"], str(state_dir / "voice_thread.json"))
+            self.assertEqual(env["MEMORY_SEMANTIC_CACHE_FILE"], str(state_dir / "semantic_memory_cache.json"))
+            self.assertNotIn("VOICE_THREAD_FILE", env)
+            self.assertNotIn("SEMANTIC_MEMORY_CACHE_FILE", env)
 
     def test_update_yaml_scalars_updates_nested_keys_and_preserves_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

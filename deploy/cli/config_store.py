@@ -435,8 +435,8 @@ def build_host_core_env(
     env.setdefault("MEDIA_SETTINGS_FILE", str(state_dir / "media_settings.json"))
     env.setdefault("BROWSER_CAST_FILE", str(state_dir / "browser_cast.json"))
     env.setdefault("DIALOGUE_SETTINGS_FILE", str(state_dir / "dialogue_settings.json"))
-    env.setdefault("VOICE_THREAD_FILE", str(state_dir / "voice_thread.json"))
-    env.setdefault("SEMANTIC_MEMORY_CACHE_FILE", str(state_dir / "semantic_memory_cache.json"))
+    env.setdefault("CODEX_VOICE_THREAD_FILE", str(state_dir / "voice_thread.json"))
+    env.setdefault("MEMORY_SEMANTIC_CACHE_FILE", str(state_dir / "semantic_memory_cache.json"))
 
     return env
 

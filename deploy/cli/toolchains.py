@@ -37,7 +37,7 @@ _RUSTUP_UPDATE_RE = re.compile(
 
 @dataclass
 class ComponentStatus:
-    key: str  # "rust" | "node" | "codex" | "browser"
+    key: str  # "rust" | "node" | "codex" | "playwright-cli" | "browser"
     label: str
     state: str  # "ok" | "missing" | "outdated"
     installed_version: Version | None = None
@@ -230,37 +230,64 @@ def detect_node_status() -> ComponentStatus:
     )
 
 
-def detect_codex_status(*, check_remote: bool = True) -> ComponentStatus:
-    codex_bin = shutil.which("codex")
-    if not codex_bin:
+def _detect_npm_cli_status(
+    *,
+    key: str,
+    label: str,
+    bin_name: str,
+    npm_pkg: str,
+    check_remote: bool = True,
+) -> ComponentStatus:
+    cli_bin = shutil.which(bin_name)
+    if not cli_bin:
         return ComponentStatus(
-            key="codex",
-            label="Codex CLI (@openai/codex)",
+            key=key,
+            label=label,
             state="missing",
-            reason="not installed (@openai/codex)",
+            reason=f"not installed ({npm_pkg})",
         )
 
-    out = _capture_stdout([codex_bin, "--version"])
+    out = _capture_stdout([cli_bin, "--version"])
     ver = parse_version(out or "")
     if check_remote and ver is not None:
-        latest = _check_npm_latest_version("@openai/codex")
+        latest = _check_npm_latest_version(npm_pkg)
         if latest and latest > ver:
             return ComponentStatus(
-                key="codex",
-                label="Codex CLI (@openai/codex)",
+                key=key,
+                label=label,
                 state="outdated",
                 installed_version=ver,
                 target_version=latest,
-                binary_path=codex_bin,
+                binary_path=cli_bin,
                 reason=f"newer version available: {format_version(ver)} -> {format_version(latest)}",
             )
 
     return ComponentStatus(
-        key="codex",
-        label="Codex CLI (@openai/codex)",
+        key=key,
+        label=label,
         state="ok",
         installed_version=ver,
-        binary_path=codex_bin,
+        binary_path=cli_bin,
+    )
+
+
+def detect_codex_status(*, check_remote: bool = True) -> ComponentStatus:
+    return _detect_npm_cli_status(
+        key="codex",
+        label="Codex CLI (@openai/codex)",
+        bin_name="codex",
+        npm_pkg="@openai/codex",
+        check_remote=check_remote,
+    )
+
+
+def detect_playwright_cli_status(*, check_remote: bool = True) -> ComponentStatus:
+    return _detect_npm_cli_status(
+        key="playwright-cli",
+        label="Playwright CLI (@playwright/cli)",
+        bin_name="playwright-cli",
+        npm_pkg="@playwright/cli",
+        check_remote=check_remote,
     )
 
 
@@ -308,6 +335,8 @@ def required_component_keys(dep: DeploymentConfig) -> list[str]:
     if "core" in host_svcs:
         keys.append("node")
         keys.append("codex")
+        # shortcut: always checked for host core regardless of codex.playwright_cli_enabled; plumb yaml flag if callers pass config
+        keys.append("playwright-cli")
     if "browser" in host_svcs:
         keys.append("browser")
     return keys
@@ -327,6 +356,8 @@ def inspect_host_toolchains(
             statuses.append(detect_node_status())
         elif key == "codex":
             statuses.append(detect_codex_status(check_remote=check_remote))
+        elif key == "playwright-cli":
+            statuses.append(detect_playwright_cli_status(check_remote=check_remote))
         elif key == "browser":
             statuses.append(detect_browser_status(host))
     return statuses
@@ -412,21 +443,44 @@ def _npm_global_needs_sudo() -> bool:
     return not os.access(target, os.W_OK)
 
 
-def install_or_update_codex(*, update: bool) -> bool:
+def _install_or_update_npm_cli(
+    label: str,
+    pkg_spec: str,
+    *,
+    update: bool,
+    extra_env: dict[str, str] | None = None,
+) -> bool:
     npm_bin = shutil.which("npm")
     if not npm_bin:
         print("[toolchain] Error: `npm` not found. Please install Node.js first.", file=sys.stderr)
         return False
 
     action = "Updating" if update else "Installing"
-    cmd = ([*_sudo_prefix(), npm_bin] if _npm_global_needs_sudo() else [npm_bin]) + [
-        "install",
-        "-g",
-        "@openai/codex@latest",
-    ]
-    print(f"[toolchain] {action} Codex CLI (`{' '.join(cmd)}`)...")
-    res = run_cmd(cmd, check=False)
+    if _npm_global_needs_sudo():
+        prefix = [*_sudo_prefix()]
+        if extra_env:
+            prefix.extend(["env", *(f"{k}={v}" for k, v in extra_env.items())])
+        cmd = [*prefix, npm_bin, "install", "-g", pkg_spec]
+        run_env = None
+    else:
+        cmd = [npm_bin, "install", "-g", pkg_spec]
+        run_env = {**os.environ, **extra_env} if extra_env else None
+    print(f"[toolchain] {action} {label} (`{' '.join(cmd)}`)...")
+    res = run_cmd(cmd, check=False, env=run_env) if run_env is not None else run_cmd(cmd, check=False)
     return res.returncode == 0
+
+
+def install_or_update_codex(*, update: bool) -> bool:
+    return _install_or_update_npm_cli("Codex CLI", "@openai/codex@latest", update=update)
+
+
+def install_or_update_playwright_cli(*, update: bool) -> bool:
+    return _install_or_update_npm_cli(
+        "Playwright CLI",
+        "@playwright/cli@latest",
+        update=update,
+        extra_env={"PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"},
+    )
 
 
 def _install_browser_ubuntu(browser_kind: str, host: HostInfo, *, update: bool) -> bool:
@@ -577,7 +631,7 @@ def ensure_host_toolchains(
     if not keys:
         return []
 
-    print("\nChecking host components (Rust, Node.js, Codex, browser)...")
+    print("\nChecking host components (Rust, Node.js, Codex, Playwright CLI, browser)...")
     statuses = inspect_host_toolchains(dep, host, check_remote=True)
 
     for st in statuses:
@@ -589,13 +643,15 @@ def ensure_host_toolchains(
     if non_interactive:
         return statuses
 
-    # Process in dependency order (node before codex so npm is available for codex)
+    # Process in dependency order (node before npm CLIs so npm is available)
     updated_statuses: list[ComponentStatus] = []
     node_installed_now = False
     for st in statuses:
-        # If node was just installed/updated, re-detect codex before deciding
+        # If node was just installed/updated, re-detect npm CLIs before deciding
         if st.key == "codex" and node_installed_now:
             st = detect_codex_status(check_remote=True)
+        elif st.key == "playwright-cli" and node_installed_now:
+            st = detect_playwright_cli_status(check_remote=True)
 
         if st.state == "ok":
             updated_statuses.append(st)
@@ -616,6 +672,9 @@ def ensure_host_toolchains(
             elif st.key == "codex":
                 ok = install_or_update_codex(update=False)
                 st = detect_codex_status(check_remote=False) if ok else st
+            elif st.key == "playwright-cli":
+                ok = install_or_update_playwright_cli(update=False)
+                st = detect_playwright_cli_status(check_remote=False) if ok else st
             elif st.key == "browser":
                 choice = prompt_choice(
                     "Which browser would you like to install for browser-audio-bridge?",
@@ -651,6 +710,9 @@ def ensure_host_toolchains(
             elif st.key == "codex":
                 ok = install_or_update_codex(update=True)
                 st = detect_codex_status(check_remote=False) if ok else st
+            elif st.key == "playwright-cli":
+                ok = install_or_update_playwright_cli(update=True)
+                st = detect_playwright_cli_status(check_remote=False) if ok else st
             elif st.key == "browser":
                 kind = st.browser_kind or "chromium"
                 ok = install_or_update_browser(host, kind, update=True)
