@@ -134,7 +134,7 @@ media:
     player_name: "Яндекс Станция 2"
     # Preferred Sendspin audio format (set "" to leave Music Assistant default untouched)
     sendspin_preferred_format: "opus:48000:16:2"
-    host_port: 8096
+    host_port: 8096         # bridge mode only (macOS); Linux host-net uses native port 8095
     log_level: "info"
   browser_bridge:
     url: ""                 # empty = compose topology default

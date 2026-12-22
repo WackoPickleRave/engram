@@ -134,6 +134,8 @@ class DeploymentConfig:
                 files.append(REPO_ROOT / "docker-compose.linux.yml")
         else:
             files.append(REPO_ROOT / "docker-compose.hybrid.yml")
+            if host.os_name == "linux":
+                files.append(REPO_ROOT / "docker-compose.hybrid.linux.yml")
         return files
 
 
@@ -342,8 +344,12 @@ def build_host_core_env(
     config_path: Path,
     yaml_data: dict[str, Any],
     dep: DeploymentConfig,
+    host: HostInfo | None = None,
 ) -> dict[str, str]:
     """Build environment variables for running `engram-core` natively on the host."""
+    if host is None:
+        host = HostInfo.detect()
+    is_linux = host.os_name == "linux"
     env = os.environ.copy()
     data_dir = dep.resolved_data_dir()
     state_dir = data_dir / "data"
@@ -384,7 +390,6 @@ def build_host_core_env(
     ma_port = int(_dig(yaml_data, "media", "music_assistant", "host_port", default=8096))
     browser_port = int(_dig(yaml_data, "media", "browser_bridge", "host_port", default=18098))
     bark_port = int(_dig(yaml_data, "notifications", "bark", "host_port", default=8085))
-    announce_host = str(_dig(yaml_data, "server", "announce", "public_host", default="127.0.0.1"))
 
     # Topology defaults (used only when the corresponding URL in engram.yaml is empty)
     env.setdefault("ENGRAM_DEFAULT_ENGRAM_ADMIN_HOST", web_bind)
@@ -392,19 +397,28 @@ def build_host_core_env(
     env.setdefault("ENGRAM_DEFAULT_ENGRAM_ADMIN_PUBLIC_PORT", str(web_port))
     env.setdefault("ENGRAM_DEFAULT_ML_WORKER_URL", "http://127.0.0.1:8093")
     env.setdefault("ENGRAM_DEFAULT_QDRANT_URL", "http://127.0.0.1:6333")
-    env.setdefault("ENGRAM_DEFAULT_MUSIC_ASSISTANT_URL", f"http://127.0.0.1:{ma_port}")
+    # Linux hybrid runs music-assistant with network_mode: host (native port 8095);
+    # macOS hybrid keeps bridge mode on configured host_port (default 8096).
+    if is_linux:
+        ma_url = "http://127.0.0.1:8095"
+        stream_url = f"http://127.0.0.1:{browser_port}/stream.mp3"
+        media_cache_url = f"http://127.0.0.1:{tts_port}"
+    else:
+        ma_url = f"http://127.0.0.1:{ma_port}"
+        stream_url = (
+            "http://browser-audio-bridge:8098/stream.mp3"
+            if dep.effective_browser() == "docker"
+            else f"http://host.docker.internal:{browser_port}/stream.mp3"
+        )
+        media_cache_url = f"http://host.docker.internal:{tts_port}"
+    env.setdefault("ENGRAM_DEFAULT_MUSIC_ASSISTANT_URL", ma_url)
     env.setdefault("ENGRAM_DEFAULT_BROWSER_AUDIO_BRIDGE_URL", f"http://127.0.0.1:{browser_port}")
-    env.setdefault(
-        "ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL",
-        f"http://127.0.0.1:{browser_port}/stream.mp3",
-    )
+    if not env.get("ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL", "").strip():
+        env["ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL"] = stream_url
     env.setdefault("ENGRAM_DEFAULT_BROWSER_CDP_ENDPOINT", "http://127.0.0.1:9222")
     env.setdefault("ENGRAM_DEFAULT_BARK_SERVER_URL", f"http://127.0.0.1:{bark_port}")
     env.setdefault("ENGRAM_DEFAULT_T3_BRIDGE_URL", "http://127.0.0.1:18100")
-    env.setdefault(
-        "ENGRAM_DEFAULT_MEDIA_CACHE_BASE_URL",
-        f"http://{announce_host}:{tts_port}",
-    )
+    env.setdefault("ENGRAM_DEFAULT_MEDIA_CACHE_BASE_URL", media_cache_url)
     env.setdefault("ENGRAM_CORE_INTERNAL_URL", f"http://127.0.0.1:{web_port}")
 
     # Remap container-only default paths (/var/lib/engram, /workspace) to writable host paths

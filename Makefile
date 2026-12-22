@@ -27,7 +27,7 @@ help:
 	@echo "  make codex-login        Sign into ChatGPT subscription inside Docker engram-core"
 	@echo "  make clippy             Run cargo clippy across all Rust crates"
 	@echo "  make compile            Check Rust workspace & Python syntax"
-	@echo "  make test               Run Rust workspace tests, CLI tests & ML worker pytest"
+	@echo "  make test               Run Rust workspace, CLI, browser-bridge & ML worker tests"
 	@echo "  make benchmark          Measure local CPU/ONNX VAD/STT/TTS latencies"
 	@echo "  make hygiene            Check tracked files for accidental secrets/LAN IPs"
 	@echo "  make secrets-check      Alias for make hygiene"
@@ -62,6 +62,7 @@ config-linux:
 config-hybrid:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
 	$(COMPOSE_HYBRID) config -q && echo "docker-compose.yml + docker-compose.hybrid.yml: OK"
+	$(COMPOSE_HYBRID) -f docker-compose.hybrid.linux.yml config -q && echo "docker-compose.yml + docker-compose.hybrid.yml + docker-compose.hybrid.linux.yml: OK"
 
 up: sync-compose-env
 	$(COMPOSE) up -d --build
@@ -107,6 +108,13 @@ compile:
 test:
 	cargo test --workspace
 	$(PYTHON) -m unittest discover -s deploy/cli -p "test_*.py" -v
+	@if [ -x "$(HOME)/.local/share/engram/venvs/browser-bridge/bin/python" ]; then \
+		"$(HOME)/.local/share/engram/venvs/browser-bridge/bin/python" -m unittest discover -s services/browser-audio-bridge -p "test_*.py" -v; \
+	elif $(PYTHON) -c "import aiohttp" >/dev/null 2>&1; then \
+		$(PYTHON) -m unittest discover -s services/browser-audio-bridge -p "test_*.py" -v; \
+	else \
+		echo "Skipping services/browser-audio-bridge tests: aiohttp not installed (no browser-bridge venv or system aiohttp)."; \
+	fi
 	cd services/ml-worker && pytest -v
 
 benchmark:

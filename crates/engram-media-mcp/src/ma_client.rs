@@ -797,7 +797,13 @@ impl MediaServiceClient {
 
         let play_res = self
             .play_url_via_ma(&self.bridge_stream_url, Some(label.unwrap_or("Browser Audio")))
-            .await?;
+            .await
+            .map_err(|err| {
+                anyhow!(
+                    "Failed to start browser audio stream ({}): {err}",
+                    self.bridge_stream_url
+                )
+            })?;
         Ok(json!({
             "ok": play_res["ok"].as_bool().unwrap_or(false),
             "action": "start",

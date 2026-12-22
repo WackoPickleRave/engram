@@ -1,0 +1,8 @@
+# Linux hybrid override: run music-assistant with host networking so it reaches
+# host browser-audio-bridge (127.0.0.1:18098) and media cache (127.0.0.1:18095)
+# over loopback without Docker-bridge NAT or extra UFW rules.
+services:
+  music-assistant:
+    network_mode: host
+    ports: !reset []
+    extra_hosts: !reset []

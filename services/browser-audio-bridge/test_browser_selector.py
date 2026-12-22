@@ -228,27 +228,32 @@ class BrowserSelectorAndVncTests(AioHTTPTestCase):
         mgr._save_engine_state("brave")
         mgr._active_engine = "brave"
 
-        with self.assertRaises(RuntimeError) as ctx:
-            await mgr.select_engine("chromium")
-        self.assertIn("FINAL_ERR_TAIL", str(ctx.exception))
-        # state.json and _active_engine must remain "brave"
-        self.assertEqual(mgr._active_engine, "brave")
-        self.assertEqual(mgr._load_saved_engine(), "brave")
-        await mgr.shutdown()
+        orig_cdp = bridge_server._check_cdp_ready
+        bridge_server._check_cdp_ready = lambda *_a, **_kw: asyncio.sleep(0, result=False)
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                await mgr.select_engine("chromium")
+            self.assertIn("FINAL_ERR_TAIL", str(ctx.exception))
+            # state.json and _active_engine must remain "brave"
+            self.assertEqual(mgr._active_engine, "brave")
+            self.assertEqual(mgr._load_saved_engine(), "brave")
+            await mgr.shutdown()
 
-        # 2. HTTP /browser/select returns 500 when CDP fails (never 200 OK)
-        app_fail = bridge_server.create_app(
-            bridge_server.BrowserSessionManager(
-                profiles_dir=self.profiles_dir / "fail_http",
-                engine_binaries={"chromium": str(noisy_bin), "brave": None, "chrome": None},
-                auto_start_browser=False,
-            ),
-            novnc_dir=self.novnc_dir,
-        )
-        from aiohttp.test_utils import TestClient, TestServer
-        async with TestClient(TestServer(app_fail)) as c:
-            resp = await c.post("/browser/select", json={"engine": "chromium"})
-            self.assertEqual(resp.status, 500)
+            # 2. HTTP /browser/select returns 500 when CDP fails (never 200 OK)
+            app_fail = bridge_server.create_app(
+                bridge_server.BrowserSessionManager(
+                    profiles_dir=self.profiles_dir / "fail_http",
+                    engine_binaries={"chromium": str(noisy_bin), "brave": None, "chrome": None},
+                    auto_start_browser=False,
+                ),
+                novnc_dir=self.novnc_dir,
+            )
+            from aiohttp.test_utils import TestClient, TestServer
+            async with TestClient(TestServer(app_fail)) as c:
+                resp = await c.post("/browser/select", json={"engine": "chromium"})
+                self.assertEqual(resp.status, 500)
+        finally:
+            bridge_server._check_cdp_ready = orig_cdp
 
         # 3. Process group killpg on shutdown
         child_pid_file = self.root / "child.pid"
@@ -272,6 +277,12 @@ class BrowserSelectorAndVncTests(AioHTTPTestCase):
             child_pid = int(child_pid_file.read_text().strip())
             await mgr_pg.shutdown()
             self.assertIsNone(mgr_pg._browser_stderr_task)
+            for _ in range(25):
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                await asyncio.sleep(0.02)
             with self.assertRaises(ProcessLookupError):
                 os.kill(child_pid, 0)
         finally:

@@ -837,3 +837,244 @@ async fn test_music_knowledge_tools_fusion_cache_and_queue_mode() {
     assert_eq!(q_rpc["result"]["isError"], false);
     assert_eq!(*last_queue_option.lock().await, "add");
 }
+
+#[tokio::test]
+async fn test_browser_audio_start_variants_and_ma_error_code_3_diagnostics() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct MockState {
+        played_media: Mutex<Vec<String>>,
+        opened_urls: Mutex<Vec<String>>,
+        stops: AtomicUsize,
+    }
+
+    let state = Arc::new(MockState::default());
+
+    // Mock Music Assistant API (Linux network_mode: host): rejects unreachable stream URLs
+    // with HTTP 400 error_code=3 and accepts the host loopback browser stream URL.
+    let ma_router = Router::new()
+        .route(
+            "/api",
+            post(|State(st): State<Arc<MockState>>, Json(body): Json<Value>| async move {
+                let cmd = body["command"].as_str().unwrap_or("");
+                let msg_id = body["message_id"].as_str().unwrap_or("f614c78e4f");
+                let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+                match cmd {
+                    "players/all" => (
+                        StatusCode::OK,
+                        Json(json!({
+                            "result": [{
+                                "player_id": "plb6d9af2d8228",
+                                "display_name": "Яндекс Станция 2",
+                                "available": true,
+                                "state": "idle",
+                                "provider": "sendspin",
+                                "volume_level": 50
+                            }]
+                        })),
+                    ),
+                    "player_queues/play_media" => {
+                        let media = args["media"].as_str().unwrap_or("").to_string();
+                        st.played_media.lock().await.push(media.clone());
+                        if media != "http://127.0.0.1:18098/stream.mp3" {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({
+                                    "message_id": msg_id,
+                                    "error_code": 3,
+                                    "details": "The data provided is invalid or could not be processed.",
+                                    "data": null
+                                })),
+                            );
+                        }
+                        (StatusCode::OK, Json(json!({ "result": { "ok": true } })))
+                    }
+                    "players/cmd/stop" => {
+                        st.stops.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, Json(json!({ "result": { "ok": true } })))
+                    }
+                    _ => (StatusCode::OK, Json(json!({ "result": { "ok": true } }))),
+                }
+            }),
+        )
+        .with_state(Arc::clone(&state));
+
+    let ma_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ma_port = ma_listener.local_addr().unwrap().port();
+    let ma_task = tokio::spawn(async move {
+        let _ = axum::serve(ma_listener, ma_router).await;
+    });
+
+    // Mock Browser Audio Bridge on host loopback
+    let br_router = Router::new()
+        .route(
+            "/status",
+            get(|| async {
+                Json(json!({
+                    "status": "ok",
+                    "ffmpeg_available": true,
+                    "sink": "engram_browser",
+                    "active_streams": 0,
+                    "browser_open": true
+                }))
+            }),
+        )
+        .route(
+            "/session/open",
+            post(|State(st): State<Arc<MockState>>, Json(body): Json<Value>| async move {
+                st.opened_urls
+                    .lock()
+                    .await
+                    .push(body["url"].as_str().unwrap_or("").to_string());
+                Json(json!({
+                    "ok": true,
+                    "browser_open": true,
+                    "active_url": body["url"]
+                }))
+            }),
+        )
+        .route(
+            "/session/stop",
+            post(|| async {
+                Json(json!({
+                    "ok": true,
+                    "ffmpeg_available": true,
+                    "sink": "engram_browser",
+                    "active_streams": 0,
+                    "browser_open": false
+                }))
+            }),
+        )
+        .with_state(Arc::clone(&state));
+
+    let br_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let br_port = br_listener.local_addr().unwrap().port();
+    let br_task = tokio::spawn(async move {
+        let _ = axum::serve(br_listener, br_router).await;
+    });
+
+    // Mock engram-core keeping playback mode = "browser"
+    let core_router = Router::new().route(
+        "/internal/media/playback-mode",
+        get(|| async {
+            Json(json!({
+                "mode": "browser",
+                "browser_music_service": "youtube_music",
+                "service_url": "https://music.youtube.com"
+            }))
+        }),
+    );
+    let core_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let core_port = core_listener.local_addr().unwrap().port();
+    let core_task = tokio::spawn(async move {
+        let _ = axum::serve(core_listener, core_router).await;
+    });
+
+    let yt_url = "https://music.youtube.com/watch?v=m_ZeOmmE_ec&list=OLAK5uy_klOpTGZnBGXOWZgl35GGjxv9IFgQOhSpI";
+    let unreachable_stream_url = "http://127.0.0.1:19999/unreachable.mp3";
+    let stream_url = "http://127.0.0.1:18098/stream.mp3";
+
+    // A. Unreachable stream_url reproduces HTTP 400 error_code=3 across all start variants,
+    // while stop succeeds, and the error surfaces the failing stream_url for diagnosis.
+    let failing_client = Arc::new(
+        MediaServiceClient::new(
+            format!("http://127.0.0.1:{ma_port}"),
+            "ma-tok".into(),
+            "Яндекс Станция 2".into(),
+            format!("http://127.0.0.1:{br_port}"),
+            unreachable_stream_url.into(),
+        )
+        .unwrap()
+        .with_core_auth(format!("http://127.0.0.1:{core_port}"), String::new()),
+    );
+    let failing_srv = MediaMcpServer::new(Arc::clone(&failing_client));
+
+    let stop_rpc = failing_srv
+        .handle_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": { "name": "media_play_browser_audio", "arguments": { "action": "stop" } }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(stop_rpc["result"]["isError"], false);
+
+    for (id, args) in [
+        (201, json!({ "action": "start", "label": "Crystal Castles" })),
+        (202, json!({ "action": "start" })),
+        (203, json!({ "action": "start", "url": yt_url })),
+    ] {
+        let rpc = failing_srv
+            .handle_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "media_play_browser_audio", "arguments": args }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rpc["result"]["isError"], true);
+        let raw_text = rpc["result"]["content"][0]["text"].as_str().unwrap_or("");
+        let inner: Value = serde_json::from_str(raw_text).unwrap();
+        let err_msg = inner["error"].as_str().unwrap_or("");
+        assert!(
+            err_msg.contains("\"error_code\":3"),
+            "expected MA error_code 3, got: {err_msg}"
+        );
+        assert!(
+            err_msg.contains(unreachable_stream_url),
+            "error should include failing stream_url for diagnosis, got: {err_msg}"
+        );
+    }
+
+    // B. Production loopback stream_url succeeds across all start/stop variants while mode stays browser.
+    state.played_media.lock().await.clear();
+    let working_client = Arc::new(
+        MediaServiceClient::new(
+            format!("http://127.0.0.1:{ma_port}"),
+            "ma-tok".into(),
+            "Яндекс Станция 2".into(),
+            format!("http://127.0.0.1:{br_port}"),
+            stream_url.into(),
+        )
+        .unwrap()
+        .with_core_auth(format!("http://127.0.0.1:{core_port}"), String::new()),
+    );
+    let working_srv = MediaMcpServer::new(Arc::clone(&working_client));
+    assert_eq!(working_client.fetch_playback_settings().await.mode, "browser");
+
+    for (id, args) in [
+        (210, json!({ "action": "start", "label": "Crystal Castles" })),
+        (211, json!({ "action": "start" })),
+        (212, json!({ "action": "stop" })),
+        (213, json!({ "action": "start" })),
+        (214, json!({ "action": "start", "url": yt_url })),
+    ] {
+        let rpc = working_srv
+            .handle_rpc(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "media_play_browser_audio", "arguments": args }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rpc["result"]["isError"], false, "call {id} failed: {rpc}");
+        let inner: Value =
+            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["ok"], true);
+    }
+
+    let played = state.played_media.lock().await.clone();
+    assert_eq!(
+        played,
+        vec![stream_url, stream_url, stream_url, stream_url]
+    );
+
+    ma_task.abort();
+    br_task.abort();
+    core_task.abort();
+}

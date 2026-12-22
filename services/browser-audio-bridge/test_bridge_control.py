@@ -93,6 +93,12 @@ class _FakeBrowser:
 
 
 class BridgeControlTests(AioHTTPTestCase):
+    def setUp(self) -> None:
+        cdp_patch = mock.patch.dict(os.environ, {"BROWSER_CDP_PROXY_ENABLED": "0"})
+        cdp_patch.start()
+        self.addCleanup(cdp_patch.stop)
+        super().setUp()
+
     async def get_application(self):
         async def ok_pulse():
             return True, "engram_browser.monitor active"
@@ -668,42 +674,35 @@ class BridgeControlTests(AioHTTPTestCase):
                 auto_start_browser=False,
             )
             app = bridge_server.create_app(manager=mgr)
-            prev_cdp = os.environ.get("BROWSER_CDP_PROXY_ENABLED")
-            os.environ["BROWSER_CDP_PROXY_ENABLED"] = "0"
-            try:
-                with mock.patch("bridge_server.shutil.which", return_value=str(stub_ffmpeg)):
-                    async with TestClient(TestServer(app)) as client:
-                        resp = await client.get("/stream.flac")
-                        self.assertEqual(resp.status, 200)
-                        self.assertEqual(resp.headers.get("Content-Type"), "audio/flac")
-                        self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
-                        body = await resp.read()
-                        self.assertEqual(body, b"fLaC-stub-audio-bytes")
-                        self.assertEqual(mgr.active_streams, 0)
-                        recorded = args_log.read_text(encoding="utf-8").splitlines()
-                        self.assertIn("-compression_level", recorded)
-                        self.assertIn("1152", recorded)
+            with mock.patch("bridge_server.shutil.which", return_value=str(stub_ffmpeg)):
+                async with TestClient(TestServer(app)) as client:
+                    resp = await client.get("/stream.flac")
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "audio/flac")
+                    self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+                    body = await resp.read()
+                    self.assertEqual(body, b"fLaC-stub-audio-bytes")
+                    self.assertEqual(mgr.active_streams, 0)
+                    recorded = args_log.read_text(encoding="utf-8").splitlines()
+                    self.assertIn("-compression_level", recorded)
+                    self.assertIn("1152", recorded)
 
-                        resp_mp3 = await client.get("/stream.mp3")
-                        self.assertEqual(resp_mp3.status, 200)
-                        self.assertEqual(resp_mp3.headers.get("Content-Type"), "audio/mpeg")
-                        self.assertEqual(resp_mp3.headers.get("Cache-Control"), "no-store")
-                        recorded_mp3 = args_log.read_text(encoding="utf-8").splitlines()
-                        self.assertIn("-write_xing", recorded_mp3)
-                        self.assertNotIn("-reservoir", recorded_mp3)
+                    resp_mp3 = await client.get("/stream.mp3")
+                    self.assertEqual(resp_mp3.status, 200)
+                    self.assertEqual(resp_mp3.headers.get("Content-Type"), "audio/mpeg")
+                    self.assertEqual(resp_mp3.headers.get("Cache-Control"), "no-store")
+                    await resp_mp3.read()
+                    recorded_mp3 = args_log.read_text(encoding="utf-8").splitlines()
+                    self.assertIn("-write_xing", recorded_mp3)
+                    self.assertNotIn("-reservoir", recorded_mp3)
 
-                        # Max streams limit (429)
-                        self.assertTrue(mgr.try_acquire_stream())
-                        try:
-                            resp_429 = await client.get("/stream.flac")
-                            self.assertEqual(resp_429.status, 429)
-                        finally:
-                            mgr.release_stream()
-            finally:
-                if prev_cdp is None:
-                    os.environ.pop("BROWSER_CDP_PROXY_ENABLED", None)
-                else:
-                    os.environ["BROWSER_CDP_PROXY_ENABLED"] = prev_cdp
+                    # Max streams limit (429)
+                    self.assertTrue(mgr.try_acquire_stream())
+                    try:
+                        resp_429 = await client.get("/stream.flac")
+                        self.assertEqual(resp_429.status, 429)
+                    finally:
+                        mgr.release_stream()
 
     async def test_ffmpeg_stderr_warning_logging_filtering_and_rate_limit(self) -> None:
         reader = asyncio.StreamReader()

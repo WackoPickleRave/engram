@@ -470,7 +470,8 @@ def _offer_ufw_lan_ports(config_path: Path, host: HostInfo) -> None:
     data = load_yaml_file(config_path)
     tts_port = int(_dig_yaml(data, "server", "tts", "public_port", default=18095) or 18095)
     web_port = int(_dig_yaml(data, "server", "web", "public_port", default=18099) or 18099)
-    ma_port = int(_dig_yaml(data, "media", "music_assistant", "host_port", default=8096) or 8096)
+    # Linux runs music-assistant with network_mode: host (native port 8095).
+    ma_port = 8095
     subnet = lan_subnet_for_ip(detect_lan_ip())
     ports = [
         (tts_port, "ENGRAM LAN TTS"),
@@ -1015,7 +1016,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if not bin_path:
             print("ERROR: `engram-core` binary not found. Run `./engram build` first.", file=sys.stderr)
             return 1
-        env = build_host_core_env(config_path, yaml_data, dep)
+        env = build_host_core_env(config_path, yaml_data, dep, host=HostInfo.detect())
         os.execvpe(str(bin_path), [str(bin_path)], env)
 
     if service == "browser":
@@ -1065,7 +1066,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     web_port = int(yaml_data.get("server", {}).get("web", {}).get("public_port", 18099) or 18099)
     tts_port = int(yaml_data.get("server", {}).get("tts", {}).get("public_port", 18095) or 18095)
     browser_port = int(yaml_data.get("media", {}).get("browser_bridge", {}).get("host_port", 18098) or 18098)
-    ma_port = int(yaml_data.get("media", {}).get("music_assistant", {}).get("host_port", 8096) or 8096)
+    ma_port = (
+        8095
+        if host.os_name == "linux"
+        else int(yaml_data.get("media", {}).get("music_assistant", {}).get("host_port", 8096) or 8096)
+    )
     bark_port = int(yaml_data.get("notifications", {}).get("bark", {}).get("host_port", 8085) or 8085)
 
     rows: list[tuple[str, str, str, str]] = [

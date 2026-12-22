@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from deploy.cli import engram_cli, system as cli_system
 from deploy.cli.config_store import (
     DeploymentConfig,
     HostInfo,
+    REPO_ROOT,
+    build_host_browser_env,
     build_host_core_env,
     load_yaml_file,
     parse_deployment_config,
     update_yaml_scalars,
     upsert_deployment_section,
 )
+from sync_compose_env import _fallback_parse_yaml  # type: ignore[import-not-found]
 
 
 class DeploymentTopologyTests(unittest.TestCase):
@@ -67,11 +74,26 @@ class DeploymentTopologyTests(unittest.TestCase):
 
     def test_compose_files_selection(self) -> None:
         linux_x64 = HostInfo(os_name="linux", arch="x86_64", docker_arch="amd64", is_ubuntu_debian=True)
+        mac_arm = HostInfo(os_name="darwin", arch="arm64", docker_arch="arm64", is_ubuntu_debian=False)
         hybrid = DeploymentConfig(mode="hybrid")
         full_docker = DeploymentConfig(mode="docker")
 
-        self.assertEqual([p.name for p in hybrid.compose_files(linux_x64)], ["docker-compose.yml", "docker-compose.hybrid.yml"])
-        self.assertEqual([p.name for p in full_docker.compose_files(linux_x64)], ["docker-compose.yml", "docker-compose.linux.yml"])
+        self.assertEqual(
+            [p.name for p in hybrid.compose_files(linux_x64)],
+            ["docker-compose.yml", "docker-compose.hybrid.yml", "docker-compose.hybrid.linux.yml"],
+        )
+        self.assertEqual(
+            [p.name for p in hybrid.compose_files(mac_arm)],
+            ["docker-compose.yml", "docker-compose.hybrid.yml"],
+        )
+        self.assertEqual(
+            [p.name for p in full_docker.compose_files(linux_x64)],
+            ["docker-compose.yml", "docker-compose.linux.yml"],
+        )
+        self.assertEqual(
+            [p.name for p in full_docker.compose_files(mac_arm)],
+            ["docker-compose.yml"],
+        )
 
     def test_upsert_deployment_section_preserves_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -182,6 +204,195 @@ class DeploymentTopologyTests(unittest.TestCase):
             self.assertEqual(parsed["station"]["esphome_port"], 6054)
             self.assertEqual(parsed["server"]["web"]["public_port"], 80)
             self.assertEqual(parsed["codex"]["working_model"], "gpt-5.4")
+
+    def test_hybrid_host_core_env_linux_and_macos(self) -> None:
+        linux_x64 = HostInfo(os_name="linux", arch="x86_64", docker_arch="amd64", is_ubuntu_debian=True)
+        mac_arm = HostInfo(os_name="darwin", arch="arm64", docker_arch="arm64", is_ubuntu_debian=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "state"
+            cfg_path = Path(tmp) / "engram.yaml"
+            cfg_path.write_text("station:\n  ip: '127.0.0.1'\n", encoding="utf-8")
+            yaml_data = {
+                "server": {"tts": {"public_port": 18095}, "announce": {"public_host": "192.0.2.10"}},
+                "media": {
+                    "playback_mode": "browser",
+                    "music_assistant": {"host_port": 8096},
+                    "browser_bridge": {"host_port": 18098},
+                },
+            }
+
+            # Linux hybrid: host-networked MA reaches both host and Docker browser bridges via loopback
+            for browser_mode in ("host", "docker"):
+                dep = DeploymentConfig(mode="hybrid", core="host", browser=browser_mode, data_dir=str(data_dir))
+                with patch.dict(os.environ, {}, clear=True):
+                    core_env = build_host_core_env(cfg_path, yaml_data, dep, host=linux_x64)
+                self.assertEqual(core_env["ENGRAM_DEFAULT_MUSIC_ASSISTANT_URL"], "http://127.0.0.1:8095")
+                self.assertEqual(core_env["ENGRAM_DEFAULT_BROWSER_AUDIO_BRIDGE_URL"], "http://127.0.0.1:18098")
+                self.assertEqual(
+                    core_env["ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL"],
+                    "http://127.0.0.1:18098/stream.mp3",
+                )
+                self.assertEqual(core_env["ENGRAM_DEFAULT_MEDIA_CACHE_BASE_URL"], "http://127.0.0.1:18095")
+
+            # macOS hybrid: bridge-mode MA uses configured host_port and Docker/host.docker.internal URLs
+            for browser_mode, expected_stream in (
+                ("host", "http://host.docker.internal:18098/stream.mp3"),
+                ("docker", "http://browser-audio-bridge:8098/stream.mp3"),
+            ):
+                dep = DeploymentConfig(mode="hybrid", core="host", browser=browser_mode, data_dir=str(data_dir))
+                with patch.dict(os.environ, {}, clear=True):
+                    core_env = build_host_core_env(cfg_path, yaml_data, dep, host=mac_arm)
+                self.assertEqual(core_env["ENGRAM_DEFAULT_MUSIC_ASSISTANT_URL"], "http://127.0.0.1:8096")
+                self.assertEqual(core_env["ENGRAM_DEFAULT_BROWSER_AUDIO_BRIDGE_URL"], "http://127.0.0.1:18098")
+                self.assertEqual(core_env["ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL"], expected_stream)
+                self.assertEqual(
+                    core_env["ENGRAM_DEFAULT_MEDIA_CACHE_BASE_URL"],
+                    "http://host.docker.internal:18095",
+                )
+
+            # Empty/whitespace stream URL env var is populated with OS-appropriate default
+            dep_host = DeploymentConfig(mode="hybrid", core="host", browser="host", data_dir=str(data_dir))
+            for host_info, expected_stream in (
+                (linux_x64, "http://127.0.0.1:18098/stream.mp3"),
+                (mac_arm, "http://host.docker.internal:18098/stream.mp3"),
+            ):
+                with patch.dict(os.environ, {"ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL": "   "}, clear=True):
+                    blank_core_env = build_host_core_env(cfg_path, yaml_data, dep_host, host=host_info)
+                self.assertEqual(blank_core_env["ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL"], expected_stream)
+
+            # Host browser bridge binds strictly to loopback (no docker0 exposure)
+            with patch.dict(os.environ, {}, clear=True):
+                browser_env = build_host_browser_env(cfg_path, yaml_data, dep_host)
+            self.assertEqual(browser_env["BRIDGE_HOST"], "127.0.0.1")
+
+    def test_linux_and_hybrid_compose_music_assistant_modes(self) -> None:
+        # Fallback parser handles Compose's `!reset []` tag cleanly
+        hybrid_text = (REPO_ROOT / "docker-compose.hybrid.yml").read_text(encoding="utf-8")
+        hybrid = _fallback_parse_yaml(hybrid_text)
+        hybrid_linux = _fallback_parse_yaml(
+            (REPO_ROOT / "docker-compose.hybrid.linux.yml").read_text(encoding="utf-8")
+        )
+        linux = _fallback_parse_yaml((REPO_ROOT / "docker-compose.linux.yml").read_text(encoding="utf-8"))
+
+        # Base hybrid override keeps bridge mode + host.docker.internal for macOS
+        hybrid_ma = hybrid["services"]["music-assistant"]
+        self.assertNotIn("network_mode", hybrid_ma)
+        self.assertIn("extra_hosts", hybrid_ma)
+        self.assertIn("host.docker.internal:host-gateway", hybrid_text.split("  music-assistant:", 1)[1])
+
+        # Linux overrides (hybrid + full-Docker) switch music-assistant to host networking
+        for name, compose in (
+            ("docker-compose.hybrid.linux.yml", hybrid_linux),
+            ("docker-compose.linux.yml", linux),
+        ):
+            ma = compose["services"]["music-assistant"]
+            self.assertEqual(ma.get("network_mode"), "host", msg=name)
+            self.assertEqual(ma.get("ports"), "!reset []", msg=name)
+
+        self.assertEqual(hybrid_linux["services"]["music-assistant"].get("extra_hosts"), "!reset []")
+        self.assertNotIn("extra_hosts", linux["services"]["music-assistant"])
+
+        core_env = linux["services"]["engram-core"]["environment"]
+        self.assertEqual(core_env["ENGRAM_DEFAULT_MUSIC_ASSISTANT_URL"], "http://127.0.0.1:8095")
+        self.assertEqual(
+            core_env["ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL"],
+            "http://127.0.0.1:${BROWSER_BRIDGE_HOST_PORT:-18098}/stream.mp3",
+        )
+        self.assertEqual(
+            core_env["ENGRAM_DEFAULT_MEDIA_CACHE_BASE_URL"],
+            "http://127.0.0.1:${ENGRAM_PUBLIC_PORT:-18095}",
+        )
+
+    def test_render_systemd_unit_orders_only_core_after_docker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dep = DeploymentConfig(mode="hybrid", data_dir=tmp)
+            cfg = Path(tmp) / "engram.yaml"
+            browser_unit = cli_system.render_systemd_unit("browser", cfg, dep)
+            core_unit = cli_system.render_systemd_unit("core", cfg, dep)
+            t3_unit = cli_system.render_systemd_unit("t3-bridge", cfg, dep)
+            self.assertIn("After=network-online.target\n", browser_unit)
+            self.assertIn("After=network-online.target engram-docker.service\n", core_unit)
+            self.assertIn("After=network-online.target\n", t3_unit)
+
+    def test_ufw_offer_opens_lan_ports_with_ma_8095_and_no_docker_bridge_rules(self) -> None:
+        linux_x64 = HostInfo(os_name="linux", arch="x86_64", docker_arch="amd64", is_ubuntu_debian=True)
+
+        def run_offer(yaml_text: str) -> list[tuple[list[tuple[int, str]], str]]:
+            calls: list[tuple[list[tuple[int, str]], str]] = []
+
+            def fake_configure(ports, subnet):
+                calls.append((list(ports), subnet))
+                return True
+
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = Path(tmp) / "engram.yaml"
+                cfg.write_text(yaml_text, encoding="utf-8")
+                with (
+                    patch.object(engram_cli, "ufw_is_enabled", return_value=True),
+                    patch.object(engram_cli, "detect_lan_ip", return_value="192.0.2.10"),
+                    patch.object(engram_cli, "_prompt_bool", return_value=True),
+                    patch.object(engram_cli, "configure_ufw_lan_ports", side_effect=fake_configure),
+                ):
+                    engram_cli._offer_ufw_lan_ports(cfg, linux_x64)
+            return calls
+
+        for mode in ("hybrid", "docker"):
+            yaml_text = (
+                "deployment:\n"
+                f'  mode: "{mode}"\n'
+                "server:\n"
+                "  tts:\n"
+                "    public_port: 18095\n"
+                "  web:\n"
+                "    public_port: 18099\n"
+                "media:\n"
+                "  music_assistant:\n"
+                "    host_port: 8096\n"
+            )
+            calls = run_offer(yaml_text)
+            self.assertEqual(len(calls), 1)
+            ports, subnet = calls[0]
+            self.assertEqual(subnet, "192.0.2.0/24")
+            self.assertEqual(
+                ports,
+                [
+                    (18095, "ENGRAM LAN TTS"),
+                    (18099, "ENGRAM Web UI"),
+                    (8095, "ENGRAM Music Assistant"),
+                ],
+            )
+            self.assertFalse(any(s == "172.16.0.0/12" for _, s in calls))
+
+    def test_status_reports_ma_port_8095_on_linux_and_host_port_on_macos(self) -> None:
+        linux_x64 = HostInfo(os_name="linux", arch="x86_64", docker_arch="amd64", is_ubuntu_debian=True)
+        mac_arm = HostInfo(os_name="darwin", arch="arm64", docker_arch="arm64", is_ubuntu_debian=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "engram.yaml"
+            for mode in ("hybrid", "docker"):
+                cfg.write_text(
+                    "deployment:\n"
+                    f'  mode: "{mode}"\n'
+                    "media:\n"
+                    "  music_assistant:\n"
+                    "    host_port: 8096\n",
+                    encoding="utf-8",
+                )
+                for host_info, expected_url in (
+                    (linux_x64, "http://127.0.0.1:8095"),
+                    (mac_arm, "http://127.0.0.1:8096"),
+                ):
+                    buf = io.StringIO()
+                    with (
+                        patch.object(engram_cli.HostInfo, "detect", return_value=host_info),
+                        patch.object(engram_cli, "docker_container_status", return_value="running"),
+                        patch.object(engram_cli, "_host_service_status", return_value="stopped"),
+                        contextlib.redirect_stdout(buf),
+                    ):
+                        rc = engram_cli.cmd_status(argparse.Namespace(config=str(cfg)))
+                    self.assertEqual(rc, 0, msg=f"mode={mode} os={host_info.os_name}")
+                    self.assertIn(expected_url, buf.getvalue(), msg=f"mode={mode} os={host_info.os_name}")
 
 
 if __name__ == "__main__":

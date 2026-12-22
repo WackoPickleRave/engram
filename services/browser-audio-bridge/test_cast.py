@@ -292,7 +292,9 @@ def _bmff_box(box_type: bytes, payload: bytes) -> bytes:
 class TestCastManagerAndAuth(AioHTTPTestCase):
     async def get_application(self):
         self._old_token = os.environ.get("ENGRAM_ADMIN_TOKEN")
+        self._old_cdp_proxy = os.environ.get("BROWSER_CDP_PROXY_ENABLED")
         os.environ["ENGRAM_ADMIN_TOKEN"] = "test-secret-token"
+        os.environ["BROWSER_CDP_PROXY_ENABLED"] = "0"
         self.cast_mgr = cast_controller.CastManager()
         return bridge_server.create_app(cast_manager=self.cast_mgr)
 
@@ -302,6 +304,10 @@ class TestCastManagerAndAuth(AioHTTPTestCase):
             os.environ.pop("ENGRAM_ADMIN_TOKEN", None)
         else:
             os.environ["ENGRAM_ADMIN_TOKEN"] = self._old_token
+        if self._old_cdp_proxy is None:
+            os.environ.pop("BROWSER_CDP_PROXY_ENABLED", None)
+        else:
+            os.environ["BROWSER_CDP_PROXY_ENABLED"] = self._old_cdp_proxy
 
     async def test_cast_endpoints_require_auth(self) -> None:
         resp = await self.client.get("/cast/status")
