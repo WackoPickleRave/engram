@@ -369,7 +369,7 @@ def _render_migrated_opencode_block(legacy: dict[str, Any]) -> str:
     working_model = raw_model if raw_model.lower().startswith("qwen") else "qwen3.8-omni-flash"
 
     raw_effort = str(legacy.get("interactive_effort") or "low").strip().lower()
-    interactive_effort = raw_effort if raw_effort in {"none", "low", "medium", "high"} else "low"
+    interactive_effort = raw_effort if raw_effort in {"low", "medium", "high"} else "low"
 
     raw_reasoning = str(legacy.get("reasoning_summary") or "concise").strip().lower()
     reasoning_summary = raw_reasoning if raw_reasoning in {"none", "concise", "auto", "detailed"} else "concise"
@@ -424,7 +424,7 @@ def _render_migrated_opencode_block(legacy: dict[str, Any]) -> str:
         f"  interactive_effort: {_format_yaml_scalar(interactive_effort)}\n",
         '  tool_choice: "auto"\n',
         f"  reasoning_summary: {_format_yaml_scalar(reasoning_summary)} # none | concise | auto | detailed\n",
-        f"  permission_mode: {_format_yaml_scalar(permission_mode)} # allow | ask | deny\n",
+        f"  permission_mode: {_format_yaml_scalar(permission_mode)} # allow | ask | read-only\n",
         f"  tool_progress_feedback_sec: {_format_yaml_scalar(tool_progress_val)}\n",
         f"  approval_timeout_sec: {_format_yaml_scalar(approval_timeout_val)}\n",
         f"  mock_mode: {_format_yaml_scalar(mock_mode)}\n",
@@ -467,7 +467,7 @@ def migrate_legacy_config(config_path: Path) -> bool:
             scalar_updates[("voice", "realtime", "model")] = "qwen3.8-omni-flash-realtime"
         if "ws_url" not in rt:
             scalar_updates[("voice", "realtime", "ws_url")] = ""
-        if "turn_detection" not in rt or not str(rt.get("turn_detection") or "").strip():
+        if str(rt.get("turn_detection") or "").strip() not in {"semantic_vad", "server_vad"}:
             scalar_updates[("voice", "realtime", "turn_detection")] = "semantic_vad"
         if str(rt.get("voice") or "").strip() in {"", "marin"}:
             scalar_updates[("voice", "realtime", "voice")] = "Tina"

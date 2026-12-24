@@ -143,6 +143,12 @@ class ToolchainTests(unittest.TestCase):
             self.assertFalse(toolchains.has_opencode_api_key({"opencode": {"api_key": "   "}}))
             self.assertTrue(toolchains.has_opencode_api_key({"opencode": {"api_key": "sk-test"}}))
 
+        with mock.patch.dict("os.environ", {"OPENCODE_API_KEY": "sk-oc"}, clear=True):
+            self.assertTrue(toolchains.has_opencode_api_key({}))
+
+        with mock.patch.dict("os.environ", {"OPENCODE_API_KEY": "   "}, clear=True):
+            self.assertFalse(toolchains.has_opencode_api_key({}))
+
         with mock.patch.dict("os.environ", {"OPENCODE_PROVIDER_API_KEY": "sk-env"}, clear=True):
             self.assertTrue(toolchains.has_opencode_api_key({}))
 

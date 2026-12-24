@@ -587,7 +587,10 @@ def install_or_update_browser(host: HostInfo, browser_kind: str, *, update: bool
 
 def has_opencode_api_key(yaml_data: dict[str, Any] | None = None) -> bool:
     """Return True if an OpenCode/Qwen provider API key is configured in env or engram.yaml."""
-    if os.environ.get("OPENCODE_PROVIDER_API_KEY", "").strip() or os.environ.get("DASHSCOPE_API_KEY", "").strip():
+    if any(
+        os.environ.get(var, "").strip()
+        for var in ("OPENCODE_API_KEY", "OPENCODE_PROVIDER_API_KEY", "DASHSCOPE_API_KEY")
+    ):
         return True
     if isinstance(yaml_data, dict):
         oc = yaml_data.get("opencode")

@@ -16,6 +16,8 @@ import type {
   LogSnapshotPayload,
 } from "@/types/engram";
 
+type LogSource = "core" | "opencode";
+
 type StreamStatus =
   | "connecting"
   | "live"
@@ -75,6 +77,7 @@ export function LogsView({
   token: string;
   onUnauthorized: () => void;
 }) {
+  const [logSource, setLogSource] = useState<LogSource>("core");
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [streamStatus, setStreamStatus] = useState<StreamStatus>("connecting");
   const [serverLogLevel, setServerLogLevel] = useState<string>("");
@@ -122,7 +125,7 @@ export function LogsView({
       );
 
       try {
-        const url = buildApiUrl("/api/logs/stream?source=core&limit=500", demoMode);
+        const url = buildApiUrl(`/api/logs/stream?source=${logSource}&limit=500`, demoMode);
         const res = await fetch(url, {
           method: "GET",
           headers: buildRequestHeaders({ Accept: "text/event-stream" }, token),
@@ -222,7 +225,7 @@ export function LogsView({
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       activeAbort?.abort();
     };
-  }, [demoMode, isDemoActive, token, onUnauthorized, reconnectSeq]);
+  }, [demoMode, isDemoActive, token, onUnauthorized, reconnectSeq, logSource]);
 
   const filteredEntries = useMemo(
     () => filterLogEntries(entries, { minLevel: levelFilter, query: searchQuery }),
@@ -276,6 +279,20 @@ export function LogsView({
     });
   }, []);
 
+  const handleSourceChange = useCallback(
+    (next: LogSource) => {
+      if (next === logSource) return;
+      setEntries([]);
+      setPendingWhilePaused([]);
+      setLaggedCount(0);
+      setStreamError("");
+      setPaused(false);
+      setStreamStatus("connecting");
+      setLogSource(next);
+    },
+    [logSource]
+  );
+
   const handleClearLocal = useCallback(() => {
     setEntries([]);
     setPendingWhilePaused([]);
@@ -310,12 +327,12 @@ export function LogsView({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `engram-core-${stamp}.log`;
+    a.download = `engram-${logSource}-${stamp}.log`;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-  }, [filteredEntries]);
+  }, [filteredEntries, logSource]);
 
   const statusBadge = useMemo(() => {
     if (streamStatus === "unauthorized") {
@@ -354,7 +371,7 @@ export function LogsView({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <Card
-        title="Логи engram-core"
+        title={logSource === "opencode" ? "Логи OpenCode" : "Логи engram-core"}
         style={{
           flex: 1,
           minHeight: 0,
@@ -375,7 +392,17 @@ export function LogsView({
     >
       {/* Controls Bar */}
       <div className="flex shrink-0 flex-wrap items-start gap-x-3 gap-y-2">
-        <div className="order-1 max-w-full shrink-0 overflow-x-auto">
+        <div className="order-1 flex max-w-full shrink-0 flex-wrap items-start gap-2 overflow-x-auto">
+          <Segmented
+            label="Источник"
+            size="s"
+            value={logSource}
+            onChange={(v) => handleSourceChange(v as LogSource)}
+            options={[
+              { value: "core", label: "Core" },
+              { value: "opencode", label: "OpenCode" },
+            ]}
+          />
           <Segmented
             label="Уровень"
             size="s"
@@ -493,7 +520,9 @@ export function LogsView({
                 <div className="flex h-full items-center justify-center text-center text-xs text-[#8c877d]">
                   {entries.length === 0
                     ? streamStatus === "connecting"
-                      ? "Подключение к журналу engram-core…"
+                      ? logSource === "opencode"
+                        ? "Подключение к журналу OpenCode…"
+                        : "Подключение к журналу engram-core…"
                       : "Журнал пуст — новые события появятся автоматически."
                     : "Нет записей, подходящих под текущий фильтр."}
                 </div>
