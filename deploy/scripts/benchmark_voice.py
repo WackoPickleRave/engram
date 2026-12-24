@@ -174,7 +174,7 @@ def main() -> None:
         "--llm-budget-ms",
         type=float,
         default=DEFAULT_ESTIMATED_LLM_FIRST_TOKEN_MS,
-        help="Assumed Codex first-token latency budget (ms) for total E2E estimate",
+        help="Assumed OpenCode/LLM first-token latency budget (ms) for total E2E estimate",
     )
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
     args = parser.parse_args()

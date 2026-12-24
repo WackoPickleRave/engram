@@ -118,7 +118,7 @@ def extract_compose_env(data: dict[str, Any], config_file: str) -> dict[str, str
         ("ENGRAM_ADMIN_PUBLIC_PORT", ("server", "web", "public_port")),
         ("ANNOUNCE_PUBLIC_HOST", ("server", "announce", "public_host")),
         ("BARK_HOST_PORT", ("notifications", "bark", "host_port")),
-        ("ENGRAM_SKILLS_DIR", ("codex", "skills_host_dir")),
+        ("OPENCODE_SKILLS_HOST_DIR", ("opencode", "skills_host_dir")),
         ("MUSIC_ASSISTANT_HOST_PORT", ("media", "music_assistant", "host_port")),
         ("MUSIC_ASSISTANT_LOG_LEVEL", ("media", "music_assistant", "log_level")),
         ("BROWSER_BRIDGE_HOST_PORT", ("media", "browser_bridge", "host_port")),

@@ -1,5 +1,5 @@
 # Hybrid (host-first) Docker Compose override.
-# Used by `./engram` when `engram-core` (web server + API + MCP + Codex) runs natively on the host,
+# Used by `./engram` when `engram-core` (web server + API + MCP + OpenCode) runs natively on the host,
 # while infrastructure services (music-assistant, qdrant, bark, and optionally ml-worker / browser-audio-bridge)
 # run in Docker and bind to loopback so the host `engram-core` reaches them at 127.0.0.1.
 

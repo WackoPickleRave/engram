@@ -15,7 +15,6 @@ FROM --platform=$TARGETPLATFORM rust:1.93-slim-bookworm AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     cmake \
-    libopus-dev \
     libprotobuf-dev \
     pkg-config \
     protobuf-compiler \
@@ -41,8 +40,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     ENGRAM_TTS_HTTP_PORT=8095 \
     ENGRAM_ADMIN_HOST=0.0.0.0 \
     ENGRAM_ADMIN_HTTP_PORT=8099 \
-    CODEX_HOME=/var/lib/engram/codex \
-    CODEX_WORKDIR=/workspace \
+    OPENCODE_HOME=/var/lib/engram/opencode \
+    OPENCODE_WORKDIR=/workspace \
     OBSIDIAN_VAULT_PATH=/var/lib/engram/vault \
     QDRANT_URL=http://engram-qdrant:6333 \
     QDRANT_COLLECTION=engram_memory \
@@ -53,9 +52,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PLAYWRIGHT_CLI_ENABLED=true \
     PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
 
-ARG CODEX_CLI_SPEC=@openai/codex@latest
+ARG OPENCODE_CLI_SPEC=@opencode/cli@latest
 
-# Runtime utilities, Node.js 22 LTS, Codex CLI + Playwright CLI (without browser binaries), and standalone yt-dlp
+# Runtime utilities, Node.js 22 LTS, OpenCode CLI + Playwright CLI (without browser binaries), and standalone yt-dlp
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -63,11 +62,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     gnupg \
     libcap2-bin \
-    libopus0 \
     procps \
+    ripgrep \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
-    && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g ${CODEX_CLI_SPEC} @playwright/cli \
+    && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g "${OPENCODE_CLI_SPEC}" @playwright/cli \
     && npm cache clean --force \
     && arch="$(uname -m)" \
     && if [ "$arch" = "aarch64" ]; then \
@@ -81,7 +80,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN groupadd --gid 1000 engram \
     && useradd --uid 1000 --gid engram --create-home --shell /bin/bash engram \
-    && mkdir -p /app/web /app/core/config /workspace /var/lib/engram/codex /var/lib/engram/data /var/lib/engram/vault /var/lib/engram/skills /var/lib/engram/models/hf /var/lib/engram/models/xdg /home/engram/.cache /usr/local/share/engram/skills \
+    && mkdir -p /app/web /app/core/config /workspace /var/lib/engram/opencode /var/lib/engram/data /var/lib/engram/vault /var/lib/engram/skills /var/lib/engram/models/hf /var/lib/engram/models/xdg /home/engram/.cache /usr/local/share/engram/skills \
     && ln -sfn /var/lib/engram/models/hf /home/engram/.cache/huggingface \
     && ln -sfn /var/lib/engram/vault /workspace/vault \
     && chown -R engram:engram /app /workspace /var/lib/engram /home/engram/.cache /usr/local/share/engram
@@ -94,7 +93,6 @@ COPY --from=builder /src/target/release/engram-memory-mcp /usr/local/bin/engram-
 COPY --from=builder /src/target/release/engram-tasks-mcp /usr/local/bin/engram-tasks-mcp
 COPY --from=builder /src/target/release/engram-t3 /usr/local/bin/engram-t3
 COPY --from=web-builder /web/dist /app/web/dist
-COPY core/config/codex_config.toml.template /app/core/config/codex_config.toml.template
 
 RUN chown -R engram:engram /app && (setcap cap_net_bind_service=+ep /usr/local/bin/engram-core || true)
 

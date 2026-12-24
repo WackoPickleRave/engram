@@ -10,7 +10,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from .config_store import DeploymentConfig, HostInfo
 from .system import run_cmd, which_any
@@ -37,7 +37,7 @@ _RUSTUP_UPDATE_RE = re.compile(
 
 @dataclass
 class ComponentStatus:
-    key: str  # "rust" | "node" | "codex" | "playwright-cli" | "browser"
+    key: str  # "rust" | "node" | "opencode" | "playwright-cli" | "browser"
     label: str
     state: str  # "ok" | "missing" | "outdated"
     installed_version: Version | None = None
@@ -271,12 +271,12 @@ def _detect_npm_cli_status(
     )
 
 
-def detect_codex_status(*, check_remote: bool = True) -> ComponentStatus:
+def detect_opencode_status(*, check_remote: bool = True) -> ComponentStatus:
     return _detect_npm_cli_status(
-        key="codex",
-        label="Codex CLI (@openai/codex)",
-        bin_name="codex",
-        npm_pkg="@openai/codex",
+        key="opencode",
+        label="OpenCode CLI (@opencode/cli)",
+        bin_name="opencode",
+        npm_pkg="@opencode/cli",
         check_remote=check_remote,
     )
 
@@ -334,8 +334,8 @@ def required_component_keys(dep: DeploymentConfig) -> list[str]:
         keys.append("rust")
     if "core" in host_svcs:
         keys.append("node")
-        keys.append("codex")
-        # shortcut: always checked for host core regardless of codex.playwright_cli_enabled; plumb yaml flag if callers pass config
+        keys.append("opencode")
+        # shortcut: always checked for host core regardless of opencode.playwright_cli_enabled; plumb yaml flag if callers pass config
         keys.append("playwright-cli")
     if "browser" in host_svcs:
         keys.append("browser")
@@ -354,8 +354,8 @@ def inspect_host_toolchains(
             statuses.append(detect_rust_status(check_remote=check_remote))
         elif key == "node":
             statuses.append(detect_node_status())
-        elif key == "codex":
-            statuses.append(detect_codex_status(check_remote=check_remote))
+        elif key == "opencode":
+            statuses.append(detect_opencode_status(check_remote=check_remote))
         elif key == "playwright-cli":
             statuses.append(detect_playwright_cli_status(check_remote=check_remote))
         elif key == "browser":
@@ -470,8 +470,8 @@ def _install_or_update_npm_cli(
     return res.returncode == 0
 
 
-def install_or_update_codex(*, update: bool) -> bool:
-    return _install_or_update_npm_cli("Codex CLI", "@openai/codex@latest", update=update)
+def install_or_update_opencode(*, update: bool) -> bool:
+    return _install_or_update_npm_cli("OpenCode CLI", "@opencode/cli@latest", update=update)
 
 
 def install_or_update_playwright_cli(*, update: bool) -> bool:
@@ -585,37 +585,15 @@ def install_or_update_browser(host: HostInfo, browser_kind: str, *, update: bool
     return False
 
 
-def is_remote_or_headless_session(host: HostInfo) -> bool:
-    """Detect SSH or headless Linux sessions where localhost browser OAuth redirects won't reach the client."""
-    if any(os.environ.get(var) for var in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")):
+def has_opencode_api_key(yaml_data: dict[str, Any] | None = None) -> bool:
+    """Return True if an OpenCode/Qwen provider API key is configured in env or engram.yaml."""
+    if os.environ.get("OPENCODE_PROVIDER_API_KEY", "").strip() or os.environ.get("DASHSCOPE_API_KEY", "").strip():
         return True
-    if host.os_name == "linux" and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-        return True
+    if isinstance(yaml_data, dict):
+        oc = yaml_data.get("opencode")
+        if isinstance(oc, dict) and str(oc.get("api_key") or "").strip():
+            return True
     return False
-
-
-def run_codex_login(
-    host: HostInfo,
-    *,
-    prompt_choice: Callable[[str, list[tuple[str, str]], str], str],
-) -> bool:
-    remote = is_remote_or_headless_session(host)
-    default_mode = "device" if remote else "browser"
-    hint = " (SSH/headless session detected — device code auth recommended)" if remote else ""
-    mode = prompt_choice(
-        f"Codex auth (~/.codex/auth.json) not found. Choose login method:{hint}",
-        [
-            ("device", "Device code (`codex login --device-auth`, works over SSH without localhost redirect)"),
-            ("browser", "Local browser (`codex login`, only if a browser is available on this machine)"),
-            ("skip", "Skip for now (you can log in later or via ENGRAM Web UI)"),
-        ],
-        default_mode,
-    )
-    if mode == "skip":
-        return False
-    cmd = ["codex", "login", "--device-auth"] if mode == "device" else ["codex", "login"]
-    res = run_cmd(cmd, check=False)
-    return res.returncode == 0
 
 
 def ensure_host_toolchains(
@@ -625,13 +603,14 @@ def ensure_host_toolchains(
     prompt_bool: Callable[[str, bool], bool],
     prompt_choice: Callable[[str, list[tuple[str, str]], str], str],
     non_interactive: bool = False,
+    yaml_data: dict[str, Any] | None = None,
 ) -> list[ComponentStatus]:
     """Check host toolchains for hybrid mode and interactively install/update missing or outdated ones."""
     keys = required_component_keys(dep)
     if not keys:
         return []
 
-    print("\nChecking host components (Rust, Node.js, Codex, Playwright CLI, browser)...")
+    print("\nChecking host components (Rust, Node.js, OpenCode, Playwright CLI, browser)...")
     statuses = inspect_host_toolchains(dep, host, check_remote=True)
 
     for st in statuses:
@@ -648,8 +627,8 @@ def ensure_host_toolchains(
     node_installed_now = False
     for st in statuses:
         # If node was just installed/updated, re-detect npm CLIs before deciding
-        if st.key == "codex" and node_installed_now:
-            st = detect_codex_status(check_remote=True)
+        if st.key == "opencode" and node_installed_now:
+            st = detect_opencode_status(check_remote=True)
         elif st.key == "playwright-cli" and node_installed_now:
             st = detect_playwright_cli_status(check_remote=True)
 
@@ -669,9 +648,9 @@ def ensure_host_toolchains(
                 ok = install_or_update_node(host, update=False)
                 node_installed_now = ok
                 st = detect_node_status() if ok else st
-            elif st.key == "codex":
-                ok = install_or_update_codex(update=False)
-                st = detect_codex_status(check_remote=False) if ok else st
+            elif st.key == "opencode":
+                ok = install_or_update_opencode(update=False)
+                st = detect_opencode_status(check_remote=False) if ok else st
             elif st.key == "playwright-cli":
                 ok = install_or_update_playwright_cli(update=False)
                 st = detect_playwright_cli_status(check_remote=False) if ok else st
@@ -707,9 +686,9 @@ def ensure_host_toolchains(
                 ok = install_or_update_node(host, update=True)
                 node_installed_now = ok
                 st = detect_node_status() if ok else st
-            elif st.key == "codex":
-                ok = install_or_update_codex(update=True)
-                st = detect_codex_status(check_remote=False) if ok else st
+            elif st.key == "opencode":
+                ok = install_or_update_opencode(update=True)
+                st = detect_opencode_status(check_remote=False) if ok else st
             elif st.key == "playwright-cli":
                 ok = install_or_update_playwright_cli(update=True)
                 st = detect_playwright_cli_status(check_remote=False) if ok else st
@@ -721,10 +700,10 @@ def ensure_host_toolchains(
                 print(f"[toolchain] Failed to update {st.label}. Continuing with the current version.", file=sys.stderr)
             updated_statuses.append(st)
 
-    # If Codex is present on host and not logged in yet, offer `codex login` (SSH-safe --device-auth default)
-    if "core" in dep.host_services() and shutil.which("codex"):
-        codex_auth = Path.home() / ".codex" / "auth.json"
-        if not codex_auth.is_file():
-            run_codex_login(host, prompt_choice=prompt_choice)
+    if "core" in dep.host_services() and not has_opencode_api_key(yaml_data):
+        print(
+            "[toolchain] Note: OpenCode provider API key is not configured yet.\n"
+            "            Set `opencode.api_key` via `./engram configure` or export `OPENCODE_PROVIDER_API_KEY`."
+        )
 
     return updated_statuses
