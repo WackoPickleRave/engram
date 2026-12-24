@@ -1701,6 +1701,7 @@ struct VoiceLocalTtsPatchRequest {
     speed: Option<f64>,
     steps: Option<u32>,
     sample_rate: Option<u32>,
+    normalization: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1832,6 +1833,19 @@ async fn handle_voice_local_settings_post(
         if let Some(v) = tts.sample_rate {
             next.tts.sample_rate = v;
             yaml_patch.tts_sample_rate = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = tts.normalization {
+            let trimmed = v.trim();
+            let Some(mode) = crate::config::TtsNormalizationMode::parse(trimmed) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "invalid_tts_normalization" })),
+                )
+                    .into_response();
+            };
+            next.tts.normalization = mode;
+            yaml_patch.tts_normalization = Some(mode.as_str().to_string());
             any_field = true;
         }
     }
@@ -7215,6 +7229,7 @@ mod tests {
         assert_eq!(get_json["ok"], true);
         assert_eq!(get_json["settings"]["vad"]["threshold"], 0.5);
         assert_eq!(get_json["settings"]["tts"]["voice"], "F1");
+        assert_eq!(get_json["settings"]["tts"]["normalization"], "tts");
 
         // 2. Unauthenticated POST is rejected with 401
         let unauth_resp = router
@@ -7242,6 +7257,7 @@ mod tests {
             r#"{"tts":{"speed":3.0}}"#,
             r#"{"tts":{"steps":0}}"#,
             r#"{"tts":{"sample_rate":8000}}"#,
+            r#"{"tts":{"normalization":"bogus"}}"#,
         ] {
             let bad = router
                 .clone()
@@ -7417,6 +7433,36 @@ mod tests {
             .unwrap()
             .to_env_map();
         assert_eq!(disk_env_after.get("TTS_VOICE").map(String::as_str), Some("F4"));
+
+        // 7. Changing ONLY tts.normalization applies live without calling ml-worker reload (restart_required=false even when ml-worker is offline)
+        let norm_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"tts":{"normalization":"chat_and_tts"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(norm_resp.status(), StatusCode::OK);
+        let norm_json: Value =
+            serde_json::from_slice(&to_bytes(norm_resp.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(norm_json["ok"], true);
+        assert_eq!(norm_json["applied_live"], true);
+        assert_eq!(norm_json["restart_required"], false);
+        assert!(norm_json.get("reload_error").is_none());
+        assert_eq!(norm_json["settings"]["tts"]["normalization"], "chat_and_tts");
+        let disk_env_norm = crate::yaml_config::YamlConfig::load_file(&yaml_path)
+            .unwrap()
+            .to_env_map();
+        assert_eq!(
+            disk_env_norm.get("TTS_NORMALIZATION").map(String::as_str),
+            Some("chat_and_tts")
+        );
 
         opencode.stop().await;
     }

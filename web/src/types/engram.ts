@@ -261,6 +261,8 @@ export interface VoiceLocalSttSettings {
   quantization: "int8" | "none";
 }
 
+export type TtsNormalizationMode = "none" | "tts" | "chat_and_tts";
+
 export interface VoiceLocalTtsSettings {
   engine: "supertonic" | "silero" | "piper";
   voice: "M1" | "M2" | "M3" | "M4" | "M5" | "F1" | "F2" | "F3" | "F4" | "F5";
@@ -268,6 +270,7 @@ export interface VoiceLocalTtsSettings {
   speed: number;
   steps: number;
   sample_rate: 16000 | 22050 | 24000 | 44100;
+  normalization: TtsNormalizationMode;
 }
 
 export interface VoiceLocalSettings {

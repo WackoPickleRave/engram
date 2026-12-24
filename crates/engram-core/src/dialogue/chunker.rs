@@ -30,6 +30,7 @@ pub struct SentenceChunker {
     min_first_chars: usize,
     min_next_chars: usize,
     clause_split_chars: usize,
+    normalize: bool,
     buffer: Vec<char>,
     emitted_count: usize,
 }
@@ -46,8 +47,21 @@ impl SentenceChunker {
             min_first_chars,
             min_next_chars,
             clause_split_chars,
+            normalize: true,
             buffer: Vec::new(),
             emitted_count: 0,
+        }
+    }
+
+    pub fn set_normalize(&mut self, normalize: bool) {
+        self.normalize = normalize;
+    }
+
+    fn format_chunk(&self, raw: &str) -> String {
+        if self.normalize {
+            clean_for_tts(raw)
+        } else {
+            raw.trim().to_string()
         }
     }
 
@@ -75,7 +89,7 @@ impl SentenceChunker {
     pub fn flush(&mut self) -> Vec<String> {
         let mut emitted = self.extract_ready(true);
         let tail_str: String = self.buffer.drain(..).collect();
-        let remainder = clean_for_tts(&tail_str);
+        let remainder = self.format_chunk(&tail_str);
         if !remainder.is_empty() {
             emitted.push(remainder);
             self.emitted_count += 1;
@@ -93,7 +107,7 @@ impl SentenceChunker {
                 .skip_while(|c| *c == ' ' || *c == '\t')
                 .collect();
             self.buffer = rest;
-            let cleaned = clean_for_tts(&raw_chunk);
+            let cleaned = self.format_chunk(&raw_chunk);
             if !cleaned.is_empty() {
                 phrases.push(cleaned);
                 self.emitted_count += 1;

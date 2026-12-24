@@ -213,6 +213,8 @@ pub struct TtsYaml {
     pub num_threads: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub streaming_single_http: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalization: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -669,6 +671,7 @@ impl YamlConfig {
                 put_display(&mut map, "TTS_SUPERTONIC_STEPS", &tts.steps);
                 put_display(&mut map, "TTS_NUM_THREADS", &tts.num_threads);
                 put_bool(&mut map, "TTS_STREAMING_SINGLE_HTTP", &tts.streaming_single_http);
+                put_str(&mut map, "TTS_NORMALIZATION", &tts.normalization);
             }
             if let Some(rt) = &voice.realtime {
                 put_str(&mut map, "REALTIME_API_KEY", &rt.api_key);
@@ -1054,6 +1057,7 @@ pub struct YamlVoiceLocalPatch {
     pub tts_speed: Option<f64>,
     pub tts_steps: Option<u32>,
     pub tts_sample_rate: Option<u32>,
+    pub tts_normalization: Option<String>,
 }
 
 fn format_yaml_f64(v: f64) -> String {
@@ -1257,6 +1261,9 @@ pub fn update_yaml_voice_local_settings(
         if let Some(v) = patch.tts_sample_rate {
             upsert_yaml_raw(lines, &["voice", "tts", "sample_rate"], &v.to_string());
         }
+        if let Some(ref v) = patch.tts_normalization {
+            upsert_yaml_scalar(lines, &["voice", "tts", "normalization"], v);
+        }
     })
 }
 
@@ -1276,6 +1283,7 @@ mod tests {
         assert_eq!(env_map.get("TTS_VOICE").map(String::as_str), Some("F1"));
         assert_eq!(env_map.get("TTS_SPEED").map(String::as_str), Some("1.05"));
         assert_eq!(env_map.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("5"));
+        assert_eq!(env_map.get("TTS_NORMALIZATION").map(String::as_str), Some("tts"));
         assert_eq!(env_map.get("VOICE_PIPELINE_MODE").map(String::as_str), Some("realtime"));
         assert_eq!(env_map.get("REALTIME_VOICE").map(String::as_str), Some("Tina"));
         assert_eq!(
@@ -1579,6 +1587,7 @@ opencode:
                 tts_speed: Some(1.2),
                 tts_steps: Some(10),
                 tts_sample_rate: Some(44100),
+                tts_normalization: Some("chat_and_tts".to_string()),
             },
         )
         .unwrap();
@@ -1605,5 +1614,9 @@ opencode:
         assert_eq!(env.get("TTS_SPEED").map(String::as_str), Some("1.2"));
         assert_eq!(env.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("10"));
         assert_eq!(env.get("TTS_SAMPLE_RATE").map(String::as_str), Some("44100"));
+        assert_eq!(
+            env.get("TTS_NORMALIZATION").map(String::as_str),
+            Some("chat_and_tts")
+        );
     }
 }

@@ -68,6 +68,7 @@ const DEFAULT_VOICE_LOCAL: VoiceLocalSettings = {
     speed: 1.05,
     steps: 5,
     sample_rate: 24000,
+    normalization: "tts",
   },
 };
 
@@ -1381,6 +1382,26 @@ export function SystemView({
                         }}
                       />
                     </div>
+
+                    <Select
+                      label="Нормализация текста"
+                      disabled={isDemoActive || localVoiceBusy}
+                      value={localVoice.tts.normalization}
+                      options={[
+                        { value: "none", label: "Не делать нормализацию" },
+                        { value: "tts", label: "Делать для TTS" },
+                        { value: "chat_and_tts", label: "Делать и в чате и для TTS" },
+                      ]}
+                      onChange={(e) =>
+                        setLocalVoice((prev) => ({
+                          ...prev,
+                          tts: {
+                            ...prev.tts,
+                            normalization: e.target.value as VoiceLocalSettings["tts"]["normalization"],
+                          },
+                        }))
+                      }
+                    />
 
                     {localVoice.tts.engine === "supertonic" && (
                       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

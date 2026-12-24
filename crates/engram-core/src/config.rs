@@ -445,6 +445,42 @@ impl VoicePipelineMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsNormalizationMode {
+    None,
+    #[default]
+    Tts,
+    ChatAndTts,
+}
+
+impl TtsNormalizationMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "tts" => Some(Self::Tts),
+            "chat_and_tts" => Some(Self::ChatAndTts),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Tts => "tts",
+            Self::ChatAndTts => "chat_and_tts",
+        }
+    }
+
+    pub fn normalizes_tts(self) -> bool {
+        matches!(self, Self::Tts | Self::ChatAndTts)
+    }
+
+    pub fn normalizes_chat(self) -> bool {
+        matches!(self, Self::ChatAndTts)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceConfig {
     pub models_dir: PathBuf,
@@ -463,6 +499,7 @@ pub struct VoiceConfig {
     pub tts_steps: u32,
     pub tts_sample_rate: u32,
     pub tts_streaming_single_http: bool,
+    pub tts_normalization: TtsNormalizationMode,
     pub pipeline_mode: VoicePipelineMode,
     pub realtime_api_key: SecretString,
     pub realtime_model: String,
@@ -498,6 +535,7 @@ impl Default for VoiceConfig {
             tts_steps: 5,
             tts_sample_rate: 24000,
             tts_streaming_single_http: true,
+            tts_normalization: TtsNormalizationMode::Tts,
             pipeline_mode: VoicePipelineMode::Local,
             realtime_api_key: SecretString::secret(""),
             realtime_model: DEFAULT_REALTIME_MODEL.to_string(),
@@ -548,6 +586,8 @@ pub struct VoiceLocalTtsSettings {
     pub speed: f64,
     pub steps: u32,
     pub sample_rate: u32,
+    #[serde(default)]
+    pub normalization: TtsNormalizationMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -579,6 +619,7 @@ impl VoiceLocalSettings {
                 speed: cfg.tts_speed,
                 steps: cfg.tts_steps,
                 sample_rate: cfg.tts_sample_rate,
+                normalization: cfg.tts_normalization,
             },
         }
     }
@@ -598,6 +639,7 @@ impl VoiceLocalSettings {
         cfg.tts_speed = self.tts.speed;
         cfg.tts_steps = self.tts.steps;
         cfg.tts_sample_rate = self.tts.sample_rate;
+        cfg.tts_normalization = self.tts.normalization;
     }
 
     pub fn stt_or_tts_changed(&self, other: &Self) -> bool {
@@ -1370,6 +1412,13 @@ impl AppConfig {
                 tts_steps: get_u32("TTS_SUPERTONIC_STEPS", 5),
                 tts_sample_rate: get_u32("TTS_SAMPLE_RATE", 24000),
                 tts_streaming_single_http: get_bool("TTS_STREAMING_SINGLE_HTTP", true),
+                tts_normalization: {
+                    let raw = get_str("TTS_NORMALIZATION", "tts");
+                    TtsNormalizationMode::parse(&raw).unwrap_or_else(|| {
+                        tracing::warn!("Invalid TTS_NORMALIZATION={raw:?}; defaulting to 'tts'");
+                        TtsNormalizationMode::Tts
+                    })
+                },
                 pipeline_mode: VoicePipelineMode::from_env_str(&get_str(
                     "VOICE_PIPELINE_MODE",
                     "local",

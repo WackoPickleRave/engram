@@ -78,6 +78,7 @@ voice:
     steps: 5                # Supertonic diffusion steps (1..100; 5 = fast CPU default)
     num_threads: null       # null = auto (min(4, cpu_count))
     streaming_single_http: true
+    normalization: "tts"    # none | tts | chat_and_tts
   realtime:
     api_key: ""             # Optional Alibaba Cloud Model Studio API key for Qwen Realtime voice (REALTIME_API_KEY)
     model: "qwen3.8-omni-flash-realtime"

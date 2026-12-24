@@ -118,6 +118,7 @@ const INITIAL_SETTINGS: VoiceLocalSettings = {
     speed: 1.05,
     steps: 5,
     sample_rate: 24000,
+    normalization: "tts",
   },
 };
 
@@ -224,6 +225,19 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
       expect(voiceSelect).toBeTruthy();
       setSelectValue(voiceSelect!, "M3");
 
+      // Change TTS normalization from tts -> chat_and_tts
+      const normSelect = Array.from(container.querySelectorAll<HTMLLabelElement>("label"))
+        .find((l) => l.textContent?.includes("Нормализация текста"))
+        ?.querySelector<HTMLSelectElement>("select");
+      expect(normSelect).toBeTruthy();
+      const normLabels = Array.from(normSelect!.options).map((o) => o.textContent);
+      expect(normLabels).toEqual([
+        "Не делать нормализацию",
+        "Делать для TTS",
+        "Делать и в чате и для TTS",
+      ]);
+      setSelectValue(normSelect!, "chat_and_tts");
+
       // Change TTS speed from 1.05 -> 1.35 (ratio = (1.35 - 0.70) / (2.00 - 0.70) = 0.5)
       clickSliderAtRatio(container, "Скорость", 0.5);
 
@@ -263,6 +277,7 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
           speed: 1.35,
           steps: 10,
           sample_rate: 24000,
+          normalization: "chat_and_tts",
         },
       });
 

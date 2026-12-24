@@ -133,7 +133,13 @@
             "speed": { "type": "number", "minimum": 0.7, "maximum": 2.0, "default": 1.05, "description": "Supertonic speech speed multiplier." },
             "steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 5, "description": "Supertonic diffusion step count." },
             "num_threads": { "type": ["integer", "null"], "minimum": 1 },
-            "streaming_single_http": { "type": "boolean", "default": true }
+            "streaming_single_http": { "type": "boolean", "default": true },
+            "normalization": {
+              "type": "string",
+              "enum": ["none", "tts", "chat_and_tts"],
+              "default": "tts",
+              "description": "Text normalization mode: none, tts (TTS only), or chat_and_tts (both chat and TTS)."
+            }
           }
         },
         "realtime": {

@@ -24,7 +24,7 @@ use crate::opencode::realtime_ws::{
 use crate::config::{
     sanitize_realtime_noise_gate_peak, BrowserMusicService, DialogueConfig,
     DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, MemoryConfig, SecretString,
-    VoiceConfig, VoiceLocalSettings, VoicePipelineMode,
+    TtsNormalizationMode, VoiceConfig, VoiceLocalSettings, VoicePipelineMode,
 };
 use crate::dialogue::chunker::SentenceChunker;
 use crate::dialogue::local_commands::{
@@ -1075,12 +1075,31 @@ impl DialogueFsm {
         let mode_str = voice.pipeline_mode.as_str().to_string();
         let rt_voice = voice.realtime_voice.clone();
         let rt_configured = voice.is_realtime_configured();
+        let norm_tts = voice.tts_normalization.normalizes_tts();
         *self.voice_config.lock().await = voice;
+        self.inner.lock().await.chunker.set_normalize(norm_tts);
         self.state_store.update_voice(|v| {
             v.pipeline_mode = mode_str;
             v.realtime_voice = rt_voice;
             v.realtime_configured = rt_configured;
         });
+    }
+
+    pub async fn tts_normalization_mode(&self) -> TtsNormalizationMode {
+        self.voice_config.lock().await.tts_normalization
+    }
+
+    fn format_assistant_chat_text(raw: &str, mode: TtsNormalizationMode) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !mode.normalizes_chat() {
+            return trimmed.to_string();
+        }
+        let normalized = crate::dialogue::tts_normalizer::normalize_for_tts(trimmed);
+        if normalized.is_empty() {
+            trimmed.to_string()
+        } else {
+            normalized
+        }
     }
 
     pub async fn local_voice_settings(&self) -> VoiceLocalSettings {
@@ -1093,10 +1112,18 @@ impl DialogueFsm {
     }
 
     pub async fn update_local_voice_settings(&self, next: &VoiceLocalSettings) -> bool {
-        let mut vc = self.voice_config.lock().await;
-        let prev = VoiceLocalSettings::from_voice_config(&vc);
-        let restart_required = prev.stt_or_tts_changed(next);
-        next.apply_to_voice_config(&mut vc);
+        let restart_required = {
+            let mut vc = self.voice_config.lock().await;
+            let prev = VoiceLocalSettings::from_voice_config(&vc);
+            let restart_required = prev.stt_or_tts_changed(next);
+            next.apply_to_voice_config(&mut vc);
+            restart_required
+        };
+        self.inner
+            .lock()
+            .await
+            .chunker
+            .set_normalize(next.tts.normalization.normalizes_tts());
         restart_required
     }
 
@@ -4013,9 +4040,13 @@ impl DialogueFsm {
 
     /// Synthesize speech for playback in the Web UI browser (never routed to Station 2).
     pub async fn synthesize_web_tts(&self, text: &str) -> anyhow::Result<crate::ml_client::TtsAudio> {
-        let cleaned = crate::dialogue::chunker::clean_for_tts(text);
-        let normalized = crate::dialogue::tts_normalizer::normalize_for_tts(&cleaned);
-        let spoken = normalized.trim();
+        let mode = self.tts_normalization_mode().await;
+        let prepared = if mode.normalizes_tts() {
+            crate::dialogue::tts_normalizer::normalize_for_tts(text)
+        } else {
+            text.trim().to_string()
+        };
+        let spoken = prepared.trim();
         if spoken.is_empty() {
             return Err(anyhow::anyhow!("empty_tts_text"));
         }
@@ -4082,6 +4113,7 @@ impl DialogueFsm {
     }
 
     async fn start_opencode_turn_with_speak(self: &Arc<Self>, user_text: &str, speak: bool) {
+        let norm_tts = self.tts_normalization_mode().await.normalizes_tts();
         let (epoch, phrase_rx) = {
             let mut g = self.inner.lock().await;
             Self::cancel_voice_thread_maintenance_locked(&mut g);
@@ -4093,6 +4125,7 @@ impl DialogueFsm {
             }
             self.transition_locked(&mut g, FsmState::Thinking, None);
             g.chunker.reset();
+            g.chunker.set_normalize(norm_tts);
             g.directive_filter = DialogueDirectiveFilter::new();
             g.choice_filter = ChoiceBlockFilter::new();
             g.current_turn_native_choices = None;
@@ -4745,6 +4778,7 @@ impl DialogueFsm {
 
     async fn on_opencode_turn_completed(&self, thread_id: &str, turn_id: Option<&str>, _params: &Value) {
         let now_sec = chrono::Utc::now().timestamp();
+        let norm_mode = self.tts_normalization_mode().await;
         let (transcript_info, rec_to_save, schedule_maintenance) = {
             let mut g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
@@ -4865,7 +4899,7 @@ impl DialogueFsm {
                 .take()
                 .or_else(|| g.choice_filter.choices());
             let was_silent_turn = !g.current_turn_speak;
-            let full = g.assistant_full_text.trim().to_string();
+            let full = Self::format_assistant_chat_text(&g.assistant_full_text, norm_mode);
             let user_text = g.current_turn_user_text.take().unwrap_or_default();
             let reasoning = std::mem::take(&mut g.current_turn_reasoning);
             let tools = std::mem::take(&mut g.current_turn_tools);
@@ -5444,7 +5478,12 @@ impl DialogueFsm {
         start_conversation: bool,
         target: ResponseAudioTarget,
     ) -> bool {
-        let tts_text = crate::dialogue::tts_normalizer::normalize_for_tts(text);
+        let mode = self.tts_normalization_mode().await;
+        let tts_text = if mode.normalizes_tts() {
+            crate::dialogue::tts_normalizer::normalize_for_tts(text)
+        } else {
+            text.trim().to_string()
+        };
         if tts_text.is_empty() {
             return false;
         }
@@ -8447,5 +8486,153 @@ mod tests {
         assert!(snap2["dialogue"]["latencies"]["llm_first_token_ms"].is_null());
         assert!(snap2["dialogue"]["latencies"]["tts_first_audio_ms"].is_null());
         assert_eq!(snap2["dialogue"]["latencies"]["total_ms"], 1120.6);
+    }
+
+    #[tokio::test]
+    async fn test_tts_normalization_modes_apply_to_tts_chunker_and_chat() {
+        use crate::ml_client::{MlReadyzResponse, SttResult, TtsAudio, VadDecision};
+
+        struct CaptureTtsMl {
+            spoken: tokio::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl MlBackend for CaptureTtsMl {
+            fn tts_sample_rate(&self) -> u32 {
+                24000
+            }
+            async fn healthz(&self) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            async fn readyz(&self) -> anyhow::Result<MlReadyzResponse> {
+                unreachable!()
+            }
+            async fn vad_reset(&self, _session_id: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn vad_frame(
+                &self,
+                _session_id: &str,
+                _pcm16: &[u8],
+            ) -> anyhow::Result<VadDecision> {
+                unreachable!()
+            }
+            async fn stt_transcribe(
+                &self,
+                _pcm16: &[u8],
+                _sr: u32,
+            ) -> anyhow::Result<SttResult> {
+                unreachable!()
+            }
+            async fn tts_synthesize(&self, text: &str) -> anyhow::Result<TtsAudio> {
+                self.spoken.lock().await.push(text.to_string());
+                Ok(TtsAudio {
+                    pcm16: vec![0; 480],
+                    sample_rate: 24000,
+                    latency_ms: 1.0,
+                    engine: "mock".to_string(),
+                })
+            }
+        }
+
+        let sample = "Температура +25°C и Wi-Fi.";
+        let expected_norm = crate::dialogue::tts_normalizer::normalize_for_tts(sample);
+        assert_ne!(expected_norm, sample);
+
+        // 1. Chat formatting across all 3 modes
+        assert_eq!(
+            DialogueFsm::format_assistant_chat_text(sample, TtsNormalizationMode::None),
+            sample
+        );
+        assert_eq!(
+            DialogueFsm::format_assistant_chat_text(sample, TtsNormalizationMode::Tts),
+            sample
+        );
+        assert_eq!(
+            DialogueFsm::format_assistant_chat_text(sample, TtsNormalizationMode::ChatAndTts),
+            expected_norm
+        );
+
+        // 2. SentenceChunker respects normalize flag
+        let mut raw_chunker = SentenceChunker::default();
+        raw_chunker.set_normalize(false);
+        let mut raw_out = raw_chunker.feed(sample);
+        raw_out.extend(raw_chunker.flush());
+        assert_eq!(raw_out.join(" "), sample);
+
+        let mut norm_chunker = SentenceChunker::default();
+        norm_chunker.set_normalize(true);
+        let mut norm_out = norm_chunker.feed(sample);
+        norm_out.extend(norm_chunker.flush());
+        assert_eq!(norm_out.join(" "), expected_norm);
+
+        // 3. DialogueFsm live mode switching + synthesize_web_tts
+        struct NoopStation;
+        #[async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(
+                &self,
+                _media_url: &str,
+                _text: &str,
+                _start_conversation: bool,
+                _timeout: Duration,
+            ) -> bool {
+                true
+            }
+        }
+
+        let ml_impl = Arc::new(CaptureTtsMl {
+            spoken: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        let srv = crate::http_server::EngramHttpServer::new(
+            crate::config::AppConfig::default(),
+            store.clone(),
+        );
+        let clips = srv.clips();
+        let fsm = DialogueFsm::new(
+            DialogueConfig::default(),
+            store,
+            ml_impl.clone(),
+            opencode,
+            Arc::new(NoopStation),
+            clips,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+
+        let mut settings = fsm.local_voice_settings().await;
+        assert_eq!(settings.tts.normalization, TtsNormalizationMode::Tts);
+        fsm.synthesize_web_tts(sample).await.unwrap();
+
+        settings.tts.normalization = TtsNormalizationMode::None;
+        assert!(
+            !fsm.update_local_voice_settings(&settings).await,
+            "changing only normalization must not require ml-worker reload"
+        );
+        fsm.synthesize_web_tts(sample).await.unwrap();
+
+        settings.tts.normalization = TtsNormalizationMode::ChatAndTts;
+        assert!(!fsm.update_local_voice_settings(&settings).await);
+        fsm.synthesize_web_tts(sample).await.unwrap();
+
+        let spoken = ml_impl.spoken.lock().await;
+        assert_eq!(spoken.len(), 3);
+        assert_eq!(spoken[0], expected_norm);
+        assert_eq!(spoken[1], sample);
+        assert_eq!(spoken[2], expected_norm);
     }
 }
