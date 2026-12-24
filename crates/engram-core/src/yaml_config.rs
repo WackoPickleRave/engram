@@ -881,7 +881,22 @@ pub fn build_merged_env_map(
         }
     }
 
-    // 3. Explicit OS environment overrides (skip ENGRAM_DEFAULT_* and empty placeholders)
+    // 3. Explicit OS environment overrides (skip ENGRAM_DEFAULT_* and empty placeholders).
+    // Clear lower-precedence YAML/default aliases whenever OS env sets any key in the group.
+    const ALIAS_GROUPS: &[&[&str]] = &[
+        &["OPENCODE_API_KEY", "OPENCODE_PROVIDER_API_KEY", "DASHSCOPE_API_KEY"],
+        &["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"],
+    ];
+    for group in ALIAS_GROUPS {
+        let os_overrides_group = group
+            .iter()
+            .any(|key| os_env.get(*key).is_some_and(|v| !v.trim().is_empty()));
+        if os_overrides_group {
+            for key in *group {
+                merged.remove(*key);
+            }
+        }
+    }
     for (k, v) in os_env {
         if k.starts_with("ENGRAM_DEFAULT_") {
             continue;
@@ -1091,5 +1106,53 @@ notifications:
             child_env.get("ENGRAM_ADMIN_TOKEN").map(String::as_str),
             Some("yaml-secret-token")
         );
+    }
+
+    #[test]
+    fn os_env_opencode_auth_aliases_override_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        fs::write(
+            &yaml_path,
+            r#"
+opencode:
+  api_key: "yaml-api-key"
+  server_password: "yaml-server-password"
+"#,
+        )
+        .unwrap();
+
+        let base_env = |extra: &[(&str, &str)]| {
+            let mut env = HashMap::new();
+            env.insert("ENGRAM_CONFIG".to_string(), yaml_path.display().to_string());
+            for (k, v) in extra {
+                env.insert((*k).to_string(), (*v).to_string());
+            }
+            let (merged, _) = build_merged_env_map(&env).unwrap();
+            AppConfig::load_from_map(&merged)
+        };
+
+        // OPENCODE_PROVIDER_API_KEY in OS env overrides YAML opencode.api_key
+        let app = base_env(&[("OPENCODE_PROVIDER_API_KEY", "os-provider-key")]);
+        assert_eq!(app.opencode.api_key.expose(), "os-provider-key");
+        assert_eq!(app.opencode.server_password.expose(), "yaml-server-password");
+
+        // DASHSCOPE_API_KEY in OS env overrides YAML opencode.api_key
+        let app = base_env(&[("DASHSCOPE_API_KEY", "os-dashscope-key")]);
+        assert_eq!(app.opencode.api_key.expose(), "os-dashscope-key");
+
+        // OPENCODE_PASSWORD in OS env overrides YAML opencode.server_password
+        let app = base_env(&[("OPENCODE_PASSWORD", "os-password")]);
+        assert_eq!(app.opencode.server_password.expose(), "os-password");
+        assert_eq!(app.opencode.api_key.expose(), "yaml-api-key");
+
+        // Empty OS placeholders must NOT shadow YAML values
+        let app = base_env(&[
+            ("OPENCODE_PROVIDER_API_KEY", ""),
+            ("DASHSCOPE_API_KEY", "   "),
+            ("OPENCODE_PASSWORD", ""),
+        ]);
+        assert_eq!(app.opencode.api_key.expose(), "yaml-api-key");
+        assert_eq!(app.opencode.server_password.expose(), "yaml-server-password");
     }
 }

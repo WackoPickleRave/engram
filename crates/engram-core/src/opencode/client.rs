@@ -1136,6 +1136,9 @@ struct ApprovalConfig {
 
 struct ActiveSessionTurn {
     turn_id: Option<String>,
+    baseline_assistant_ids: HashSet<String>,
+    seen_message_ids: HashSet<String>,
+    completed_message_ids: HashSet<String>,
     text_by_part: HashMap<String, String>,
     reasoning_by_part: HashMap<String, String>,
     started_tools: HashSet<String>,
@@ -1151,6 +1154,9 @@ impl ActiveSessionTurn {
     fn new(turn_id: Option<String>) -> Self {
         Self {
             turn_id,
+            baseline_assistant_ids: HashSet::new(),
+            seen_message_ids: HashSet::new(),
+            completed_message_ids: HashSet::new(),
             text_by_part: HashMap::new(),
             reasoning_by_part: HashMap::new(),
             started_tools: HashSet::new(),
@@ -1178,6 +1184,7 @@ pub struct OpenCodeClient {
     extra_env: std::sync::RwLock<HashMap<String, String>>,
     session_instructions: Mutex<HashMap<String, String>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveSessionTurn>>>,
+    known_assistant_ids: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     turn_waiters: TurnWaiterMap,
     dispatcher_task: Mutex<Option<JoinHandle<()>>>,
     delta_callbacks: Arc<Mutex<Vec<DeltaCallback>>>,
@@ -1218,6 +1225,7 @@ impl OpenCodeClient {
             extra_env: std::sync::RwLock::new(HashMap::new()),
             session_instructions: Mutex::new(HashMap::new()),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
+            known_assistant_ids: Arc::new(Mutex::new(HashMap::new())),
             turn_waiters: Arc::new(Mutex::new(HashMap::new())),
             dispatcher_task: Mutex::new(None),
             delta_callbacks: Arc::new(Mutex::new(Vec::new())),
@@ -1480,6 +1488,7 @@ impl OpenCodeClient {
             let _ = h.await;
         }
         self.active_turns.lock().await.clear();
+        self.known_assistant_ids.lock().await.clear();
         if let Some(b) = self.backend.lock().await.as_ref() {
             let _ = b.stop().await;
         }
@@ -1532,6 +1541,7 @@ impl OpenCodeClient {
         let backend = self.active_backend().await?;
         self.session_instructions.lock().await.remove(session_id);
         self.active_turns.lock().await.remove(session_id);
+        self.known_assistant_ids.lock().await.remove(session_id);
         backend.delete_session(session_id).await
     }
 
@@ -1567,10 +1577,31 @@ impl OpenCodeClient {
             opts.reasoning_summary = Some(self.config.reasoning_summary.clone());
         }
 
+        // Snapshot pre-existing assistant message IDs before POST so SSE reconnect recovery
+        // never finalizes this turn with a previous turn's completed message.
+        let mut baseline_assistant_ids = self
+            .known_assistant_ids
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default();
+        if let Ok(existing_messages) = backend.list_messages(session_id).await {
+            for msg in &existing_messages {
+                if message_role(msg) == "assistant" {
+                    if let Some(id) = message_id(msg) {
+                        baseline_assistant_ids.insert(id);
+                    }
+                }
+            }
+        }
+
         // Register active turn state BEFORE issuing HTTP POST so fast SSE events never race.
         {
             let mut turns = self.active_turns.lock().await;
-            turns.insert(session_id.to_string(), ActiveSessionTurn::new(None));
+            let mut turn = ActiveSessionTurn::new(None);
+            turn.baseline_assistant_ids = baseline_assistant_ids;
+            turns.insert(session_id.to_string(), turn);
         }
 
         let turn_id = match backend.prompt(session_id, user_text, opts).await {
@@ -1738,17 +1769,31 @@ impl OpenCodeClient {
     }
 
     async fn sync_active_turns_after_reconnect(&self, backend: &Arc<dyn OpenCodeBackend>) {
-        let active_sids: Vec<String> = self.active_turns.lock().await.keys().cloned().collect();
-        for sid in active_sids {
+        let active_entries: Vec<(String, HashSet<String>)> = {
+            let turns = self.active_turns.lock().await;
+            turns
+                .iter()
+                .map(|(sid, turn)| (sid.clone(), turn.baseline_assistant_ids.clone()))
+                .collect()
+        };
+        for (sid, baseline_ids) in active_entries {
             match backend.list_messages(&sid).await {
                 Ok(messages) => {
-                    let Some(last_assistant) = messages.iter().rev().find(|m| {
-                        let role = m
-                            .pointer("/info/role")
-                            .or_else(|| m.get("role"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        role == "assistant"
+                    // Only accept assistant messages strictly after the latest user message (if present)
+                    // and not in the turn's pre-existing baseline.
+                    let search_slice = match messages.iter().rposition(|m| message_role(m) == "user")
+                    {
+                        Some(user_idx) => &messages[user_idx + 1..],
+                        None => &messages[..],
+                    };
+                    let Some(last_assistant) = search_slice.iter().rev().find(|m| {
+                        if message_role(m) != "assistant" {
+                            return false;
+                        }
+                        match message_id(m) {
+                            Some(ref id) => !baseline_ids.contains(id),
+                            None => true,
+                        }
                     }) else {
                         continue;
                     };
@@ -1764,11 +1809,7 @@ impl OpenCodeClient {
                         continue;
                     }
                     let full_text = extract_message_text(last_assistant);
-                    let turn_id = last_assistant
-                        .pointer("/info/id")
-                        .or_else(|| last_assistant.get("id"))
-                        .and_then(|v| v.as_str())
-                        .map(ToString::to_string);
+                    let turn_id = message_id(last_assistant);
                     info!(
                         session_id = %sid,
                         turn_id = ?turn_id,
@@ -2025,42 +2066,90 @@ impl OpenCodeClient {
                         .pointer("/time/completed")
                         .is_some_and(|v| !v.is_null());
                 if role == "assistant" && completed {
+                    let msg_id = info_obj
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| turn_id.clone());
                     let full = extract_message_text(props);
                     if !full.is_empty() {
-                        let (clean, choices) = extract_choices_from_text(&full);
-                        if let Some(ch) = choices {
-                            let should_emit = {
-                                let mut turns = self.active_turns.lock().await;
-                                let t = turns
-                                    .entry(session_id.clone())
-                                    .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
-                                if !t.choices_emitted {
-                                    t.choices_emitted = true;
-                                    true
+                        let (clean, parsed_choices) = extract_choices_from_text(&full);
+                        let dedup_key = msg_id
+                            .clone()
+                            .unwrap_or_else(|| "__anonymous__".to_string());
+                        let already_known = if let Some(ref id) = msg_id {
+                            !self
+                                .known_assistant_ids
+                                .lock()
+                                .await
+                                .entry(session_id.clone())
+                                .or_default()
+                                .insert(id.clone())
+                        } else {
+                            false
+                        };
+
+                        let (should_emit_completed, trailing, choices_to_emit) = {
+                            let mut turns = self.active_turns.lock().await;
+                            if let Some(t) = turns.get_mut(&session_id) {
+                                let first_for_turn = t.completed_message_ids.insert(dedup_key);
+                                if already_known || !first_for_turn {
+                                    (false, String::new(), None)
                                 } else {
-                                    false
+                                    if let Some(ref id) = msg_id {
+                                        t.seen_message_ids.insert(id.clone());
+                                    }
+                                    let tail = t.choice_filter.finish();
+                                    if !tail.is_empty() {
+                                        t.visible_text.push_str(&tail);
+                                    }
+                                    if t.visible_text.is_empty() && !clean.is_empty() {
+                                        t.visible_text = clean.clone();
+                                    }
+                                    t.has_unflushed_text = false;
+                                    let ch = if !t.choices_emitted {
+                                        let found =
+                                            parsed_choices.or_else(|| t.choice_filter.choices());
+                                        if found.is_some() {
+                                            t.choices_emitted = true;
+                                        }
+                                        found
+                                    } else {
+                                        None
+                                    };
+                                    (true, tail, ch)
                                 }
-                            };
-                            if should_emit {
+                            } else if already_known {
+                                (false, String::new(), None)
+                            } else {
+                                (true, String::new(), parsed_choices)
+                            }
+                        };
+
+                        if should_emit_completed {
+                            if !trailing.is_empty() {
+                                let cbs = self.delta_callbacks.lock().await.clone();
+                                for cb in cbs {
+                                    cb(session_id.clone(), turn_id.clone(), trailing.clone()).await;
+                                }
+                            }
+                            if let Some(ch) = choices_to_emit {
                                 let cbs = self.agent_choices_callbacks.lock().await.clone();
                                 for cb in cbs {
                                     cb(session_id.clone(), turn_id.clone(), ch.clone()).await;
                                 }
                             }
-                        }
-                        {
-                            let mut turns = self.active_turns.lock().await;
-                            let t = turns
-                                .entry(session_id.clone())
-                                .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
-                            if t.visible_text.is_empty() && !clean.is_empty() {
-                                t.visible_text = clean.clone();
+                            let cbs = self.agent_message_completed_callbacks.lock().await.clone();
+                            for cb in cbs {
+                                cb(session_id.clone(), turn_id.clone(), Some(clean.clone())).await;
                             }
-                            t.has_unflushed_text = false;
                         }
-                        let cbs = self.agent_message_completed_callbacks.lock().await.clone();
-                        for cb in cbs {
-                            cb(session_id.clone(), turn_id.clone(), Some(clean.clone())).await;
+                    } else if let Some(id) = msg_id {
+                        let mut turns = self.active_turns.lock().await;
+                        if let Some(t) = turns.get_mut(&session_id) {
+                            t.seen_message_ids.insert(id);
                         }
                     }
                 }
@@ -2094,6 +2183,10 @@ impl OpenCodeClient {
             let turn = turns
                 .entry(session_id.to_string())
                 .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
+            if let Some(ref tid) = turn_id {
+                turn.seen_message_ids.insert(tid.clone());
+            }
+            turn.completed_message_ids.remove("__anonymous__");
             let vis = turn.choice_filter.push(delta);
             if !vis.is_empty() {
                 turn.visible_text.push_str(&vis);
@@ -2242,29 +2335,72 @@ impl OpenCodeClient {
     async fn finalize_turn(&self, session_id: &str, turn_id: Option<String>, params: Value) {
         self.cancel_tool_timers_for_session(session_id).await;
         let finished_turn = self.active_turns.lock().await.remove(session_id);
-        let (final_turn_id, trailing, choices_opt, full_visible, should_emit_completed) =
-            match finished_turn {
-                Some(mut t) => {
-                    let tail = t.choice_filter.finish();
-                    if !tail.is_empty() {
-                        t.visible_text.push_str(&tail);
+        let (
+            final_turn_id,
+            trailing,
+            choices_opt,
+            full_visible,
+            should_emit_completed,
+            ids_to_remember,
+        ) = match finished_turn {
+            Some(mut t) => {
+                let already_emitted_completed =
+                    !t.completed_message_ids.is_empty() && !t.has_unflushed_text;
+                let tail = t.choice_filter.finish();
+                if !tail.is_empty() {
+                    t.visible_text.push_str(&tail);
+                    if !already_emitted_completed {
                         t.has_unflushed_text = true;
                     }
-                    let ch = if !t.choices_emitted {
-                        t.choice_filter.choices()
-                    } else {
-                        None
-                    };
-                    (
-                        turn_id.or(t.turn_id),
-                        tail,
-                        ch,
-                        t.visible_text,
-                        t.has_unflushed_text,
-                    )
                 }
-                None => (turn_id, String::new(), None, String::new(), false),
-            };
+                let ch = if !t.choices_emitted {
+                    t.choice_filter.choices()
+                } else {
+                    None
+                };
+                let mut remembered = t.seen_message_ids;
+                for id in t.completed_message_ids {
+                    if id != "__anonymous__" {
+                        remembered.insert(id);
+                    }
+                }
+                let final_tid = turn_id.or(t.turn_id);
+                if let Some(ref tid) = final_tid {
+                    remembered.insert(tid.clone());
+                }
+                (
+                    final_tid,
+                    tail,
+                    ch,
+                    t.visible_text,
+                    t.has_unflushed_text,
+                    remembered,
+                )
+            }
+            None => {
+                let mut remembered = HashSet::new();
+                if let Some(ref tid) = turn_id {
+                    remembered.insert(tid.clone());
+                }
+                (
+                    turn_id,
+                    String::new(),
+                    None,
+                    String::new(),
+                    false,
+                    remembered,
+                )
+            }
+        };
+
+        if !ids_to_remember.is_empty() {
+            self.known_assistant_ids
+                .lock()
+                .await
+                .entry(session_id.to_string())
+                .or_default()
+                .extend(ids_to_remember);
+        }
 
         if !trailing.is_empty() {
             let cbs = self.delta_callbacks.lock().await.clone();
@@ -2490,6 +2626,22 @@ fn extract_event_session_id(val: &Value) -> Option<String> {
         .or_else(|| val.pointer("/part/sessionID"))
         .or_else(|| val.pointer("/info/sessionID"))
         .or_else(|| val.pointer("/session/id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn message_role(msg: &Value) -> &str {
+    msg.pointer("/info/role")
+        .or_else(|| msg.get("role"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+}
+
+fn message_id(msg: &Value) -> Option<String> {
+    msg.pointer("/info/id")
+        .or_else(|| msg.get("id"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -3114,6 +3266,332 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(completed.lock().await.len(), 2);
         assert!(deltas.lock().await.concat().contains("В Москве солнечно."));
+
+        client.stop().await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_sync_ignores_previous_turn_completed_message_and_waits_for_new_reply() {
+        let mock = InMemoryMockOpenCodeBackend::new(false);
+        let client = OpenCodeClient::new(
+            OpenCodeConfig::default(),
+            None,
+            Some(Arc::clone(&mock) as Arc<dyn OpenCodeBackend>),
+        );
+
+        let completed_messages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let completed_turns = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+
+        let cm = Arc::clone(&completed_messages);
+        client
+            .on_agent_message_completed(Arc::new(move |_sid, _tid, text| {
+                let cm = Arc::clone(&cm);
+                Box::pin(async move {
+                    if let Some(t) = text {
+                        cm.lock().await.push(t);
+                    }
+                })
+            }))
+            .await;
+
+        let ct = Arc::clone(&completed_turns);
+        client
+            .on_turn_completed(Arc::new(move |_sid, tid, _params| {
+                let ct = Arc::clone(&ct);
+                Box::pin(async move {
+                    ct.lock().await.push(tid);
+                })
+            }))
+            .await;
+
+        assert!(client.start().await.unwrap());
+        let sid = client.create_session("System", None, Some("Voice")).await.unwrap();
+
+        // Turn 1 completes and leaves m1 in backend history.
+        let _t1 = client
+            .send_prompt(&sid, "Первый вопрос", PromptOptions::default())
+            .await
+            .unwrap();
+        let u1 = json!({
+            "info": { "id": "u1", "role": "user" },
+            "parts": [{ "type": "text", "text": "Первый вопрос" }]
+        });
+        let m1 = json!({
+            "info": { "id": "m1", "role": "assistant", "time": { "completed": 1001 } },
+            "parts": [{ "type": "text", "text": "Первый ответ" }]
+        });
+        mock.set_session_messages(&sid, vec![u1.clone(), m1.clone()])
+            .await;
+        mock.emit_event(OpenCodeSseEvent {
+            event: Some("message.updated".to_string()),
+            id: None,
+            data: json!({
+                "type": "message.updated",
+                "properties": {
+                    "sessionID": sid,
+                    "info": { "id": "m1", "role": "assistant", "time": { "completed": 1001 } },
+                    "parts": [{ "type": "text", "text": "Первый ответ" }]
+                }
+            }),
+        })
+        .await;
+        mock.emit_event(OpenCodeSseEvent {
+            event: Some("session.idle".to_string()),
+            id: None,
+            data: json!({ "type": "session.idle", "properties": { "sessionID": sid } }),
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(completed_turns.lock().await.len(), 1);
+        assert_eq!(*completed_messages.lock().await, vec!["Первый ответ"]);
+
+        // Turn 2 starts; SSE drops & reconnects before OpenCode persists Turn 2's assistant reply.
+        let _t2 = client
+            .send_prompt(&sid, "Второй вопрос", PromptOptions::default())
+            .await
+            .unwrap();
+        // Reconnect while history still only has [u1, m1].
+        mock.emit_reconnected().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(completed_turns.lock().await.len(), 1);
+        assert_eq!(*completed_messages.lock().await, vec!["Первый ответ"]);
+
+        // Reconnect again after u2 is persisted, still without m2.
+        let u2 = json!({
+            "info": { "id": "u2", "role": "user" },
+            "parts": [{ "type": "text", "text": "Второй вопрос" }]
+        });
+        mock.set_session_messages(&sid, vec![u1.clone(), m1.clone(), u2.clone()])
+            .await;
+        mock.emit_reconnected().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(completed_turns.lock().await.len(), 1);
+        assert_eq!(*completed_messages.lock().await, vec!["Первый ответ"]);
+
+        // Turn 2's m2 arrives and finalizes cleanly via reconnect sync.
+        let m2 = json!({
+            "info": { "id": "m2", "role": "assistant", "time": { "completed": 2002 } },
+            "parts": [{ "type": "text", "text": "Второй ответ" }]
+        });
+        mock.set_session_messages(&sid, vec![u1, m1, u2, m2]).await;
+        mock.emit_reconnected().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(completed_turns.lock().await.len(), 2);
+        assert_eq!(completed_turns.lock().await[1].as_deref(), Some("m2"));
+        assert_eq!(
+            *completed_messages.lock().await,
+            vec!["Первый ответ", "Второй ответ"]
+        );
+
+        client.stop().await;
+    }
+
+    #[tokio::test]
+    async fn deduplicates_agent_message_completed_on_repeated_completion_events() {
+        let mock = InMemoryMockOpenCodeBackend::new(false);
+        let client = OpenCodeClient::new(
+            OpenCodeConfig::default(),
+            None,
+            Some(Arc::clone(&mock) as Arc<dyn OpenCodeBackend>),
+        );
+
+        let completed_messages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let token_updates = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let turns_done = Arc::new(Mutex::new(0usize));
+
+        let cm = Arc::clone(&completed_messages);
+        client
+            .on_agent_message_completed(Arc::new(move |_sid, _tid, text| {
+                let cm = Arc::clone(&cm);
+                Box::pin(async move {
+                    if let Some(t) = text {
+                        cm.lock().await.push(t);
+                    }
+                })
+            }))
+            .await;
+
+        let tu = Arc::clone(&token_updates);
+        client
+            .on_token_usage(Arc::new(move |_sid, _tid, usage| {
+                let tu = Arc::clone(&tu);
+                Box::pin(async move {
+                    tu.lock().await.push(usage.last_total_tokens);
+                })
+            }))
+            .await;
+
+        let td = Arc::clone(&turns_done);
+        client
+            .on_turn_completed(Arc::new(move |_sid, _tid, _params| {
+                let td = Arc::clone(&td);
+                Box::pin(async move {
+                    *td.lock().await += 1;
+                })
+            }))
+            .await;
+
+        assert!(client.start().await.unwrap());
+        let sid = client.create_session("System", None, Some("Voice")).await.unwrap();
+        let _tid = client
+            .send_prompt(&sid, "Привет", PromptOptions::default())
+            .await
+            .unwrap();
+
+        // First message.updated with time.completed != null.
+        mock.emit_event(OpenCodeSseEvent {
+            event: Some("message.updated".to_string()),
+            id: None,
+            data: json!({
+                "type": "message.updated",
+                "properties": {
+                    "sessionID": sid,
+                    "info": { "id": "m-dup", "role": "assistant", "time": { "completed": 100 } },
+                    "parts": [{ "type": "text", "text": "Готово" }]
+                }
+            }),
+        })
+        .await;
+        // Duplicate message.completed for the same message ID.
+        mock.emit_event(OpenCodeSseEvent {
+            event: Some("message.completed".to_string()),
+            id: None,
+            data: json!({
+                "type": "message.completed",
+                "properties": {
+                    "sessionID": sid,
+                    "info": { "id": "m-dup", "role": "assistant", "time": { "completed": 100 } },
+                    "parts": [{ "type": "text", "text": "Готово" }]
+                }
+            }),
+        })
+        .await;
+        // Follow-up message.updated attaching final token usage.
+        mock.emit_event(OpenCodeSseEvent {
+            event: Some("message.updated".to_string()),
+            id: None,
+            data: json!({
+                "type": "message.updated",
+                "properties": {
+                    "sessionID": sid,
+                    "info": {
+                        "id": "m-dup",
+                        "role": "assistant",
+                        "time": { "completed": 100 },
+                        "tokens": { "input": 10, "output": 5, "total": 15 }
+                    },
+                    "parts": [{ "type": "text", "text": "Готово" }]
+                }
+            }),
+        })
+        .await;
+        mock.emit_event(OpenCodeSseEvent {
+            event: Some("session.idle".to_string()),
+            id: None,
+            data: json!({ "type": "session.idle", "properties": { "sessionID": sid } }),
+        })
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(*completed_messages.lock().await, vec!["Готово"]);
+        assert_eq!(*token_updates.lock().await, vec![15]);
+        assert_eq!(*turns_done.lock().await, 1);
+
+        client.stop().await;
+    }
+
+    #[tokio::test]
+    async fn flushes_trailing_choice_prefix_without_double_agent_message_completed() {
+        let mock = InMemoryMockOpenCodeBackend::new(false);
+        let client = OpenCodeClient::new(
+            OpenCodeConfig::default(),
+            None,
+            Some(Arc::clone(&mock) as Arc<dyn OpenCodeBackend>),
+        );
+
+        let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+        let completed_messages = Arc::new(Mutex::new(Vec::<String>::new()));
+        let turns_done = Arc::new(Mutex::new(0usize));
+
+        let d = Arc::clone(&deltas);
+        client
+            .on_agent_delta(Arc::new(move |_sid, _tid, delta| {
+                let d = Arc::clone(&d);
+                Box::pin(async move {
+                    d.lock().await.push(delta);
+                })
+            }))
+            .await;
+
+        let cm = Arc::clone(&completed_messages);
+        client
+            .on_agent_message_completed(Arc::new(move |_sid, _tid, text| {
+                let cm = Arc::clone(&cm);
+                Box::pin(async move {
+                    if let Some(t) = text {
+                        cm.lock().await.push(t);
+                    }
+                })
+            }))
+            .await;
+
+        let td = Arc::clone(&turns_done);
+        client
+            .on_turn_completed(Arc::new(move |_sid, _tid, _params| {
+                let td = Arc::clone(&td);
+                Box::pin(async move {
+                    *td.lock().await += 1;
+                })
+            }))
+            .await;
+
+        assert!(client.start().await.unwrap());
+        let sid = client.create_session("System", None, Some("Voice")).await.unwrap();
+        let _tid = client
+            .send_prompt(&sid, "Тест", PromptOptions::default())
+            .await
+            .unwrap();
+
+        // Streamed deltas ending with an incomplete ChoiceBlockFilter prefix ("[")
+        mock.emit_event(OpenCodeSseEvent {
+            event: Some("message.part.updated".to_string()),
+            id: None,
+            data: json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "sessionID": sid,
+                    "messageID": "m-bracket",
+                    "delta": "Ответ [",
+                    "part": { "id": "p-1", "type": "text" }
+                }
+            }),
+        })
+        .await;
+        // Message completes, then session goes idle.
+        mock.emit_event(OpenCodeSseEvent {
+            event: Some("message.updated".to_string()),
+            id: None,
+            data: json!({
+                "type": "message.updated",
+                "properties": {
+                    "sessionID": sid,
+                    "info": { "id": "m-bracket", "role": "assistant", "time": { "completed": 200 } },
+                    "parts": [{ "type": "text", "text": "Ответ [" }]
+                }
+            }),
+        })
+        .await;
+        mock.emit_event(OpenCodeSseEvent {
+            event: Some("session.idle".to_string()),
+            id: None,
+            data: json!({ "type": "session.idle", "properties": { "sessionID": sid } }),
+        })
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(deltas.lock().await.concat(), "Ответ [");
+        assert_eq!(*completed_messages.lock().await, vec!["Ответ ["]);
+        assert_eq!(*turns_done.lock().await, 1);
 
         client.stop().await;
     }
