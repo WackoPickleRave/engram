@@ -11126,3 +11126,191 @@ async fn test_realtime_delegation_failed_mid_filler_preserves_proactive_error_re
     fsm.shutdown_realtime(None).await;
     opencode.stop().await;
 }
+
+#[tokio::test]
+async fn test_realtime_ws_response_cancel_interrupts_inflight_opencode_delegation() {
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, RealtimeWsConfig, RealtimeWsSession};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_client_msgs = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+    let msgs_srv = Arc::clone(&captured_client_msgs);
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "session.created",
+                "session": { "id": "sess-cancel-test" }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) = ws.next().await {
+            if let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) {
+                msgs_srv.lock().await.push(v);
+            }
+        }
+
+        // Trigger ask_engram_agent delegation that will stay in-flight until cancelled.
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "call-cancel-1",
+                "name": "ask_engram_agent",
+                "arguments": "{\"request\":\"Проверь долгую задачу\"}"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        while let Some(Ok(msg)) = ws.next().await {
+            if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
+                if let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) {
+                    msgs_srv.lock().await.push(v);
+                }
+            }
+        }
+    });
+
+    // Manual backend (auto_reply = false) keeps run_prompt_and_collect in flight.
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
+            mock_mode: false,
+            ..OpenCodeConfig::default()
+        },
+        None,
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    opencode.start().await.unwrap();
+    let oc_sid = opencode.create_session("", None, None).await.unwrap();
+
+    let rt = RealtimeWsSession::start(
+        Arc::clone(&opencode),
+        oc_sid.clone(),
+        RealtimeWsConfig {
+            ws_url: format!("ws://{addr}/api-ws/v1/realtime"),
+            model: "qwen3.8-omni-flash-realtime".to_string(),
+            api_key: "test-key".to_string(),
+            workspace_id: "ws-test".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut rx = rt.take_event_rx().await.unwrap();
+    let mut saw_delegation = false;
+    for _ in 0..8 {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            if matches!(ev, RealtimeEvent::DelegationStarted { ref step_id } if step_id == "call-cancel-1") {
+                saw_delegation = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_delegation, "expected DelegationStarted for call-cancel-1");
+
+    // Wait until the OpenCode prompt has actually been dispatched and is in flight.
+    for _ in 0..40 {
+        let sent = transport.sent.lock().await;
+        if sent.iter().any(|m| m["method"] == "session/prompt") {
+            break;
+        }
+        drop(sent);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .any(|m| m["method"] == "session/prompt"),
+        "expected in-flight OpenCode delegation prompt before cancel"
+    );
+
+    // Trigger barge-in cancel while OpenCode delegation is still running.
+    rt.send_response_cancel().unwrap();
+
+    let mut saw_cancelled_step = false;
+    for _ in 0..8 {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            if let RealtimeEvent::StepCompleted {
+                step_id,
+                is_failed,
+                ..
+            } = ev
+            {
+                if step_id == "call-cancel-1" && is_failed {
+                    saw_cancelled_step = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_cancelled_step,
+        "response.cancel must emit failed StepCompleted for aborted delegation"
+    );
+
+    // Wait briefly and verify OpenCode interrupt_session + WS response.cancel were both sent.
+    for _ in 0..40 {
+        let has_interrupt = transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .any(|m| m["method"] == "session/interrupt" && m["params"]["sessionId"] == oc_sid);
+        let has_cancel = captured_client_msgs
+            .lock()
+            .await
+            .iter()
+            .any(|m| m["type"] == "response.cancel");
+        if has_interrupt && has_cancel {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(
+        transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .any(|m| m["method"] == "session/interrupt" && m["params"]["sessionId"] == oc_sid),
+        "response.cancel during active delegation must interrupt the OpenCode session"
+    );
+
+    // Even if a late completion arrives from OpenCode, cancelled delegation must NOT post tool output.
+    transport.emit_delta(&oc_sid, "trn_1", "Поздний ответ").await;
+    transport.emit_completed(&oc_sid, "trn_1", None).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    rt.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+
+    let msgs = captured_client_msgs.lock().await;
+    assert!(
+        msgs.iter().any(|m| m["type"] == "response.cancel"),
+        "expected response.cancel frame over Realtime WS"
+    );
+    assert!(
+        !msgs.iter().any(|m| m["type"] == "conversation.item.create"),
+        "cancelled delegation must not send stale function_call_output"
+    );
+    assert!(
+        !msgs.iter().any(|m| m["type"] == "response.create"),
+        "cancelled delegation must not send stale response.create"
+    );
+
+    opencode.stop().await;
+}
