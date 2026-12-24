@@ -4,6 +4,7 @@ import { SimpleMarkdown } from "@/components/ui/markdown";
 import { LedPreviewCanvas } from "@/components/LedBackground";
 import { BackgroundTasksPanel } from "@/components/BackgroundTasksPanel";
 import { LightSettingsDialog } from "@/components/LightSettingsDialog";
+import { VoiceCallPanel } from "@/components/VoiceCallPanel";
 import { useWebVoiceChat } from "@/hooks/useWebVoiceChat";
 import type {
   ApprovalFeedbackItem,
@@ -45,21 +46,6 @@ function VolumeSvg({ muted = false, size = 15 }: { muted?: boolean; size?: numbe
       )}
     </svg>
   );
-}
-
-function liveVoiceLabel(status: string): string {
-  switch (status) {
-    case "connecting":
-      return "Подключение…";
-    case "listening":
-      return "Слушаю…";
-    case "thinking":
-      return "Думаю…";
-    case "speaking":
-      return "Говорю…";
-    default:
-      return "Микрофон активен";
-  }
 }
 
 export function ConsoleView({
@@ -1473,10 +1459,10 @@ export function ConsoleView({
 
             {/* Text & Push-to-Talk Voice Chat Composer */}
             <div className="shrink-0 space-y-1.5">
-              {(chatError || webVoice.error) && (
+              {(chatError || (!webVoice.isCallOpen && webVoice.error)) && (
                 <div className="flex items-center justify-between gap-2 text-xs font-medium text-[var(--negative)]">
                   <span>{chatError || webVoice.error}</span>
-                  {webVoice.error && (
+                  {!webVoice.isCallOpen && webVoice.error && (
                     <button
                       type="button"
                       onClick={webVoice.clearError}
@@ -1488,49 +1474,21 @@ export function ConsoleView({
                 </div>
               )}
 
-              {webVoice.isLive ? (
-                <div
-                  className="flex items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1.5"
-                  style={{
-                    background: "var(--accent-tint)",
-                    borderColor: "var(--signal-orange)",
-                  }}
-                >
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-1)]">
-                    <span
-                      className="h-2.5 w-2.5 animate-pulse rounded-full"
-                      style={{
-                        background:
-                          webVoice.status === "speaking"
-                            ? "var(--positive)"
-                            : webVoice.status === "thinking"
-                              ? "var(--signal-orange)"
-                              : "var(--negative)",
-                      }}
-                    />
-                    <span>{liveVoiceLabel(webVoice.status)}</span>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    {webVoice.status === "speaking" && (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="s"
-                        onClick={webVoice.interruptLive}
-                      >
-                        Перебить
-                      </Button>
-                    )}
-                    <Button
-                      type="button"
-                      variant="primary"
-                      size="s"
-                      onClick={webVoice.stopLiveMic}
-                    >
-                      Выкл
-                    </Button>
-                  </div>
-                </div>
+              {webVoice.isCallOpen ? (
+                <VoiceCallPanel
+                  open={webVoice.isCallOpen}
+                  status={webVoice.status}
+                  isPttPressed={webVoice.isPttPressed}
+                  isTransmitting={webVoice.isTransmitting}
+                  error={webVoice.error}
+                  onClearError={webVoice.clearError}
+                  onClose={webVoice.closeVoiceCall}
+                  onPressPtt={webVoice.pressPtt}
+                  onReleasePtt={webVoice.releasePtt}
+                  onReleasePttMatching={webVoice.releasePttMatching}
+                  onCancelPttHold={webVoice.cancelPttHold}
+                  isPttSourceHeld={webVoice.isPttSourceHeld}
+                />
               ) : (
                 <form
                   onSubmit={(e) => void handleChatSubmit(e)}
@@ -1552,9 +1510,9 @@ export function ConsoleView({
                     <button
                       type="button"
                       disabled={isDemoActive || chatSending}
-                      onClick={webVoice.toggleLiveMic}
-                      title="Включить микрофон (живой диалог как на Станции, звук на этом устройстве)"
-                      aria-label="Включить микрофон"
+                      onClick={webVoice.openVoiceCall}
+                      title="Голосовой режим (удерживайте кнопку или Пробел, чтобы говорить)"
+                      aria-label="Открыть голосовой режим"
                       className="flex h-[38px] w-[38px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border transition-colors hover:border-[var(--signal-orange)] hover:text-[var(--signal-orange)] disabled:cursor-not-allowed disabled:opacity-50 sm:h-[40px] sm:w-[40px]"
                       style={{
                         background: "var(--surface-raised)",

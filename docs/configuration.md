@@ -127,11 +127,11 @@ make check-config
 | `voice.realtime.input_gain` | `CODEX_REALTIME_INPUT_GAIN` | `3.0` | float `0.5–8.0` | Базовое усиление **микрофона** (сигнала со Станции в ChatGPT). На громкость ответа не влияет. Не-конечные значения сбрасываются на `3.0`. |
 | `voice.realtime.agc_max_gain` | `CODEX_REALTIME_AGC_MAX_GAIN` | `48.0` | float `1.0–64.0` | Потолок автоматической регулировки усиления (AGC) микрофона. Помогает слышать тихую речь издалека. |
 | `voice.realtime.noise_gate_peak` | `CODEX_REALTIME_NOISE_GATE_PEAK` | `55` | int `1–4000` | Порог пиковой амплитуды PCM16 для шумоподавления микрофона (значения `0` заменяются на `55`). |
-| `voice.realtime.output_gain` | `CODEX_REALTIME_OUTPUT_GAIN` | `3.5` | float `0.5–6.0` | **Громкость голоса ответа** Codex Realtime. Применяется в `OpusFrameDecoder` после декодирования через мягкий лимитер (`apply_soft_gain`: линейно до `0.85` шкалы, выше — плавное `tanh`-сжатие без жёсткого клиппинга). Сырой пик для детекции тишины считается **до** усиления. |
+| `voice.realtime.output_gain` | `CODEX_REALTIME_OUTPUT_GAIN` | `3.5` | float `0.5–10.0` | **Громкость голоса ответа** Codex Realtime. Применяется в `OpusFrameDecoder` после декодирования через мягкий лимитер (`apply_soft_gain`: линейно до `0.85` шкалы, выше — плавное `tanh`-сжатие без жёсткого клиппинга). Сырой пик для детекции тишины считается **до** усиления. |
 | `voice.realtime.prompt` | `CODEX_REALTIME_PROMPT` | встроенный русский промпт | string | Системная инструкция для голосовой Realtime-сессии. Если пусто — используется встроенный шаблон. |
 
 > **Как сделать голос ChatGPT громче?**
-> Увеличьте именно `voice.realtime.output_gain` (например, до `4.0–5.0`, максимум `6.0`) и перезапустите `engram-core`. Параметр `loudness_leveling` (CamillaDSP) временно обходится только во время нативного дакинга Pulsar (`DuckingMode::PulsarNative`), но не при активном дакинге BrowserBridge/Cast.
+> Увеличьте именно `voice.realtime.output_gain` (например, до `4.0–6.0`, максимум `10.0`) и перезапустите `engram-core`. Параметр `loudness_leveling` (CamillaDSP) временно обходится только во время нативного дакинга Pulsar (`DuckingMode::PulsarNative`), но не при активном дакинге BrowserBridge/Cast.
 
 ### `voice.ml_worker` — Python ML-воркер (`:8093`)
 

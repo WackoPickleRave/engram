@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch, buildRequestHeaders, getStoredToken } from "@/lib/api";
+import {
+  addHoldSource,
+  clearHoldSources,
+  removeHoldSource,
+  removeHoldSourcesMatching,
+} from "@/lib/ptt";
 
 export type WebVoiceStatus =
   | "idle"
@@ -7,6 +13,27 @@ export type WebVoiceStatus =
   | "listening"
   | "thinking"
   | "speaking";
+
+const PLAYBACK_FULL_GAIN = 1.0;
+const PLAYBACK_DUCKED_GAIN = 0.2;
+const DUCK_RAMP_TIME_CONSTANT_SEC = 0.03;
+const SILENCE_INTERVAL_MS = 20;
+// 20 ms of 16 kHz mono PCM16 silence (320 samples = 640 zero bytes), sent after release so backend VAD finalizes naturally.
+const SILENT_PCM16_FRAME = new Int16Array(320).buffer;
+// shortcut: fixed PCM16 peak gate (500/32768) for browser-side barge-in; tune or replace with VAD if real mic gain or speaker bleed false-triggers.
+const BARGE_IN_MIN_PEAK = 500;
+const BARGE_IN_MIN_LOUD_SAMPLES = 960; // 60 ms @ 16 kHz (works for both 20 ms AudioWorklet and ScriptProcessor chunks)
+const BARGE_IN_PREROLL_MAX_FRAMES = 15; // ~300 ms ring buffer at 20 ms/frame
+
+function pcm16Peak(buf: ArrayBuffer): number {
+  const samples = new Int16Array(buf, 0, buf.byteLength >> 1);
+  let peak = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const abs = Math.abs(samples[i]);
+    if (abs > peak) peak = abs;
+  }
+  return peak;
+}
 
 function getAudioContextCtor(): typeof AudioContext | null {
   if (typeof window === "undefined") return null;
@@ -122,26 +149,42 @@ export function useWebVoiceChat({
   onCompleted?: () => void;
 }) {
   const [status, setStatus] = useState<WebVoiceStatus>("idle");
-  const [isLive, setIsLive] = useState(false);
+  const [isCallOpen, setIsCallOpen] = useState(false);
+  const [isPttPressed, setIsPttPressed] = useState(false);
+  const [isTransmitting, setIsTransmitting] = useState(false);
   const [error, setError] = useState("");
   const [playingEntryId, setPlayingEntryId] = useState<string | null>(null);
 
-  // Live full-duplex WebSocket voice refs
-  const isLiveRef = useRef(false);
+  // Voice WebSocket & Push-to-Talk refs
+  const isCallOpenRef = useRef(false);
+  const serverStateRef = useRef<WebVoiceStatus>("idle");
   const wsRef = useRef<WebSocket | null>(null);
+  const wsOpenPromiseRef = useRef<Promise<boolean> | null>(null);
+  const resolveWsOpenRef = useRef<((ok: boolean) => void) | null>(null);
+  const callGenRef = useRef(0);
+  const pttGenRef = useRef(0);
+  const holdSourcesRef = useRef<Set<string>>(new Set());
+  const isHoldingRef = useRef(false);
+  const hadTransmittedRef = useRef(false);
+  const silenceTimerRef = useRef<number | null>(null);
+  const preRollFramesRef = useRef<ArrayBuffer[]>([]);
+  const bargeInLoudSamplesRef = useRef(0);
+  const interruptedThisHoldRef = useRef(false);
+
+  // Active mic capture refs (only populated while PTT is held)
   const streamRef = useRef<MediaStream | null>(null);
   const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const scriptNodeRef = useRef<ScriptProcessorNode | null>(null);
   const muteGainRef = useRef<GainNode | null>(null);
-  const workletLoadedCtxRef = useRef<WeakSet<AudioContext>>(new WeakSet());
-  const liveSessionGenRef = useRef(0);
+  const workletLoadedCtxRef = useRef<WeakMap<AudioContext, Promise<void>>>(new WeakMap());
 
-  // Streaming PCM16 playback queue refs (used during live WebSocket session)
+  // Streaming PCM16 playback queue refs
   const streamSampleRateRef = useRef(24000);
   const nextPlayTimeRef = useRef(0);
   const scheduledSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const audioEndPendingRef = useRef(false);
+  const playbackGainRef = useRef<{ ctx: AudioContext; node: GainNode; ducked: boolean } | null>(null);
 
   // One-shot TTS playback refs (used for "Озвучить" button on chat messages)
   const audioElRef = useRef<HTMLAudioElement | null>(null);
@@ -181,6 +224,79 @@ export function useWebVoiceChat({
     }
     return audioCtxRef.current;
   }, []);
+
+  const getPlaybackDestination = useCallback((ctx: AudioContext): AudioNode => {
+    if (playbackGainRef.current?.ctx === ctx) {
+      return playbackGainRef.current.node;
+    }
+    if (typeof ctx.createGain === "function") {
+      const node = ctx.createGain();
+      const ducked = isHoldingRef.current;
+      node.gain.value = ducked ? PLAYBACK_DUCKED_GAIN : PLAYBACK_FULL_GAIN;
+      node.connect(ctx.destination);
+      playbackGainRef.current = { ctx, node, ducked };
+      return node;
+    }
+    return ctx.destination;
+  }, []);
+
+  const setPlaybackDucked = useCallback((ducked: boolean) => {
+    const entry = playbackGainRef.current;
+    if (!entry || (entry.ctx.state as string) === "closed") return;
+    entry.ducked = ducked;
+    const target = ducked ? PLAYBACK_DUCKED_GAIN : PLAYBACK_FULL_GAIN;
+    const param = entry.node.gain;
+    if (typeof param.setTargetAtTime === "function") {
+      param.cancelScheduledValues?.(entry.ctx.currentTime);
+      param.setTargetAtTime(target, entry.ctx.currentTime, DUCK_RAMP_TIME_CONSTANT_SEC);
+    } else {
+      param.value = target;
+    }
+  }, []);
+
+  const stopSilenceFrames = useCallback(() => {
+    if (silenceTimerRef.current !== null) {
+      window.clearInterval(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+  }, []);
+
+  const resetBargeIn = useCallback(() => {
+    preRollFramesRef.current = [];
+    bargeInLoudSamplesRef.current = 0;
+    interruptedThisHoldRef.current = false;
+  }, []);
+
+  const startSilenceFrames = useCallback(() => {
+    if (
+      silenceTimerRef.current !== null ||
+      !hadTransmittedRef.current ||
+      !isCallOpenRef.current ||
+      isHoldingRef.current ||
+      serverStateRef.current !== "listening"
+    ) {
+      return;
+    }
+    silenceTimerRef.current = window.setInterval(() => {
+      const ws = wsRef.current;
+      if (
+        !isCallOpenRef.current ||
+        isHoldingRef.current ||
+        !hadTransmittedRef.current ||
+        serverStateRef.current !== "listening" ||
+        !ws ||
+        ws.readyState !== WebSocket.OPEN
+      ) {
+        stopSilenceFrames();
+        return;
+      }
+      try {
+        ws.send(SILENT_PCM16_FRAME);
+      } catch {
+        stopSilenceFrames();
+      }
+    }, SILENCE_INTERVAL_MS);
+  }, [stopSilenceFrames]);
 
   const revokeBlobUrl = useCallback(() => {
     if (blobUrlRef.current) {
@@ -231,7 +347,7 @@ export function useWebVoiceChat({
       activeOneShotSourceRef.current = null;
     }
     setPlayingEntryId(null);
-    setStatus((prev) => (!isLiveRef.current && prev === "speaking" ? "idle" : prev));
+    setStatus((prev) => (!isCallOpenRef.current && prev === "speaking" ? "idle" : prev));
   }, [revokeBlobUrl]);
 
   const stopPlayback = useCallback(() => {
@@ -321,41 +437,19 @@ export function useWebVoiceChat({
     }
   }, []);
 
-  const stopLiveMic = useCallback(() => {
-    liveSessionGenRef.current += 1;
-    const ws = wsRef.current;
-    wsRef.current = null;
-    if (ws) {
-      ws.onopen = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.onclose = null;
-      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+  const sendPlaybackDone = useCallback(
+    (ws: WebSocket | null) => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
         try {
-          ws.close();
+          ws.send(JSON.stringify({ type: "playback_done" }));
         } catch {
           // ignore
         }
       }
-    }
-    cleanupLiveCapture();
-    stopStreamPlayback();
-    setAudioSessionType("playback");
-    isLiveRef.current = false;
-    setIsLive(false);
-    setStatus("idle");
-  }, [cleanupLiveCapture, stopStreamPlayback]);
-
-  const sendPlaybackDone = useCallback((ws: WebSocket | null) => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(JSON.stringify({ type: "playback_done" }));
-      } catch {
-        // ignore
-      }
-    }
-    onCompleted?.();
-  }, [onCompleted]);
+      onCompleted?.();
+    },
+    [onCompleted]
+  );
 
   const enqueuePcm16Chunk = useCallback(
     (rawBuffer: ArrayBuffer, ws: WebSocket) => {
@@ -364,6 +458,14 @@ export function useWebVoiceChat({
       if ((ctx.state as string) !== "running") {
         void ctx.resume().catch(() => {});
       }
+      const dest = getPlaybackDestination(ctx);
+      if (
+        playbackGainRef.current?.ctx === ctx &&
+        playbackGainRef.current.ducked !== isHoldingRef.current
+      ) {
+        setPlaybackDucked(isHoldingRef.current);
+      }
+
       const byteLen = rawBuffer.byteLength - (rawBuffer.byteLength % 2);
       const pcm16 = new Int16Array(rawBuffer, 0, byteLen / 2);
       if (pcm16.length === 0) return;
@@ -379,7 +481,7 @@ export function useWebVoiceChat({
 
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
-      src.connect(ctx.destination);
+      src.connect(dest);
 
       const now = ctx.currentTime;
       const startAt = Math.max(now + 0.015, nextPlayTimeRef.current);
@@ -406,14 +508,52 @@ export function useWebVoiceChat({
         scheduledSourcesRef.current.delete(src);
       }
     },
-    [ensureAudioContext, sendPlaybackDone]
+    [ensureAudioContext, getPlaybackDestination, sendPlaybackDone, setPlaybackDucked]
   );
 
-  const startLiveMic = useCallback(async () => {
-    if (disabled || isLiveRef.current) return;
+  const closeVoiceCall = useCallback(() => {
+    callGenRef.current += 1;
+    pttGenRef.current += 1;
+    stopSilenceFrames();
+    resetBargeIn();
+    holdSourcesRef.current.clear();
+    isHoldingRef.current = false;
+    hadTransmittedRef.current = false;
+    resolveWsOpenRef.current?.(false);
+    resolveWsOpenRef.current = null;
+    wsOpenPromiseRef.current = null;
+
+    const ws = wsRef.current;
+    wsRef.current = null;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    cleanupLiveCapture();
+    stopStreamPlayback();
+    setPlaybackDucked(false);
+    setAudioSessionType("playback");
+    isCallOpenRef.current = false;
+    serverStateRef.current = "idle";
+    setIsCallOpen(false);
+    setIsPttPressed(false);
+    setIsTransmitting(false);
+    setStatus("idle");
+  }, [cleanupLiveCapture, resetBargeIn, setPlaybackDucked, stopSilenceFrames, stopStreamPlayback]);
+
+  const openVoiceCall = useCallback(() => {
+    if (disabled || isCallOpenRef.current) return;
     setError("");
     stopOneShotPlayback();
-    unlockAudio("play-and-record");
 
     if (!isSecureContext) {
       setError("Микрофон в браузере требует HTTPS (например, https://engram.server.lan).");
@@ -424,12 +564,209 @@ export function useWebVoiceChat({
       return;
     }
 
-    const gen = ++liveSessionGenRef.current;
-    isLiveRef.current = true;
-    setIsLive(true);
+    unlockAudio("play-and-record");
+
+    const gen = ++callGenRef.current;
+    isCallOpenRef.current = true;
+    hadTransmittedRef.current = false;
+    serverStateRef.current = "connecting";
+    setIsCallOpen(true);
     setStatus("connecting");
 
+    const ws = new WebSocket(buildVoiceWsUrl());
+    ws.binaryType = "arraybuffer";
+    wsRef.current = ws;
+
+    let resolvedOpen = false;
+    const finishOpenWait = (ok: boolean) => {
+      if (resolvedOpen) return;
+      resolvedOpen = true;
+      resolveWsOpenRef.current = null;
+      openResolve(ok);
+    };
+    let openResolve: (ok: boolean) => void = () => {};
+    wsOpenPromiseRef.current = new Promise<boolean>((resolve) => {
+      openResolve = resolve;
+    });
+    resolveWsOpenRef.current = finishOpenWait;
+
+    ws.onopen = () => {
+      finishOpenWait(true);
+      if (gen !== callGenRef.current) return;
+      if (serverStateRef.current === "connecting") {
+        serverStateRef.current = "listening";
+        setStatus("listening");
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (gen !== callGenRef.current) return;
+      if (ev.data instanceof ArrayBuffer) {
+        enqueuePcm16Chunk(ev.data, ws);
+        return;
+      }
+      if (typeof ev.data === "string") {
+        try {
+          const msg = JSON.parse(ev.data) as {
+            type?: string;
+            state?: string;
+            sample_rate?: number;
+          };
+          switch (msg.type) {
+            case "state": {
+              const st = (msg.state || "").toLowerCase();
+              if (st === "listening" || st === "follow_up") {
+                serverStateRef.current = "listening";
+                if (preRollFramesRef.current.length > 0) {
+                  if (
+                    isHoldingRef.current &&
+                    bargeInLoudSamplesRef.current > 0 &&
+                    ws.readyState === WebSocket.OPEN
+                  ) {
+                    for (const frame of preRollFramesRef.current) ws.send(frame);
+                    hadTransmittedRef.current = true;
+                  }
+                  preRollFramesRef.current = [];
+                  bargeInLoudSamplesRef.current = 0;
+                }
+                setStatus("listening");
+                if (hadTransmittedRef.current && !isHoldingRef.current) {
+                  startSilenceFrames();
+                }
+              } else if (st === "thinking") {
+                serverStateRef.current = "thinking";
+                hadTransmittedRef.current = false;
+                stopSilenceFrames();
+                setStatus("thinking");
+              } else if (st === "speaking") {
+                serverStateRef.current = "speaking";
+                hadTransmittedRef.current = false;
+                stopSilenceFrames();
+                setStatus("speaking");
+              } else if (st === "idle") {
+                serverStateRef.current = "idle";
+                hadTransmittedRef.current = false;
+                preRollFramesRef.current = [];
+                bargeInLoudSamplesRef.current = 0;
+                stopSilenceFrames();
+                onCompleted?.();
+                setStatus("idle");
+              }
+              break;
+            }
+            case "audio_start": {
+              stopStreamPlayback();
+              streamSampleRateRef.current = msg.sample_rate || 24000;
+              audioEndPendingRef.current = false;
+              serverStateRef.current = "speaking";
+              if (!interruptedThisHoldRef.current) hadTransmittedRef.current = false;
+              stopSilenceFrames();
+              setStatus("speaking");
+              break;
+            }
+            case "audio_end": {
+              audioEndPendingRef.current = true;
+              if (scheduledSourcesRef.current.size === 0) {
+                audioEndPendingRef.current = false;
+                nextPlayTimeRef.current = 0;
+                sendPlaybackDone(ws);
+              }
+              break;
+            }
+            case "audio_abort": {
+              stopStreamPlayback();
+              if (!isHoldingRef.current) {
+                setPlaybackDucked(false);
+              }
+              break;
+            }
+          }
+        } catch {
+          // ignore malformed JSON
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (gen !== callGenRef.current) return;
+      setError("Ошибка соединения голосового канала.");
+    };
+
+    ws.onclose = (ev) => {
+      finishOpenWait(false);
+      if (gen !== callGenRef.current) return;
+      stopSilenceFrames();
+      resetBargeIn();
+      pttGenRef.current += 1;
+      holdSourcesRef.current.clear();
+      isHoldingRef.current = false;
+      hadTransmittedRef.current = false;
+      cleanupLiveCapture();
+      stopStreamPlayback();
+      setPlaybackDucked(false);
+      setAudioSessionType("playback");
+      wsRef.current = null;
+      wsOpenPromiseRef.current = null;
+      isCallOpenRef.current = false;
+      serverStateRef.current = "idle";
+      setIsCallOpen(false);
+      setIsPttPressed(false);
+      setIsTransmitting(false);
+      setStatus("idle");
+      if (ev.code === 1008 || ev.code === 4401) {
+        onUnauthorized?.();
+        setError("Требуется авторизация (Admin Token)");
+      }
+      onCompleted?.();
+    };
+  }, [
+    cleanupLiveCapture,
+    disabled,
+    enqueuePcm16Chunk,
+    isSecureContext,
+    isSupported,
+    onCompleted,
+    onUnauthorized,
+    resetBargeIn,
+    sendPlaybackDone,
+    setPlaybackDucked,
+    startSilenceFrames,
+    stopOneShotPlayback,
+    stopSilenceFrames,
+    stopStreamPlayback,
+    unlockAudio,
+  ]);
+
+  const startTransmission = useCallback(async () => {
+    if (disabled || !isCallOpenRef.current) return;
+    setError("");
+    stopSilenceFrames();
+    resetBargeIn();
+    stopOneShotPlayback();
+
+    const gen = ++pttGenRef.current;
+    isHoldingRef.current = true;
+    setIsPttPressed(true);
+    setPlaybackDucked(true);
+
     try {
+      const ws = wsRef.current;
+      if (!ws) {
+        throw new Error("Голосовое соединение закрыто");
+      }
+      if (ws.readyState === WebSocket.CONNECTING && wsOpenPromiseRef.current) {
+        const opened = await wsOpenPromiseRef.current;
+        if (gen !== pttGenRef.current || !isHoldingRef.current || !isCallOpenRef.current) {
+          return;
+        }
+        if (!opened) {
+          throw new Error("Голосовое соединение не установлено");
+        }
+      }
+      if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) {
+        throw new Error("Голосовое соединение не установлено");
+      }
+
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -438,7 +775,7 @@ export function useWebVoiceChat({
           channelCount: 1,
         },
       });
-      if (gen !== liveSessionGenRef.current) {
+      if (gen !== pttGenRef.current || !isHoldingRef.current || !isCallOpenRef.current) {
         for (const t of stream.getTracks()) t.stop();
         return;
       }
@@ -449,120 +786,77 @@ export function useWebVoiceChat({
         throw new Error("AudioContext недоступен");
       }
       await resumeContextWithTimeout(ctx, 1000);
-      if (gen !== liveSessionGenRef.current) {
+      if (gen !== pttGenRef.current || !isHoldingRef.current || !isCallOpenRef.current) {
         cleanupLiveCapture();
         return;
       }
 
-      // Register AudioWorklet module at most once per AudioContext BEFORE opening WebSocket
-      // so we neither re-register the same processor name nor miss early WS events.
       const useWorklet = Boolean(ctx.audioWorklet && typeof AudioWorkletNode !== "undefined");
-      if (useWorklet && !workletLoadedCtxRef.current.has(ctx)) {
-        const blob = new Blob([PCM16_CAPTURE_WORKLET_CODE], {
-          type: "application/javascript",
-        });
-        const workletUrl = URL.createObjectURL(blob);
-        try {
-          await ctx.audioWorklet.addModule(workletUrl);
-          workletLoadedCtxRef.current.add(ctx);
-        } finally {
-          URL.revokeObjectURL(workletUrl);
+      if (useWorklet) {
+        let loadPromise = workletLoadedCtxRef.current.get(ctx);
+        if (!loadPromise) {
+          const blob = new Blob([PCM16_CAPTURE_WORKLET_CODE], {
+            type: "application/javascript",
+          });
+          const workletUrl = URL.createObjectURL(blob);
+          loadPromise = ctx.audioWorklet!
+            .addModule(workletUrl)
+            .catch((err) => {
+              workletLoadedCtxRef.current.delete(ctx);
+              throw err;
+            })
+            .finally(() => {
+              URL.revokeObjectURL(workletUrl);
+            });
+          workletLoadedCtxRef.current.set(ctx, loadPromise);
         }
-        if (gen !== liveSessionGenRef.current) {
+        await loadPromise;
+        if (gen !== pttGenRef.current || !isHoldingRef.current || !isCallOpenRef.current) {
           cleanupLiveCapture();
           return;
         }
       }
 
-      const ws = new WebSocket(buildVoiceWsUrl());
-      ws.binaryType = "arraybuffer";
-      wsRef.current = ws;
-
       const sendAudioBuf = (buf: ArrayBuffer) => {
-        if (gen !== liveSessionGenRef.current) return;
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(buf);
-        }
-      };
-
-      ws.onopen = () => {
-        if (gen !== liveSessionGenRef.current) return;
-        setStatus("listening");
-      };
-
-      ws.onmessage = (ev) => {
-        if (gen !== liveSessionGenRef.current) return;
-        if (ev.data instanceof ArrayBuffer) {
-          enqueuePcm16Chunk(ev.data, ws);
+        const activeWs = wsRef.current;
+        if (
+          gen !== pttGenRef.current ||
+          !isHoldingRef.current ||
+          !activeWs ||
+          activeWs.readyState !== WebSocket.OPEN
+        ) {
           return;
         }
-        if (typeof ev.data === "string") {
-          try {
-            const msg = JSON.parse(ev.data) as {
-              type?: string;
-              state?: string;
-              sample_rate?: number;
-            };
-            switch (msg.type) {
-              case "state": {
-                const st = (msg.state || "").toLowerCase();
-                if (st === "listening" || st === "follow_up") {
-                  setStatus("listening");
-                } else if (st === "thinking") {
-                  setStatus("thinking");
-                } else if (st === "speaking") {
-                  setStatus("speaking");
-                } else if (st === "idle") {
-                  onCompleted?.();
-                  setStatus("listening");
-                }
-                break;
-              }
-              case "audio_start": {
-                stopStreamPlayback();
-                streamSampleRateRef.current = msg.sample_rate || 24000;
-                audioEndPendingRef.current = false;
-                setStatus("speaking");
-                break;
-              }
-              case "audio_end": {
-                audioEndPendingRef.current = true;
-                if (scheduledSourcesRef.current.size === 0) {
-                  audioEndPendingRef.current = false;
-                  nextPlayTimeRef.current = 0;
-                  sendPlaybackDone(ws);
-                }
-                break;
-              }
-              case "audio_abort": {
-                stopStreamPlayback();
-                break;
-              }
-            }
-          } catch {
-            // ignore malformed JSON
+
+        const isAssistantBusy =
+          serverStateRef.current === "speaking" || serverStateRef.current === "thinking";
+        if (isAssistantBusy && !interruptedThisHoldRef.current) {
+          const preRoll = preRollFramesRef.current;
+          preRoll.push(buf);
+          if (preRoll.length > BARGE_IN_PREROLL_MAX_FRAMES) {
+            preRoll.shift();
           }
+          if (pcm16Peak(buf) >= BARGE_IN_MIN_PEAK) {
+            bargeInLoudSamplesRef.current += buf.byteLength >> 1;
+          } else {
+            bargeInLoudSamplesRef.current = 0;
+          }
+          if (bargeInLoudSamplesRef.current >= BARGE_IN_MIN_LOUD_SAMPLES) {
+            interruptedThisHoldRef.current = true;
+            bargeInLoudSamplesRef.current = 0;
+            hadTransmittedRef.current = true;
+            const frames = preRollFramesRef.current;
+            preRollFramesRef.current = [];
+            activeWs.send(JSON.stringify({ type: "interrupt" }));
+            for (const frame of frames) {
+              activeWs.send(frame);
+            }
+          }
+          return;
         }
-      };
 
-      ws.onerror = () => {
-        if (gen !== liveSessionGenRef.current) return;
-        setError("Ошибка соединения голосового канала.");
-      };
-
-      ws.onclose = (ev) => {
-        if (gen !== liveSessionGenRef.current) return;
-        cleanupLiveCapture();
-        stopStreamPlayback();
-        wsRef.current = null;
-        isLiveRef.current = false;
-        setIsLive(false);
-        setStatus("idle");
-        if (ev.code === 1008 || ev.code === 4401) {
-          onUnauthorized?.();
-          setError("Требуется авторизация (Admin Token)");
-        }
-        onCompleted?.();
+        hadTransmittedRef.current = true;
+        activeWs.send(buf);
       };
 
       const sourceNode = ctx.createMediaStreamSource(stream);
@@ -594,9 +888,18 @@ export function useWebVoiceChat({
         scriptNode.connect(muteGain);
         muteGain.connect(ctx.destination);
       }
+
+      hadTransmittedRef.current = true;
+      setIsTransmitting(true);
     } catch (err) {
-      if (gen !== liveSessionGenRef.current) return;
-      stopLiveMic();
+      if (gen !== pttGenRef.current) return;
+      cleanupLiveCapture();
+      resetBargeIn();
+      holdSourcesRef.current.clear();
+      isHoldingRef.current = false;
+      setIsPttPressed(false);
+      setIsTransmitting(false);
+      setPlaybackDucked(false);
       const name = err instanceof DOMException ? err.name : "";
       if (name === "NotAllowedError" || name === "PermissionDeniedError") {
         setError("Доступ к микрофону запрещён в настройках браузера.");
@@ -609,39 +912,74 @@ export function useWebVoiceChat({
   }, [
     cleanupLiveCapture,
     disabled,
-    enqueuePcm16Chunk,
     ensureAudioContext,
-    isSecureContext,
-    isSupported,
-    onCompleted,
-    onUnauthorized,
-    sendPlaybackDone,
-    stopLiveMic,
+    resetBargeIn,
+    setPlaybackDucked,
     stopOneShotPlayback,
-    stopStreamPlayback,
-    unlockAudio,
+    stopSilenceFrames,
   ]);
 
-  const toggleLiveMic = useCallback(() => {
-    if (isLive) {
-      stopLiveMic();
-    } else {
-      void startLiveMic();
+  const stopTransmission = useCallback(() => {
+    pttGenRef.current += 1;
+    isHoldingRef.current = false;
+    setIsPttPressed(false);
+    setIsTransmitting(false);
+    const didInterrupt = interruptedThisHoldRef.current;
+    resetBargeIn();
+    cleanupLiveCapture();
+    setPlaybackDucked(false);
+    if (
+      !didInterrupt &&
+      (serverStateRef.current === "thinking" || serverStateRef.current === "speaking")
+    ) {
+      hadTransmittedRef.current = false;
     }
-  }, [isLive, startLiveMic, stopLiveMic]);
+    startSilenceFrames();
+  }, [cleanupLiveCapture, resetBargeIn, setPlaybackDucked, startSilenceFrames]);
 
-  const interruptLive = useCallback(() => {
-    stopStreamPlayback();
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(JSON.stringify({ type: "interrupt" }));
-      } catch {
-        // ignore
+  const pressPtt = useCallback(
+    (sourceId: string) => {
+      if (disabled || !isCallOpenRef.current) return;
+      const { started } = addHoldSource(holdSourcesRef.current, sourceId);
+      if (started) {
+        void startTransmission();
       }
+    },
+    [disabled, startTransmission]
+  );
+
+  const releasePtt = useCallback(
+    (sourceId: string) => {
+      const { stopped } = removeHoldSource(holdSourcesRef.current, sourceId);
+      if (stopped) {
+        stopTransmission();
+      }
+    },
+    [stopTransmission]
+  );
+
+  const releasePttMatching = useCallback(
+    (predicate: (sourceId: string) => boolean) => {
+      const { stopped } = removeHoldSourcesMatching(holdSourcesRef.current, predicate);
+      if (stopped) {
+        stopTransmission();
+      }
+    },
+    [stopTransmission]
+  );
+
+  const cancelPttHold = useCallback(() => {
+    const { stopped } = clearHoldSources(holdSourcesRef.current);
+    if (stopped || isHoldingRef.current) {
+      stopTransmission();
     }
-    setStatus("listening");
-  }, [stopStreamPlayback]);
+  }, [stopTransmission]);
+
+  const isPttSourceHeld = useCallback((sourceId: string) => {
+    return holdSourcesRef.current.has(sourceId);
+  }, []);
+
+  const clearError = useCallback(() => setError(""), []);
 
   // One-shot clip playback for the "Озвучить" button on individual chat messages.
   const playClipUrl = useCallback(
@@ -673,17 +1011,17 @@ export function useWebVoiceChat({
           if (gen !== playbackGenRef.current) return;
           revokeBlobUrl();
           setPlayingEntryId(null);
-          setStatus((prev) => (!isLiveRef.current && prev === "speaking" ? "idle" : prev));
+          setStatus((prev) => (!isCallOpenRef.current && prev === "speaking" ? "idle" : prev));
         };
         el.onerror = () => {
           if (gen !== playbackGenRef.current) return;
           revokeBlobUrl();
           setPlayingEntryId(null);
-          setStatus((prev) => (!isLiveRef.current && prev === "speaking" ? "idle" : prev));
+          setStatus((prev) => (!isCallOpenRef.current && prev === "speaking" ? "idle" : prev));
         };
         el.src = objectUrl;
         el.currentTime = 0;
-        if (!isLiveRef.current) setStatus("speaking");
+        if (!isCallOpenRef.current) setStatus("speaking");
         if (entryId) setPlayingEntryId(entryId);
         try {
           await el.play();
@@ -694,7 +1032,7 @@ export function useWebVoiceChat({
           el.onerror = null;
           revokeBlobUrl();
           setPlayingEntryId(null);
-          setStatus((prev) => (!isLiveRef.current && prev === "speaking" ? "idle" : prev));
+          setStatus((prev) => (!isCallOpenRef.current && prev === "speaking" ? "idle" : prev));
         }
       }
 
@@ -717,14 +1055,14 @@ export function useWebVoiceChat({
       src.buffer = audioBuf;
       src.connect(ctx.destination);
       activeOneShotSourceRef.current = src;
-      if (!isLiveRef.current) setStatus("speaking");
+      if (!isCallOpenRef.current) setStatus("speaking");
       if (entryId) setPlayingEntryId(entryId);
 
       src.onended = () => {
         if (activeOneShotSourceRef.current === src) {
           activeOneShotSourceRef.current = null;
           setPlayingEntryId(null);
-          setStatus((prev) => (!isLiveRef.current && prev === "speaking" ? "idle" : prev));
+          setStatus((prev) => (!isCallOpenRef.current && prev === "speaking" ? "idle" : prev));
         }
       };
       src.start(0);
@@ -774,11 +1112,20 @@ export function useWebVoiceChat({
     [disabled, onUnauthorized, playClipUrl, playingEntryId, stopOneShotPlayback, unlockAudio]
   );
 
-  // Unmount-only cleanup (empty deps so toggling isLive never triggers teardown).
+  // Unmount-only cleanup (empty deps so toggling call state never triggers teardown).
   useEffect(() => {
     return () => {
-      liveSessionGenRef.current += 1;
-      isLiveRef.current = false;
+      callGenRef.current += 1;
+      pttGenRef.current += 1;
+      stopSilenceFrames();
+      resetBargeIn();
+      holdSourcesRef.current.clear();
+      isHoldingRef.current = false;
+      hadTransmittedRef.current = false;
+      isCallOpenRef.current = false;
+      serverStateRef.current = "idle";
+      resolveWsOpenRef.current?.(false);
+      resolveWsOpenRef.current = null;
       const ws = wsRef.current;
       wsRef.current = null;
       if (ws) {
@@ -791,6 +1138,7 @@ export function useWebVoiceChat({
       cleanupLiveCapture();
       stopStreamPlayback();
       stopOneShotPlayback();
+      playbackGainRef.current = null;
       if (audioCtxRef.current && audioCtxRef.current.state !== "closed") {
         void audioCtxRef.current.close().catch(() => {});
       }
@@ -800,16 +1148,22 @@ export function useWebVoiceChat({
 
   return {
     status,
-    isLive,
+    isCallOpen,
+    isLive: isCallOpen,
+    isPttPressed,
+    isTransmitting,
     error,
-    clearError: () => setError(""),
+    clearError,
     playingEntryId,
     isSupported,
     isSecureContext,
-    toggleLiveMic,
-    startLiveMic,
-    stopLiveMic,
-    interruptLive,
+    openVoiceCall,
+    closeVoiceCall,
+    pressPtt,
+    releasePtt,
+    releasePttMatching,
+    cancelPttHold,
+    isPttSourceHeld,
     stopPlayback,
     speakEntryText,
   };

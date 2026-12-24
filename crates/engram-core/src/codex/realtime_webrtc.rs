@@ -407,7 +407,7 @@ impl OpusFrameDecoder {
         Ok(Self {
             decoder,
             pcm_scratch: vec![0i16; 5760],
-            output_gain: output_gain.clamp(0.5, 6.0),
+            output_gain: output_gain.clamp(0.5, 10.0),
         })
     }
 
