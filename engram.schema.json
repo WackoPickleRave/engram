@@ -140,6 +140,7 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "api_key": { "type": "string", "default": "", "description": "Optional Alibaba Cloud Model Studio API key for Qwen Realtime voice mode (REALTIME_API_KEY)." },
             "model": { "type": "string", "default": "qwen3.8-omni-flash-realtime" },
             "ws_url": { "type": "string", "default": "", "description": "Optional explicit Realtime WebSocket URL (empty = derived from opencode.workspace_id + opencode.region)." },
             "voice": { "type": "string", "default": "Tina" },

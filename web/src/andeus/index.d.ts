@@ -75,7 +75,16 @@ export const Tabs: React.FC<{
 }>;
 
 export const Segmented: React.FC<{
-  options: Array<{ value: string; label: React.ReactNode; disabled?: boolean } | string>;
+  options: Array<
+    | {
+        value: string;
+        label: React.ReactNode;
+        disabled?: boolean;
+        title?: string;
+        tooltip?: React.ReactNode;
+      }
+    | string
+  >;
   value?: string;
   defaultValue?: string;
   onChange?: (val: string) => void;

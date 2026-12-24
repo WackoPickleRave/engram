@@ -6,7 +6,7 @@ use std::time::Duration;
 use engram_core::config::{
     load_dialogue_settings, load_media_playback_settings, load_voice_settings,
     render_opencode_config_json, render_playwright_cli_config, AppConfig, DialogueRuntimeSettings,
-    MediaPlaybackSettings, VoiceSettings,
+    MediaPlaybackSettings, VoicePipelineMode, VoiceSettings,
 };
 use engram_core::dialogue::fsm::DialogueFsm;
 use engram_core::dialogue::notifications::GentleNotificationQueue;
@@ -292,6 +292,12 @@ async fn main() -> anyhow::Result<()> {
         },
     );
     config.voice.pipeline_mode = initial_voice_settings.pipeline_mode;
+    if config.voice.pipeline_mode == VoicePipelineMode::Realtime
+        && !config.voice.is_realtime_configured()
+    {
+        warn!("Realtime voice mode disabled at startup because voice.realtime.api_key is empty; falling back to local mode");
+        config.voice.pipeline_mode = VoicePipelineMode::Local;
+    }
     let initial_dialogue_settings = load_dialogue_settings(
         &config.dialogue.dialogue_settings_file,
         DialogueRuntimeSettings::from_dialogue_config(&config.dialogue),
@@ -307,6 +313,17 @@ async fn main() -> anyhow::Result<()> {
         state_store.clone(),
         log_buffer,
     ));
+    let active_yaml_path = loaded_yaml_path
+        .or_else(|| {
+            env_map
+                .get("ENGRAM_CONFIG")
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("engram.yaml"));
+    http_server.set_yaml_config_path(Some(active_yaml_path)).await;
+    http_server.set_render_env_map(env_map.clone()).await;
     let media_client = Arc::new(MediaClient::new(&config.media)?);
 
     let ml: Arc<dyn MlBackend> = if config.ml_worker.mock_mode {

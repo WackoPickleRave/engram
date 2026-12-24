@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -43,9 +43,10 @@ use crate::cast::{
     CastTransport, UnifiedStreamSettings,
 };
 use crate::config::{
-    load_dialogue_settings, save_dialogue_settings, save_media_playback_settings,
-    save_voice_settings, AppConfig, BrowserMusicService, DialogueRuntimeSettings,
-    MediaPlaybackMode, MediaPlaybackSettings, VoicePipelineMode, VoiceSettings,
+    load_dialogue_settings, render_opencode_config_json, save_dialogue_settings,
+    save_media_playback_settings, save_voice_settings, AppConfig, BrowserMusicService,
+    DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, VoicePipelineMode,
+    VoiceSettings,
 };
 use crate::dialogue::fsm::{AudioClipPublisher, DialogueFsm, FsmState, WebVoiceOutEvent};
 use crate::led_frame_hub::{LedFrameHub, LedFrameSubscription, LED_FRAME_BYTES};
@@ -364,6 +365,9 @@ struct ServerAppState {
     skills_manager: Arc<SkillsManager>,
     memory_store: Arc<crate::qdrant_memory::QdrantMemoryStore>,
     memory_consolidator: Arc<tokio::sync::RwLock<Option<Arc<crate::memory_consolidator::MemoryConsolidator>>>>,
+    yaml_config_path: Arc<tokio::sync::RwLock<Option<PathBuf>>>,
+    yaml_write_lock: Arc<tokio::sync::Mutex<()>>,
+    render_env_map: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
     http_client: reqwest::Client,
     stream_http_client: reqwest::Client,
     bark_proxy_client: reqwest::Client,
@@ -420,6 +424,11 @@ impl EngramHttpServer {
             &cfg_arc.opencode.interactive_effort,
             &cfg_arc.opencode.tool_choice,
         );
+        state_store.set_opencode_credentials_status(
+            !cfg_arc.opencode.api_key.is_empty(),
+            cfg_arc.voice.is_realtime_configured(),
+            &cfg_arc.opencode.workspace_id,
+        );
         let memory_store = crate::qdrant_memory::QdrantMemoryStore::new(
             cfg_arc.memory.clone(),
             Some(state_store.clone()),
@@ -448,6 +457,9 @@ impl EngramHttpServer {
                 skills_manager,
                 memory_store,
                 memory_consolidator: Arc::new(tokio::sync::RwLock::new(None)),
+                yaml_config_path: Arc::new(tokio::sync::RwLock::new(None)),
+                yaml_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                render_env_map: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
                 http_client: reqwest::Client::builder()
                     .timeout(Duration::from_secs(25))
                     .build()
@@ -523,6 +535,14 @@ impl EngramHttpServer {
         *self.app_state.memory_consolidator.write().await = Some(consolidator);
     }
 
+    pub async fn set_yaml_config_path(&self, path: Option<PathBuf>) {
+        *self.app_state.yaml_config_path.write().await = path;
+    }
+
+    pub async fn set_render_env_map(&self, env_map: HashMap<String, String>) {
+        *self.app_state.render_env_map.write().await = env_map;
+    }
+
     #[cfg(test)]
     pub(crate) fn set_room_correction_for_test(&mut self, svc: Arc<RoomCorrectionService>) {
         self.app_state.room_correction = svc;
@@ -591,6 +611,10 @@ impl EngramHttpServer {
                 post(handle_ma_connect),
             )
             .route("/api/opencode/status", get(handle_opencode_status))
+            .route(
+                "/api/opencode/credentials",
+                post(handle_opencode_credentials),
+            )
             .route("/api/tasks/spawn", post(handle_task_spawn))
             .route("/api/tasks", get(handle_task_list))
             .route("/api/tasks/{task_id}", get(handle_task_status))
@@ -984,13 +1008,32 @@ struct StatusQuery {
     demo: Option<String>,
 }
 
+fn public_config_value(state: &ServerAppState) -> Value {
+    let mut val = state.config.to_public_value();
+    let (oc_set, ali_set, ws_id, _) = state.state_store.opencode_credentials_status();
+    if let Some(oc) = val.get_mut("opencode").and_then(Value::as_object_mut) {
+        oc.insert(
+            "api_key".to_string(),
+            Value::String(if oc_set { "***" } else { "" }.to_string()),
+        );
+        oc.insert("workspace_id".to_string(), Value::String(ws_id));
+    }
+    if let Some(voice) = val.get_mut("voice").and_then(Value::as_object_mut) {
+        voice.insert(
+            "realtime_api_key".to_string(),
+            Value::String(if ali_set { "***" } else { "" }.to_string()),
+        );
+    }
+    val
+}
+
 async fn handle_status(
     State(state): State<ServerAppState>,
     Query(q): Query<StatusQuery>,
 ) -> Response {
     let payload = state.state_store.snapshot(
         q.demo.as_deref(),
-        Some(state.config.to_public_value()),
+        Some(public_config_value(&state)),
         !state.config.server.admin_token.is_empty(),
     );
     (
@@ -1590,6 +1633,17 @@ async fn handle_voice_mode(
                 .into_response();
         }
     };
+
+    if mode == VoicePipelineMode::Realtime && !state.state_store.is_alibaba_api_key_set() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Alibaba Cloud API key is required for Realtime voice mode. Configure voice.realtime.api_key in Services & Account."
+            })),
+        )
+            .into_response();
+    }
 
     let fsm_opt = state.dialogue_fsm.read().await.clone();
     let Some(fsm) = fsm_opt else {
@@ -3420,7 +3474,7 @@ async fn handle_opencode_status(
 ) -> Response {
     let snap = state.state_store.snapshot(
         q.demo.as_deref(),
-        Some(state.config.to_public_value()),
+        Some(public_config_value(&state)),
         !state.config.server.admin_token.is_empty(),
     );
     let body = merge_ok(true, snap["opencode"].clone());
@@ -3428,6 +3482,177 @@ async fn handle_opencode_status(
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
         Json(body),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct OpenCodeCredentialsRequest {
+    opencode_api_key: Option<String>,
+    alibaba_api_key: Option<String>,
+    workspace_id: Option<String>,
+}
+
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+async fn handle_opencode_credentials(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+    body: Result<Json<OpenCodeCredentialsRequest>, JsonRejection>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid_json: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if req.opencode_api_key.is_none() && req.alibaba_api_key.is_none() && req.workspace_id.is_none()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "no_fields_to_update" })),
+        )
+            .into_response();
+    }
+
+    let opencode_api_key = req.opencode_api_key.map(|v| v.trim().to_string());
+    let alibaba_api_key = req.alibaba_api_key.map(|v| v.trim().to_string());
+    let workspace_id = req.workspace_id.map(|v| v.trim().to_string());
+
+    if opencode_api_key.as_deref().is_some_and(has_control_chars)
+        || alibaba_api_key.as_deref().is_some_and(has_control_chars)
+        || workspace_id.as_deref().is_some_and(has_control_chars)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid_credential_characters" })),
+        )
+            .into_response();
+    }
+
+    let yaml_path = match state.yaml_config_path.read().await.clone() {
+        Some(p) => p,
+        None => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "yaml_config_path_not_configured" })),
+            )
+                .into_response();
+        }
+    };
+
+    let patch = crate::yaml_config::YamlCredentialsPatch {
+        opencode_api_key: opencode_api_key.clone(),
+        alibaba_api_key: alibaba_api_key.clone(),
+        workspace_id: workspace_id.clone(),
+    };
+
+    {
+        let _guard = state.yaml_write_lock.lock().await;
+        if let Err(err) = crate::yaml_config::update_yaml_credentials(&yaml_path, &patch) {
+            warn!(
+                "Failed to persist credentials to {}: {err}",
+                yaml_path.display()
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("yaml_write_failed: {err}") })),
+            )
+                .into_response();
+        }
+    }
+
+    let (prev_oc_set, prev_ali_set, prev_ws, _) = state.state_store.opencode_credentials_status();
+    let new_oc_set = opencode_api_key
+        .as_ref()
+        .map(|k| !k.is_empty())
+        .unwrap_or(prev_oc_set);
+    let new_ali_set = alibaba_api_key
+        .as_ref()
+        .map(|k| !k.is_empty())
+        .unwrap_or(prev_ali_set);
+    let new_ws = workspace_id.clone().unwrap_or(prev_ws);
+
+    state
+        .state_store
+        .set_opencode_credentials_status(new_oc_set, new_ali_set, new_ws.clone());
+
+    let fsm = state.dialogue_fsm.read().await.clone();
+    if let Some(ref f) = fsm {
+        if let Some(ref key) = alibaba_api_key {
+            let coerced_to_local = f.set_realtime_api_key(key.clone()).await;
+            if coerced_to_local {
+                if let Err(err) = save_voice_settings(
+                    &state.config.voice.voice_settings_file,
+                    &VoiceSettings {
+                        pipeline_mode: VoicePipelineMode::Local,
+                    },
+                ) {
+                    warn!(
+                        "Failed to persist coerced local voice mode to {}: {err}",
+                        state.config.voice.voice_settings_file.display()
+                    );
+                }
+            }
+        } else if workspace_id.is_some() {
+            f.shutdown_realtime(None).await;
+        }
+    }
+
+    let opencode = match state.opencode_client.read().await.clone() {
+        Some(c) => Some(c),
+        None => fsm.as_ref().map(|f| Arc::clone(f.opencode_client())),
+    };
+
+    if opencode_api_key.is_some() || workspace_id.is_some() {
+        if let Some(ref oc) = opencode {
+            oc.update_credentials(opencode_api_key.clone(), workspace_id.clone());
+            if workspace_id.is_some() {
+                let eff_cfg = oc.effective_config();
+                let env_map = state.render_env_map.read().await.clone();
+                let out = eff_cfg.config_json_path();
+                if let Err(err) = render_opencode_config_json(&eff_cfg, &out, &env_map) {
+                    warn!(
+                        "Failed to re-render {} after workspace update: {err}",
+                        out.display()
+                    );
+                }
+            }
+            let _reload_guard = state.skills_manager.reload_lock().lock().await;
+            if let Err(err) = oc.reconnect().await {
+                warn!("OpenCode reconnect after credential update failed: {err}");
+                state.state_store.set_opencode_authenticated(new_oc_set);
+            }
+        } else if opencode_api_key.is_some() {
+            state.state_store.set_opencode_authenticated(new_oc_set);
+        }
+    }
+
+    let (oc_set, ali_set, ws_id, status) = state.state_store.opencode_credentials_status();
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "ok": true,
+            "opencode_api_key_set": oc_set,
+            "alibaba_api_key_set": ali_set,
+            "workspace_id": ws_id,
+            "status": status,
+        })),
     )
         .into_response()
 }
@@ -6375,6 +6600,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.admin_token = crate::config::SecretString::secret("secret-token");
         cfg.voice.voice_settings_file = voice_settings_path.clone();
+        cfg.voice.realtime_api_key = crate::config::SecretString::secret("sk-test-alibaba");
 
         let store = StateStore::new(false);
         store.update_voice(|v| {
@@ -6424,6 +6650,229 @@ mod tests {
 
         let persisted = load_voice_settings(&voice_settings_path, VoiceSettings::default());
         assert_eq!(persisted.pipeline_mode, VoicePipelineMode::Realtime);
+    }
+
+    #[tokio::test]
+    async fn test_opencode_credentials_and_voice_mode_alibaba_guard() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+        use crate::dialogue::fsm::StationBridge;
+
+        struct NoopStation;
+        #[async_trait::async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(
+                &self,
+                _media_url: &str,
+                _text: &str,
+                _start_conversation: bool,
+                _timeout: std::time::Duration,
+            ) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        let voice_settings_path = dir.path().join("voice_settings.json");
+        std::fs::write(
+            &yaml_path,
+            "voice:\n  pipeline_mode: \"local\"\n  realtime:\n    api_key: \"\"\nopencode:\n  api_key: \"\"\n  workspace_id: \"\"\n",
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_token = crate::config::SecretString::secret("adm-secret");
+        cfg.voice.voice_settings_file = voice_settings_path.clone();
+        cfg.opencode.mock_mode = true;
+
+        let store = StateStore::new(false);
+        let srv = Arc::new(EngramHttpServer::new(cfg.clone(), store.clone()));
+        srv.set_yaml_config_path(Some(yaml_path.clone())).await;
+
+        let ml = Arc::new(crate::ml_client::MockMlClient::from_voice_config(&cfg.voice));
+        let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(store.clone()), None);
+        opencode.start().await.unwrap();
+        let fsm = DialogueFsm::new(
+            cfg.dialogue.clone(),
+            store.clone(),
+            ml,
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        fsm.configure_voice(cfg.voice.clone()).await;
+        srv.set_dialogue_fsm(Arc::clone(&fsm)).await;
+        srv.set_opencode_client(Arc::clone(&opencode)).await;
+
+        let router = srv.build_admin_router();
+
+        // 1. Realtime voice mode rejected when Alibaba API key is missing
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/mode")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"mode":"realtime"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(
+            body["error"],
+            "Alibaba Cloud API key is required for Realtime voice mode. Configure voice.realtime.api_key in Services & Account."
+        );
+
+        // 2. Unauthenticated POST /api/opencode/credentials is rejected
+        let unauth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/opencode/credentials")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"opencode_api_key":"sk-oc-1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Save both keys + workspace_id to YAML; secrets must not leak in response or /api/status
+        let save_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/opencode/credentials")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"opencode_api_key":"sk-oc-secret-99","alibaba_api_key":"sk-ali-secret-77","workspace_id":"ws-42"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let save_bytes = to_bytes(save_resp.into_body(), 4096).await.unwrap();
+        let save_text = String::from_utf8_lossy(&save_bytes);
+        assert!(!save_text.contains("sk-oc-secret-99"));
+        assert!(!save_text.contains("sk-ali-secret-77"));
+        let save_json: Value = serde_json::from_slice(&save_bytes).unwrap();
+        assert_eq!(save_json["ok"], true);
+        assert_eq!(save_json["opencode_api_key_set"], true);
+        assert_eq!(save_json["alibaba_api_key_set"], true);
+        assert_eq!(save_json["workspace_id"], "ws-42");
+
+        // Verify YAML on disk persisted both keys
+        let env_disk = crate::yaml_config::YamlConfig::load_file(&yaml_path)
+            .unwrap()
+            .to_env_map();
+        assert_eq!(
+            env_disk.get("OPENCODE_API_KEY").map(String::as_str),
+            Some("sk-oc-secret-99")
+        );
+        assert_eq!(
+            env_disk.get("REALTIME_API_KEY").map(String::as_str),
+            Some("sk-ali-secret-77")
+        );
+        assert_eq!(
+            env_disk.get("OPENCODE_WORKSPACE_ID").map(String::as_str),
+            Some("ws-42")
+        );
+
+        // Verify /api/status never leaks secrets and reports flags accurately
+        let st_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_bytes = to_bytes(st_resp.into_body(), 65536).await.unwrap();
+        let st_text = String::from_utf8_lossy(&st_bytes);
+        assert!(!st_text.contains("sk-oc-secret-99"));
+        assert!(!st_text.contains("sk-ali-secret-77"));
+        let st_json: Value = serde_json::from_slice(&st_bytes).unwrap();
+        assert_eq!(st_json["opencode"]["opencode_api_key_set"], true);
+        assert_eq!(st_json["opencode"]["alibaba_api_key_set"], true);
+        assert_eq!(st_json["opencode"]["workspace_id"], "ws-42");
+        assert_eq!(st_json["voice"]["realtime_configured"], true);
+
+        // 4. Now enabling realtime voice mode succeeds
+        let rt_ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/mode")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"mode":"realtime"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rt_ok.status(), StatusCode::OK);
+
+        // 5. Clearing Alibaba key coerces pipeline_mode back to local and blocks realtime again
+        let clear_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/opencode/credentials")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"alibaba_api_key":""}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        let clear_json: Value =
+            serde_json::from_slice(&to_bytes(clear_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(clear_json["opencode_api_key_set"], true);
+        assert_eq!(clear_json["alibaba_api_key_set"], false);
+        assert_eq!(fsm.pipeline_mode().await, VoicePipelineMode::Local);
+
+        let rt_blocked = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/mode")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"mode":"realtime"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rt_blocked.status(), StatusCode::BAD_REQUEST);
+
+        opencode.stop().await;
     }
 
     #[tokio::test]

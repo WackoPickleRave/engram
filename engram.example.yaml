@@ -79,6 +79,7 @@ voice:
     num_threads: null       # null = auto (min(4, cpu_count))
     streaming_single_http: true
   realtime:
+    api_key: ""             # Optional Alibaba Cloud Model Studio API key for Qwen Realtime voice (REALTIME_API_KEY)
     model: "qwen3.8-omni-flash-realtime"
     ws_url: ""              # empty = derived from opencode.workspace_id + opencode.region
     voice: "Tina"
@@ -108,7 +109,7 @@ opencode:
   skills_host_dir: "./data/skills"
   skills_dir: "/var/lib/engram/skills"
   provider: "qwen"
-  api_key: ""               # Alibaba Cloud Model Studio API key (DASHSCOPE_API_KEY)
+  api_key: ""               # OpenCode provider API key (OPENCODE_API_KEY / OPENCODE_PROVIDER_API_KEY / DASHSCOPE_API_KEY)
   region: "ap-southeast-1"
   workspace_id: ""          # Model Studio workspace ID (derives base_url and voice.realtime.ws_url)
   base_url: ""              # empty = https://<workspace_id>.<region>.maas.aliyuncs.com/compatible-mode/v1

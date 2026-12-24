@@ -470,6 +470,8 @@ pub struct VoiceSubsystemState {
     pub tts_available: bool,
     pub tts_detail: String,
     pub pipeline_mode: String,
+    #[serde(default)]
+    pub realtime_configured: bool,
     pub realtime_status: String,
     pub realtime_voice: String,
     pub realtime_last_fallback_reason: Option<String>,
@@ -486,6 +488,7 @@ impl Default for VoiceSubsystemState {
             tts_available: false,
             tts_detail: "Not initialized".to_string(),
             pipeline_mode: "local".to_string(),
+            realtime_configured: false,
             realtime_status: "inactive".to_string(),
             realtime_voice: "Tina".to_string(),
             realtime_last_fallback_reason: None,
@@ -535,6 +538,9 @@ pub struct OpenCodeSnapshot {
     pub transport: String,
     pub connected: bool,
     pub authenticated: bool,
+    pub opencode_api_key_set: bool,
+    pub alibaba_api_key_set: bool,
+    pub workspace_id: String,
     pub status: String,
     pub account_info: String,
     pub account: String,
@@ -606,6 +612,9 @@ struct StateInner {
     opencode_transport: String,
     opencode_connected: bool,
     opencode_authenticated: bool,
+    opencode_api_key_set: bool,
+    alibaba_api_key_set: bool,
+    opencode_workspace_id: String,
     opencode_status: String,
     opencode_account_info: String,
     opencode_provider: String,
@@ -674,6 +683,9 @@ impl StateStore {
             opencode_transport: "managed".to_string(),
             opencode_connected: false,
             opencode_authenticated: false,
+            opencode_api_key_set: false,
+            alibaba_api_key_set: false,
+            opencode_workspace_id: String::new(),
             opencode_status: "stopped".to_string(),
             opencode_account_info: String::new(),
             opencode_provider: crate::config::DEFAULT_OPENCODE_PROVIDER.to_string(),
@@ -883,6 +895,33 @@ impl StateStore {
 
     pub fn set_opencode_authenticated(&self, authenticated: bool) {
         self.inner.write().unwrap().opencode_authenticated = authenticated;
+    }
+
+    pub fn set_opencode_credentials_status(
+        &self,
+        opencode_api_key_set: bool,
+        alibaba_api_key_set: bool,
+        workspace_id: impl Into<String>,
+    ) {
+        let mut g = self.inner.write().unwrap();
+        g.opencode_api_key_set = opencode_api_key_set;
+        g.alibaba_api_key_set = alibaba_api_key_set;
+        g.opencode_workspace_id = workspace_id.into();
+        g.voice.realtime_configured = alibaba_api_key_set;
+    }
+
+    pub fn is_alibaba_api_key_set(&self) -> bool {
+        self.inner.read().unwrap().alibaba_api_key_set
+    }
+
+    pub fn opencode_credentials_status(&self) -> (bool, bool, String, String) {
+        let g = self.inner.read().unwrap();
+        (
+            g.opencode_api_key_set,
+            g.alibaba_api_key_set,
+            g.opencode_workspace_id.clone(),
+            g.opencode_status.clone(),
+        )
     }
 
     pub fn set_opencode_metadata(
@@ -1884,6 +1923,9 @@ impl StateStore {
                 transport: g.opencode_transport.clone(),
                 connected: g.opencode_connected,
                 authenticated: g.opencode_authenticated,
+                opencode_api_key_set: g.opencode_api_key_set,
+                alibaba_api_key_set: g.alibaba_api_key_set,
+                workspace_id: g.opencode_workspace_id.clone(),
                 status: g.opencode_status.clone(),
                 account_info: g.opencode_account_info.clone(),
                 account: g.opencode_account_info.clone(),
@@ -2235,6 +2277,7 @@ impl StateStore {
                 tts_engine: "supertonic:F1".into(),
                 tts_available: true,
                 tts_detail: "loaded (demo)".into(),
+                realtime_configured: true,
                 ..VoiceSubsystemState::default()
             },
             dialogue: DialogueSnapshot {
@@ -2283,6 +2326,9 @@ impl StateStore {
                 transport: opencode_transport,
                 connected: true,
                 authenticated: true,
+                opencode_api_key_set: true,
+                alibaba_api_key_set: true,
+                workspace_id: "demo-workspace".to_string(),
                 status: "waiting_approval".into(),
                 account_info: account_str.clone(),
                 account: account_str,

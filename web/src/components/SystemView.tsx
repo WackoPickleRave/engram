@@ -130,6 +130,13 @@ export function SystemView({
   };
 
   const [tokenInput, setTokenInput] = useState(token);
+  const [opencodeKeyInput, setOpencodeKeyInput] = useState("");
+  const [alibabaKeyInput, setAlibabaKeyInput] = useState("");
+  const [workspaceIdInput, setWorkspaceIdInput] = useState("");
+  const workspaceDirtyRef = useRef(false);
+  const [credsBusy, setCredsBusy] = useState(false);
+  const [credsFeedback, setCredsFeedback] = useState("");
+  const [credsFeedbackError, setCredsFeedbackError] = useState(false);
   const [opencodeReloading, setOpencodeReloading] = useState(false);
   const [opencodeFeedback, setOpencodeFeedback] = useState("");
   const [opencodeErr, setOpencodeErr] = useState("");
@@ -164,6 +171,12 @@ export function SystemView({
   useEffect(() => {
     setTokenInput(token);
   }, [token]);
+
+  useEffect(() => {
+    if (!workspaceDirtyRef.current && statusSnap?.opencode?.workspace_id !== undefined) {
+      setWorkspaceIdInput(statusSnap.opencode.workspace_id || "");
+    }
+  }, [statusSnap?.opencode?.workspace_id]);
 
   const loadBarkStatus = useCallback(async () => {
     if (isDemoActive) return;
@@ -353,6 +366,79 @@ export function SystemView({
     }
   };
 
+  const navigateToServicesAccount = () => {
+    handleSubTabChange("services_account");
+    if (isMobile) {
+      setMobileView("detail");
+    }
+    window.scrollTo?.(0, 0);
+  };
+
+  const saveCredentials = async (payload: {
+    opencode_api_key?: string;
+    alibaba_api_key?: string;
+    workspace_id?: string;
+  }) => {
+    if (credsBusy || isDemoActive) return;
+    if (
+      payload.opencode_api_key === undefined &&
+      payload.alibaba_api_key === undefined &&
+      payload.workspace_id === undefined
+    ) {
+      return;
+    }
+    setCredsBusy(true);
+    setCredsFeedback("");
+    setCredsFeedbackError(false);
+    const res = await apiFetch<{
+      ok?: boolean;
+      opencode_api_key_set?: boolean;
+      alibaba_api_key_set?: boolean;
+      workspace_id?: string;
+      status?: string;
+      error?: string;
+    }>("/api/opencode/credentials", {
+      method: "POST",
+      body: payload,
+      demoMode,
+      onUnauthorized,
+    });
+    setCredsBusy(false);
+    if (res.ok && res.data?.ok) {
+      if (payload.opencode_api_key !== undefined) setOpencodeKeyInput("");
+      if (payload.alibaba_api_key !== undefined) setAlibabaKeyInput("");
+      if (payload.workspace_id !== undefined) {
+        workspaceDirtyRef.current = false;
+        setWorkspaceIdInput(res.data.workspace_id ?? payload.workspace_id);
+      }
+      setCredsFeedback("Ключи сохранены в engram.yaml");
+      onRefreshStatus();
+    } else if (!res.unauthorized) {
+      setCredsFeedbackError(true);
+      setCredsFeedback(res.data?.error || res.error || "Не удалось сохранить ключи");
+    }
+  };
+
+  const handleCredentialsSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const payload: {
+      opencode_api_key?: string;
+      alibaba_api_key?: string;
+      workspace_id?: string;
+    } = {};
+    if (opencodeKeyInput.trim()) {
+      payload.opencode_api_key = opencodeKeyInput.trim();
+    }
+    if (alibabaKeyInput.trim()) {
+      payload.alibaba_api_key = alibabaKeyInput.trim();
+    }
+    const currentWs = statusSnap?.opencode?.workspace_id || "";
+    if (workspaceIdInput.trim() !== currentWs) {
+      payload.workspace_id = workspaceIdInput.trim();
+    }
+    void saveCredentials(payload);
+  };
+
   const reloadOpencode = async () => {
     if (isDemoActive || opencodeReloading) return;
     setOpencodeReloading(true);
@@ -428,12 +514,21 @@ export function SystemView({
   };
 
   const opencode = statusSnap?.opencode;
+  const opencodeKeySet = Boolean(opencode?.opencode_api_key_set);
+  const alibabaKeySet = Boolean(
+    opencode?.alibaba_api_key_set ?? statusSnap?.voice?.realtime_configured
+  );
   const opencodeReady =
     Boolean(opencode?.connected ?? opencode?.authenticated) &&
     opencode?.authenticated !== false;
 
   const voiceMode: VoicePipelineMode =
     statusSnap?.voice?.pipeline_mode === "realtime" ? "realtime" : "local";
+  const realtimeNeedsAlibabaKey = !isDemoActive && !alibabaKeySet;
+  const hasPendingCredentialEdits =
+    Boolean(opencodeKeyInput.trim()) ||
+    Boolean(alibabaKeyInput.trim()) ||
+    workspaceIdInput.trim() !== (opencode?.workspace_id || "");
   const dlgSnap = statusSnap?.dialogue;
   const dlgLiveText =
     dlgSnap && dlgSnap.fsm_state !== "IDLE" && (dlgSnap.turn_count || 0) > 0
@@ -693,10 +788,37 @@ export function SystemView({
                   {
                     value: "realtime",
                     label: "Qwen Omni Realtime (WebSocket)",
-                    disabled: isDemoActive,
+                    disabled: isDemoActive || realtimeNeedsAlibabaKey,
+                    title: realtimeNeedsAlibabaKey
+                      ? "Для включения голосового режима введите токен Alibaba в разделе «Сервисы и Аккаунт»"
+                      : undefined,
+                    tooltip: realtimeNeedsAlibabaKey ? (
+                      <span>
+                        Для включения голосового режима введите токен Alibaba в разделе{" "}
+                        <button
+                          type="button"
+                          onClick={navigateToServicesAccount}
+                          className="cursor-pointer font-semibold text-[var(--signal-orange)] underline underline-offset-2"
+                        >
+                          Сервисы и Аккаунт
+                        </button>
+                      </span>
+                    ) : undefined,
                   },
                 ]}
               />
+              {realtimeNeedsAlibabaKey && (
+                <div className="text-xs text-[var(--text-2)]">
+                  Для включения голосового режима введите токен Alibaba в разделе{" "}
+                  <button
+                    type="button"
+                    onClick={navigateToServicesAccount}
+                    className="cursor-pointer font-semibold text-[var(--signal-orange)] underline underline-offset-2"
+                  >
+                    Сервисы и Аккаунт
+                  </button>
+                </div>
+              )}
               <div className="text-xs text-[var(--text-3)]">
                 Режим: {statusSnap?.voice?.pipeline_mode || "local"} · WebSocket:{" "}
                 {statusSnap?.voice?.realtime_status || "inactive"}
@@ -1098,41 +1220,181 @@ export function SystemView({
               </Button>
             </div>
 
-            <div className="space-y-2.5 border-t border-[var(--border-hair)] pt-3">
-              <Input
-                label="Bearer-токен оператора (sessionStorage)"
-                type="password"
-                value={tokenInput}
-                onChange={setTokenInput}
-                placeholder="Введите ENGRAM_ADMIN_TOKEN"
-                autoComplete="off"
-              />
-              <div className="flex items-center gap-2">
+            <form
+              onSubmit={handleCredentialsSubmit}
+              className="space-y-3 border-t border-[var(--border-hair)] pt-3"
+              autoComplete="off"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-2)]">
+                  API-ключи провайдеров
+                </span>
+                <Badge tone="neutral">сохраняется в engram.yaml</Badge>
+              </div>
+
+              <div className="space-y-1.5 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--text-1)]">
+                    Токен OpenCode
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Badge tone={opencodeKeySet ? "positive" : "accent"} led>
+                      {opencodeKeySet ? "Задан" : "Не задан"}
+                    </Badge>
+                    {opencodeKeySet && (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="s"
+                        disabled={isDemoActive || credsBusy}
+                        onClick={() => void saveCredentials({ opencode_api_key: "" })}
+                      >
+                        Очистить
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                <Input
+                  label="Токен OpenCode (opencode.api_key)"
+                  type="password"
+                  value={opencodeKeyInput}
+                  onChange={setOpencodeKeyInput}
+                  placeholder={
+                    opencodeKeySet
+                      ? "•••••••• (введите новый, чтобы заменить)"
+                      : "Введите API-ключ для OpenCode"
+                  }
+                  hint="Сохраняется в engram.yaml (opencode.api_key)"
+                  disabled={isDemoActive || credsBusy}
+                  autoComplete="off"
+                />
+              </div>
+
+              <div className="space-y-2 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[var(--text-1)]">
+                      Токен Alibaba Cloud (Qwen Realtime)
+                    </div>
+                    <div className="text-[11px] text-[var(--text-3)]">
+                      Опционально — нужен только для голосового режима (Realtime)
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Badge tone={alibabaKeySet ? "positive" : "neutral"} led>
+                      {alibabaKeySet ? "Задан" : "Не задан"}
+                    </Badge>
+                    {alibabaKeySet && (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="s"
+                        disabled={isDemoActive || credsBusy}
+                        onClick={() => void saveCredentials({ alibaba_api_key: "" })}
+                      >
+                        Очистить
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                <Input
+                  label="Токен Alibaba Cloud (voice.realtime.api_key)"
+                  type="password"
+                  value={alibabaKeyInput}
+                  onChange={setAlibabaKeyInput}
+                  placeholder={
+                    alibabaKeySet
+                      ? "•••••••• (введите новый, чтобы заменить)"
+                      : "Введите API-ключ Alibaba Cloud (Model Studio)"
+                  }
+                  hint="Опционально — нужен только для голосового режима (Realtime); сохраняется в engram.yaml"
+                  disabled={isDemoActive || credsBusy}
+                  autoComplete="off"
+                />
+                <Input
+                  label="Workspace ID (опционально, Model Studio)"
+                  type="text"
+                  value={workspaceIdInput}
+                  onChange={(val) => {
+                    workspaceDirtyRef.current = true;
+                    setWorkspaceIdInput(val);
+                  }}
+                  placeholder="Например: ws-xxxxxxxx"
+                  hint="Несекретный идентификатор рабочего пространства (opencode.workspace_id)"
+                  disabled={isDemoActive || credsBusy}
+                  autoComplete="off"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
+                  type="submit"
                   variant="primary"
                   size="s"
-                  onClick={() => onSaveToken(tokenInput)}
+                  disabled={isDemoActive || credsBusy || !hasPendingCredentialEdits}
                 >
-                  Сохранить в сессии
+                  {credsBusy ? "Сохранение…" : "Сохранить ключи в engram.yaml"}
                 </Button>
-                <Button
-                  variant="secondary"
-                  size="s"
-                  onClick={() => {
-                    setTokenInput("");
-                    onSaveToken("");
-                  }}
-                >
-                  Очистить
-                </Button>
+                {credsFeedback && (
+                  <span
+                    className={`text-xs font-medium ${
+                      credsFeedbackError ? "text-[var(--negative)]" : "text-[var(--positive)]"
+                    }`}
+                    aria-live="polite"
+                  >
+                    {credsFeedback}
+                  </span>
+                )}
               </div>
-              {authFeedback && (
-                <div className="text-xs font-medium text-[var(--signal-orange)]" aria-live="polite">
-                  {authFeedback}
-                </div>
-              )}
-            </div>
+            </form>
           </Card>
+
+            {/* Browser Session Admin Token (distinct from YAML-persisted API keys) */}
+            <Card
+              label="СЕССИЯ БРАУЗЕРА"
+              title="Токен оператора (ENGRAM_ADMIN_TOKEN)"
+              action={
+                <Badge tone={token ? "positive" : "neutral"} led>
+                  {token ? "В сессии" : "Не задан"}
+                </Badge>
+              }
+            >
+              <div className="space-y-2.5">
+                <Input
+                  label="Bearer-токен оператора (sessionStorage)"
+                  type="password"
+                  value={tokenInput}
+                  onChange={setTokenInput}
+                  placeholder="Введите ENGRAM_ADMIN_TOKEN"
+                  hint="Хранится только в sessionStorage браузера для доступа к API; не записывается в engram.yaml"
+                  autoComplete="off"
+                />
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="primary"
+                    size="s"
+                    onClick={() => onSaveToken(tokenInput)}
+                  >
+                    Сохранить в сессии
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="s"
+                    onClick={() => {
+                      setTokenInput("");
+                      onSaveToken("");
+                    }}
+                  >
+                    Очистить
+                  </Button>
+                </div>
+                {authFeedback && (
+                  <div className="text-xs font-medium text-[var(--signal-orange)]" aria-live="polite">
+                    {authFeedback}
+                  </div>
+                )}
+              </div>
+            </Card>
 
             {/* Bark iPhone/Phone Push Notifications */}
             <Card

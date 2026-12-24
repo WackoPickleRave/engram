@@ -205,6 +205,7 @@ export interface StatusSnapshot {
   };
   voice?: {
     pipeline_mode?: VoicePipelineMode | string;
+    realtime_configured?: boolean;
     realtime_status?: string;
     realtime_voice?: string;
     realtime_last_fallback_reason?: string | null;
@@ -216,6 +217,9 @@ export interface StatusSnapshot {
   opencode?: {
     connected?: boolean;
     authenticated?: boolean;
+    opencode_api_key_set?: boolean;
+    alibaba_api_key_set?: boolean;
+    workspace_id?: string;
     status?: string;
     account?: string | null;
     provider?: string;

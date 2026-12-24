@@ -219,6 +219,8 @@ pub struct TtsYaml {
 #[serde(default, deny_unknown_fields)]
 pub struct RealtimeYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ws_url: Option<String>,
@@ -669,6 +671,7 @@ impl YamlConfig {
                 put_bool(&mut map, "TTS_STREAMING_SINGLE_HTTP", &tts.streaming_single_http);
             }
             if let Some(rt) = &voice.realtime {
+                put_str(&mut map, "REALTIME_API_KEY", &rt.api_key);
                 put_str(&mut map, "REALTIME_MODEL", &rt.model);
                 put_str(&mut map, "REALTIME_WS_URL", &rt.ws_url);
                 put_str(&mut map, "REALTIME_VOICE", &rt.voice);
@@ -993,6 +996,173 @@ pub fn collect_opencode_child_env(merged: &HashMap<String, String>) -> HashMap<S
     child
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct YamlCredentialsPatch {
+    pub opencode_api_key: Option<String>,
+    pub alibaba_api_key: Option<String>,
+    pub workspace_id: Option<String>,
+}
+
+fn line_indent(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ').count()
+}
+
+fn is_blank_or_comment(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.starts_with('#')
+}
+
+fn matches_yaml_key(trimmed: &str, key: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix(key) else {
+        return false;
+    };
+    let Some(after_colon) = rest.strip_prefix(':') else {
+        return false;
+    };
+    after_colon.is_empty()
+        || after_colon.starts_with(' ')
+        || after_colon.starts_with('\t')
+        || after_colon.starts_with('#')
+}
+
+fn section_end(lines: &[String], header_idx: usize, header_indent: usize, limit: usize) -> usize {
+    for (idx, line) in lines.iter().enumerate().take(limit).skip(header_idx + 1) {
+        if !is_blank_or_comment(line) && line_indent(line) <= header_indent {
+            return idx;
+        }
+    }
+    limit
+}
+
+fn last_content_line_in_range(lines: &[String], start: usize, end: usize) -> Option<usize> {
+    (start..end).rev().find(|&i| !is_blank_or_comment(&lines[i]))
+}
+
+// shortcut: line-based YAML section updater assumes standard 2-space block mappings; upgrade to a CST YAML editor if flow-style sections need in-place editing
+fn upsert_yaml_scalar(lines: &mut Vec<String>, path: &[&str], value: &str) {
+    let quoted = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    let mut range_start = 0usize;
+    let mut range_end = lines.len();
+    let mut parent_indent: Option<usize> = None;
+
+    for (depth, &seg) in path.iter().enumerate() {
+        let is_leaf = depth + 1 == path.len();
+        let child_indent = match parent_indent {
+            None => 0usize,
+            Some(p_ind) => (range_start..range_end)
+                .find(|&i| !is_blank_or_comment(&lines[i]) && line_indent(&lines[i]) > p_ind)
+                .map(|i| line_indent(&lines[i]))
+                .unwrap_or(p_ind + 2),
+        };
+
+        let found = (range_start..range_end).find(|&i| {
+            !is_blank_or_comment(&lines[i])
+                && line_indent(&lines[i]) == child_indent
+                && matches_yaml_key(lines[i][child_indent..].trim_end(), seg)
+        });
+
+        if let Some(idx) = found {
+            if is_leaf {
+                lines[idx] = format!("{}{}: {}", " ".repeat(child_indent), seg, quoted);
+                return;
+            }
+            // Normalize inline empty map/null header (e.g. `realtime: {}`) so children can be nested.
+            let after_colon = lines[idx][child_indent + seg.len() + 1..].trim();
+            let before_comment = after_colon.split('#').next().unwrap_or("").trim();
+            if matches!(before_comment, "{}" | "null" | "~") {
+                lines[idx] = format!("{}{}:", " ".repeat(child_indent), seg);
+            }
+            range_end = section_end(lines, idx, child_indent, range_end);
+            range_start = idx + 1;
+            parent_indent = Some(child_indent);
+        } else {
+            let insert_at = last_content_line_in_range(lines, range_start, range_end)
+                .map(|i| i + 1)
+                .unwrap_or(range_start);
+            let mut new_lines = Vec::new();
+            if depth == 0 && insert_at > 0 && !lines[insert_at - 1].trim().is_empty() {
+                new_lines.push(String::new());
+            }
+            let mut ind = child_indent;
+            for (offset, &rem) in path[depth..].iter().enumerate() {
+                if offset + 1 == path[depth..].len() {
+                    new_lines.push(format!("{}{}: {}", " ".repeat(ind), rem, quoted));
+                } else {
+                    new_lines.push(format!("{}{}:", " ".repeat(ind), rem));
+                    ind += 2;
+                }
+            }
+            lines.splice(insert_at..insert_at, new_lines);
+            return;
+        }
+    }
+}
+
+/// Atomically update `opencode.api_key`, `voice.realtime.api_key`, and/or `opencode.workspace_id`
+/// in `engram.yaml` while preserving comments and unrelated configuration.
+pub fn update_yaml_credentials(path: &Path, patch: &YamlCredentialsPatch) -> anyhow::Result<()> {
+    let existing = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "Failed to read YAML config {}: {err}",
+                path.display()
+            ));
+        }
+    };
+
+    let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
+    if let Some(ref key) = patch.opencode_api_key {
+        upsert_yaml_scalar(&mut lines, &["opencode", "api_key"], key);
+    }
+    if let Some(ref ws) = patch.workspace_id {
+        upsert_yaml_scalar(&mut lines, &["opencode", "workspace_id"], ws);
+    }
+    if let Some(ref key) = patch.alibaba_api_key {
+        upsert_yaml_scalar(&mut lines, &["voice", "realtime", "api_key"], key);
+    }
+
+    let mut updated = lines.join("\n");
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+
+    // Validate before touching disk so we never persist malformed YAML.
+    YamlConfig::parse_str(&updated)
+        .map_err(|err| anyhow::anyhow!("Updated YAML failed schema validation: {err}"))?;
+
+    #[cfg(unix)]
+    let mode = fs::metadata(path)
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            let cur = m.permissions().mode() & 0o777;
+            if cur & 0o077 == 0 { cur } else { 0o600 }
+        })
+        .unwrap_or(0o600);
+    #[cfg(not(unix))]
+    let mode = 0o600u32;
+
+    if let Err(err) = crate::config::atomic_write_file_mode(path, updated.as_bytes(), Some(mode)) {
+        // Fallback for Docker single-file bind mounts where rename onto mountpoint returns EBUSY/EXDEV.
+        let is_mount_rename_err = err
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.raw_os_error())
+            .is_some_and(|code| code == libc::EBUSY || code == libc::EXDEV);
+        if !is_mount_rename_err {
+            return Err(err);
+        }
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        f.write_all(updated.as_bytes())?;
+        f.sync_all()?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1167,5 +1337,104 @@ opencode:
         ]);
         assert_eq!(app.opencode.api_key.expose(), "yaml-api-key");
         assert_eq!(app.opencode.server_password.expose(), "yaml-server-password");
+    }
+
+    #[test]
+    fn update_yaml_credentials_updates_inserts_clears_and_preserves_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        fs::write(
+            &yaml_path,
+            r#"# top comment
+station:
+  ip: "192.0.2.10" # station ip comment
+voice:
+  pipeline_mode: "local"
+  realtime:
+    voice: "Tina"
+opencode:
+  api_key: ""
+  workspace_id: ""
+  working_model: "qwen3.8-omni-flash"
+"#,
+        )
+        .unwrap();
+
+        update_yaml_credentials(
+            &yaml_path,
+            &YamlCredentialsPatch {
+                opencode_api_key: Some("sk-open-\"quoted\"#1".to_string()),
+                alibaba_api_key: Some("sk-ali-secret:42".to_string()),
+                workspace_id: Some("ws-prod-1".to_string()),
+            },
+        )
+        .unwrap();
+
+        let raw = fs::read_to_string(&yaml_path).unwrap();
+        assert!(raw.contains("# top comment"));
+        assert!(raw.contains("ip: \"192.0.2.10\" # station ip comment"));
+        assert!(raw.contains("voice: \"Tina\""));
+        assert!(raw.contains("working_model: \"qwen3.8-omni-flash\""));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&yaml_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let parsed = YamlConfig::load_file(&yaml_path).unwrap();
+        let env = parsed.to_env_map();
+        assert_eq!(
+            env.get("OPENCODE_API_KEY").map(String::as_str),
+            Some("sk-open-\"quoted\"#1")
+        );
+        assert_eq!(
+            env.get("REALTIME_API_KEY").map(String::as_str),
+            Some("sk-ali-secret:42")
+        );
+        assert_eq!(
+            env.get("OPENCODE_WORKSPACE_ID").map(String::as_str),
+            Some("ws-prod-1")
+        );
+
+        // Clearing only alibaba_api_key must leave opencode.api_key and workspace_id untouched
+        update_yaml_credentials(
+            &yaml_path,
+            &YamlCredentialsPatch {
+                opencode_api_key: None,
+                alibaba_api_key: Some(String::new()),
+                workspace_id: None,
+            },
+        )
+        .unwrap();
+        let parsed2 = YamlConfig::load_file(&yaml_path).unwrap();
+        let env2 = parsed2.to_env_map();
+        assert_eq!(
+            env2.get("OPENCODE_API_KEY").map(String::as_str),
+            Some("sk-open-\"quoted\"#1")
+        );
+        assert!(!env2.contains_key("REALTIME_API_KEY"));
+        assert_eq!(
+            env2.get("OPENCODE_WORKSPACE_ID").map(String::as_str),
+            Some("ws-prod-1")
+        );
+
+        // Inserting into a minimal YAML that lacks both voice and opencode sections
+        let minimal_path = dir.path().join("minimal.yaml");
+        fs::write(&minimal_path, "station:\n  mock_mode: true\n").unwrap();
+        update_yaml_credentials(
+            &minimal_path,
+            &YamlCredentialsPatch {
+                opencode_api_key: Some("sk-min-oc".to_string()),
+                alibaba_api_key: Some("sk-min-ali".to_string()),
+                workspace_id: Some("ws-min".to_string()),
+            },
+        )
+        .unwrap();
+        let min_env = YamlConfig::load_file(&minimal_path).unwrap().to_env_map();
+        assert_eq!(min_env.get("OPENCODE_API_KEY").map(String::as_str), Some("sk-min-oc"));
+        assert_eq!(min_env.get("REALTIME_API_KEY").map(String::as_str), Some("sk-min-ali"));
+        assert_eq!(min_env.get("OPENCODE_WORKSPACE_ID").map(String::as_str), Some("ws-min"));
     }
 }

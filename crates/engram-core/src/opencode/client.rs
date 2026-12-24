@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::config::OpenCodeConfig;
+use crate::config::{OpenCodeConfig, SecretString};
 use crate::dialogue::policy::ChoiceBlockFilter;
 use crate::state::{
     ChoiceOption, StateStore, ThinkingStepKind, TranscriptChoices, UserInputQuestion,
@@ -462,6 +462,8 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
 
             if !self.config.api_key.is_empty() {
                 cmd.env("OPENCODE_PROVIDER_API_KEY", self.config.api_key.expose());
+            } else {
+                cmd.env_remove("OPENCODE_PROVIDER_API_KEY");
             }
 
             let mut child = cmd.spawn()?;
@@ -1174,6 +1176,8 @@ type TurnWaiterMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<String, St
 
 pub struct OpenCodeClient {
     config: OpenCodeConfig,
+    runtime_api_key: std::sync::RwLock<SecretString>,
+    runtime_workspace_id: std::sync::RwLock<String>,
     state: Option<StateStore>,
     backend: Mutex<Option<Arc<dyn OpenCodeBackend>>>,
     owns_backend: bool,
@@ -1213,8 +1217,12 @@ impl OpenCodeClient {
         backend: Option<Arc<dyn OpenCodeBackend>>,
     ) -> Arc<Self> {
         let owns_backend = backend.is_none();
+        let initial_api_key = config.api_key.clone();
+        let initial_workspace_id = config.workspace_id.clone();
         Arc::new(Self {
             config,
+            runtime_api_key: std::sync::RwLock::new(initial_api_key),
+            runtime_workspace_id: std::sync::RwLock::new(initial_workspace_id),
             state,
             backend: Mutex::new(backend),
             owns_backend,
@@ -1262,6 +1270,22 @@ impl OpenCodeClient {
 
     pub fn config(&self) -> &OpenCodeConfig {
         &self.config
+    }
+
+    pub fn effective_config(&self) -> OpenCodeConfig {
+        let mut cfg = self.config.clone();
+        cfg.api_key = self.runtime_api_key.read().unwrap().clone();
+        cfg.workspace_id = self.runtime_workspace_id.read().unwrap().clone();
+        cfg
+    }
+
+    pub fn update_credentials(&self, api_key: Option<String>, workspace_id: Option<String>) {
+        if let Some(key) = api_key {
+            *self.runtime_api_key.write().unwrap() = SecretString::secret(key.trim());
+        }
+        if let Some(ws) = workspace_id {
+            *self.runtime_workspace_id.write().unwrap() = ws.trim().to_string();
+        }
     }
 
     pub fn is_mock_mode(&self) -> bool {
@@ -1393,7 +1417,7 @@ impl OpenCodeClient {
                 }
                 let extra_env = self.extra_env.read().unwrap().clone();
                 let built: Arc<dyn OpenCodeBackend> =
-                    Arc::new(ManagedHttpOpenCodeBackend::new(self.config.clone(), extra_env));
+                    Arc::new(ManagedHttpOpenCodeBackend::new(self.effective_config(), extra_env));
                 *guard = Some(Arc::clone(&built));
                 built
             }
@@ -1403,11 +1427,12 @@ impl OpenCodeClient {
         let event_rx = backend.subscribe_events().await?;
         self.started.store(true, Ordering::SeqCst);
 
-        let is_mock = self.config.mock_mode && !has_injected_backend;
+        let eff_cfg = self.effective_config();
+        let is_mock = eff_cfg.mock_mode && !has_injected_backend;
         let authed = is_mock
             || has_injected_backend
-            || self.config.transport == "http"
-            || !self.config.api_key.is_empty();
+            || eff_cfg.transport == "http"
+            || !eff_cfg.api_key.is_empty();
         self.authenticated.store(authed, Ordering::SeqCst);
 
         let acct_info = if is_mock {

@@ -23,8 +23,8 @@ use crate::opencode::realtime_ws::{
 };
 use crate::config::{
     sanitize_realtime_noise_gate_peak, BrowserMusicService, DialogueConfig,
-    DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, MemoryConfig, VoiceConfig,
-    VoicePipelineMode,
+    DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, MemoryConfig, SecretString,
+    VoiceConfig, VoicePipelineMode,
 };
 use crate::dialogue::chunker::SentenceChunker;
 use crate::dialogue::local_commands::{
@@ -1074,11 +1074,41 @@ impl DialogueFsm {
     pub async fn configure_voice(&self, voice: VoiceConfig) {
         let mode_str = voice.pipeline_mode.as_str().to_string();
         let rt_voice = voice.realtime_voice.clone();
+        let rt_configured = voice.is_realtime_configured();
         *self.voice_config.lock().await = voice;
         self.state_store.update_voice(|v| {
             v.pipeline_mode = mode_str;
             v.realtime_voice = rt_voice;
+            v.realtime_configured = rt_configured;
         });
+    }
+
+    /// Update the Alibaba Cloud Realtime API key at runtime. Shuts down any active
+    /// Realtime WS session, and coerces pipeline mode back to `Local` if the key is cleared.
+    /// Returns `true` if pipeline mode was coerced from `Realtime` to `Local`.
+    pub async fn set_realtime_api_key(&self, api_key: String) -> bool {
+        let trimmed = api_key.trim().to_string();
+        let configured = !trimmed.is_empty();
+        let coerced_to_local = {
+            let mut vc = self.voice_config.lock().await;
+            vc.realtime_api_key = SecretString::secret(trimmed);
+            if !configured && vc.pipeline_mode == VoicePipelineMode::Realtime {
+                vc.pipeline_mode = VoicePipelineMode::Local;
+                true
+            } else {
+                false
+            }
+        };
+        self.shutdown_realtime(None).await;
+        self.state_store.update_voice(|v| {
+            v.realtime_configured = configured;
+            if coerced_to_local {
+                v.pipeline_mode = VoicePipelineMode::Local.as_str().to_string();
+                v.realtime_status = "inactive".to_string();
+                v.realtime_last_fallback_reason = None;
+            }
+        });
+        coerced_to_local
     }
 
     pub async fn configure_memory(&self, memory_cfg: MemoryConfig, archiver: HistoryArchiver) {
@@ -5840,13 +5870,28 @@ impl DialogueFsm {
             }
         };
 
+        if !voice_cfg.is_realtime_configured() {
+            warn!("Realtime voice requested but voice.realtime.api_key is not configured");
+            self.state_store.update_voice(|v| {
+                v.realtime_configured = false;
+                v.realtime_status = if voice_cfg.realtime_fallback_local {
+                    "fallback".to_string()
+                } else {
+                    "error".to_string()
+                };
+                v.realtime_last_fallback_reason =
+                    Some("Alibaba Cloud API key is not configured".to_string());
+            });
+            return false;
+        }
+
         let settings = self.state_store.media_playback_settings();
         let prompt = build_realtime_voice_prompt(&voice_cfg.realtime_prompt, settings);
-        let oc_cfg = self.opencode.config();
+        let oc_cfg = self.opencode.effective_config();
         let rt_cfg = RealtimeWsConfig {
             ws_url: oc_cfg.resolved_realtime_ws_url(voice_cfg),
             model: voice_cfg.realtime_model.clone(),
-            api_key: oc_cfg.api_key.expose().trim().to_string(),
+            api_key: voice_cfg.realtime_api_key.expose().trim().to_string(),
             workspace_id: oc_cfg.workspace_id.clone(),
             voice: voice_cfg.realtime_voice.clone(),
             turn_detection: voice_cfg.realtime_turn_detection.clone(),

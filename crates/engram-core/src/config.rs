@@ -460,6 +460,7 @@ pub struct VoiceConfig {
     pub tts_sample_rate: u32,
     pub tts_streaming_single_http: bool,
     pub pipeline_mode: VoicePipelineMode,
+    pub realtime_api_key: SecretString,
     pub realtime_model: String,
     pub realtime_ws_url: String,
     pub realtime_voice: String,
@@ -490,6 +491,7 @@ impl Default for VoiceConfig {
             tts_sample_rate: 24000,
             tts_streaming_single_http: true,
             pipeline_mode: VoicePipelineMode::Local,
+            realtime_api_key: SecretString::secret(""),
             realtime_model: DEFAULT_REALTIME_MODEL.to_string(),
             realtime_ws_url: String::new(),
             realtime_voice: DEFAULT_REALTIME_VOICE.to_string(),
@@ -503,6 +505,12 @@ impl Default for VoiceConfig {
             realtime_output_gain: 3.5,
             voice_settings_file: PathBuf::from("/var/lib/engram/data/voice_settings.json"),
         }
+    }
+}
+
+impl VoiceConfig {
+    pub fn is_realtime_configured(&self) -> bool {
+        !self.realtime_api_key.is_empty()
     }
 }
 
@@ -1208,6 +1216,7 @@ impl AppConfig {
                     "VOICE_PIPELINE_MODE",
                     "local",
                 )),
+                realtime_api_key: SecretString::secret(get_str("REALTIME_API_KEY", "")),
                 realtime_model: get_str("REALTIME_MODEL", DEFAULT_REALTIME_MODEL),
                 realtime_ws_url: get_str("REALTIME_WS_URL", ""),
                 realtime_voice: get_str("REALTIME_VOICE", DEFAULT_REALTIME_VOICE),

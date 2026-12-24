@@ -2862,6 +2862,7 @@ async fn test_admin_http_voice_mode_toggle() {
     cfg.server.admin_port = 0;
     cfg.server.admin_token = SecretString::secret("test-admin-token");
     cfg.opencode.mock_mode = true;
+    cfg.voice.realtime_api_key = SecretString::secret("test-alibaba-key");
 
     let store = StateStore::new(false);
     let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(store.clone()), None);
@@ -7073,6 +7074,7 @@ async fn test_realtime_transport_failure_fallback_schedules_reconnect_and_recove
     let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
         pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_api_key: engram_core::config::SecretString::secret("test-alibaba-key"),
         realtime_ws_url: ws_url,
         vad_no_speech_timeout_sec: 0.06,
         realtime_idle_timeout_sec: 10.0,
@@ -8140,6 +8142,7 @@ async fn test_realtime_transport_failure_defers_reconnect_until_local_fallback_f
     let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
         pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_api_key: engram_core::config::SecretString::secret("test-alibaba-key"),
         realtime_ws_url: ws_url,
         vad_no_speech_timeout_sec: 0.06,
         realtime_idle_timeout_sec: 10.0,
@@ -8260,6 +8263,7 @@ async fn test_realtime_abort_after_audio_stops_session_and_blocks_orphan_reply()
     let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
         pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_api_key: engram_core::config::SecretString::secret("test-alibaba-key"),
         realtime_ws_url: ws_url,
         realtime_fallback_local: true,
         realtime_idle_timeout_sec: 15.0,
@@ -8414,6 +8418,7 @@ async fn test_realtime_rapid_consecutive_aborts_do_not_trigger_fallback() {
     let (ws_url, _ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
         pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_api_key: engram_core::config::SecretString::secret("test-alibaba-key"),
         realtime_ws_url: ws_url,
         realtime_fallback_local: true,
         realtime_idle_timeout_sec: 15.0,
@@ -8508,6 +8513,7 @@ async fn test_realtime_local_command_does_not_double_execute_with_delegation() {
     let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
         pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_api_key: engram_core::config::SecretString::secret("test-alibaba-key"),
         realtime_ws_url: ws_url,
         realtime_idle_timeout_sec: 15.0,
         ..VoiceConfig::default()
@@ -9244,6 +9250,7 @@ async fn test_realtime_abort_race_with_queued_closed_and_error_returns_idle() {
         let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
         fsm.configure_voice(VoiceConfig {
             pipeline_mode: VoicePipelineMode::Realtime,
+            realtime_api_key: engram_core::config::SecretString::secret("test-alibaba-key"),
             realtime_ws_url: ws_url,
             realtime_fallback_local: true,
             realtime_idle_timeout_sec: 15.0,
@@ -10457,6 +10464,7 @@ async fn test_warm_realtime_idle_compaction_tears_down_compacts_and_rewarms() {
     let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
         pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_api_key: engram_core::config::SecretString::secret("test-alibaba-key"),
         realtime_ws_url: ws_url,
         realtime_idle_timeout_sec: 60.0,
         ..VoiceConfig::default()
