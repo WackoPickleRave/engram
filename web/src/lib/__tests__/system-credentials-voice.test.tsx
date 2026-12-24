@@ -156,7 +156,7 @@ describe("SystemView API credentials & Alibaba realtime voice guard", () => {
       setInputValue(wsInput!, "ws-42");
 
       const saveBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
-        (b) => b.textContent?.includes("Сохранить ключи в engram.yaml")
+        (b) => b.textContent?.trim() === "Сохранить"
       );
       expect(saveBtn).toBeTruthy();
       expect(saveBtn!.disabled).toBe(false);

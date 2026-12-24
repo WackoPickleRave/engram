@@ -1333,7 +1333,7 @@ export function SystemView({
                   size="s"
                   disabled={isDemoActive || credsBusy || !hasPendingCredentialEdits}
                 >
-                  {credsBusy ? "Сохранение…" : "Сохранить ключи в engram.yaml"}
+                  {credsBusy ? "Сохранение…" : "Сохранить"}
                 </Button>
                 {credsFeedback && (
                   <span
