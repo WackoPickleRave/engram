@@ -290,8 +290,11 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
     )
     cur_rt_ws_url = str(_dig_yaml(data, "voice", "realtime", "ws_url", default="") or "")
     cur_rt_voice = str(_dig_yaml(data, "voice", "realtime", "voice", default="Tina") or "Tina")
-    cur_rt_turn_detection = str(
+    raw_rt_turn_detection = str(
         _dig_yaml(data, "voice", "realtime", "turn_detection", default="semantic_vad") or "semantic_vad"
+    )
+    cur_rt_turn_detection = (
+        raw_rt_turn_detection if raw_rt_turn_detection in {"semantic_vad", "server_vad"} else "semantic_vad"
     )
 
     cur_api_key = str(_dig_yaml(data, "opencode", "api_key", default="") or "")
@@ -301,9 +304,11 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
     cur_working_model = str(
         _dig_yaml(data, "opencode", "working_model", default="qwen3.8-omni-flash") or "qwen3.8-omni-flash"
     )
-    cur_interactive_effort = str(_dig_yaml(data, "opencode", "interactive_effort", default="low") or "low")
+    raw_interactive_effort = str(_dig_yaml(data, "opencode", "interactive_effort", default="low") or "low")
+    cur_interactive_effort = raw_interactive_effort if raw_interactive_effort in {"low", "medium", "high"} else "low"
     cur_tool_choice = str(_dig_yaml(data, "opencode", "tool_choice", default="auto") or "auto")
-    cur_permission_mode = str(_dig_yaml(data, "opencode", "permission_mode", default="allow") or "allow")
+    raw_permission_mode = str(_dig_yaml(data, "opencode", "permission_mode", default="allow") or "allow")
+    cur_permission_mode = raw_permission_mode if raw_permission_mode in {"allow", "ask", "read-only"} else "allow"
 
     cur_player_name = str(_dig_yaml(data, "media", "music_assistant", "player_name", default="Яндекс Станция 2") or "Яндекс Станция 2")
     cur_playback_mode = str(_dig_yaml(data, "media", "playback_mode", default="link") or "link")
@@ -389,8 +394,8 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
         )
         rt_ws_url = _prompt_field(
             "Realtime WebSocket URL override (voice.realtime.ws_url, optional)",
-            "Optional custom WebSocket URL; leave empty to derive automatically from opencode.region.",
-            "leave empty to use region default",
+            "Optional custom WebSocket URL; leave empty to derive automatically from opencode.workspace_id + opencode.region (workspace_id is required unless ws_url is set).",
+            "leave empty to derive from workspace_id + region",
             cur_rt_ws_url,
             allow_clear=True,
         )
@@ -405,7 +410,7 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
             "Turn-taking detector used on the realtime audio stream.",
             "semantic_vad",
             cur_rt_turn_detection,
-            choices=("semantic_vad", "server_vad", "none"),
+            choices=("semantic_vad", "server_vad"),
         )
 
     api_key = _prompt_field(
@@ -423,16 +428,16 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
         cur_region,
     )
     workspace_id = _prompt_field(
-        "Alibaba Cloud workspace ID (opencode.workspace_id, optional)",
-        "Optional Model Studio workspace ID; leave empty for the default workspace.",
-        "leave empty for default",
+        "Alibaba Cloud workspace ID (opencode.workspace_id)",
+        "Model Studio workspace ID — required to auto-derive default base_url and voice.realtime.ws_url from opencode.region (leave empty only if setting explicit URLs).",
+        "Model Studio workspace ID (or empty if using explicit URLs)",
         cur_workspace_id,
         allow_clear=True,
     )
     base_url = _prompt_field(
         "Custom provider base URL (opencode.base_url, optional)",
-        "Optional OpenAI-compatible endpoint override; leave empty to derive from opencode.region.",
-        "leave empty to use region default",
+        "Optional OpenAI-compatible endpoint override; leave empty to derive automatically from opencode.workspace_id + opencode.region (workspace_id is required unless base_url is set).",
+        "leave empty to derive from workspace_id + region",
         cur_base_url,
         allow_clear=True,
     )
@@ -447,7 +452,7 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
         "Reasoning effort level for interactive voice and chat turns.",
         "low",
         cur_interactive_effort,
-        choices=("none", "low", "medium", "high"),
+        choices=("low", "medium", "high"),
     )
     tool_choice = _prompt_field(
         "Tool choice mode (opencode.tool_choice)",
@@ -458,10 +463,10 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
     )
     permission_mode = _prompt_field(
         "OpenCode permission mode (opencode.permission_mode)",
-        "WARNING: allow executes agent tools/commands without prompting. Set to ask or deny to restrict.",
-        "allow (or ask / deny)",
+        "WARNING: allow executes agent tools/commands without prompting. Set to ask or read-only to restrict.",
+        "allow (or ask / read-only)",
         cur_permission_mode,
-        choices=("allow", "ask", "deny"),
+        choices=("allow", "ask", "read-only"),
     )
 
     player_name = _prompt_field(

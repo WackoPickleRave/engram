@@ -84,7 +84,7 @@ make check-config
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
-| `voice.pipeline_mode` | `VOICE_PIPELINE_MODE` | `"local"` | `local`, `realtime` | `local` — локальный контур VAD → STT → OpenCode (`qwen3.8-omni-flash`) → TTS через `ml-worker`. `realtime` — потоковое голосовое общение напрямую по WebSocket с `qwen3.8-omni-flash-realtime` (16 kHz PCM16 in / 24 kHz PCM16 out, делегирование действий через `ask_engram_agent` в OpenCode). Переключается и в UI (`Система → Голос и Аудио`). |
+| `voice.pipeline_mode` | `VOICE_PIPELINE_MODE` | `"realtime"` (YAML/schema) / `"local"` (code fallback) | `local`, `realtime` | `local` — локальный контур VAD → STT → OpenCode (`qwen3.8-omni-flash`) → TTS через `ml-worker`. `realtime` — потоковое голосовое общение напрямую по WebSocket с `qwen3.8-omni-flash-realtime` (16 kHz PCM16 in / 24 kHz PCM16 out, делегирование действий через `ask_engram_agent` в OpenCode). Переключается и в UI (`Система → Голос и Аудио`). |
 | `voice.models_dir` | `ENGRAM_MODELS_DIR` | `"/var/lib/engram/models"` | string (path) | Каталог с локальными ML-моделями (VAD/STT/TTS/embeddings). |
 | `voice.settings_file` | `VOICE_SETTINGS_FILE` | `"/var/lib/engram/data/voice_settings.json"` | string (path) | Файл сохранения выбранного в UI `pipeline_mode`. |
 
@@ -123,17 +123,17 @@ make check-config
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
-| `voice.realtime.model` | `VOICE_REALTIME_MODEL` | `"qwen3.8-omni-flash-realtime"` | string | Идентификатор голосовой Realtime-модели Alibaba Cloud Model Studio / DashScope. |
-| `voice.realtime.ws_url` | `VOICE_REALTIME_WS_URL` | `"wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime"` | string (URL) | WebSocket endpoint Qwen 3.8 Omni Realtime (с подставленными `workspace_id` и `region`). |
-| `voice.realtime.voice` | `VOICE_REALTIME_VOICE` | `"Tina"` | string | Имя голоса Realtime-сессии (по умолчанию `Tina`). |
-| `voice.realtime.turn_detection` | `VOICE_REALTIME_TURN_DETECTION` | `"semantic_vad"` | string | Режим детекции границ реплики на стороне Realtime WebSocket (по умолчанию `semantic_vad`). |
-| `voice.realtime.fallback_local` | `VOICE_REALTIME_FALLBACK_LOCAL` | `true` | bool | При сбое WebSocket автоматически переключаться на локальный контур STT/TTS. |
-| `voice.realtime.idle_timeout_sec` | `VOICE_REALTIME_IDLE_TIMEOUT_SEC` | `600.0` | float `>= 1` | Время простоя, после которого неактивная WebSocket-сессия закрывается. |
-| `voice.realtime.input_gain` | `VOICE_REALTIME_INPUT_GAIN` | `3.0` | float `0.5–8.0` | Базовое усиление **микрофона** (16 kHz PCM16 со Станции в Realtime WebSocket). На громкость ответа не влияет. Не-конечные значения сбрасываются на `3.0`. |
-| `voice.realtime.agc_max_gain` | `VOICE_REALTIME_AGC_MAX_GAIN` | `48.0` | float `1.0–64.0` | Потолок автоматической регулировки усиления (AGC) микрофона. Помогает слышать тихую речь издалека. |
-| `voice.realtime.noise_gate_peak` | `VOICE_REALTIME_NOISE_GATE_PEAK` | `55` | int `1–4000` | Порог пиковой амплитуды PCM16 для шумоподавления микрофона (значения `0` заменяются на `55`). |
-| `voice.realtime.output_gain` | `VOICE_REALTIME_OUTPUT_GAIN` | `3.5` | float `0.5–10.0` | **Громкость голоса ответа** в режиме `realtime`. Применяется напрямую к 24 kHz PCM16 потоку через мягкий лимитер (`apply_soft_gain`: линейно до `0.85` шкалы, выше — плавное `tanh`-сжатие без жёсткого клиппинга). Сырой пик для детекции тишины считается **до** усиления. |
-| `voice.realtime.prompt` | `VOICE_REALTIME_PROMPT` | встроенный русский промпт | string | Системная инструкция для голосовой Realtime-сессии. Если пусто — используется встроенный шаблон. |
+| `voice.realtime.model` | `REALTIME_MODEL` | `"qwen3.8-omni-flash-realtime"` | string | Идентификатор голосовой Realtime-модели Alibaba Cloud Model Studio / DashScope. |
+| `voice.realtime.ws_url` | `REALTIME_WS_URL` | `""` (выводится как `wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime`) | string (URL) | WebSocket endpoint Qwen 3.8 Omni Realtime. Если пусто — выводится автоматически из `opencode.workspace_id` и `opencode.region`. |
+| `voice.realtime.voice` | `REALTIME_VOICE` | `"Tina"` | string | Имя голоса Realtime-сессии (по умолчанию `Tina`). |
+| `voice.realtime.turn_detection` | `REALTIME_TURN_DETECTION` | `"semantic_vad"` | `semantic_vad`, `server_vad` | Режим детекции границ реплики на стороне Realtime WebSocket (по умолчанию `semantic_vad`). |
+| `voice.realtime.fallback_local` | `REALTIME_FALLBACK_LOCAL` | `true` | bool | При сбое WebSocket автоматически переключаться на локальный контур STT/TTS. |
+| `voice.realtime.idle_timeout_sec` | `REALTIME_IDLE_TIMEOUT_SEC` | `600.0` | float `>= 1` | Время простоя, после которого неактивная WebSocket-сессия закрывается. |
+| `voice.realtime.input_gain` | `REALTIME_INPUT_GAIN` | `3.0` | float `0.5–8.0` | Базовое усиление **микрофона** (16 kHz PCM16 со Станции в Realtime WebSocket). На громкость ответа не влияет. Не-конечные значения сбрасываются на `3.0`. |
+| `voice.realtime.agc_max_gain` | `REALTIME_AGC_MAX_GAIN` | `48.0` | float `1.0–64.0` | Потолок автоматической регулировки усиления (AGC) микрофона. Помогает слышать тихую речь издалека. |
+| `voice.realtime.noise_gate_peak` | `REALTIME_NOISE_GATE_PEAK` | `55` | int `1–4000` | Порог пиковой амплитуды PCM16 для шумоподавления микрофона (значения `0` заменяются на `55`). |
+| `voice.realtime.output_gain` | `REALTIME_OUTPUT_GAIN` | `3.5` | float `0.5–10.0` | **Громкость голоса ответа** в режиме `realtime`. Применяется напрямую к 24 kHz PCM16 потоку через мягкий лимитер (`apply_soft_gain`: линейно до `0.85` шкалы, выше — плавное `tanh`-сжатие без жёсткого клиппинга). Сырой пик для детекции тишины считается **до** усиления. |
+| `voice.realtime.prompt` | `REALTIME_PROMPT` | встроенный русский промпт | string | Системная инструкция для голосовой Realtime-сессии. Если пусто — используется встроенный шаблон. |
 
 > **Как сделать голос ассистента громче?**
 > Увеличьте `voice.realtime.output_gain` (например, до `4.0–6.0`, максимум `10.0`) и перезапустите `engram-core`. Параметр `loudness_leveling` (CamillaDSP) временно обходится только во время нативного дакинга Pulsar (`DuckingMode::PulsarNative`), но не при активном дакинге BrowserBridge/Cast.
@@ -156,15 +156,25 @@ make check-config
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
+| `opencode.transport` | `OPENCODE_TRANSPORT` | `"managed"` | `managed`, `http` | Режим работы с `opencode serve`: `managed` — `engram-core` сам запускает и перезапускает процесс; `http` — подключение к внешнему серверу по `opencode.server_url`. |
 | `opencode.bin` | `OPENCODE_BIN` | `"opencode"` | string | Путь или имя исполняемого файла OpenCode CLI (`opencode serve`). |
-| `opencode.base_url` | `OPENCODE_BASE_URL` | `"http://127.0.0.1:4096"` | string (URL) | Адрес локального HTTP REST + SSE сервера `opencode serve`. |
+| `opencode.port` | `OPENCODE_PORT` | `4096` | int `1–65535` | Локальный порт `opencode serve` в режиме `managed`. |
+| `opencode.server_url` | `OPENCODE_SERVER_URL` | `""` | string (URL) | Адрес HTTP REST + SSE сервера `opencode serve`. Если пусто — в режиме `managed` используется `http://127.0.0.1:<opencode.port>`. |
+| `opencode.server_password` | `OPENCODE_SERVER_PASSWORD` (fallback `OPENCODE_PASSWORD`) | `""` | string (secret) | Пароль авторизации для `opencode serve`. Если пусто — в режиме `managed` генерируется автоматически при запуске. |
 | `opencode.workdir` | `OPENCODE_WORKDIR` | `"/workspace"` | string (path) | Рабочая директория агента OpenCode. |
 | `opencode.home` | `OPENCODE_HOME` | `"/var/lib/engram/opencode"` | string (path) | Каталог состояния и конфигурации OpenCode (том `opencode_home`, генерируемый `opencode.json`). |
-| `opencode.api_key` | `OPENCODE_PROVIDER_API_KEY` | `""` | string (secret) | API-ключ Alibaba Cloud Model Studio / DashScope. Инжектируется в `opencode.json` как `{env:OPENCODE_PROVIDER_API_KEY}` (без OAuth device-code login). |
 | `opencode.skills_host_dir` | — (CLI/Compose) | `"./data/skills"` | string (path) | Хостовый каталог персональных скиллов (сидируется из `./core/skills`, не попадает в git). |
 | `opencode.skills_dir` | `ENGRAM_SKILLS_DIR` | `"/var/lib/engram/skills"` | string (path) | Путь к каталогу скиллов в рантайме (линкуется в `<opencode.home>/config/opencode/skills` и `$HOME/.agents/skills`). |
+| `opencode.provider` | `OPENCODE_PROVIDER` | `"qwen"` | string | Идентификатор LLM-провайдера в генерируемом `opencode.json`. |
+| `opencode.api_key` | `OPENCODE_API_KEY` / `OPENCODE_PROVIDER_API_KEY` / `DASHSCOPE_API_KEY` | `""` | string (secret) | API-ключ Alibaba Cloud Model Studio / DashScope. Инжектируется в `opencode.json` как `{env:OPENCODE_PROVIDER_API_KEY}` (без OAuth device-code login). |
+| `opencode.region` | `OPENCODE_REGION` | `"ap-southeast-1"` | string | Регион Alibaba Cloud Model Studio (например, `ap-southeast-1`, `cn-beijing`, `us-east-1`), используется вместе с `workspace_id` для автовывода `base_url` и `voice.realtime.ws_url`. |
+| `opencode.workspace_id` | `OPENCODE_WORKSPACE_ID` | `""` | string | Идентификатор workspace в Alibaba Cloud Model Studio. Требуется для автоматического вывода `opencode.base_url` и `voice.realtime.ws_url` из `opencode.region` (если URL не заданы явно). |
+| `opencode.base_url` | `OPENCODE_BASE_URL` | `""` | string (URL) | OpenAI-совместимый HTTP endpoint провайдера Alibaba Cloud Model Studio (например, `https://{workspace_id}.{region}.maas.aliyuncs.com/compatible-mode/v1`). Если пусто — выводится из `opencode.workspace_id` и `opencode.region`. (Для адреса локального `opencode serve` используйте `opencode.server_url`.) |
 | `opencode.working_model` | `OPENCODE_WORKING_MODEL` | `"qwen3.8-omni-flash"` | string | Основная агентская модель OpenCode (чат, инструменты, локальный голос, фоновые задачи и делегирование из `realtime`). |
 | `opencode.interactive_effort` | `OPENCODE_INTERACTIVE_EFFORT` | `"low"` | `low`, `medium`, `high` | Уровень `reasoning_effort` для интерактивных ответов (по умолчанию `"low"` для минимальной задержки). |
+| `opencode.tool_choice` | `OPENCODE_TOOL_CHOICE` | `"auto"` | string (`auto`, `required`, `none`) | Режим выбора MCP и встроенных инструментов моделью (по умолчанию `"auto"`). |
+| `opencode.reasoning_summary` | `OPENCODE_REASONING_SUMMARY` | `"concise"` | `none`, `concise`, `auto`, `detailed` | Формат краткого резюме рассуждений агента. |
+| `opencode.permission_mode` | `OPENCODE_PERMISSION_MODE` | `"allow"` | `allow`, `ask`, `read-only` | Политика выполнения инструментов/команд OpenCode (`allow` — без подтверждения, `ask` — запрашивать подтверждение, `read-only` — только чтение). |
 | `opencode.tool_progress_feedback_sec` | `OPENCODE_TOOL_PROGRESS_SEC` | `3.0` | float `>= 0` | Задержка (с) перед голосовой/UI-индикацией прогресса, если инструмент выполняется долго. |
 | `opencode.approval_timeout_sec` | `OPENCODE_APPROVAL_TIMEOUT_SEC` | `30.0` | float `>= 1` | Таймаут ожидания подтверждения tool-call внутри клиента OpenCode. |
 | `opencode.mock_mode` | `ENGRAM_OPENCODE_MOCK` | `false` | bool | Включает mock-режим OpenCode без реального вызова `opencode serve`. |

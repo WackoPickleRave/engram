@@ -292,6 +292,8 @@ class DeploymentTopologyTests(unittest.TestCase):
             self.assertEqual(oc["interactive_effort"], "medium")
             self.assertEqual(oc["tool_choice"], "auto")
             self.assertEqual(oc["reasoning_summary"], "detailed")
+            self.assertIn("# allow | ask | read-only", text)
+            self.assertNotIn("# allow | ask | deny", text)
             self.assertEqual(oc["permission_mode"], "ask")
             self.assertTrue(oc["mock_mode"])
             self.assertFalse(oc["playwright_cli_enabled"])
@@ -304,6 +306,23 @@ class DeploymentTopologyTests(unittest.TestCase):
             # Compose env sync uses opencode.skills_host_dir -> OPENCODE_SKILLS_HOST_DIR
             env_map = extract_compose_env(parsed, "./engram.yaml")
             self.assertEqual(env_map["OPENCODE_SKILLS_HOST_DIR"], "./my/skills")
+
+    def test_migrate_legacy_maps_invalid_none_enums_to_schema_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "engram.yaml"
+            cfg.write_text(
+                "voice:\n"
+                '  pipeline_mode: "codex_realtime"\n'
+                "  realtime:\n"
+                '    turn_detection: "none"\n'
+                "codex:\n"
+                '  interactive_effort: "none"\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(migrate_legacy_config(cfg))
+            parsed = load_yaml_file(cfg)
+            self.assertEqual(parsed["opencode"]["interactive_effort"], "low")
+            self.assertEqual(parsed["voice"]["realtime"]["turn_detection"], "semantic_vad")
 
     def test_hybrid_host_core_env_linux_and_macos(self) -> None:
         linux_x64 = HostInfo(os_name="linux", arch="x86_64", docker_arch="amd64", is_ubuntu_debian=True)
