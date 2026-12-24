@@ -331,6 +331,7 @@ pub struct ManagedHttpOpenCodeBackend {
     child: Mutex<Option<Child>>,
     io_tasks: Mutex<Vec<JoinHandle<()>>>,
     sse_task: Mutex<Option<JoinHandle<()>>>,
+    session_models: Mutex<HashMap<String, String>>,
 }
 
 impl ManagedHttpOpenCodeBackend {
@@ -357,6 +358,7 @@ impl ManagedHttpOpenCodeBackend {
             child: Mutex::new(None),
             io_tasks: Mutex::new(Vec::new()),
             sse_task: Mutex::new(None),
+            session_models: Mutex::new(HashMap::new()),
         }
     }
 
@@ -553,14 +555,15 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
         let url = format!("{}/api/info", self.base_url());
         let resp = self.apply_auth(self.http.get(&url)).send().await?;
         let raw = Self::parse_json_response(resp).await?;
+        let data = unwrap_data(&raw);
         Ok(OpenCodeServerInfo {
-            version: raw
+            version: data
                 .get("version")
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string),
-            directory: raw
+            directory: data
                 .get("directory")
-                .or_else(|| raw.get("cwd"))
+                .or_else(|| data.get("cwd"))
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string),
             raw,
@@ -579,10 +582,7 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
             body.insert("title".to_string(), Value::String(t.to_string()));
         }
         if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
-            body.insert("directory".to_string(), Value::String(dir.to_string()));
-        }
-        if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
-            body.insert("system".to_string(), Value::String(sys.to_string()));
+            body.insert("location".to_string(), json!({ "directory": dir }));
         }
         let resp = self
             .apply_auth(self.http.post(&url))
@@ -590,24 +590,56 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
             .send()
             .await?;
         let raw = Self::parse_json_response(resp).await?;
-        extract_session_id(&raw).ok_or_else(|| anyhow!("Unexpected /api/session response: {raw}"))
+        let session_id = extract_session_id(&raw)
+            .ok_or_else(|| anyhow!("Unexpected /api/session response: {raw}"))?;
+
+        if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
+            let inst_url = format!(
+                "{}/api/experimental/session/{session_id}/instructions/entries/engram_system",
+                self.base_url()
+            );
+            match self
+                .apply_auth(self.http.put(&inst_url))
+                .json(&json!({ "value": sys }))
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {}
+                Ok(r) => debug!(
+                    session_id = %session_id,
+                    status = r.status().as_u16(),
+                    "OpenCode session instructions entry endpoint returned non-2xx"
+                ),
+                Err(err) => debug!(
+                    session_id = %session_id,
+                    "Failed to set OpenCode session instructions entry: {err}"
+                ),
+            }
+        }
+        Ok(session_id)
     }
 
     async fn get_session(&self, session_id: &str) -> Result<Value> {
         let url = format!("{}/api/session/{session_id}", self.base_url());
         let resp = self.apply_auth(self.http.get(&url)).send().await?;
-        Self::parse_json_response(resp).await
+        let raw = Self::parse_json_response(resp).await?;
+        Ok(unwrap_data(&raw).clone())
     }
 
     async fn delete_session(&self, session_id: &str) -> Result<()> {
         let url = format!("{}/api/session/{session_id}", self.base_url());
         let resp = self.apply_auth(self.http.delete(&url)).send().await?;
         let _ = Self::parse_json_response(resp).await?;
+        self.session_models.lock().await.remove(session_id);
         Ok(())
     }
 
     async fn list_messages(&self, session_id: &str) -> Result<Vec<Value>> {
-        let url = format!("{}/api/session/{session_id}/message", self.base_url());
+        // Request ascending chronological order (opencode v2.6+ defaults to order=desc).
+        let url = format!(
+            "{}/api/session/{session_id}/message?order=asc",
+            self.base_url()
+        );
         let resp = self.apply_auth(self.http.get(&url)).send().await?;
         let raw = Self::parse_json_response(resp).await?;
         if let Some(arr) = raw.as_array() {
@@ -623,6 +655,53 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
     }
 
     async fn prompt(&self, session_id: &str, text: &str, opts: PromptOptions) -> Result<String> {
+        // OpenCode v2.6+ switches per-session model via POST /api/session/{id}/model.
+        if let Some(model_spec) = opts.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let default_model = self.config.full_working_model_id();
+            let needs_switch = {
+                let models = self.session_models.lock().await;
+                match models.get(session_id) {
+                    Some(prev) => prev != model_spec,
+                    None => model_spec != default_model,
+                }
+            };
+            if needs_switch {
+                if let Some((provider_id, model_id)) = model_spec.split_once('/') {
+                    let model_url =
+                        format!("{}/api/session/{session_id}/model", self.base_url());
+                    match self
+                        .apply_auth(self.http.post(&model_url))
+                        .json(&json!({
+                            "model": {
+                                "providerID": provider_id,
+                                "id": model_id,
+                            }
+                        }))
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => {
+                            self.session_models
+                                .lock()
+                                .await
+                                .insert(session_id.to_string(), model_spec.to_string());
+                        }
+                        Ok(r) => debug!(
+                            session_id = %session_id,
+                            model = %model_spec,
+                            status = r.status().as_u16(),
+                            "OpenCode session model switch returned non-2xx"
+                        ),
+                        Err(err) => debug!(
+                            session_id = %session_id,
+                            model = %model_spec,
+                            "Failed to switch OpenCode session model: {err}"
+                        ),
+                    }
+                }
+            }
+        }
+
         let url = format!("{}/api/session/{session_id}/prompt", self.base_url());
         let mut body = serde_json::Map::new();
         body.insert("text".to_string(), Value::String(text.to_string()));
@@ -662,16 +741,7 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
             .send()
             .await?;
         let raw = Self::parse_json_response(resp).await?;
-        let turn_id = raw
-            .get("id")
-            .or_else(|| raw.get("messageID"))
-            .or_else(|| raw.get("turnId"))
-            .or_else(|| raw.pointer("/info/id"))
-            .or_else(|| raw.pointer("/message/id"))
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| format!("turn-{}", &Uuid::new_v4().simple().to_string()[..8]));
-        Ok(turn_id)
+        Ok(extract_prompt_turn_id(&raw))
     }
 
     async fn interrupt(&self, session_id: &str) -> Result<Value> {
@@ -694,7 +764,8 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
             .json(&json!({}))
             .send()
             .await?;
-        Self::parse_json_response(resp).await
+        let raw = Self::parse_json_response(resp).await?;
+        Ok(unwrap_data(&raw).clone())
     }
 
     async fn reply_permission(
@@ -703,26 +774,31 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
         request_id: &str,
         decision: &ApprovalDecision,
     ) -> Result<Value> {
-        let payload = json!({
-            "reply": decision.reply_value(),
-            "decision": if decision.approved { "allow" } else { "deny" },
-            "sessionID": session_id,
-            "reason": decision.reason,
+        // OpenCode v2.6+ route and Permission.Reply schema: { decision: "once"|"always"|"reject", message? }.
+        let v2_payload = json!({
+            "decision": decision.reply_value(),
+            "message": decision.reason,
         });
-        let primary = format!("{}/api/permission/{request_id}/reply", self.base_url());
+        let primary = format!(
+            "{}/api/session/{session_id}/permission/{request_id}/reply",
+            self.base_url()
+        );
         let resp = self
             .apply_auth(self.http.post(&primary))
-            .json(&payload)
+            .json(&v2_payload)
             .send()
             .await?;
         if resp.status().as_u16() == 404 {
-            let fallback = format!(
-                "{}/api/session/{session_id}/permission/{request_id}/reply",
-                self.base_url()
-            );
+            let legacy_payload = json!({
+                "reply": decision.reply_value(),
+                "decision": if decision.approved { "allow" } else { "deny" },
+                "sessionID": session_id,
+                "reason": decision.reason,
+            });
+            let fallback = format!("{}/api/permission/{request_id}/reply", self.base_url());
             let resp2 = self
                 .apply_auth(self.http.post(&fallback))
-                .json(&payload)
+                .json(&legacy_payload)
                 .send()
                 .await?;
             return Self::parse_json_response(resp2).await;
@@ -736,23 +812,48 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
         request_id: &str,
         answers: &HashMap<String, Vec<String>>,
     ) -> Result<Value> {
-        let payload = json!({
-            "sessionID": session_id,
-            "answers": answers,
-        });
-        let primary = format!("{}/api/form/{request_id}/reply", self.base_url());
+        // OpenCode v2.6+ route and Form.Reply schema: { answer: { [key]: string | string[] } }.
+        let answer_obj: serde_json::Map<String, Value> = answers
+            .iter()
+            .map(|(k, vals)| {
+                let v = if vals.len() == 1 {
+                    Value::String(vals[0].clone())
+                } else {
+                    json!(vals)
+                };
+                (k.clone(), v)
+            })
+            .collect();
+        let v2_payload = json!({ "answer": Value::Object(answer_obj) });
+        let primary = format!(
+            "{}/api/session/{session_id}/form/{request_id}/reply",
+            self.base_url()
+        );
         let resp = self
             .apply_auth(self.http.post(&primary))
-            .json(&payload)
+            .json(&v2_payload)
             .send()
             .await?;
         if resp.status().as_u16() == 404 {
-            let fallback = format!("{}/api/question/{request_id}/reply", self.base_url());
+            let legacy_payload = json!({
+                "sessionID": session_id,
+                "answers": answers,
+            });
+            let fallback1 = format!("{}/api/form/{request_id}/reply", self.base_url());
             let resp2 = self
-                .apply_auth(self.http.post(&fallback))
-                .json(&payload)
+                .apply_auth(self.http.post(&fallback1))
+                .json(&legacy_payload)
                 .send()
                 .await?;
+            if resp2.status().as_u16() == 404 {
+                let fallback2 = format!("{}/api/question/{request_id}/reply", self.base_url());
+                let resp3 = self
+                    .apply_auth(self.http.post(&fallback2))
+                    .json(&legacy_payload)
+                    .send()
+                    .await?;
+                return Self::parse_json_response(resp3).await;
+            }
             return Self::parse_json_response(resp2).await;
         }
         Self::parse_json_response(resp).await
@@ -1143,6 +1244,7 @@ struct ActiveSessionTurn {
     completed_message_ids: HashSet<String>,
     text_by_part: HashMap<String, String>,
     reasoning_by_part: HashMap<String, String>,
+    tool_names: HashMap<String, String>,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
     choice_filter: ChoiceBlockFilter,
@@ -1161,6 +1263,7 @@ impl ActiveSessionTurn {
             completed_message_ids: HashSet::new(),
             text_by_part: HashMap::new(),
             reasoning_by_part: HashMap::new(),
+            tool_names: HashMap::new(),
             started_tools: HashSet::new(),
             completed_tools: HashSet::new(),
             choice_filter: ChoiceBlockFilter::new(),
@@ -1188,6 +1291,7 @@ pub struct OpenCodeClient {
     extra_env: std::sync::RwLock<HashMap<String, String>>,
     session_instructions: Mutex<HashMap<String, String>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveSessionTurn>>>,
+    execution_finalized_sessions: Arc<Mutex<HashSet<String>>>,
     known_assistant_ids: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     turn_waiters: TurnWaiterMap,
     dispatcher_task: Mutex<Option<JoinHandle<()>>>,
@@ -1233,6 +1337,7 @@ impl OpenCodeClient {
             extra_env: std::sync::RwLock::new(HashMap::new()),
             session_instructions: Mutex::new(HashMap::new()),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
+            execution_finalized_sessions: Arc::new(Mutex::new(HashSet::new())),
             known_assistant_ids: Arc::new(Mutex::new(HashMap::new())),
             turn_waiters: Arc::new(Mutex::new(HashMap::new())),
             dispatcher_task: Mutex::new(None),
@@ -1513,6 +1618,7 @@ impl OpenCodeClient {
             let _ = h.await;
         }
         self.active_turns.lock().await.clear();
+        self.execution_finalized_sessions.lock().await.clear();
         self.known_assistant_ids.lock().await.clear();
         if let Some(b) = self.backend.lock().await.as_ref() {
             let _ = b.stop().await;
@@ -1566,6 +1672,10 @@ impl OpenCodeClient {
         let backend = self.active_backend().await?;
         self.session_instructions.lock().await.remove(session_id);
         self.active_turns.lock().await.remove(session_id);
+        self.execution_finalized_sessions
+            .lock()
+            .await
+            .remove(session_id);
         self.known_assistant_ids.lock().await.remove(session_id);
         backend.delete_session(session_id).await
     }
@@ -1622,6 +1732,10 @@ impl OpenCodeClient {
         }
 
         // Register active turn state BEFORE issuing HTTP POST so fast SSE events never race.
+        self.execution_finalized_sessions
+            .lock()
+            .await
+            .remove(session_id);
         {
             let mut turns = self.active_turns.lock().await;
             let mut turn = ActiveSessionTurn::new(None);
@@ -1884,6 +1998,7 @@ impl OpenCodeClient {
         let props = ev
             .data
             .get("properties")
+            .or_else(|| ev.data.get("data"))
             .filter(|v| v.is_object())
             .unwrap_or(&ev.data);
 
@@ -1891,7 +2006,8 @@ impl OpenCodeClient {
             .or_else(|| extract_event_session_id(&ev.data))
             .unwrap_or_default();
         let turn_id = props
-            .get("messageID")
+            .get("assistantMessageID")
+            .or_else(|| props.get("messageID"))
             .or_else(|| props.get("messageId"))
             .or_else(|| props.get("turnId"))
             .or_else(|| props.pointer("/part/messageID"))
@@ -1908,27 +2024,17 @@ impl OpenCodeClient {
                     .unwrap_or("");
                 match status_type {
                     "busy" | "running" => {
-                        let emit = {
-                            let mut turns = self.active_turns.lock().await;
-                            let t = turns
-                                .entry(session_id.clone())
-                                .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
-                            if !t.turn_started_emitted {
-                                t.turn_started_emitted = true;
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if emit {
-                            let cbs = self.turn_started_callbacks.lock().await.clone();
-                            for cb in cbs {
-                                cb(session_id.clone(), turn_id.clone()).await;
-                            }
-                        }
+                        self.mark_turn_started(&session_id, turn_id).await;
                     }
                     "idle" => {
-                        self.finalize_turn(&session_id, turn_id, props.clone()).await;
+                        if !self
+                            .execution_finalized_sessions
+                            .lock()
+                            .await
+                            .remove(&session_id)
+                        {
+                            self.finalize_turn(&session_id, turn_id, props.clone()).await;
+                        }
                     }
                     "error" => {
                         let err = props
@@ -1942,8 +2048,37 @@ impl OpenCodeClient {
                     _ => {}
                 }
             }
-            "session.idle" => {
+            "session.execution.started" | "session.step.started" => {
+                self.mark_turn_started(&session_id, turn_id).await;
+            }
+            "session.execution.succeeded" | "session.execution.interrupted" => {
+                self.execution_finalized_sessions
+                    .lock()
+                    .await
+                    .insert(session_id.clone());
                 self.finalize_turn(&session_id, turn_id, props.clone()).await;
+            }
+            "session.execution.failed" => {
+                self.execution_finalized_sessions
+                    .lock()
+                    .await
+                    .insert(session_id.clone());
+                let err = props
+                    .get("error")
+                    .cloned()
+                    .unwrap_or_else(|| json!("OpenCode session execution failed"));
+                self.finalize_turn(&session_id, turn_id, json!({ "error": err }))
+                    .await;
+            }
+            "session.idle" => {
+                if !self
+                    .execution_finalized_sessions
+                    .lock()
+                    .await
+                    .remove(&session_id)
+                {
+                    self.finalize_turn(&session_id, turn_id, props.clone()).await;
+                }
             }
             "session.error" => {
                 let err = props
@@ -1953,10 +2088,206 @@ impl OpenCodeClient {
                 self.finalize_turn(&session_id, turn_id, json!({ "error": err }))
                     .await;
             }
-            "session.compacted" => {
+            "session.compacted" | "session.compaction.ended" => {
                 let cbs = self.session_compacted_callbacks.lock().await.clone();
                 for cb in cbs {
                     cb(session_id.clone(), turn_id.clone()).await;
+                }
+            }
+            "session.text.delta" => {
+                let ordinal = props.get("ordinal").and_then(|v| v.as_u64()).unwrap_or(0);
+                let msg_key = turn_id.as_deref().unwrap_or("msg");
+                let part_key = format!("{msg_key}:text:{ordinal}");
+                if let Some(delta) = props
+                    .get("delta")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    {
+                        let mut turns = self.active_turns.lock().await;
+                        let turn = turns
+                            .entry(session_id.clone())
+                            .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
+                        turn.text_by_part
+                            .entry(part_key)
+                            .or_default()
+                            .push_str(delta);
+                    }
+                    self.handle_text_delta(&session_id, turn_id, delta).await;
+                }
+            }
+            "session.text.ended" => {
+                let ordinal = props.get("ordinal").and_then(|v| v.as_u64()).unwrap_or(0);
+                let msg_key = turn_id.as_deref().unwrap_or("msg");
+                let part_key = format!("{msg_key}:text:{ordinal}");
+                if let Some(full) = props.get("text").and_then(|v| v.as_str()) {
+                    let missing = {
+                        let mut turns = self.active_turns.lock().await;
+                        let turn = turns
+                            .entry(session_id.clone())
+                            .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
+                        let prev = turn.text_by_part.entry(part_key).or_default();
+                        if full.len() > prev.len() && full.starts_with(prev.as_str()) {
+                            let diff = full[prev.len()..].to_string();
+                            *prev = full.to_string();
+                            Some(diff)
+                        } else if prev.is_empty() && !full.is_empty() {
+                            *prev = full.to_string();
+                            Some(full.to_string())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(delta) = missing {
+                        self.handle_text_delta(&session_id, turn_id, &delta).await;
+                    }
+                }
+            }
+            "session.reasoning.started" | "session.reasoning.delta" | "session.reasoning.ended" => {
+                let ordinal = props.get("ordinal").and_then(|v| v.as_u64()).unwrap_or(0);
+                let msg_key = turn_id.as_deref().unwrap_or("msg");
+                let part_id = format!("{msg_key}:reasoning:{ordinal}");
+                let explicit_delta = props
+                    .get("delta")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                let full_text = props.get("text").and_then(|v| v.as_str());
+                let (started_now, delta_to_emit, full_snapshot) = {
+                    let mut turns = self.active_turns.lock().await;
+                    let turn = turns
+                        .entry(session_id.clone())
+                        .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
+                    let is_new = !turn.reasoning_by_part.contains_key(&part_id);
+                    let prev = turn.reasoning_by_part.entry(part_id.clone()).or_default();
+                    let delta = if let Some(d) = explicit_delta {
+                        prev.push_str(d);
+                        Some(d.to_string())
+                    } else if let Some(full) = full_text {
+                        if full.len() > prev.len() && full.starts_with(prev.as_str()) {
+                            let diff = full[prev.len()..].to_string();
+                            *prev = full.to_string();
+                            Some(diff)
+                        } else if prev.is_empty() && !full.is_empty() {
+                            *prev = full.to_string();
+                            Some(full.to_string())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    (is_new, delta, prev.clone())
+                };
+                if started_now {
+                    let item = json!({ "id": part_id, "type": "reasoning" });
+                    let cbs = self.item_started_callbacks.lock().await.clone();
+                    for cb in cbs {
+                        cb(session_id.clone(), turn_id.clone(), item.clone()).await;
+                    }
+                }
+                if let Some(delta) = delta_to_emit {
+                    let cbs = self.reasoning_delta_callbacks.lock().await.clone();
+                    for cb in cbs {
+                        cb(session_id.clone(), turn_id.clone(), delta.clone()).await;
+                    }
+                }
+                if ev_type == "session.reasoning.ended" && !full_snapshot.trim().is_empty() {
+                    let cbs = self.reasoning_completed_callbacks.lock().await.clone();
+                    for cb in cbs {
+                        cb(session_id.clone(), turn_id.clone(), full_snapshot.clone()).await;
+                    }
+                }
+            }
+            "session.tool.input.started" => {
+                if let (Some(call_id), Some(name)) = (
+                    props.get("id").and_then(|v| v.as_str()),
+                    props.get("name").and_then(|v| v.as_str()),
+                ) {
+                    let mut turns = self.active_turns.lock().await;
+                    let turn = turns
+                        .entry(session_id.clone())
+                        .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
+                    turn.tool_names
+                        .insert(call_id.to_string(), name.to_string());
+                }
+            }
+            "session.tool.called" => {
+                if let Some(call_id) = props.get("id").and_then(|v| v.as_str()) {
+                    let tool_name = {
+                        let turns = self.active_turns.lock().await;
+                        turns
+                            .get(&session_id)
+                            .and_then(|t| t.tool_names.get(call_id))
+                            .cloned()
+                            .unwrap_or_else(|| "tool".to_string())
+                    };
+                    let part = json!({
+                        "id": call_id,
+                        "callID": call_id,
+                        "tool": tool_name,
+                        "state": {
+                            "status": "running",
+                            "input": props.get("input").cloned().unwrap_or(Value::Null),
+                        }
+                    });
+                    self.handle_tool_part(&session_id, turn_id, call_id, &part)
+                        .await;
+                }
+            }
+            "session.tool.progress" => {
+                if let Some(out) = props
+                    .pointer("/metadata/output")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    let cbs = self.command_output_delta_callbacks.lock().await.clone();
+                    for cb in cbs {
+                        cb(session_id.clone(), turn_id.clone(), out.to_string()).await;
+                    }
+                }
+            }
+            "session.tool.success" | "session.tool.failed" => {
+                if let Some(call_id) = props.get("id").and_then(|v| v.as_str()) {
+                    let tool_name = {
+                        let turns = self.active_turns.lock().await;
+                        turns
+                            .get(&session_id)
+                            .and_then(|t| t.tool_names.get(call_id))
+                            .cloned()
+                            .unwrap_or_else(|| "tool".to_string())
+                    };
+                    let status = if ev_type == "session.tool.failed" {
+                        "error"
+                    } else {
+                        "completed"
+                    };
+                    let part = json!({
+                        "id": call_id,
+                        "callID": call_id,
+                        "tool": tool_name,
+                        "state": { "status": status }
+                    });
+                    self.handle_tool_part(&session_id, turn_id, call_id, &part)
+                        .await;
+                }
+            }
+            "session.step.ended" => {
+                if let Some(usage) = parse_session_token_usage(props) {
+                    let cbs = self.token_usage_callbacks.lock().await.clone();
+                    for cb in cbs {
+                        cb(session_id.clone(), turn_id.clone(), usage).await;
+                    }
+                }
+            }
+            "session.step.failed" => {
+                if let Some(usage) = parse_session_token_usage(props) {
+                    let cbs = self.token_usage_callbacks.lock().await.clone();
+                    for cb in cbs {
+                        cb(session_id.clone(), turn_id.clone(), usage).await;
+                    }
+                }
+                if let Some(err) = props.get("error") {
+                    warn!(session_id = %session_id, "OpenCode step failed: {err}");
                 }
             }
             "message.part.updated" | "message.part.delta" => {
@@ -2187,7 +2518,7 @@ impl OpenCodeClient {
                     this.handle_permission_event(payload, backend_ref).await;
                 });
             }
-            "form.asked" | "question.asked" => {
+            "form.asked" | "question.asked" | "form.created" => {
                 let this = Arc::clone(self);
                 let backend_ref = Arc::clone(backend);
                 let payload = props.clone();
@@ -2196,6 +2527,37 @@ impl OpenCodeClient {
                 });
             }
             _ => {}
+        }
+    }
+
+    async fn mark_turn_started(&self, session_id: &str, turn_id: Option<String>) {
+        self.execution_finalized_sessions
+            .lock()
+            .await
+            .remove(session_id);
+        let emit = {
+            let mut turns = self.active_turns.lock().await;
+            let t = turns
+                .entry(session_id.to_string())
+                .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
+            if let Some(ref tid) = turn_id {
+                t.seen_message_ids.insert(tid.clone());
+                if t.turn_id.is_none() {
+                    t.turn_id = Some(tid.clone());
+                }
+            }
+            if !t.turn_started_emitted {
+                t.turn_started_emitted = true;
+                true
+            } else {
+                false
+            }
+        };
+        if emit {
+            let cbs = self.turn_started_callbacks.lock().await.clone();
+            for cb in cbs {
+                cb(session_id.to_string(), turn_id.clone()).await;
+            }
         }
     }
 
@@ -2498,6 +2860,7 @@ impl OpenCodeClient {
         let turn_id = params
             .get("messageID")
             .or_else(|| params.get("turnId"))
+            .or_else(|| params.pointer("/source/messageID"))
             .and_then(|v| v.as_str())
             .map(ToString::to_string);
 
@@ -2527,6 +2890,7 @@ impl OpenCodeClient {
         let reason = params
             .get("reason")
             .or_else(|| params.get("description"))
+            .or_else(|| params.get("message"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
@@ -2582,6 +2946,11 @@ impl OpenCodeClient {
         params: Value,
         backend: Arc<dyn OpenCodeBackend>,
     ) {
+        let params = params
+            .get("form")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or(params);
         let request_id = params
             .get("id")
             .or_else(|| params.get("requestID"))
@@ -2634,7 +3003,29 @@ pub fn extract_choices_from_text(text: &str) -> (String, Option<TranscriptChoice
     (out.trim().to_string(), filter.choices())
 }
 
+/// Unwrap OpenCode v2.6+ `{"data": ...}` response envelopes while preserving flat JSON.
+fn unwrap_data(val: &Value) -> &Value {
+    val.get("data")
+        .filter(|v| v.is_object() || v.is_array())
+        .unwrap_or(val)
+}
+
+fn extract_prompt_turn_id(val: &Value) -> String {
+    let data = unwrap_data(val);
+    data.get("id")
+        .or_else(|| data.get("messageID"))
+        .or_else(|| data.get("turnId"))
+        .or_else(|| data.pointer("/info/id"))
+        .or_else(|| data.pointer("/message/id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("turn-{}", &Uuid::new_v4().simple().to_string()[..8]))
+}
+
 fn extract_session_id(val: &Value) -> Option<String> {
+    let val = unwrap_data(val);
     val.get("id")
         .or_else(|| val.get("sessionID"))
         .or_else(|| val.get("sessionId"))
@@ -2651,6 +3042,7 @@ fn extract_event_session_id(val: &Value) -> Option<String> {
         .or_else(|| val.pointer("/part/sessionID"))
         .or_else(|| val.pointer("/info/sessionID"))
         .or_else(|| val.pointer("/session/id"))
+        .or_else(|| val.pointer("/form/sessionID"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2660,6 +3052,7 @@ fn extract_event_session_id(val: &Value) -> Option<String> {
 fn message_role(msg: &Value) -> &str {
     msg.pointer("/info/role")
         .or_else(|| msg.get("role"))
+        .or_else(|| msg.get("type"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
 }
@@ -2674,17 +3067,19 @@ fn message_id(msg: &Value) -> Option<String> {
 }
 
 fn extract_message_text(msg: &Value) -> String {
-    if let Some(parts) = msg.get("parts").and_then(|v| v.as_array()) {
-        let mut out = String::new();
-        for p in parts {
-            if p.get("type").and_then(|v| v.as_str()) == Some("text") {
-                if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
-                    out.push_str(t);
+    for key in ["parts", "content"] {
+        if let Some(parts) = msg.get(key).and_then(|v| v.as_array()) {
+            let mut out = String::new();
+            for p in parts {
+                if p.get("type").and_then(|v| v.as_str()) == Some("text") {
+                    if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
+                        out.push_str(t);
+                    }
                 }
             }
-        }
-        if !out.is_empty() {
-            return out;
+            if !out.is_empty() {
+                return out;
+            }
         }
     }
     msg.get("text")
@@ -2755,6 +3150,7 @@ pub fn parse_user_input_questions(params: &Value) -> Vec<UserInputQuestion> {
         };
         let id = obj
             .get("id")
+            .or_else(|| obj.get("key"))
             .or_else(|| obj.get("name"))
             .and_then(|v| v.as_str())
             .map(str::trim)
@@ -2771,6 +3167,8 @@ pub fn parse_user_input_questions(params: &Value) -> Vec<UserInputQuestion> {
             .get("question")
             .or_else(|| obj.get("label"))
             .or_else(|| obj.get("prompt"))
+            .or_else(|| obj.get("title"))
+            .or_else(|| obj.get("description"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .unwrap_or("")
@@ -3619,5 +4017,449 @@ mod tests {
         assert_eq!(*turns_done.lock().await, 1);
 
         client.stop().await;
+    }
+
+    #[test]
+    fn unwraps_v2_6_data_envelope_and_preserves_flat_json() {
+        let wrapped_session = json!({
+            "data": {
+                "id": "ses_d55fa0a36ffeCwybbyt69buwQf",
+                "title": "voice_main",
+                "location": { "directory": "/workspace" }
+            }
+        });
+        assert_eq!(
+            extract_session_id(&wrapped_session).as_deref(),
+            Some("ses_d55fa0a36ffeCwybbyt69buwQf")
+        );
+        assert_eq!(
+            extract_session_id(&json!({ "id": "ses_flat_1" })).as_deref(),
+            Some("ses_flat_1")
+        );
+
+        let wrapped_prompt = json!({
+            "data": {
+                "id": "msg_2aa0b4dfa0019j3dnw1ktG3IZ5",
+                "sessionID": "ses_d55fa0a36ffeCwybbyt69buwQf",
+                "type": "user",
+                "payload": { "text": "Привет" },
+                "delivery": "steer"
+            }
+        });
+        assert_eq!(
+            extract_prompt_turn_id(&wrapped_prompt),
+            "msg_2aa0b4dfa0019j3dnw1ktG3IZ5"
+        );
+        assert_eq!(
+            extract_prompt_turn_id(&json!({ "id": "msg_flat_1" })),
+            "msg_flat_1"
+        );
+
+        let v2_assistant_msg = json!({
+            "id": "msg_asst_1",
+            "type": "assistant",
+            "time": { "created": 1000, "completed": 2000 },
+            "finish": "stop",
+            "content": [
+                { "type": "reasoning", "text": "Thinking" },
+                { "type": "text", "text": "Готово!" }
+            ]
+        });
+        assert_eq!(message_role(&v2_assistant_msg), "assistant");
+        assert_eq!(message_id(&v2_assistant_msg).as_deref(), Some("msg_asst_1"));
+        assert_eq!(extract_message_text(&v2_assistant_msg), "Готово!");
+
+        let v2_user_msg = json!({
+            "id": "msg_user_1",
+            "type": "user",
+            "text": "Привет"
+        });
+        assert_eq!(message_role(&v2_user_msg), "user");
+    }
+
+    #[tokio::test]
+    async fn client_dispatches_v2_6_sse_events_and_reconnect_recovery() {
+        let mock = InMemoryMockOpenCodeBackend::new(false);
+        let cfg = OpenCodeConfig {
+            permission_mode: "ask".to_string(),
+            ..OpenCodeConfig::default()
+        };
+        let client = OpenCodeClient::new(
+            cfg,
+            None,
+            Some(Arc::clone(&mock) as Arc<dyn OpenCodeBackend>),
+        );
+
+        let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reasoning_done = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tools_done = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let tokens_seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let completed_msgs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let turns_done = Arc::new(Mutex::new(0usize));
+        let compacted = Arc::new(Mutex::new(0usize));
+
+        let d = Arc::clone(&deltas);
+        client
+            .on_agent_delta(Arc::new(move |_sid, _tid, delta| {
+                let d = Arc::clone(&d);
+                Box::pin(async move { d.lock().await.push(delta) })
+            }))
+            .await;
+
+        let rd = Arc::clone(&reasoning_done);
+        client
+            .on_reasoning_completed(Arc::new(move |_sid, _tid, text| {
+                let rd = Arc::clone(&rd);
+                Box::pin(async move { rd.lock().await.push(text) })
+            }))
+            .await;
+
+        let td = Arc::clone(&tools_done);
+        client
+            .on_tool_completed(Arc::new(move |_sid, _tid, name, summary| {
+                let td = Arc::clone(&td);
+                Box::pin(async move { td.lock().await.push((name, summary)) })
+            }))
+            .await;
+
+        let tk = Arc::clone(&tokens_seen);
+        client
+            .on_token_usage(Arc::new(move |_sid, _tid, usage| {
+                let tk = Arc::clone(&tk);
+                Box::pin(async move { tk.lock().await.push(usage.last_total_tokens) })
+            }))
+            .await;
+
+        let cm = Arc::clone(&completed_msgs);
+        client
+            .on_agent_message_completed(Arc::new(move |_sid, _tid, text| {
+                let cm = Arc::clone(&cm);
+                Box::pin(async move {
+                    if let Some(t) = text {
+                        cm.lock().await.push(t);
+                    }
+                })
+            }))
+            .await;
+
+        let tr = Arc::clone(&turns_done);
+        client
+            .on_turn_completed(Arc::new(move |_sid, _tid, _params| {
+                let tr = Arc::clone(&tr);
+                Box::pin(async move { *tr.lock().await += 1 })
+            }))
+            .await;
+
+        let cp = Arc::clone(&compacted);
+        client
+            .on_session_compacted(Arc::new(move |_sid, _tid| {
+                let cp = Arc::clone(&cp);
+                Box::pin(async move { *cp.lock().await += 1 })
+            }))
+            .await;
+
+        client
+            .set_approval_handler(
+                Arc::new(|req| {
+                    Box::pin(async move {
+                        assert_eq!(req.command, "bash");
+                        assert_eq!(req.reason, "Run command");
+                        ApprovalDecision {
+                            approved: true,
+                            reason: "ok".to_string(),
+                        }
+                    })
+                }),
+                Some(5.0),
+            )
+            .await;
+
+        client
+            .set_user_input_handler(Arc::new(|req| {
+                Box::pin(async move {
+                    assert_eq!(req.request_id, "frm_1");
+                    assert_eq!(req.questions.len(), 1);
+                    assert_eq!(req.questions[0].id, "genre");
+                    let mut ans = HashMap::new();
+                    ans.insert("genre".to_string(), vec!["Jazz".to_string()]);
+                    ans
+                })
+            }))
+            .await;
+
+        assert!(client.start().await.unwrap());
+        let sid = client.create_session("System", None, Some("Voice")).await.unwrap();
+        let _tid = client
+            .send_prompt(&sid, "Play jazz", PromptOptions::default())
+            .await
+            .unwrap();
+
+        // Real opencode v2.6.7 SSE frames have event=None and payload under data["data"].
+        for payload in [
+            json!({ "type": "session.execution.started", "data": { "sessionID": sid } }),
+            json!({ "type": "session.step.started", "data": { "sessionID": sid, "assistantMessageID": "msg_v2_1" } }),
+            json!({ "type": "session.reasoning.started", "data": { "sessionID": sid, "assistantMessageID": "msg_v2_1", "ordinal": 0 } }),
+            json!({ "type": "session.reasoning.delta", "data": { "sessionID": sid, "assistantMessageID": "msg_v2_1", "ordinal": 0, "delta": "Checking music" } }),
+            json!({ "type": "session.reasoning.ended", "data": { "sessionID": sid, "assistantMessageID": "msg_v2_1", "ordinal": 0, "text": "Checking music" } }),
+            json!({ "type": "session.tool.input.started", "data": { "sessionID": sid, "assistantMessageID": "msg_v2_1", "id": "call_v2_1", "name": "engram-media_play" } }),
+            json!({ "type": "session.tool.called", "data": { "sessionID": sid, "assistantMessageID": "msg_v2_1", "id": "call_v2_1", "input": { "query": "jazz" }, "executed": true } }),
+            json!({ "type": "permission.asked", "data": { "id": "per_1", "sessionID": sid, "action": "bash", "resources": ["ls"], "message": "Run command" } }),
+            json!({ "type": "form.created", "data": { "form": { "id": "frm_1", "sessionID": sid, "title": "Pick genre", "fields": [{ "key": "genre", "type": "string", "title": "Genre" }] } } }),
+            json!({ "type": "session.tool.success", "data": { "sessionID": sid, "assistantMessageID": "msg_v2_1", "id": "call_v2_1", "content": [], "executed": true } }),
+            json!({ "type": "session.text.delta", "data": { "sessionID": sid, "assistantMessageID": "msg_v2_1", "ordinal": 0, "delta": "Включаю " } }),
+            json!({ "type": "session.text.delta", "data": { "sessionID": sid, "assistantMessageID": "msg_v2_1", "ordinal": 0, "delta": "джаз." } }),
+            json!({ "type": "session.text.ended", "data": { "sessionID": sid, "assistantMessageID": "msg_v2_1", "ordinal": 0, "text": "Включаю джаз." } }),
+            json!({ "type": "session.step.ended", "data": { "sessionID": sid, "assistantMessageID": "msg_v2_1", "finish": "stop", "cost": 0, "tokens": { "input": 120, "output": 30, "reasoning": 10, "cache": { "read": 40, "write": 0 } } } }),
+            json!({ "type": "session.execution.succeeded", "data": { "sessionID": sid } }),
+            // Trailing session.idle after session.execution.succeeded must not double-complete.
+            json!({ "type": "session.idle", "data": { "sessionID": sid } }),
+            json!({ "type": "session.compaction.ended", "data": { "sessionID": sid, "reason": "manual", "text": "summary" } }),
+        ] {
+            mock.emit_event(OpenCodeSseEvent {
+                event: None,
+                id: None,
+                data: payload,
+            })
+            .await;
+        }
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(deltas.lock().await.concat(), "Включаю джаз.");
+        assert_eq!(*reasoning_done.lock().await, vec!["Checking music"]);
+        assert_eq!(tools_done.lock().await.len(), 1);
+        assert_eq!(tools_done.lock().await[0].0, "engram-media_play");
+        assert_eq!(*tokens_seen.lock().await, vec![150]);
+        assert_eq!(*completed_msgs.lock().await, vec!["Включаю джаз."]);
+        assert_eq!(*turns_done.lock().await, 1);
+        assert_eq!(*compacted.lock().await, 1);
+        assert_eq!(mock.recorded_permission_replies().await.len(), 1);
+        assert_eq!(mock.recorded_form_replies().await.len(), 1);
+
+        // Verify v2.6.7 GET /message reconnect recovery with `type: "user" | "assistant"` and `content`.
+        let _tid2 = client
+            .send_prompt(&sid, "Погода?", PromptOptions::default())
+            .await
+            .unwrap();
+        mock.set_session_messages(
+            &sid,
+            vec![
+                json!({ "id": "msg_u2", "type": "user", "text": "Погода?" }),
+                json!({
+                    "id": "msg_v2_2",
+                    "type": "assistant",
+                    "time": { "created": 1000, "completed": 2000 },
+                    "finish": "stop",
+                    "content": [{ "type": "text", "text": "Тепло и ясно." }]
+                }),
+                json!({ "id": "msg_idle_2", "type": "idle", "outcome": "succeeded" }),
+            ],
+        )
+        .await;
+        mock.emit_reconnected().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(*turns_done.lock().await, 2);
+        assert!(deltas.lock().await.concat().contains("Тепло и ясно."));
+
+        client.stop().await;
+    }
+
+    #[tokio::test]
+    async fn managed_http_backend_handles_v2_6_wrapped_rest_responses_and_routes() {
+        use axum::{
+            extract::Query,
+            http::StatusCode,
+            routing::{get, post, put},
+            Json, Router,
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let s1 = Arc::clone(&seen);
+        let s2 = Arc::clone(&seen);
+        let s3 = Arc::clone(&seen);
+        let s4 = Arc::clone(&seen);
+        let s5 = Arc::clone(&seen);
+        let s6 = Arc::clone(&seen);
+        let s7 = Arc::clone(&seen);
+
+        let app = Router::new()
+            .route(
+                "/api/info",
+                get(|| async { Json(json!({ "version": "2.6.7", "pid": 1 })) }),
+            )
+            .route(
+                "/api/session",
+                post(move |Json(body): Json<Value>| {
+                    let s = Arc::clone(&s1);
+                    async move {
+                        assert_eq!(body.pointer("/location/directory").and_then(|v| v.as_str()), Some("/ws"));
+                        s.lock().await.push("create_session".to_string());
+                        Json(json!({
+                            "data": {
+                                "id": "ses_v2_wrapped_1",
+                                "title": body.get("title").cloned().unwrap_or(Value::Null),
+                                "location": { "directory": "/ws" }
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/experimental/session/ses_v2_wrapped_1/instructions/entries/engram_system",
+                put(move |Json(body): Json<Value>| {
+                    let s = Arc::clone(&s2);
+                    async move {
+                        assert_eq!(body.get("value").and_then(|v| v.as_str()), Some("SysPrompt"));
+                        s.lock().await.push("set_instructions".to_string());
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_v2_wrapped_1",
+                get(|| async { Json(json!({ "data": { "id": "ses_v2_wrapped_1" } })) }),
+            )
+            .route(
+                "/api/session/ses_v2_wrapped_1/message",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let s = Arc::clone(&s3);
+                    async move {
+                        assert_eq!(q.get("order").map(String::as_str), Some("asc"));
+                        s.lock().await.push("list_messages".to_string());
+                        Json(json!({
+                            "data": [{ "id": "msg_1", "type": "user", "text": "hi" }],
+                            "cursor": { "previous": null, "next": null }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_v2_wrapped_1/model",
+                post(move |Json(body): Json<Value>| {
+                    let s = Arc::clone(&s4);
+                    async move {
+                        assert_eq!(body.pointer("/model/providerID").and_then(|v| v.as_str()), Some("qwen"));
+                        assert_eq!(body.pointer("/model/id").and_then(|v| v.as_str()), Some("qwen3.8-omni-flash-notools"));
+                        s.lock().await.push("switch_model".to_string());
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_v2_wrapped_1/prompt",
+                post(move || {
+                    let s = Arc::clone(&s5);
+                    async move {
+                        s.lock().await.push("prompt".to_string());
+                        Json(json!({
+                            "data": { "id": "msg_prompt_42", "sessionID": "ses_v2_wrapped_1", "type": "user" }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_v2_wrapped_1/compact",
+                post(|| async {
+                    Json(json!({ "data": { "id": "msg_compact_1", "type": "compaction" } }))
+                }),
+            )
+            .route(
+                "/api/session/ses_v2_wrapped_1/permission/per_1/reply",
+                post(move |Json(body): Json<Value>| {
+                    let s = Arc::clone(&s6);
+                    async move {
+                        assert_eq!(body.get("decision").and_then(|v| v.as_str()), Some("once"));
+                        s.lock().await.push("reply_permission".to_string());
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_v2_wrapped_1/form/frm_1/reply",
+                post(move |Json(body): Json<Value>| {
+                    let s = Arc::clone(&s7);
+                    async move {
+                        assert_eq!(body.pointer("/answer/genre").and_then(|v| v.as_str()), Some("Jazz"));
+                        s.lock().await.push("reply_form".to_string());
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = OpenCodeConfig {
+            transport: "http".to_string(),
+            server_url: format!("http://{addr}"),
+            ..OpenCodeConfig::default()
+        };
+        let backend = ManagedHttpOpenCodeBackend::new(cfg, HashMap::new());
+        let info = backend.info().await.unwrap();
+        assert_eq!(info.version.as_deref(), Some("2.6.7"));
+
+        let sid = backend
+            .create_session(Some("voice_main"), Some("/ws"), Some("SysPrompt"))
+            .await
+            .unwrap();
+        assert_eq!(sid, "ses_v2_wrapped_1");
+
+        let got = backend.get_session(&sid).await.unwrap();
+        assert_eq!(got.get("id").and_then(|v| v.as_str()), Some("ses_v2_wrapped_1"));
+
+        let msgs = backend.list_messages(&sid).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+
+        let tid = backend
+            .prompt(
+                &sid,
+                "Hello",
+                PromptOptions {
+                    model: Some("qwen/qwen3.8-omni-flash-notools".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(tid, "msg_prompt_42");
+
+        let compacted = backend.compact(&sid).await.unwrap();
+        assert_eq!(compacted.get("id").and_then(|v| v.as_str()), Some("msg_compact_1"));
+
+        backend
+            .reply_permission(
+                &sid,
+                "per_1",
+                &ApprovalDecision {
+                    approved: true,
+                    reason: "ok".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut answers = HashMap::new();
+        answers.insert("genre".to_string(), vec!["Jazz".to_string()]);
+        backend.reply_form(&sid, "frm_1", &answers).await.unwrap();
+
+        let recorded = seen.lock().await.clone();
+        for expected in [
+            "create_session",
+            "set_instructions",
+            "list_messages",
+            "switch_model",
+            "prompt",
+            "reply_permission",
+            "reply_form",
+        ] {
+            assert!(
+                recorded.iter().any(|r| r == expected),
+                "missing expected call {expected} in {recorded:?}"
+            );
+        }
+
+        server_handle.abort();
     }
 }
