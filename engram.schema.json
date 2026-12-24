@@ -95,10 +95,10 @@
     },
     "voice": {
       "type": "object",
-      "description": "Voice pipeline (local VAD/STT/TTS via ml-worker or Codex Realtime WebRTC).",
+      "description": "Voice pipeline (local VAD/STT/TTS via ml-worker or Qwen Realtime WebSocket).",
       "additionalProperties": false,
       "properties": {
-        "pipeline_mode": { "type": "string", "enum": ["local", "codex_realtime"], "default": "local" },
+        "pipeline_mode": { "type": "string", "enum": ["local", "realtime"], "default": "realtime" },
         "models_dir": { "type": "string", "default": "/var/lib/engram/models" },
         "settings_file": { "type": "string" },
         "vad": {
@@ -137,7 +137,10 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "voice": { "type": "string", "default": "marin" },
+            "model": { "type": "string", "default": "qwen3.8-omni-flash-realtime" },
+            "ws_url": { "type": "string", "default": "", "description": "Optional explicit Realtime WebSocket URL (empty = derived from opencode.workspace_id + opencode.region)." },
+            "voice": { "type": "string", "default": "Tina" },
+            "turn_detection": { "type": "string", "enum": ["semantic_vad", "server_vad"], "default": "semantic_vad" },
             "fallback_local": { "type": "boolean", "default": true },
             "idle_timeout_sec": { "type": "number", "minimum": 1, "default": 600.0 },
             "input_gain": { "type": "number", "minimum": 0.5, "maximum": 8.0, "default": 3.0 },
@@ -160,28 +163,32 @@
         }
       }
     },
-    "codex": {
+    "opencode": {
       "type": "object",
-      "description": "OpenAI Codex App Server & skills configuration.",
+      "description": "OpenCode V2 HTTP+SSE server, Qwen Model Studio provider, and skills configuration.",
       "additionalProperties": false,
       "properties": {
-        "transport": { "type": "string", "enum": ["stdio", "ws"], "default": "stdio" },
-        "bin": { "type": "string", "default": "codex" },
+        "transport": { "type": "string", "enum": ["managed", "http"], "default": "managed" },
+        "bin": { "type": "string", "default": "opencode" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 4096 },
+        "server_url": { "type": "string", "default": "" },
+        "server_password": { "type": "string", "default": "" },
         "workdir": { "type": "string", "default": "/workspace" },
-        "home": { "type": "string", "default": "/var/lib/engram/codex" },
+        "home": { "type": "string", "default": "/var/lib/engram/opencode" },
         "skills_host_dir": { "type": "string", "default": "./data/skills" },
-        "skills_dir": { "type": "string" },
-        "ws_url": { "type": "string" },
-        "ws_bearer_token": { "type": "string" },
-        "working_model": { "type": "string", "default": "gpt-6.3-astra" },
-        "voice_model": { "type": "string", "deprecated": true },
-        "voice_service_tier": { "type": "string" },
+        "skills_dir": { "type": "string", "default": "/var/lib/engram/skills" },
+        "provider": { "type": "string", "default": "qwen" },
+        "api_key": { "type": "string", "default": "" },
+        "region": { "type": "string", "default": "ap-southeast-1" },
+        "workspace_id": { "type": "string", "default": "" },
+        "base_url": { "type": "string", "default": "" },
+        "working_model": { "type": "string", "default": "qwen3.8-omni-flash" },
         "interactive_effort": { "type": "string", "enum": ["low", "medium", "high"], "default": "low" },
+        "tool_choice": { "type": "string", "default": "auto" },
         "reasoning_summary": { "type": "string", "enum": ["none", "concise", "auto", "detailed"], "default": "concise" },
-        "approval_policy": { "type": "string", "enum": ["never", "on-request", "untrusted"], "default": "never" },
-        "sandbox_mode": { "type": "string", "enum": ["danger-full-access", "workspace-write", "read-only"], "default": "danger-full-access" },
-        "tool_progress_feedback_sec": { "type": "number", "minimum": 0 },
-        "approval_timeout_sec": { "type": "number", "minimum": 1 },
+        "permission_mode": { "type": "string", "enum": ["allow", "ask", "read-only"], "default": "allow" },
+        "tool_progress_feedback_sec": { "type": "number", "minimum": 0, "default": 3.0 },
+        "approval_timeout_sec": { "type": "number", "minimum": 1, "default": 30.0 },
         "mock_mode": { "type": "boolean", "default": false },
         "playwright_cli_enabled": { "type": "boolean", "default": true },
         "voice_thread": {
@@ -326,7 +333,7 @@
           "type": "string",
           "enum": ["hybrid", "docker"],
           "default": "hybrid",
-          "description": "hybrid = host-first (engram-core + codex on host, infra in Docker); docker = full Docker Compose stack."
+          "description": "hybrid = host-first (engram-core + opencode on host, infra in Docker); docker = full Docker Compose stack."
         },
         "services": {
           "type": "object",

@@ -20,7 +20,7 @@ pub struct YamlConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice: Option<VoiceYaml>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub codex: Option<CodexYaml>,
+    pub opencode: Option<OpenCodeYaml>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialogue: Option<DialogueYaml>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,7 +213,13 @@ pub struct TtsYaml {
 #[serde(default, deny_unknown_fields)]
 pub struct RealtimeYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_detection: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_local: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,11 +253,17 @@ pub struct MlWorkerYaml {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct CodexYaml {
+pub struct OpenCodeYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_password: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -261,21 +273,25 @@ pub struct CodexYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ws_url: Option<String>,
+    pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ws_bearer_token: Option<String>,
-    #[serde(alias = "voice_model", skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub working_model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub voice_service_tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interactive_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub approval_policy: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sandbox_mode: Option<String>,
+    pub permission_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_progress_feedback_sec: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -285,12 +301,12 @@ pub struct CodexYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playwright_cli_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub voice_thread: Option<CodexVoiceThreadYaml>,
+    pub voice_thread: Option<OpenCodeVoiceThreadYaml>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct CodexVoiceThreadYaml {
+pub struct OpenCodeVoiceThreadYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -542,6 +558,16 @@ impl YamlConfig {
         if raw.trim().is_empty() {
             return Ok(Self::default());
         }
+        if let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str::<serde_yaml::Value>(raw)
+        {
+            if map.contains_key(serde_yaml::Value::String("codex".to_string())) {
+                anyhow::bail!(
+                    "Unmigrated engram.yaml: top-level 'codex:' section is no longer supported. \
+                     Run './engram configure' or rename 'codex:' to 'opencode:' and update your \
+                     provider/model settings (see engram.example.yaml)."
+                );
+            }
+        }
         serde_yaml::from_str(raw).map_err(|err| anyhow::anyhow!("Invalid engram.yaml: {err}"))
     }
 
@@ -634,14 +660,17 @@ impl YamlConfig {
                 put_bool(&mut map, "TTS_STREAMING_SINGLE_HTTP", &tts.streaming_single_http);
             }
             if let Some(rt) = &voice.realtime {
-                put_str(&mut map, "CODEX_REALTIME_VOICE", &rt.voice);
-                put_bool(&mut map, "CODEX_REALTIME_FALLBACK_LOCAL", &rt.fallback_local);
-                put_display(&mut map, "CODEX_REALTIME_IDLE_TIMEOUT_SEC", &rt.idle_timeout_sec);
-                put_display(&mut map, "CODEX_REALTIME_INPUT_GAIN", &rt.input_gain);
-                put_display(&mut map, "CODEX_REALTIME_AGC_MAX_GAIN", &rt.agc_max_gain);
-                put_display(&mut map, "CODEX_REALTIME_NOISE_GATE_PEAK", &rt.noise_gate_peak);
-                put_display(&mut map, "CODEX_REALTIME_OUTPUT_GAIN", &rt.output_gain);
-                put_str(&mut map, "CODEX_REALTIME_PROMPT", &rt.prompt);
+                put_str(&mut map, "REALTIME_MODEL", &rt.model);
+                put_str(&mut map, "REALTIME_WS_URL", &rt.ws_url);
+                put_str(&mut map, "REALTIME_VOICE", &rt.voice);
+                put_str(&mut map, "REALTIME_TURN_DETECTION", &rt.turn_detection);
+                put_bool(&mut map, "REALTIME_FALLBACK_LOCAL", &rt.fallback_local);
+                put_display(&mut map, "REALTIME_IDLE_TIMEOUT_SEC", &rt.idle_timeout_sec);
+                put_display(&mut map, "REALTIME_INPUT_GAIN", &rt.input_gain);
+                put_display(&mut map, "REALTIME_AGC_MAX_GAIN", &rt.agc_max_gain);
+                put_display(&mut map, "REALTIME_NOISE_GATE_PEAK", &rt.noise_gate_peak);
+                put_display(&mut map, "REALTIME_OUTPUT_GAIN", &rt.output_gain);
+                put_str(&mut map, "REALTIME_PROMPT", &rt.prompt);
             }
             if let Some(ml) = &voice.ml_worker {
                 put_str(&mut map, "ML_WORKER_URL", &ml.url);
@@ -652,40 +681,69 @@ impl YamlConfig {
             }
         }
 
-        if let Some(codex) = &self.codex {
-            put_str(&mut map, "CODEX_TRANSPORT", &codex.transport);
-            put_str(&mut map, "CODEX_BIN", &codex.bin);
-            put_str(&mut map, "CODEX_WORKDIR", &codex.workdir);
-            put_str(&mut map, "CODEX_HOME", &codex.home);
-            put_str(&mut map, "ENGRAM_SKILLS_DIR", &codex.skills_dir);
-            put_str(&mut map, "CODEX_WS_URL", &codex.ws_url);
-            put_str(&mut map, "CODEX_WS_BEARER_TOKEN", &codex.ws_bearer_token);
-            put_str(&mut map, "CODEX_WORKING_MODEL", &codex.working_model);
-            put_str(&mut map, "CODEX_VOICE_SERVICE_TIER", &codex.voice_service_tier);
-            put_str(&mut map, "CODEX_INTERACTIVE_EFFORT", &codex.interactive_effort);
-            put_str(&mut map, "CODEX_REASONING_SUMMARY", &codex.reasoning_summary);
-            put_str(&mut map, "CODEX_APPROVAL_POLICY", &codex.approval_policy);
-            put_str(&mut map, "CODEX_SANDBOX_MODE", &codex.sandbox_mode);
-            put_display(&mut map, "CODEX_TOOL_PROGRESS_SEC", &codex.tool_progress_feedback_sec);
-            put_display(&mut map, "CODEX_APPROVAL_TIMEOUT_SEC", &codex.approval_timeout_sec);
-            put_bool(&mut map, "ENGRAM_CODEX_MOCK", &codex.mock_mode);
-            put_bool(&mut map, "PLAYWRIGHT_CLI_ENABLED", &codex.playwright_cli_enabled);
-            if let Some(vt) = &codex.voice_thread {
-                put_display(&mut map, "CODEX_VOICE_THREAD_COMPACT_TOKENS", &vt.compact_tokens);
-                put_display(&mut map, "CODEX_VOICE_THREAD_COMPACT_TURNS", &vt.compact_turns);
-                put_display(&mut map, "CODEX_VOICE_THREAD_ROTATE_MAX_TOKENS", &vt.rotate_max_tokens);
-                put_display(&mut map, "CODEX_VOICE_THREAD_ROTATE_MAX_TURNS", &vt.rotate_max_turns);
+        if let Some(oc) = &self.opencode {
+            put_str(&mut map, "OPENCODE_TRANSPORT", &oc.transport);
+            put_str(&mut map, "OPENCODE_BIN", &oc.bin);
+            put_display(&mut map, "OPENCODE_PORT", &oc.port);
+            put_str(&mut map, "OPENCODE_SERVER_URL", &oc.server_url);
+            put_str(&mut map, "OPENCODE_SERVER_PASSWORD", &oc.server_password);
+            put_str(&mut map, "OPENCODE_WORKDIR", &oc.workdir);
+            put_str(&mut map, "OPENCODE_HOME", &oc.home);
+            put_str(&mut map, "ENGRAM_SKILLS_DIR", &oc.skills_dir);
+            put_str(&mut map, "OPENCODE_PROVIDER", &oc.provider);
+            put_str(&mut map, "OPENCODE_API_KEY", &oc.api_key);
+            put_str(&mut map, "OPENCODE_REGION", &oc.region);
+            put_str(&mut map, "OPENCODE_WORKSPACE_ID", &oc.workspace_id);
+            put_str(&mut map, "OPENCODE_BASE_URL", &oc.base_url);
+            put_str(&mut map, "OPENCODE_WORKING_MODEL", &oc.working_model);
+            put_str(&mut map, "OPENCODE_INTERACTIVE_EFFORT", &oc.interactive_effort);
+            put_str(&mut map, "OPENCODE_TOOL_CHOICE", &oc.tool_choice);
+            put_str(&mut map, "OPENCODE_REASONING_SUMMARY", &oc.reasoning_summary);
+            put_str(&mut map, "OPENCODE_PERMISSION_MODE", &oc.permission_mode);
+            put_display(
+                &mut map,
+                "OPENCODE_TOOL_PROGRESS_SEC",
+                &oc.tool_progress_feedback_sec,
+            );
+            put_display(
+                &mut map,
+                "OPENCODE_APPROVAL_TIMEOUT_SEC",
+                &oc.approval_timeout_sec,
+            );
+            put_bool(&mut map, "ENGRAM_OPENCODE_MOCK", &oc.mock_mode);
+            put_bool(&mut map, "PLAYWRIGHT_CLI_ENABLED", &oc.playwright_cli_enabled);
+            if let Some(vt) = &oc.voice_thread {
                 put_display(
                     &mut map,
-                    "CODEX_VOICE_THREAD_ROTATE_MAX_AGE_HOURS",
+                    "OPENCODE_VOICE_THREAD_COMPACT_TOKENS",
+                    &vt.compact_tokens,
+                );
+                put_display(
+                    &mut map,
+                    "OPENCODE_VOICE_THREAD_COMPACT_TURNS",
+                    &vt.compact_turns,
+                );
+                put_display(
+                    &mut map,
+                    "OPENCODE_VOICE_THREAD_ROTATE_MAX_TOKENS",
+                    &vt.rotate_max_tokens,
+                );
+                put_display(
+                    &mut map,
+                    "OPENCODE_VOICE_THREAD_ROTATE_MAX_TURNS",
+                    &vt.rotate_max_turns,
+                );
+                put_display(
+                    &mut map,
+                    "OPENCODE_VOICE_THREAD_ROTATE_MAX_AGE_HOURS",
                     &vt.rotate_max_age_hours,
                 );
                 put_display(
                     &mut map,
-                    "CODEX_VOICE_THREAD_MAINTENANCE_IDLE_SEC",
+                    "OPENCODE_VOICE_THREAD_MAINTENANCE_IDLE_SEC",
                     &vt.maintenance_idle_sec,
                 );
-                put_str(&mut map, "CODEX_VOICE_THREAD_FILE", &vt.file);
+                put_str(&mut map, "OPENCODE_VOICE_THREAD_FILE", &vt.file);
             }
         }
 
@@ -867,9 +925,9 @@ pub fn build_merged_env_map(
     Ok((merged, loaded_yaml_path))
 }
 
-/// Keys forwarded to child processes spawned by `engram-core` (`codex app-server`, MCP servers,
+/// Keys forwarded to child processes spawned by `engram-core` (`opencode serve`, MCP servers,
 /// `engram-t3`) so secrets and settings defined only in `engram.yaml` are available.
-pub const CODEX_CHILD_ENV_KEYS: &[&str] = &[
+pub const OPENCODE_CHILD_ENV_KEYS: &[&str] = &[
     "ENGRAM_CORE_INTERNAL_URL",
     "ENGRAM_ADMIN_TOKEN",
     "MUSIC_ASSISTANT_URL",
@@ -899,9 +957,9 @@ pub const CODEX_CHILD_ENV_KEYS: &[&str] = &[
     "T3_BRIDGE_REQUEST_TIMEOUT_MS",
 ];
 
-pub fn collect_codex_child_env(merged: &HashMap<String, String>) -> HashMap<String, String> {
+pub fn collect_opencode_child_env(merged: &HashMap<String, String>) -> HashMap<String, String> {
     let mut child = HashMap::new();
-    for key in CODEX_CHILD_ENV_KEYS {
+    for key in OPENCODE_CHILD_ENV_KEYS {
         if let Some(val) = merged.get(*key) {
             if !val.trim().is_empty() {
                 child.insert((*key).to_string(), val.clone());
@@ -923,10 +981,28 @@ mod tests {
         let env_map = cfg.to_env_map();
         assert_eq!(env_map.get("ENGRAM_ADMIN_PUBLIC_PORT").map(String::as_str), Some("18099"));
         assert_eq!(env_map.get("STT_ENGINE").map(String::as_str), Some("gigaam_onnx"));
+        assert_eq!(env_map.get("VOICE_PIPELINE_MODE").map(String::as_str), Some("realtime"));
+        assert_eq!(env_map.get("REALTIME_VOICE").map(String::as_str), Some("Tina"));
+        assert_eq!(
+            env_map.get("OPENCODE_WORKING_MODEL").map(String::as_str),
+            Some("qwen3.8-omni-flash")
+        );
         // Empty URLs in example YAML must not shadow topology defaults
         assert!(!env_map.contains_key("BARK_SERVER_URL"));
         assert!(!env_map.contains_key("ML_WORKER_URL"));
         assert!(!env_map.contains_key("MUSIC_ASSISTANT_URL"));
+    }
+
+    #[test]
+    fn unmigrated_codex_section_returns_actionable_error() {
+        let legacy_yaml = r#"
+codex:
+  transport: "stdio"
+  working_model: "gpt-6.3-astra"
+"#;
+        let err = YamlConfig::parse_str(legacy_yaml).unwrap_err().to_string();
+        assert!(err.contains("./engram configure"), "got: {err}");
+        assert!(err.contains("opencode:"), "got: {err}");
     }
 
     #[test]
@@ -1010,7 +1086,7 @@ notifications:
             Some("http://engram.lan/")
         );
 
-        let child_env = collect_codex_child_env(&merged);
+        let child_env = collect_opencode_child_env(&merged);
         assert_eq!(
             child_env.get("ENGRAM_ADMIN_TOKEN").map(String::as_str),
             Some("yaml-secret-token")

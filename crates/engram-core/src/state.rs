@@ -291,7 +291,7 @@ pub enum TranscriptKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskEventRef {
     pub task_id: String,
-    pub source: String, // "codex_task" | "t3_watch"
+    pub source: String, // "opencode_task" | "t3_watch"
     pub title: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -487,7 +487,7 @@ impl Default for VoiceSubsystemState {
             tts_detail: "Not initialized".to_string(),
             pipeline_mode: "local".to_string(),
             realtime_status: "inactive".to_string(),
-            realtime_voice: "marin".to_string(),
+            realtime_voice: "Tina".to_string(),
             realtime_last_fallback_reason: None,
         }
     }
@@ -512,16 +512,6 @@ impl ServiceHealthItem {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodexAuthFlowState {
-    pub status: String, // idle | starting | awaiting_user | authenticated | failed | cancelled
-    pub verification_url: Option<String>,
-    pub user_code: Option<String>,
-    pub started_at: Option<String>,
-    pub updated_at: Option<String>,
-    pub error: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct DialogueSnapshot {
     pub fsm_state: String,
@@ -541,13 +531,12 @@ pub struct DialogueSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct CodexSnapshot {
+pub struct OpenCodeSnapshot {
     pub transport: String,
     pub connected: bool,
     pub authenticated: bool,
     pub status: String,
     pub account_info: String,
-    pub auth_flow: CodexAuthFlowState,
     pub tasks: Vec<BackgroundTaskRecord>,
 }
 
@@ -565,7 +554,7 @@ pub struct StatusSnapshot {
     pub approvals: Vec<ApprovalRecord>,
     pub user_inputs: Vec<UserInputRequestRecord>,
     pub media: MediaSubsystemState,
-    pub codex: CodexSnapshot,
+    pub opencode: OpenCodeSnapshot,
     pub t3_watches: Vec<T3WatchRecord>,
     pub services: Vec<ServiceHealthItem>,
     pub config: serde_json::Value,
@@ -580,19 +569,6 @@ pub enum ActivityEvent {
     T3Watches(Vec<T3WatchRecord>),
     Approvals(Vec<ApprovalRecord>),
     UserInputs(Vec<UserInputRequestRecord>),
-}
-
-impl Default for CodexAuthFlowState {
-    fn default() -> Self {
-        Self {
-            status: "idle".to_string(),
-            verification_url: None,
-            user_code: None,
-            started_at: None,
-            updated_at: None,
-            error: None,
-        }
-    }
 }
 
 struct StateInner {
@@ -620,12 +596,11 @@ struct StateInner {
     media: MediaSubsystemState,
     playback_settings: MediaPlaybackSettings,
     voice: VoiceSubsystemState,
-    codex_transport: String,
-    codex_connected: bool,
-    codex_authenticated: bool,
-    codex_status: String,
-    codex_account_info: String,
-    codex_auth_flow: CodexAuthFlowState,
+    opencode_transport: String,
+    opencode_connected: bool,
+    opencode_authenticated: bool,
+    opencode_status: String,
+    opencode_account_info: String,
     tasks: HashMap<String, BackgroundTaskRecord>,
     task_seq: HashMap<String, u64>,
     next_task_seq: u64,
@@ -646,7 +621,7 @@ impl StateStore {
         let initial_services = [
             ServiceHealthItem::new("engram-core", "ok", "HTTP and orchestrator running"),
             ServiceHealthItem::new("pulsar", "offline", "Not configured"),
-            ServiceHealthItem::new("codex-app-server", "offline", "Not started"),
+            ServiceHealthItem::new("opencode-server", "offline", "Not started"),
             ServiceHealthItem::new("voice-pipeline", "degraded", "Voice backends not initialized"),
             ServiceHealthItem::new("music-assistant", "offline", "Not probed yet"),
             ServiceHealthItem::new("browser-audio-bridge", "offline", "Not probed yet"),
@@ -684,12 +659,11 @@ impl StateStore {
             media: MediaSubsystemState::default(),
             playback_settings: MediaPlaybackSettings::default(),
             voice: VoiceSubsystemState::default(),
-            codex_transport: "stdio".to_string(),
-            codex_connected: false,
-            codex_authenticated: false,
-            codex_status: "stopped".to_string(),
-            codex_account_info: String::new(),
-            codex_auth_flow: CodexAuthFlowState::default(),
+            opencode_transport: "managed".to_string(),
+            opencode_connected: false,
+            opencode_authenticated: false,
+            opencode_status: "stopped".to_string(),
+            opencode_account_info: String::new(),
             tasks: HashMap::new(),
             task_seq: HashMap::new(),
             next_task_seq: 1,
@@ -719,7 +693,7 @@ impl StateStore {
             ApprovalRecord {
                 approval_id: "demo-appr-1".to_string(),
                 action: "Перезапустить локальный сервис music-assistant".to_string(),
-                initiator: "voice_main (Codex)".to_string(),
+                initiator: "voice_main (OpenCode)".to_string(),
                 status: "pending".to_string(),
                 created_at: iso_utc(Some(now - ChronoDuration::seconds(3))),
                 expires_at: iso_utc(Some(now + ChronoDuration::seconds(120))),
@@ -742,7 +716,7 @@ impl StateStore {
         );
     }
 
-    // --- Station, Media, Voice, Codex state mutators ---
+    // --- Station, Media, Voice, OpenCode state mutators ---
 
     pub fn update_station<F: FnOnce(&mut StationState)>(&self, f: F) {
         let maybe_published = {
@@ -872,11 +846,11 @@ impl StateStore {
         f(&mut g.voice);
     }
 
-    pub fn set_codex_transport(&self, transport: impl Into<String>) {
-        self.inner.write().unwrap().codex_transport = transport.into();
+    pub fn set_opencode_transport(&self, transport: impl Into<String>) {
+        self.inner.write().unwrap().opencode_transport = transport.into();
     }
 
-    pub fn set_codex_state(
+    pub fn set_opencode_state(
         &self,
         connected: bool,
         authenticated: bool,
@@ -884,22 +858,14 @@ impl StateStore {
         account_info: impl Into<String>,
     ) {
         let mut g = self.inner.write().unwrap();
-        g.codex_connected = connected;
-        g.codex_authenticated = authenticated;
-        g.codex_status = status.into();
-        g.codex_account_info = account_info.into();
+        g.opencode_connected = connected;
+        g.opencode_authenticated = authenticated;
+        g.opencode_status = status.into();
+        g.opencode_account_info = account_info.into();
     }
 
-    pub fn set_codex_authenticated(&self, authenticated: bool) {
-        self.inner.write().unwrap().codex_authenticated = authenticated;
-    }
-
-    pub fn set_codex_auth_flow(&self, flow: CodexAuthFlowState) {
-        self.inner.write().unwrap().codex_auth_flow = flow;
-    }
-
-    pub fn get_codex_auth_flow(&self) -> CodexAuthFlowState {
-        self.inner.read().unwrap().codex_auth_flow.clone()
+    pub fn set_opencode_authenticated(&self, authenticated: bool) {
+        self.inner.write().unwrap().opencode_authenticated = authenticated;
     }
 
     pub fn set_service_health(
@@ -972,7 +938,7 @@ impl StateStore {
             let full = self.build_demo_degraded_snapshot(None, false);
             return serde_json::json!({
                 "dialogue": full["dialogue"],
-                "tasks": full["codex"]["tasks"],
+                "tasks": full["opencode"]["tasks"],
                 "t3_watches": full["t3_watches"],
                 "approvals": full["approvals"],
                 "user_inputs": full["user_inputs"],
@@ -1434,7 +1400,7 @@ impl StateStore {
         g.latencies.updated_at = Some(iso_utc(None));
     }
 
-    /// Record completed Codex delegation latency on a WebRTC Realtime turn without
+    /// Record completed OpenCode delegation latency on a Realtime WS turn without
     /// populating local STT/LLM/TTS fields.
     pub fn record_delegation_latency(&self, delegation_ms: f64) {
         let round1 = |v: f64| (v * 10.0).round() / 10.0;
@@ -1776,9 +1742,9 @@ impl StateStore {
             && vad_real
             && g.voice.stt_available
             && g.voice.tts_available;
-        let codex_ready = g.codex_connected && g.codex_authenticated;
+        let opencode_ready = g.opencode_connected && g.opencode_authenticated;
         let pulsar_ready = g.station.connected;
-        let ready = core_ready && voice_ready && codex_ready && pulsar_ready;
+        let ready = core_ready && voice_ready && opencode_ready && pulsar_ready;
 
         serde_json::json!({
             "ready": ready,
@@ -1802,11 +1768,11 @@ impl StateStore {
                     "tts_detail": g.voice.tts_detail,
                     "detail": voice_svc.detail,
                 },
-                "codex": {
-                    "ready": codex_ready,
-                    "connected": g.codex_connected,
-                    "authenticated": g.codex_authenticated,
-                    "status": g.codex_status,
+                "opencode": {
+                    "ready": opencode_ready,
+                    "connected": g.opencode_connected,
+                    "authenticated": g.opencode_authenticated,
+                    "status": g.opencode_status,
                 },
                 "pulsar": {
                     "ready": pulsar_ready,
@@ -1816,8 +1782,8 @@ impl StateStore {
                 },
             },
             "station_connected": g.station.connected,
-            "codex_connected": g.codex_connected,
-            "codex_authenticated": g.codex_authenticated,
+            "opencode_connected": g.opencode_connected,
+            "opencode_authenticated": g.opencode_authenticated,
         })
     }
 
@@ -1881,13 +1847,12 @@ impl StateStore {
             approvals,
             user_inputs,
             media: g.media.clone(),
-            codex: CodexSnapshot {
-                transport: g.codex_transport.clone(),
-                connected: g.codex_connected,
-                authenticated: g.codex_authenticated,
-                status: g.codex_status.clone(),
-                account_info: g.codex_account_info.clone(),
-                auth_flow: g.codex_auth_flow.clone(),
+            opencode: OpenCodeSnapshot {
+                transport: g.opencode_transport.clone(),
+                connected: g.opencode_connected,
+                authenticated: g.opencode_authenticated,
+                status: g.opencode_status.clone(),
+                account_info: g.opencode_account_info.clone(),
                 tasks,
             },
             t3_watches,
@@ -1903,7 +1868,7 @@ impl StateStore {
         admin_auth_required: bool,
     ) -> serde_json::Value {
         let now = Utc::now();
-        let (uptime_sec, codex_transport, codex_account_info, codex_auth_flow, demo_approvals) = {
+        let (uptime_sec, opencode_transport, opencode_account_info, demo_approvals) = {
             let mut g = self.inner.write().unwrap();
             Self::init_demo_approvals(&mut g);
             if let Some(pending) = g.demo_approvals.get_mut("demo-appr-1") {
@@ -1920,9 +1885,8 @@ impl StateStore {
             apprs.sort_by(|a, b| a.approval_id.cmp(&b.approval_id));
             (
                 uptime,
-                g.codex_transport.clone(),
-                g.codex_account_info.clone(),
-                g.codex_auth_flow.clone(),
+                g.opencode_transport.clone(),
+                g.opencode_account_info.clone(),
                 apprs,
             )
         };
@@ -2165,16 +2129,16 @@ impl StateStore {
         let demo_services = vec![
             ServiceHealthItem::new("engram-core", "ok", "HTTP and FSM active (demo degraded mode)"),
             ServiceHealthItem::new("pulsar", "offline", "Disconnected: STATION_IP unreachable (simulated)"),
-            ServiceHealthItem::new("codex-app-server", "degraded", "Waiting for pending user approval"),
+            ServiceHealthItem::new("opencode-server", "degraded", "Waiting for pending user approval"),
             ServiceHealthItem::new("voice-pipeline", "ok", "Silero VAD + GigaAM ONNX + Silero TTS"),
             ServiceHealthItem::new("music-assistant", "offline", "Bridge unreachable (simulated)"),
             ServiceHealthItem::new("browser-audio-bridge", "offline", "Stream stopped (simulated)"),
         ];
 
-        let account_str = if codex_account_info.is_empty() {
-            "Demo · Подписка ChatGPT".to_string()
+        let account_str = if opencode_account_info.is_empty() {
+            "Demo · qwen3.8-omni-flash".to_string()
         } else {
-            codex_account_info
+            opencode_account_info
         };
 
         let snapshot = StatusSnapshot {
@@ -2253,13 +2217,12 @@ impl StateStore {
                     .service_url()
                     .map(str::to_string),
             },
-            codex: CodexSnapshot {
-                transport: codex_transport,
+            opencode: OpenCodeSnapshot {
+                transport: opencode_transport,
                 connected: true,
                 authenticated: true,
                 status: "waiting_approval".into(),
                 account_info: account_str,
-                auth_flow: codex_auth_flow,
                 tasks: demo_tasks,
             },
             t3_watches: Vec::new(),

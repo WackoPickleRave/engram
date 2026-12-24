@@ -16,6 +16,20 @@ use crate::state::truncate_utf8_bytes;
 pub const DEFAULT_LOG_BUFFER_CAPACITY: usize = 1500;
 pub const MAX_LOG_MESSAGE_BYTES: usize = 8192;
 const LOG_BROADCAST_CAPACITY: usize = 512;
+pub const LOG_SOURCE_CORE: &str = "core";
+pub const LOG_SOURCE_OPENCODE: &str = "opencode";
+pub const AVAILABLE_LOG_SOURCES: &[&str] = &[LOG_SOURCE_CORE, LOG_SOURCE_OPENCODE];
+
+pub fn source_for_target(target: &str) -> &'static str {
+    if target == LOG_SOURCE_OPENCODE
+        || target.starts_with("opencode::")
+        || target.starts_with("engram_core::opencode")
+    {
+        LOG_SOURCE_OPENCODE
+    } else {
+        LOG_SOURCE_CORE
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {
@@ -237,7 +251,7 @@ pub fn demo_log_entries() -> Vec<LogEntry> {
             -42,
             "INFO",
             "engram_core",
-            "Rendered Codex config from core/config/codex_config.toml.template",
+            "Rendered OpenCode config to /var/lib/engram/opencode/opencode.json",
         ),
         (
             -40,
@@ -267,19 +281,19 @@ pub fn demo_log_entries() -> Vec<LogEntry> {
             -24,
             "INFO",
             "engram_core::dialogue::fsm",
-            "Wake word detected, starting voice turn (pipeline=local)",
+            "Wake word detected, starting voice turn (pipeline=realtime)",
         ),
         (
             -22,
             "DEBUG",
-            "engram_core::ml_client",
-            "STT transcription completed in 312ms (engine=gigaam_onnx)",
+            "engram_core::opencode::realtime_ws",
+            "Qwen Realtime WebSocket session ready (voice=Tina, 24kHz PCM)",
         ),
         (
             -18,
             "INFO",
-            "engram_core::codex::rpc_client",
-            "Codex turn completed, streaming TTS response (24kHz PCM)",
+            "engram_core::opencode::client",
+            "OpenCode turn completed (model=qwen/qwen3.8-omni-flash)",
         ),
         (
             -9,
@@ -304,7 +318,7 @@ pub fn demo_log_entries() -> Vec<LogEntry> {
                 .to_rfc3339_opts(SecondsFormat::Millis, true),
             level: (*level).to_string(),
             target: (*target).to_string(),
-            source: "core".to_string(),
+            source: source_for_target(target).to_string(),
             message: (*msg).to_string(),
         })
         .collect()
@@ -387,8 +401,9 @@ impl<S: Subscriber> Layer<S> for LogBufferLayer {
         let mut visitor = MessageVisitor::default();
         event.record(&mut visitor);
         let message = visitor.into_message();
+        let source = source_for_target(meta.target());
         self.buffer
-            .push(meta.level().as_str(), meta.target(), "core", message);
+            .push(meta.level().as_str(), meta.target(), source, message);
     }
 }
 
@@ -469,5 +484,27 @@ mod tests {
         assert!(entry.message.contains("bind retry"));
         assert!(entry.message.contains("port=8099"));
         assert!(entry.message.contains("ok=false"));
+    }
+
+    #[test]
+    fn tracing_layer_routes_opencode_target_to_opencode_source() {
+        assert_eq!(source_for_target("engram_core::opencode::client"), "opencode");
+        assert_eq!(source_for_target("engram_core::opencode::server"), "opencode");
+        assert_eq!(source_for_target("engram_core::dialogue::fsm"), "core");
+
+        let buf = LogBuffer::new(16);
+        let subscriber = tracing_subscriber::registry().with(buf.layer());
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(target: "engram_core::opencode::server", "opencode ready");
+            tracing::info!(target: "engram_core::dialogue::fsm", "fsm ready");
+        });
+
+        let oc_only = buf.snapshot(&LogQueryFilter {
+            source: Some("opencode".into()),
+            ..Default::default()
+        });
+        assert_eq!(oc_only.entries.len(), 1);
+        assert_eq!(oc_only.entries[0].source, "opencode");
+        assert!(oc_only.entries[0].message.contains("opencode ready"));
     }
 }
