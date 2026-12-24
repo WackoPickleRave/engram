@@ -25,6 +25,12 @@ ENGRAM supports two persistent music playback modes (`link` and `browser`, confi
 - `engram-core` automatically renders both `/workspace/.playwright/cli.config.json` and `$HOME/.playwright/cli.config.json` with `browser.cdpEndpoint` pointing to `$BROWSER_CDP_ENDPOINT` (default `http://browser-audio-bridge:9222`), so `playwright-cli` connects to the shared visible browser from any working directory.
 - Do **not** launch a local Chromium binary; always connect to the remote CDP endpoint in `browser-audio-bridge`.
 
+## Web Lookups & Tab Hygiene
+
+- OpenCode's built-in `websearch` tool is disabled: use `playwright-cli` in the shared browser for live web lookups (prefer fast text `playwright-cli snapshot` over unnecessary screenshots). For simple structured lookups (weather, exchange rates, time), lightweight keyless HTTP APIs (e.g. `curl` to Open-Meteo or `wttr.in`) are also fine when faster.
+- **Tab hygiene:** when a tab opened by the agent for a one-off task or search is no longer needed (not active music/cast playback, not a tab opened by the user, and not waiting for the user to log in or complete a CAPTCHA in noVNC), **close that tab** (`playwright-cli tab-close [index]`) before finishing the task. Do not use `playwright-cli close` for a single tab.
+- If a CAPTCHA or anti-bot check appears, stop and ask the user to complete it manually in noVNC (never attempt to bypass or solve CAPTCHAs).
+
 ## Common Commands
 
 ```sh
@@ -32,5 +38,6 @@ playwright-cli open https://music.youtube.com
 playwright-cli snapshot
 playwright-cli click <ref>
 playwright-cli fill <ref> "text"
-playwright-cli close
+playwright-cli tab-list
+playwright-cli tab-close
 ```

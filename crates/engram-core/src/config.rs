@@ -1528,21 +1528,25 @@ pub fn render_opencode_config_json(
     );
 
     // OpenCode V2 evaluates permission rules sequentially (last match wins).
+    // Built-in `websearch` is always denied (live lookups use `playwright-cli` or direct HTTP).
     let permissions = match cfg.permission_mode.as_str() {
         "allow" => serde_json::json!([
-            { "action": "*", "resource": "*", "effect": "allow" }
+            { "action": "*", "resource": "*", "effect": "allow" },
+            { "action": "websearch", "resource": "*", "effect": "deny" }
         ]),
         "ask" => serde_json::json!([
             { "action": "*", "resource": "*", "effect": "ask" },
             { "action": "read", "resource": "*", "effect": "allow" },
             { "action": "mcp.use", "resource": "engram-media:*", "effect": "allow" },
             { "action": "mcp.use", "resource": "engram-tasks:*", "effect": "allow" },
-            { "action": "mcp.use", "resource": "engram-memory:*", "effect": "allow" }
+            { "action": "mcp.use", "resource": "engram-memory:*", "effect": "allow" },
+            { "action": "websearch", "resource": "*", "effect": "deny" }
         ]),
         "read-only" => serde_json::json!([
             { "action": "*", "resource": "*", "effect": "deny" },
             { "action": "read", "resource": "*", "effect": "allow" },
-            { "action": "mcp.use", "resource": "engram-memory:*", "effect": "allow" }
+            { "action": "mcp.use", "resource": "engram-memory:*", "effect": "allow" },
+            { "action": "websearch", "resource": "*", "effect": "deny" }
         ]),
         _ => unreachable!("validated above"),
     };
@@ -1579,6 +1583,7 @@ pub fn render_opencode_config_json(
         "$schema": "https://opencode.ai/config.json",
         "model": format!("{provider}/{working_model}"),
         "providers": serde_json::Value::Object(providers),
+        "websearch": false,
         "permissions": permissions,
         "mcp": {
             "servers": {
@@ -2008,6 +2013,30 @@ mod tests {
         assert_eq!(parsed["mcp"]["servers"]["engram-media"]["disabled"], false);
         assert_eq!(parsed["mcp"]["servers"]["engram-tasks"]["type"], "local");
         assert_eq!(parsed["mcp"]["servers"]["engram-memory"]["type"], "local");
+        assert_eq!(parsed["websearch"], false);
+        assert_eq!(
+            parsed["permissions"],
+            serde_json::json!([
+                { "action": "*", "resource": "*", "effect": "allow" },
+                { "action": "websearch", "resource": "*", "effect": "deny" }
+            ])
+        );
+
+        for mode in ["ask", "read-only"] {
+            let mut mode_cfg = cfg.opencode.clone();
+            mode_cfg.permission_mode = mode.to_string();
+            assert!(render_opencode_config_json(&mode_cfg, &out_json, &env).unwrap());
+            let mode_parsed: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
+            assert_eq!(
+                mode_parsed["permissions"].as_array().and_then(|a| a.last()),
+                Some(&serde_json::json!({
+                    "action": "websearch",
+                    "resource": "*",
+                    "effect": "deny"
+                }))
+            );
+        }
     }
 
     #[test]
