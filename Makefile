@@ -1,4 +1,4 @@
-.PHONY: help setup doctor status sync-compose-env check-config config config-linux config-hybrid up up-linux down down-linux logs logs-linux ps ps-linux codex-login test clippy compile benchmark hygiene secrets-check secrets-dir
+.PHONY: help setup doctor status sync-compose-env check-config config config-linux config-hybrid up up-linux down down-linux logs logs-linux ps ps-linux opencode-status test clippy compile benchmark hygiene secrets-check secrets-dir
 
 COMPOSE_ENV := .engram.compose.env
 COMPOSE := docker compose --env-file $(COMPOSE_ENV)
@@ -10,7 +10,7 @@ ENGRAM_CONFIG ?= engram.yaml
 help:
 	@echo "ENGRAM Make targets:"
 	@echo "  make setup              Interactive CLI setup (hybrid host-first vs full Docker, autostart)"
-	@echo "  make doctor             Check host dependencies, Docker, Codex login, and config"
+	@echo "  make doctor             Check host dependencies, Docker, OpenCode, and config"
 	@echo "  make status             Show status of all host and Docker services"
 	@echo "  make check-config       Validate engram.yaml schema and runtime settings"
 	@echo "  make config             Validate base docker-compose.yml"
@@ -24,7 +24,7 @@ help:
 	@echo "  make logs-linux         Follow Linux host-net Docker logs"
 	@echo "  make ps                 Show Docker container status"
 	@echo "  make ps-linux           Show Linux host-net container status"
-	@echo "  make codex-login        Sign into ChatGPT subscription inside Docker engram-core"
+	@echo "  make opencode-status    Check OpenCode CLI version and core /api/opencode/status"
 	@echo "  make clippy             Run cargo clippy across all Rust crates"
 	@echo "  make compile            Check Rust workspace & Python syntax"
 	@echo "  make test               Run Rust workspace, CLI, browser-bridge & ML worker tests"
@@ -94,9 +94,10 @@ ps-linux:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
 	$(COMPOSE_LINUX) ps
 
-codex-login:
+opencode-status:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
-	$(COMPOSE) exec -it engram-core codex login --device-auth
+	$(COMPOSE) exec engram-core opencode --version
+	$(COMPOSE) exec engram-core sh -c 'curl -fsS "http://127.0.0.1:$${ENGRAM_ADMIN_HTTP_PORT:-8099}/api/opencode/status" && echo ""'
 
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings

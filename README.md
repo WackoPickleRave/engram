@@ -1,6 +1,6 @@
 # ENGRAM
 
-Персональный голосовой ИИ-ассистент на базе **OpenAI Codex**, использующий модифицированную **Яндекс Станцию 2** (`station-midi / yandexmidi`) как полностью локальный голосовой и мультимедийный терминал без доступа к интернету и облаку Яндекса.
+Персональный голосовой ИИ-ассистент на базе **OpenCode** и **Qwen 3.8 Omni**, использующий модифицированную **Яндекс Станцию 2** (`station-midi / yandexmidi`) как полностью локальный голосовой и мультимедийный терминал без доступа к интернету и облаку Яндекса.
 
 ## Интерфейс
 
@@ -14,10 +14,10 @@
 
 ![Граф памяти Qdrant](docs/screenshots/memory-graph.png)
 
-### Библиотека и редактор скиллов Codex
-Создание, редактирование и удаление скиллов прямо из веб-интерфейса с перезагрузкой контекста Codex.
+### Библиотека и редактор скиллов OpenCode
+Создание, редактирование и удаление скиллов прямо из веб-интерфейса с перезагрузкой контекста OpenCode (`/api/opencode/reload`; скиллы линкуются в `<opencode.home>/config/opencode/skills` и `$HOME/.agents/skills`).
 
-![Редактор скиллов Codex](docs/screenshots/skills-editor.png)
+![Редактор скиллов OpenCode](docs/screenshots/skills-editor.png)
 
 ### Встроенный онлайн-браузер и Google Cast
 Просмотр и управление общим браузером агента в реальном времени (noVNC / CDP), переключение движков (`Chromium` / `Brave` / `Chrome`) и трансляция на Google Cast.
@@ -39,29 +39,30 @@
 | **ENGRAM Server (prod)** | Сервер на **Linux (`x86_64` / `aarch64`)** без NVIDIA CUDA. Все серверные компоненты работают на CPU/ONNX. |
 | **Среда разработки (dev)** | **macOS (Apple Silicon)** — разработка и локальная отладка до переноса на прод-сервер. |
 | **Home Assistant** | **Не используется** в обязательном контуре: `engram-core` общается с `Pulsar` напрямую по ESPHome Native API. |
-| **Авторизация Codex** | Штатная подписка ChatGPT (`codex login` / `codex app-server`), без обязательной отдельной оплаты OpenAI API. |
+| **Авторизация OpenCode** | API-ключ Alibaba Cloud Model Studio / DashScope (`opencode.api_key` в `engram.yaml`, подставляется как `{env:OPENCODE_PROVIDER_API_KEY}` в генерируемый `opencode.json`), без OAuth device-code login. |
 
 ## Базовая архитектура (гибрид Rust Core + Python ML Worker)
 
 - **Станция (`ENGRAM Station`):** [`Pulsar`](https://github.com/Morvex885/pulsar) без изменений (заменяет `maind`, переиспользует родные библиотеки VQE / AEC, спотеры, `hardvold`/ALSA, LED-панель `/dev/fb0`, кнопки и физический mute; даёт `ESPHome Native API` и `Sendspin` с встроенным ducking).
 - **Ядро и MCP-серверы (Rust, `crates/`):**
   - `engram-esphome` — типизированный ESPHome Native API клиент (`prost` + `tokio` + `snow`, plaintext и Noise PSK).
-  - `engram-core` — оркестратор диалога (FSM), barge-in, стриминг TTS WAV, JSON-RPC адаптер `codex app-server`, Web Device Auth, менеджер фоновых задач и изолированные HTTP-серверы (`:8095` LAN TTS / `:8099` loopback Admin & Dashboard `web/dashboard.html`).
-  - `engram-media-mcp` и `engram-tasks-mcp` — нативные Rust MCP-серверы (`stdio` / HTTP JSON-RPC 2.0).
+  - `engram-core` — оркестратор диалога (FSM), barge-in, стриминг TTS WAV, HTTP/SSE адаптер `opencode serve`, прямой WebSocket-клиент `qwen3.8-omni-flash-realtime`, менеджер фоновых задач и изолированные HTTP-серверы (`:8095` LAN TTS / `:8099` loopback Admin & Dashboard `web/dashboard.html`).
+  - `engram-media-mcp`, `engram-tasks-mcp` и `engram-memory-mcp` — нативные Rust MCP-серверы (`stdio` / HTTP JSON-RPC 2.0, регистрируются как `mcp.servers.*` в `opencode.json`).
 - **Тонкий ML-воркер (`services/ml-worker/`, Python CPU/ONNX, без CUDA):** изолированный внутренний HTTP-сервис (`:8093`) для `Silero VAD` (per-`session_id`), `GigaAM ONNX` / `faster-whisper int8` (STT) и `Silero TTS` / `Piper` (TTS).
-- **Интеллектуальное ядро:** `OpenAI Codex` (`codex app-server`, JSON-RPC) — отдельный интерактивный голосовой тред + параллельные фоновые агентные треды, MCP, CLI.
+- **Интеллектуальное ядро:** `OpenCode` V2 (`opencode serve`, HTTP REST + SSE на `127.0.0.1:4096`) + **Qwen 3.8 Omni** — постоянная интерактивная голосовая сессия + параллельные фоновые агентные сессии, MCP, CLI.
 - **Мультимедиа:** `Music Assistant` (`Sendspin`) + `Browser Audio Bridge` (`services/browser-audio-bridge/`) для произвольного веб-контента.
 
-## Модели в голосовом контуре (`working_model` и `codex_realtime`)
+## Модели в голосовом контуре (`Qwen 3.8 Omni`: `realtime` и `local`)
 
-В зависимости от `voice.pipeline_mode` в `engram.yaml` модели распределяются так:
+В зависимости от `voice.pipeline_mode` в `engram.yaml` модели Alibaba Cloud Model Studio / DashScope распределяются так:
 
-- **Режим `codex_realtime` (двухуровневая схема):**
-  1. **Голосовой слой (WebRTC Realtime v3)** — отдельная speech-to-speech модель на стороне OpenAI/Codex. Отвечает за живой приём речи, VAD, быструю голосовую реакцию и естественную озвучку результата. Выбирается на стороне Codex (`thread/realtime/start` без параметра `model`).
-  2. **Рабочий / агентский слой (`codex.working_model`, по умолчанию `gpt-6.3-astra`)** — модель привязанного треда Codex и фоновых воркеров (`engram-tasks-mcp`). Когда realtime-слою нужно выполнить реальное действие (скиллы, MCP-инструменты, память Qdrant, браузер `playwright-cli`, код), задача делегируется в этот тред, а готовый результат возвращается в realtime для озвучки.
-- **Режим `local` (и `fallback_local`):** локальный STT (`GigaAM ONNX` / `faster-whisper`) → напрямую `codex.working_model` (`gpt-6.3-astra`) → локальный TTS (`Silero` / `Piper`).
+- **Режим `realtime` (двухуровневая схема):**
+  1. **Голосовой слой (`qwen3.8-omni-flash-realtime`)** — прямой WebSocket (`wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime`, 16 kHz mono PCM16 на вход, 24 kHz mono PCM16 на выход, `semantic_vad`, `response.cancel`, голос по умолчанию `Tina`; без WebRTC/Opus). Отвечает за живой приём речи, быструю голосовую реакцию и естественную озвучку результата. Единственный инструмент — `ask_engram_agent`, делегирующий действия в постоянную сессию OpenCode.
+  2. **Рабочий / агентский слой (`qwen3.8-omni-flash` в OpenCode)** — вызывается через `/compatible-mode/v1/chat/completions` (`stream: true`, `reasoning_effort: "low"`, `tool_choice: "auto"`; вариант без инструментов `-notools` опускает `tool_choice` для фоновой консолидации памяти). Выполняет скиллы, MCP-инструменты, память Qdrant, браузер `playwright-cli` и фоновые задачи, возвращая готовый результат в realtime для озвучки.
+  - *Почему используются обе родственные модели:* Alibaba Cloud Model Studio не отдаёт `qwen3.8-omni-flash-realtime` через Chat Completions и не включает `reasoning`/`tool_choice` на Realtime WebSocket.
+- **Режим `local` (и `fallback_local`):** локальный STT (`GigaAM ONNX` / `faster-whisper`) → напрямую `qwen3.8-omni-flash` через OpenCode → локальный TTS (`Silero` / `Piper`).
 
-Рабочая модель задаётся в `engram.yaml` через `codex.working_model` (или `CODEX_WORKING_MODEL`, поддерживается legacy-алиас `voice_model` / `CODEX_VOICE_MODEL`).
+Рабочая модель задаётся в `engram.yaml` через `opencode.working_model` (или `OPENCODE_WORKING_MODEL`), а realtime-модель и параметры подключения — через `voice.realtime.{model, ws_url, voice, turn_detection}`.
 
 ## Ключевые принципы
 
@@ -78,10 +79,10 @@
 ### Режимы работы
 
 - **`hybrid` (host-first, рекомендуется для локального сервера):**
-  - На хосте: `engram-core` (веб-сервер UI/API, TTS, MCP-серверы) + локальный `codex` (использует `~/.codex` без мостов), а также по выбору `browser-audio-bridge` и `ml-worker`.
+  - На хосте: `engram-core` (веб-сервер UI/API, TTS, MCP-серверы) + локальный `opencode serve` (`127.0.0.1:4096`), а также по выбору `browser-audio-bridge` и `ml-worker`.
   - В Docker ([docker-compose.hybrid.yml](docker-compose.hybrid.yml)): инфраструктурные сервисы `music-assistant`, `engram-qdrant`, `engram-bark` и по умолчанию `engram-ml-worker` (проброшены на `127.0.0.1`).
 - **`docker` (всё в Docker):**
-  - Полный стек через Docker Compose + автоматический запуск `engram-t3-bridge` на хосте (чтобы `codex` внутри контейнера мог обращаться к локальному `t3`).
+  - Полный стек через Docker Compose + автоматический запуск `engram-t3-bridge` на хосте (чтобы `opencode` внутри контейнера мог обращаться к локальному `t3`).
 
 ### Первичная установка и настройка
 
@@ -91,11 +92,11 @@
 #    - в фоне начнёт скачивать Docker-образы и собирать Web UI / Rust-бинари / Python venvs
 #      (подробный лог пишется в ~/.local/share/engram/logs/setup-build.log);
 #    - пока идёт скачивание и сборка, пошагово с пояснениями и примерами поможет заполнить
-#      engram.yaml (IP и порт Станции 2, LAN IP сервера, порты, режим голоса, working_model Codex,
-#      имя плеера Music Assistant, опционально Bark) и проверит конфиг через --check-config.
+#      engram.yaml (IP и порт Станции 2, LAN IP сервера, порты, режим голоса, opencode.api_key и
+#      working_model, имя плеера Music Assistant, опционально Bark) и проверит конфиг через --check-config.
 ./engram setup
 
-# 2. Проверить окружение, Docker, codex login и доступность Станции 2:
+# 2. Проверить окружение, Docker, OpenCode и доступность Станции 2:
 ./engram doctor
 
 # 3. Запустить весь стек:
@@ -118,7 +119,7 @@
 |---|---|
 | `./engram setup` | Интерактивная настройка режима, фоновая загрузка/сборка + мастер заполнения `engram.yaml` и автозапуск |
 | `./engram configure` | Интерактивный мастер редактирования параметров `engram.yaml` (IP Станции, порты, `working_model` и др.) |
-| `./engram doctor` | Проверка зависимостей на хосте (`docker`, `codex`, `ffmpeg`, `chromium`, `Xvfb`, `pulseaudio`), конфига и Станции 2 |
+| `./engram doctor` | Проверка зависимостей на хосте (`docker`, `opencode`, `ffmpeg`, `chromium`, `Xvfb`, `pulseaudio`), конфига и Станции 2 |
 | `./engram build [--install-apt]` | Сборка `web/dist`, Rust release-бинарей и Python `.venv` для хостовых сервисов (с `--install-apt` доставит пакеты на Ubuntu/Debian) |
 | `./engram up [--build]` | Запуск Docker-инфраструктуры и всех хостовых сервисов выбранного режима |
 | `./engram down` | Остановка хостовых сервисов и Docker-контейнеров |
@@ -163,7 +164,7 @@
 
 - **Linux (Ubuntu/Debian):** при `autostart: true` мастер создаёт user-юниты `systemd` в `~/.config/systemd/user/engram-*.service` и включает их. Чтобы сервисы стартовали сразу после перезагрузки сервера без входа по SSH, убедитесь, что выполнен `sudo loginctl enable-linger $USER` (CLI подскажет, если потребуются права).
 - **macOS:** создаются агенты `launchd` в `~/Library/LaunchAgents/com.engram.*.plist`.
-- **Данные и логи хостовых сервисов:** по умолчанию хранятся в `~/.local/share/engram/` (`data/`, `logs/`, `run/`, `venvs/`, `browser-profiles/`, `workspace/`, `vault/`), а авторизация Codex — в `~/.codex/`. Путь можно переопределить в `deployment.data_dir` в `engram.yaml`.
+- **Данные и логи хостовых сервисов:** по умолчанию хранятся в `~/.local/share/engram/` (`data/`, `logs/`, `run/`, `venvs/`, `browser-profiles/`, `workspace/`, `vault/`, `opencode/`). Путь можно переопределить в `deployment.data_dir` в `engram.yaml`.
 
 ### Конфигурация режима в `engram.yaml`
 
@@ -183,7 +184,7 @@ deployment:
 
 ## Голосовой чат в браузере (Push-to-Talk) и локальный HTTPS
 
-В веб-чате доступна кнопка микрофона (Push-to-Talk): запись уходит на `engram-core` (`POST /api/dialogue/voice`), распознаётся через `ml-worker` STT, обрабатывается в общем треде Codex и озвучивается обратно **только на вашем телефоне/ноутбуке** (Станция 2 дома остаётся бесшумной). Также любое сообщение ассистента в чате можно озвучить кнопкой «Озвучить».
+В веб-чате доступна кнопка микрофона (Push-to-Talk): запись уходит на `engram-core` (`POST /api/dialogue/voice`), распознаётся через `ml-worker` STT, обрабатывается в общей сессии OpenCode и озвучивается обратно **только на вашем телефоне/ноутбуке** (Станция 2 дома остаётся бесшумной). Также любое сообщение ассистента в чате можно озвучить кнопкой «Озвучить».
 
 ### Локальный HTTPS для домена `.lan` (без выхода в интернет)
 

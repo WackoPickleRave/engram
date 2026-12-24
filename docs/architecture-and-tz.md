@@ -35,14 +35,14 @@
 
 ---
 
-### 1.2. Интеллектуальное ядро и голос (`Codex App Server` vs `Native Voice`)
+### 1.2. Интеллектуальное ядро и голос (`OpenCode` V2 + `Qwen 3.8 Omni`)
 
 | Компонент | Подтверждённые факты | Вердикт |
 |---|---|---|
-| **[openai/codex (`codex-rs/app-server`)](https://github.com/openai/codex/tree/main/codex-rs/app-server)** | Официальный JSON-RPC сервер Codex: работает с подпиской ChatGPT через `codex login` (`account/chatgptAuthTokens/refresh`), поддерживает `thread/*`, `turn/*`, потоковые дельты (`item/agentMessage/delta`), отмену/перебивание, MCP-серверы (`mcpServer/*`), память тредов (`thread/memory/read`) и подтверждение опасных команд (`item/commandExecution/requestApproval`) | **Основное интеллектуальное ядро ENGRAM** |
-| **[AurelioB/ha-codex-voice](https://github.com/AurelioB/ha-codex-voice)** | Показывает, что экспериментальный нативный WebRTC realtime-голос Codex (`conversation_mode: native`) **не поддерживает инструменты/MCP (tool-free)** и нестабилен. Сам автор рекомендует гибрид: локальный STT + Codex Conversation + локальный TTS | **Использовать как референс OAuth/App-Server; нативный realtime voice НЕ брать в качестве основы** |
-| **[rison1337/Alisa-ChatGPT-voice-assistant](https://github.com/rison1337/Alisa-ChatGPT-voice-assistant)** | Работает либо нативно на колонке (нарушает требование сетевой изоляции), либо через веб-ChatGPT в Chromium (нет агентных инструментов Codex, нет MCP, хрупкий UI-мост) | **Не брать** |
-| **Home Assistant Assist как основной оркестратор** | Ограничения, подтверждённые в `pulsar/docs/voice.md`: жёсткий лимит 15 с на STT VAD, синхронный цикл «вопрос → ответ», отсутствие нативной многозадачности/управления фоновыми агентными задачами | **Не делать обязательным ядром.** `engram-core` говорит с Pulsar напрямую по ESPHome Native API (`aioesphomeapi`). HA можно подключить позже как опциональный MCP-инструмент для умного дома |
+| **OpenCode V2 (`opencode serve`)** | Локальный агентный сервер (HTTP REST + SSE на `127.0.0.1:4096`): поддерживает постоянные и фоновые сессии, потоковые SSE-дельты, отмену хода, скиллы (`<opencode.home>/config/opencode/skills`, `$HOME/.agents/skills`) и MCP-серверы (`mcp.servers.*` в генерируемом `opencode.json`). Авторизация — через API-ключ `opencode.api_key` (`{env:OPENCODE_PROVIDER_API_KEY}`), без OAuth device-code login | **Основное интеллектуальное ядро ENGRAM** |
+| **Alibaba Cloud Model Studio / DashScope (`Qwen 3.8 Omni`)** | Пара родственных моделей: **`qwen3.8-omni-flash`** через `/compatible-mode/v1/chat/completions` (`stream: true`, `reasoning_effort: "low"`, `tool_choice: "auto"`; вариант `-notools` без `tool_choice` для консолидации памяти) и **`qwen3.8-omni-flash-realtime`** по прямому WebSocket (`wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime`, 16 kHz mono PCM16 in / 24 kHz mono PCM16 out, `semantic_vad`, `response.cancel`, голос по умолчанию `Tina`, без WebRTC/Opus). Обе модели нужны вместе, так как Model Studio не отдаёт `qwen3.8-omni-flash-realtime` через Chat Completions и не включает `reasoning`/`tool_choice` на Realtime WebSocket | **Целевая связка моделей для `realtime` и `local` режимов** |
+| **[rison1337/Alisa-ChatGPT-voice-assistant](https://github.com/rison1337/Alisa-ChatGPT-voice-assistant)** | Работает либо нативно на колонке (нарушает требование сетевой изоляции), либо через веб-интерфейс в Chromium (нет агентных инструментов, нет MCP, хрупкий UI-мост) | **Не брать** |
+| **Home Assistant Assist как основной оркестратор** | Ограничения, подтверждённые в `pulsar/docs/voice.md`: жёсткий лимит 15 с на STT VAD, синхронный цикл «вопрос → ответ», отсутствие нативной многозадачности/управления фоновыми агентными задачами | **Не делать обязательным ядром.** `engram-core` говорит с Pulsar напрямую по ESPHome Native API (`crates/engram-esphome`). HA можно подключить позже как опциональный MCP-инструмент для умного дома |
 
 ---
 
@@ -50,8 +50,8 @@
 
 - **[Music Assistant](https://github.com/music-assistant/server)** (`ghcr.io/music-assistant/server`) нативно интегрирован с **Sendspin** (уже встроен в Pulsar), даёт очередь, поиск, локальную медиатеку, радио, подкасты и стриминговые провайдеры без разработки медиасервера с нуля.
 - **Произвольный веб-контент из браузера (Playwright):**
-  - Если сайт отдаёт прямой поток/URL (`yt-dlp`, радио, медиассылка) → Codex передаёт URL напрямую в Music Assistant.
-  - Если контент воспроизводится только внутри браузера (защищённый веб-плеер, видео на произвольном сайте) → headless Chromium (управляемый Codex через Playwright MCP / CLI) выводит звук в виртуальный **PipeWire/PulseAudio sink** на ENGRAM Server, а лёгкий мост (`pipewire → ffmpeg/Sendspin` или локальный HTTP-поток в Music Assistant) гонит этот звук на Станцию 2 с сохранением ducking и управления громкостью.
+  - Если сайт отдаёт прямой поток/URL (`yt-dlp`, радио, медиассылка) → OpenCode передаёт URL напрямую в Music Assistant.
+  - Если контент воспроизводится только внутри браузера (защищённый веб-плеер, видео на произвольном сайте) → headless Chromium (управляемый агентом через Playwright CLI) выводит звук в виртуальный **PipeWire/PulseAudio sink** на ENGRAM Server, а лёгкий мост (`pipewire → ffmpeg/Sendspin` или локальный HTTP-поток в Music Assistant) гонит этот звук на Станцию 2 с сохранением ducking и управления громкостью.
 
 ---
 
@@ -66,16 +66,16 @@ flowchart LR
     end
 
     subgraph Server["ENGRAM Server (Linux · LAN + Internet)"]
-        Core["engram-core (Python/asyncio)\n• ESPHome API Client (aioesphomeapi)\n• Dialogue FSM (barge-in, follow-up)\n• Background Task Manager\n• Sentence-streaming TTS Queue"]
-        Voice["Локальный голосовой контур\n• Silero VAD\n• STT: GigaAM / faster-whisper\n• TTS: Silero TTS / Piper / F5-TTS"]
-        Codex["Codex App Server (JSON-RPC)\n• ChatGPT OAuth (codex login)\n• Interactive Thread + Worker Threads\n• Approvals & Memory"]
-        Tools["MCP & Инструменты\n• engram-media-mcp\n• engram-tasks-mcp\n• Playwright MCP / CLI\n• Web Search / Shell / Custom MCP"]
+        Core["engram-core (Rust)\n• ESPHome API Client (engram-esphome)\n• Dialogue FSM (barge-in, follow-up)\n• Qwen Realtime WS Client (16k/24k PCM16)\n• Background Task Manager & TTS Stream"]
+        Voice["Локальный голосовой контур (ml-worker :8093)\n• Silero VAD\n• STT: GigaAM / faster-whisper\n• TTS: Silero TTS / Piper"]
+        OpenCode["OpenCode V2 (opencode serve :4096)\n• HTTP REST + SSE\n• qwen3.8-omni-flash (DashScope API key)\n• Persistent Voice Session + Worker Sessions"]
+        Tools["MCP & Инструменты (mcp.servers.*)\n• engram-media-mcp\n• engram-tasks-mcp\n• engram-memory-mcp (Qdrant)\n• playwright-cli / Skills"]
         MA["Music Assistant (Docker)\n• Провайдеры, очереди, радио, файлы\n• Sendspin Server"]
         BrowserAudio["Browser Audio Bridge\n• Chromium (Playwright) -> PipeWire Sink\n• Stream -> Music Assistant / Sendspin"]
 
         Core <--> Voice
-        Core <--> Codex
-        Codex <--> Tools
+        Core <--> OpenCode
+        OpenCode <--> Tools
         Tools <--> MA
         Tools <--> BrowserAudio
         BrowserAudio --> MA
@@ -86,11 +86,11 @@ flowchart LR
 ```
 
 ### Принцип разделения задач и многозадачности
-1. **Интерактивный голосовой тред (`voice_main`):** быстрый отклик, ведение диалога, уточнения, мгновенный вызов простых инструментов (музыка, громкость, быстрый факт, статус фоновых задач).
-2. **Фоновые агентные треды (`worker_*`):** для долгих задач (поиск и анализ в браузере через Playwright, сложные многоэтапные поручения) Codex или оркестратор запускает отдельный асинхронный тред в `codex app-server`. Пользователь может продолжать разговаривать, управлять музыкой, спрашивать статус («как там задача?») и отменять задачи. По завершении фоновой задачи `engram-core` мягко уведомляет голосом через канал `Announce` (если пользователь сейчас не в активном диалоге).
-3. **Низкая задержка ответа (Sentence Streaming):** `engram-core` подписывается на `item/agentMessage/delta` от `codex app-server`, режет поток по границам предложений и сразу синтезирует первую фразу в TTS → отдаёт в Pulsar `Announce` пока Codex дописывает остальной ответ.
+1. **Интерактивная голосовая сессия (режим `realtime` и `local`):** в режиме `realtime` прямой WebSocket к `qwen3.8-omni-flash-realtime` обеспечивает живой приём речи (`semantic_vad`, 16 kHz PCM16 → 24 kHz PCM16, голос `Tina`) и делегирует действия через единственный инструмент `ask_engram_agent` в постоянную сессию OpenCode (`qwen3.8-omni-flash`). В режиме `local` локальный STT/TTS работает напрямую с OpenCode.
+2. **Фоновые агентные сессии (`worker_*`):** для долгих задач (поиск и анализ в браузере через Playwright, сложные многоэтапные поручения) OpenCode или оркестратор запускает отдельную асинхронную сессию в `opencode serve`. Пользователь может продолжать разговаривать, управлять музыкой, спрашивать статус («как там задача?») и отменять задачи. По завершении фоновой задачи `engram-core` мягко уведомляет голосом через канал `Announce` (если пользователь сейчас не в активном диалоге).
+3. **Низкая задержка ответа (Sentence Streaming):** в режиме `local` `engram-core` подписывается на SSE-поток `opencode serve`, режет текст по границам предложений и сразу синтезирует первую фразу в TTS → отдаёт в Pulsar `Announce`, пока модель дописывает остальной ответ.
 4. **Перебивание (Barge-in) и продолжение диалога:**
-   - При срабатывании спотера/кнопки во время речи ассистента Pulsar прерывает `Announce`, а `engram-core` шлёт `turn/interrupt` в активный голосовой тред Codex и начинает новую запись.
+   - При срабатывании спотера/кнопки во время речи ассистента Pulsar прерывает `Announce`, а `engram-core` отменяет активный ход в OpenCode (и шлёт `response.cancel` в Realtime WebSocket) и начинает новую запись.
    - После завершения ответа `engram-core` при необходимости включает окно продолжения диалога (через `continue_conversation` в ESPHome API + Silero VAD), чтобы пользователь мог отвечать без повторного ключевого слова.
 5. **Сетевая изоляция Станции 2:** на OpenWrt закрывается весь выход в WAN (IPv4 + IPv6) для MAC `AA:BB:CC:DD:EE:FF`; разрешён только трафик внутри LAN до ENGRAM Server.
 
@@ -101,12 +101,12 @@ flowchart LR
 | Компонент | Статус | Что именно делаем |
 |---|---|---|
 | **Pulsar** (на Станции 2) | **Без изменений** (Phase 0–1) / точечный патч только при баге на Станции 2 | Ставим armhf-сборку, валидируем VQE/ducking/LED/кнопки; `maind` отключён |
-| **Codex App Server** | **Без изменений** | Запускаем на ENGRAM Server с авторизацией через `codex login` |
+| **OpenCode V2 (`opencode serve`)** | **Без изменений** | Запускаем на ENGRAM Server (`127.0.0.1:4096`) с генерируемым `opencode.json` и ключом `{env:OPENCODE_PROVIDER_API_KEY}` |
 | **Music Assistant** | **Без изменений** (Docker) | Подключаем к Sendspin-плееру Pulsar, настраиваем нужные провайдеры |
-| **Playwright MCP / CLI** | **Без изменений** | Подключаем как инструмент к Codex; запускаем Chromium с выводом в PipeWire virtual sink |
+| **Playwright CLI** | **Без изменений** | Подключаем как навык агента; запускаем Chromium с выводом в PipeWire virtual sink |
 | **Silero VAD + STT (`GigaAM` ONNX / `faster-whisper` int8) + TTS (`Silero` / `Piper` / `Kokoro` ONNX)** | **Без изменений** (готовые движки/контейнеры, **aarch64 / CPU-ONNX**) | Без зависимости от CUDA: единая лёгкая связка работает локально на macOS (dev) и на Linux aarch64-сервере (prod) |
 | **Browser Audio Bridge** | **Лёгкая обвязка (~100–200 строк / systemd + ffmpeg)** | Захват PipeWire virtual sink → локальный HTTP/ICY поток в Music Assistant (или Sendspin) |
-| **`engram-core` + `engram-media-mcp` + `engram-tasks-mcp`** | **Собственная разработка (ядро проекта)** | Оркестратор: `aioesphomeapi` ↔ VAD/STT/TTS ↔ `codex app-server` (JSON-RPC) + менеджер фоновых задач + MCP-инструменты управления медиа и задачами |
+| **`engram-core` + `engram-media-mcp` + `engram-tasks-mcp` + `engram-memory-mcp`** | **Собственная разработка (ядро проекта, Rust)** | Оркестратор: `engram-esphome` ↔ VAD/STT/TTS & Qwen Realtime WS ↔ `opencode serve` (HTTP REST + SSE) + менеджер фоновых задач + MCP-инструменты управления медиа, задачами и памятью Qdrant |
 | **Кастомное слово активации «Энграмма»** | **Исследование (Phase 4)** | Не блокирует MVP; на MVP используются родные спотеры прошивки, затем проверяем `openWakeWord`/`microWakeWord` на 16 kHz VQE-потоке Станции 2 |
 
 ---
@@ -127,22 +127,22 @@ flowchart LR
   - Колонка полностью изолирована от интернета; VQE чисто выделяет речь поверх музыки по Sendspin; ducking срабатывает и восстанавливает громкость; физический mute полностью глушит микрофоны.
   - Если обнаружен критический дефект Pulsar на Станции 2 → оцениваем точечный PR в Pulsar vs переход на План B (`yandex-quasar`).
 
-### Фаза 1. Минимальный голосовой контур ENGRAM (`engram-core` + `Codex App Server`) (5–7 дней)
+### Фаза 1. Минимальный голосовой контур ENGRAM (`engram-core` + `OpenCode`) (5–7 дней)
 - **Задачи:**
-  1. Реализовать клиент **ESPHome Native API** (`aioesphomeapi`) в `engram-core`: подключение к Pulsar, приём 16 kHz PCM после wake word, управление LED-состояниями, отправка аудио в канал `Announce`, обработка `continue_conversation` и barge-in.
-  2. Подключить локальные **Silero VAD + STT + TTS** (с потоковой озвучкой по предложениям).
-  3. Реализовать JSON-RPC клиент к **`codex app-server`** (авторизация через `codex login`, управление тредом `voice_main`, подписка на `item/agentMessage/delta`, `turn/interrupt`, настраиваемый системный промпт ENGRAM).
-  4. Реализовать политику безопасности: разграничение рабочих директорий/инструментов, голосовое подтверждение для `item/commandExecution/requestApproval` (или запрет деструктивных операций без явного подтверждения).
+  1. Реализовать клиент **ESPHome Native API** (`engram-esphome`) в `engram-core`: подключение к Pulsar, приём 16 kHz PCM после wake word, управление LED-состояниями, отправка аудио в канал `Announce`, обработка `continue_conversation` и barge-in.
+  2. Подключить локальные **Silero VAD + STT + TTS** (с потоковой озвучкой по предложениям) и прямой WebSocket-клиент `qwen3.8-omni-flash-realtime`.
+  3. Реализовать HTTP REST + SSE клиент к **`opencode serve`** (`127.0.0.1:4096`, авторизация через `opencode.api_key` → `{env:OPENCODE_PROVIDER_API_KEY}`, постоянная голосовая сессия, потоковые SSE-дельты, отмена хода, настраиваемый системный промпт ENGRAM).
+  4. Реализовать политику безопасности: разграничение рабочих директорий/инструментов, голосовое подтверждение для опасных команд (или запрет деструктивных операций без явного подтверждения).
 - **Критерий приёмки:**
   - Задержка до начала первой фразы ответа ≤ 2.5–3.5 с на простых запросах;
   - Работает диалог без повторного wake word и корректное перебивание;
-  - Используется только подписка ChatGPT (`codex login`), аудио до wake word не покидает Станцию.
+  - Станция остаётся строго в LAN, аудио до wake word не покидает Станцию, ключ `opencode.api_key` хранится только на сервере.
 
 ### Фаза 2. Мультимедиа и одновременный голос (`Music Assistant` + `Browser Audio`) (4–6 дней)
 - **Задачи:**
   1. Развернуть **Music Assistant** (Docker) и связать с Sendspin-плеером Pulsar.
-  2. Разработать **`engram-media-mcp`** для Codex: поиск/воспроизведение через Music Assistant, воспроизведение произвольного URL (`yt-dlp` / радио / поток), управление паузой/перемоткой/очередью/громкостью, получение `now_playing`.
-  3. Подключить **Playwright MCP/CLI** + **Browser Audio Bridge** (PipeWire virtual sink → поток в Music Assistant / Sendspin), чтобы Codex мог открыть любой веб-сайт/видео и вывести звук на колонку.
+  2. Разработать **`engram-media-mcp`** для OpenCode: поиск/воспроизведение через Music Assistant, воспроизведение произвольного URL (`yt-dlp` / радио / поток), управление паузой/перемоткой/очередью/громкостью, получение `now_playing`.
+  3. Подключить **Playwright CLI** + **Browser Audio Bridge** (PipeWire virtual sink → поток в Music Assistant / Sendspin), чтобы OpenCode мог открыть любой веб-сайт/видео и вывести звук на колонку.
   4. Протестировать одновременную работу: музыка/браузер играет → wake word → музыка приглушается (не останавливается) → диалог → громкость плавно возвращается; явные команды «пауза/стоп/тише/дальше» имеют приоритет.
 - **Критерий приёмки:**
   - Любой из 3 источников (Music Assistant, прямой URL, произвольный сайт в Playwright) играет на Станции 2;
@@ -150,9 +150,9 @@ flowchart LR
 
 ### Фаза 3. Многозадачность и фоновые агентные задачи (3–5 дней)
 - **Задачи:**
-  1. Разработать **`engram-tasks-mcp`** и менеджер фоновых тредов Codex в `engram-core`: запуск независимой задачи, список активных задач, статус/прогресс, передача уточнения, отмена (`turn/interrupt`).
+  1. Разработать **`engram-tasks-mcp`** и менеджер фоновых сессий OpenCode в `engram-core`: запуск независимой задачи, список активных задач, статус/прогресс, передача уточнения, отмена.
   2. Реализовать очередь неинвазивных голосовых уведомлений (озвучка результата фоновой задачи через `Announce`, когда диалог в состоянии `idle`, с мягким ducking музыки).
-  3. Добавить базовую наблюдаемость: структурированные логи (задержки VAD/STT/Codex/TTS, состояние задач), systemd/Docker Compose, инструкция отката Станции 2.
+  3. Добавить базовую наблюдаемость: структурированные логи (задержки VAD/STT/OpenCode/TTS, состояние задач), systemd/Docker Compose, инструкция отката Станции 2.
 - **Критерий приёмки:**
   - Во время выполнения долгой задачи (например, исследование в браузере 1–2 минуты) пользователь свободно ведёт обычный диалог и управляет музыкой, может спросить статус, отменить задачу и получает голосовое уведомление по завершении.
 
@@ -166,6 +166,6 @@ flowchart LR
 | Риск | Вероятность | Мера снижения |
 |---|---|---|
 | Экспериментальный статус PR #58 Pulsar на Станции 2 (непроверенные `SPK mute`, `soft_volume`, pre-roll) | Средняя | Вынесено в отдельный Phase 0 с жёстким Go/No-Go и сохранённым бэкапом стока; План B — `yandex-quasar` |
-| Изменение протокола/политик `codex app-server` | Средняя | Изолированный адаптер-слой `CodexClient` с версионированием методов; опора только на стабильные JSON-RPC методы (`thread/*`, `turn/*`, `item/agentMessage/delta`), без зависимости от экспериментального WebRTC voice |
+| Изменение протокола/API `opencode serve` или DashScope Realtime | Средняя | Изолированный адаптер-слой `OpenCodeClient` (HTTP REST + SSE) и отдельный прямой WebSocket-клиент `qwen3.8-omni-flash-realtime` с автоматическим `fallback_local` на локальный STT/TTS |
 | Высокая задержка ответа на CPU-сервере (STT + TTS) | Средняя | Стриминг TTS по предложениям + подбор моделей строго под доступное железо (CPU: `Silero TTS` + `faster-whisper small/medium` или `GigaAM` ONNX; GPU: `GigaAM` + `F5-TTS`/быстрый нейроголос) |
 | Утечка трафика Станции в интернет / автообновление | Низкая | Двойная защита: `yandex-noupdate.sh` на колонке + правило `REJECT WAN` по MAC на OpenWrt |

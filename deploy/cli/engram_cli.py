@@ -24,7 +24,9 @@ from .config_store import (
     build_host_t3_bridge_env,
     detect_lan_ip,
     detect_mac_for_host,
+    has_legacy_config,
     load_yaml_file,
+    migrate_legacy_config,
     parse_deployment_config,
     sync_compose_env_file,
     update_yaml_scalars,
@@ -77,6 +79,7 @@ from .station import (
 )
 from .toolchains import (
     ensure_host_toolchains,
+    has_opencode_api_key,
     inspect_host_toolchains,
 )
 
@@ -220,6 +223,7 @@ def _prompt_field(
     kind: str = "str",
     choices: tuple[str, ...] | None = None,
     allow_clear: bool = False,
+    secret: bool = False,
 ) -> Any:
     print(f"\n• {label}")
     print(f"  {description}")
@@ -228,7 +232,10 @@ def _prompt_field(
     if choices:
         print(f"  Options: {' | '.join(choices)}")
     clear_hint = ", '-' to clear" if allow_clear else ""
-    default_display = str(default) if str(default) != "" else "(empty)"
+    if secret:
+        default_display = "(configured)" if str(default) else "(empty)"
+    else:
+        default_display = str(default) if str(default) != "" else "(empty)"
 
     while True:
         raw = _safe_input(f"  Value [{default_display}{clear_hint}]: ").strip()
@@ -253,6 +260,8 @@ def _prompt_field(
 
 def _run_yaml_config_wizard(config_path: Path) -> None:
     """Interactive wizard that populates essential settings in engram.yaml with explanations & examples."""
+    if migrate_legacy_config(config_path):
+        print(f"\nMigrated legacy configuration to `opencode:` in {config_path}.")
     data = load_yaml_file(config_path)
     detected_ip = detect_lan_ip()
 
@@ -273,10 +282,29 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
     cur_web_port = int(_dig_yaml(data, "server", "web", "public_port", default=18099) or 18099)
     cur_admin_token = str(_dig_yaml(data, "server", "web", "admin_token", default=""))
 
-    cur_pipeline_mode = str(_dig_yaml(data, "voice", "pipeline_mode", default="local") or "local")
-    cur_working_model = str(_dig_yaml(data, "codex", "working_model", default="gpt-6.3-astra") or "gpt-6.3-astra")
-    cur_sandbox_mode = str(_dig_yaml(data, "codex", "sandbox_mode", default="danger-full-access") or "danger-full-access")
-    cur_approval_policy = str(_dig_yaml(data, "codex", "approval_policy", default="never") or "never")
+    raw_pipeline_mode = str(_dig_yaml(data, "voice", "pipeline_mode", default="realtime") or "realtime")
+    cur_pipeline_mode = raw_pipeline_mode if raw_pipeline_mode in {"realtime", "local"} else "realtime"
+    cur_rt_model = str(
+        _dig_yaml(data, "voice", "realtime", "model", default="qwen3.8-omni-flash-realtime")
+        or "qwen3.8-omni-flash-realtime"
+    )
+    cur_rt_ws_url = str(_dig_yaml(data, "voice", "realtime", "ws_url", default="") or "")
+    cur_rt_voice = str(_dig_yaml(data, "voice", "realtime", "voice", default="Tina") or "Tina")
+    cur_rt_turn_detection = str(
+        _dig_yaml(data, "voice", "realtime", "turn_detection", default="semantic_vad") or "semantic_vad"
+    )
+
+    cur_api_key = str(_dig_yaml(data, "opencode", "api_key", default="") or "")
+    cur_region = str(_dig_yaml(data, "opencode", "region", default="ap-southeast-1") or "ap-southeast-1")
+    cur_workspace_id = str(_dig_yaml(data, "opencode", "workspace_id", default="") or "")
+    cur_base_url = str(_dig_yaml(data, "opencode", "base_url", default="") or "")
+    cur_working_model = str(
+        _dig_yaml(data, "opencode", "working_model", default="qwen3.8-omni-flash") or "qwen3.8-omni-flash"
+    )
+    cur_interactive_effort = str(_dig_yaml(data, "opencode", "interactive_effort", default="low") or "low")
+    cur_tool_choice = str(_dig_yaml(data, "opencode", "tool_choice", default="auto") or "auto")
+    cur_permission_mode = str(_dig_yaml(data, "opencode", "permission_mode", default="allow") or "allow")
+
     cur_player_name = str(_dig_yaml(data, "media", "music_assistant", "player_name", default="Яндекс Станция 2") or "Яндекс Станция 2")
     cur_playback_mode = str(_dig_yaml(data, "media", "playback_mode", default="link") or "link")
     cur_bark_key = str(_dig_yaml(data, "notifications", "bark", "device_key", default=""))
@@ -343,32 +371,97 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
 
     pipeline_mode = _prompt_field(
         "Voice pipeline mode (voice.pipeline_mode)",
-        "codex_realtime — live WebRTC speech-to-speech + agent; local — local STT/TTS via ml-worker.",
-        "codex_realtime",
+        "realtime — live Qwen3.8-Omni WebSocket speech-to-speech + OpenCode agent; local — local STT/TTS via ml-worker.",
+        "realtime",
         cur_pipeline_mode,
-        choices=("codex_realtime", "local"),
+        choices=("realtime", "local"),
+    )
+    rt_model = cur_rt_model
+    rt_ws_url = cur_rt_ws_url
+    rt_voice = cur_rt_voice
+    rt_turn_detection = cur_rt_turn_detection
+    if pipeline_mode == "realtime":
+        rt_model = _prompt_field(
+            "Realtime voice model (voice.realtime.model)",
+            "Qwen3.8-Omni Realtime model used for speech-to-speech voice sessions.",
+            "qwen3.8-omni-flash-realtime",
+            cur_rt_model,
+        )
+        rt_ws_url = _prompt_field(
+            "Realtime WebSocket URL override (voice.realtime.ws_url, optional)",
+            "Optional custom WebSocket URL; leave empty to derive automatically from opencode.region.",
+            "leave empty to use region default",
+            cur_rt_ws_url,
+            allow_clear=True,
+        )
+        rt_voice = _prompt_field(
+            "Realtime voice name (voice.realtime.voice)",
+            "Voice persona used by Qwen3.8-Omni Realtime.",
+            "Tina",
+            cur_rt_voice,
+        )
+        rt_turn_detection = _prompt_field(
+            "Realtime turn detection (voice.realtime.turn_detection)",
+            "Turn-taking detector used on the realtime audio stream.",
+            "semantic_vad",
+            cur_rt_turn_detection,
+            choices=("semantic_vad", "server_vad", "none"),
+        )
+
+    api_key = _prompt_field(
+        "OpenCode / Qwen provider API key (opencode.api_key)",
+        "Alibaba Cloud Model Studio / DashScope API key (or leave empty to pass OPENCODE_PROVIDER_API_KEY via env).",
+        "sk-... or leave empty to supply via env",
+        cur_api_key,
+        allow_clear=True,
+        secret=True,
+    )
+    region = _prompt_field(
+        "Qwen / Model Studio region (opencode.region)",
+        "Alibaba Cloud Model Studio region for HTTP and Realtime endpoints.",
+        "ap-southeast-1 (International/Singapore), cn-beijing (China), us-east-1 (US)",
+        cur_region,
+    )
+    workspace_id = _prompt_field(
+        "Alibaba Cloud workspace ID (opencode.workspace_id, optional)",
+        "Optional Model Studio workspace ID; leave empty for the default workspace.",
+        "leave empty for default",
+        cur_workspace_id,
+        allow_clear=True,
+    )
+    base_url = _prompt_field(
+        "Custom provider base URL (opencode.base_url, optional)",
+        "Optional OpenAI-compatible endpoint override; leave empty to derive from opencode.region.",
+        "leave empty to use region default",
+        cur_base_url,
+        allow_clear=True,
     )
     working_model = _prompt_field(
-        "Codex working model (codex.working_model)",
-        "Model used for the agent thread, MCP tools, memory, and background tasks.",
-        "gpt-6.3-astra",
+        "OpenCode working model (opencode.working_model)",
+        "Model used for the OpenCode agent session, MCP tools, memory, and background tasks.",
+        "qwen3.8-omni-flash",
         cur_working_model,
     )
-    sandbox_mode = _prompt_field(
-        "Codex sandbox mode (codex.sandbox_mode)",
-        "WARNING: danger-full-access grants unrestricted filesystem and network access. "
-        "Lower to workspace-write or read-only if desired.",
-        "danger-full-access (or workspace-write / read-only)",
-        cur_sandbox_mode,
-        choices=("danger-full-access", "workspace-write", "read-only"),
+    interactive_effort = _prompt_field(
+        "Interactive reasoning effort (opencode.interactive_effort)",
+        "Reasoning effort level for interactive voice and chat turns.",
+        "low",
+        cur_interactive_effort,
+        choices=("none", "low", "medium", "high"),
     )
-    approval_policy = _prompt_field(
-        "Codex command approval policy (codex.approval_policy)",
-        "WARNING: never executes agent commands without prompting. "
-        "Lower to on-request or untrusted for manual approval.",
-        "never (or on-request / untrusted)",
-        cur_approval_policy,
-        choices=("never", "on-request", "untrusted"),
+    tool_choice = _prompt_field(
+        "Tool choice mode (opencode.tool_choice)",
+        "Controls how the model selects MCP and built-in tools.",
+        "auto",
+        cur_tool_choice,
+        choices=("auto", "required", "none"),
+    )
+    permission_mode = _prompt_field(
+        "OpenCode permission mode (opencode.permission_mode)",
+        "WARNING: allow executes agent tools/commands without prompting. Set to ask or deny to restrict.",
+        "allow (or ask / deny)",
+        cur_permission_mode,
+        choices=("allow", "ask", "deny"),
     )
 
     player_name = _prompt_field(
@@ -409,9 +502,18 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
         ("server", "web", "public_port"): web_port,
         ("server", "web", "admin_token"): admin_token,
         ("voice", "pipeline_mode"): pipeline_mode,
-        ("codex", "working_model"): working_model,
-        ("codex", "sandbox_mode"): sandbox_mode,
-        ("codex", "approval_policy"): approval_policy,
+        ("voice", "realtime", "model"): rt_model,
+        ("voice", "realtime", "ws_url"): rt_ws_url,
+        ("voice", "realtime", "voice"): rt_voice,
+        ("voice", "realtime", "turn_detection"): rt_turn_detection,
+        ("opencode", "api_key"): api_key,
+        ("opencode", "region"): region,
+        ("opencode", "workspace_id"): workspace_id,
+        ("opencode", "base_url"): base_url,
+        ("opencode", "working_model"): working_model,
+        ("opencode", "interactive_effort"): interactive_effort,
+        ("opencode", "tool_choice"): tool_choice,
+        ("opencode", "permission_mode"): permission_mode,
         ("media", "music_assistant", "player_name"): player_name,
         ("media", "playback_mode"): playback_mode,
         ("notifications", "bark", "device_key"): bark_key,
@@ -538,8 +640,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
         mode = _prompt_choice(
             "Choose deployment mode:",
             [
-                ("hybrid", "Host-first: engram-core (web/API/MCP) + local Codex on host; infra in Docker"),
-                ("docker", "Full Docker stack (engram-core + Codex inside Docker + optional t3-bridge on host)"),
+                ("hybrid", "Host-first: engram-core (web/API/MCP) + local OpenCode on host; infra in Docker"),
+                ("docker", "Full Docker stack (engram-core + OpenCode inside Docker + optional t3-bridge on host)"),
             ],
             default=current.mode,
         )
@@ -567,7 +669,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
             browser = "docker"
             ml_worker = "docker"
             t3_bridge = _prompt_choice(
-                "Enable engram-t3-bridge on host (lets Docker Codex call local `t3` CLI)?",
+                "Enable engram-t3-bridge on host (lets Docker OpenCode call local `t3` CLI)?",
                 [
                     ("auto", "Auto-enable in Docker mode"),
                     ("disabled", "Disable t3-bridge"),
@@ -602,6 +704,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
             prompt_bool=_prompt_bool,
             prompt_choice=_prompt_choice,
             non_interactive=args.non_interactive,
+            yaml_data=data,
         )
 
     bg_task: BackgroundSetupTask | None = None
@@ -635,7 +738,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
                     print("While everything downloads and builds, let's configure engram.yaml!")
 
     if not args.non_interactive and not args.skip_configure:
-        if _prompt_bool("Configure core engram.yaml settings now (Station IP, ports, Codex model)?", default=True):
+        if _prompt_bool("Configure core engram.yaml settings now (Station IP, ports, OpenCode/Qwen)?", default=True):
             _run_yaml_config_wizard(config_path)
             sync_compose_env_file(config_path, COMPOSE_ENV_FILE)
             _offer_ufw_lan_ports(config_path, host)
@@ -691,7 +794,7 @@ def cmd_install_cli(_args: argparse.Namespace) -> int:
 def cmd_build(args: argparse.Namespace) -> int:
     host = HostInfo.detect()
     config_path = _resolve_config_path(args.config)
-    _, dep = _load_config_or_example(config_path, allow_example=True)
+    yaml_data, dep = _load_config_or_example(config_path, allow_example=True)
     if dep.mode == "hybrid" and dep.host_services():
         ensure_host_toolchains(
             dep,
@@ -699,6 +802,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             prompt_bool=_prompt_bool,
             prompt_choice=_prompt_choice,
             non_interactive=not sys.stdin.isatty(),
+            yaml_data=yaml_data,
         )
     _build_required_host_components(dep, host, install_apt=args.install_apt)
     return 0
@@ -976,7 +1080,7 @@ def cmd_update(args: argparse.Namespace) -> int:
 
     host = HostInfo.detect()
     config_path = _resolve_config_path(args.config)
-    _, dep = _load_config_or_example(config_path)
+    yaml_data, dep = _load_config_or_example(config_path)
     _print_topology(dep, host)
 
     if not args.no_build:
@@ -987,6 +1091,7 @@ def cmd_update(args: argparse.Namespace) -> int:
                 prompt_bool=_prompt_bool,
                 prompt_choice=_prompt_choice,
                 non_interactive=not sys.stdin.isatty(),
+                yaml_data=yaml_data,
             )
         _build_required_host_components(dep, host, install_apt=args.install_apt)
 
@@ -1128,6 +1233,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     print("-" * 82)
     for name, where, status, endpoint in rows:
         print(f"{name:<22} {where:<10} {status:<28} {endpoint}")
+
+    oc_transport = str(_dig_yaml(yaml_data, "opencode", "transport", default="managed") or "managed")
+    oc_model = str(_dig_yaml(yaml_data, "opencode", "working_model", default="qwen3.8-omni-flash") or "qwen3.8-omni-flash")
+    oc_region = str(_dig_yaml(yaml_data, "opencode", "region", default="ap-southeast-1") or "ap-southeast-1")
+    pipeline_mode = str(_dig_yaml(yaml_data, "voice", "pipeline_mode", default="realtime") or "realtime")
+    api_key_state = "configured" if has_opencode_api_key(yaml_data) else "missing"
+    print(
+        f"\nOpenCode: transport={oc_transport}, model={oc_model}, region={oc_region}, "
+        f"api_key={api_key_state}, voice.pipeline_mode={pipeline_mode}"
+    )
     return 0
 
 
@@ -1197,11 +1312,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             else:
                 check(st.label, False, f"{st.reason} — run `./engram setup` to install")
 
+    if has_legacy_config(yaml_data):
+        check("engram.yaml schema", False, "legacy configuration detected — run `./engram configure` to migrate", required=False)
+
+    has_api_key = has_opencode_api_key(yaml_data)
+    check(
+        "OpenCode provider API key",
+        has_api_key,
+        "configured" if has_api_key else "set opencode.api_key via `./engram configure` or OPENCODE_PROVIDER_API_KEY",
+        required=False,
+    )
+
     if "core" in dep.host_services():
         check("engram-core binary", _find_rust_binary("engram-core") is not None, "run `./engram build`")
         check("web/dist", (REPO_ROOT / "web" / "dist" / "index.html").is_file(), "run `./engram build`")
-        codex_auth = Path.home() / ".codex" / "auth.json"
-        check("codex login (~/.codex/auth.json)", codex_auth.is_file(), "run `codex login`", required=False)
+        check("ripgrep (rg)", bool(shutil.which("rg")), shutil.which("rg") or "install ripgrep", required=False)
         check("ffmpeg", bool(shutil.which("ffmpeg")), shutil.which("ffmpeg") or "install ffmpeg")
         check("yt-dlp", bool(shutil.which("yt-dlp")), shutil.which("yt-dlp") or "optional for media search", required=False)
 
@@ -1239,7 +1364,7 @@ def _format_cli_help() -> str:
         "\n"
         "Setup & Configuration:\n"
         "  setup          Interactive deployment wizard (hybrid/Docker, autostart, build)\n"
-        "  configure      Interactive engram.yaml wizard (Station IP, ports, Codex model)\n"
+        "  configure      Interactive engram.yaml wizard (Station IP, ports, OpenCode/Qwen)\n"
         "  install-cli    Symlink ./engram -> ~/.local/bin/engram\n"
         "\n"
         "Service Management:\n"
@@ -1307,7 +1432,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--skip-configure", action="store_true", help="Skip interactive engram.yaml settings wizard")
     p_setup.set_defaults(func=cmd_setup)
 
-    p_cfg = sub.add_parser("configure", help="Interactive wizard to configure engram.yaml (Station IP, ports, Codex model, etc.)")
+    p_cfg = sub.add_parser("configure", help="Interactive wizard to configure engram.yaml (Station IP, ports, OpenCode/Qwen, etc.)")
     p_cfg.set_defaults(func=cmd_configure)
 
     p_up = sub.add_parser("up", help="Start Docker infrastructure and configured host services")

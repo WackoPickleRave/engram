@@ -1,12 +1,12 @@
 ---
 name: engram-memory
-description: Search and maintain ENGRAM's persistent Qdrant semantic memory graph (Topics, Episodes, Facts, and Owner Profile) using engram-memory-mcp with GPT-assigned concept weights and weighted edges. Use proactively before saying "I don't know" or guessing about preferences, projects, names, or past conversations.
+description: Search and maintain ENGRAM's persistent Qdrant semantic memory graph (Topics, Episodes, Facts, and Owner Profile) using engram-memory-mcp with LLM-assigned concept weights and weighted edges. Use proactively before saying "I don't know" or guessing about preferences, projects, names, or past conversations.
 ---
 
 # ENGRAM Semantic Memory Graph (`engram-memory-mcp` + Qdrant)
 
 ENGRAM stores durable long-term memory in **Qdrant** as a weighted semantic graph of **Topics (`topic:*`)**, **Episodes/Conversations (`episode:*`)**, **Facts (`memory:*`)**, and **Owner Profile (`profile:owner` / `ENGRAM/Profile.md`)**.
-Completed conversations are also consolidated automatically in the background by GPT.
+Completed conversations are also consolidated automatically in the background by Qwen 3.8 Omni (`qwen3.8-omni-flash`, tool-free `-notools` variant via OpenCode).
 
 ## 1. Proactive Memory Search (Mandatory First Step)
 

@@ -33,16 +33,17 @@ engram/
 │       │   ├── tts.py            # TTSEngine + Silero TTS / Piper ONNX
 │       │   ├── chunker.py        # Нарезка стрима текста на фразы для TTS
 │       │   └── http_audio.py     # Локальный HTTP-сервер раздачи WAV/PCM-фраз для Pulsar
-│       ├── codex/
-│       │   ├── client.py         # JSON-RPC клиент к `codex app-server`
-│       │   └── approvals.py      # Политика подтверждений commandExecution/requestApproval
+│       ├── opencode/
+│       │   ├── client.rs         # HTTP REST + SSE клиент к `opencode serve` (`127.0.0.1:4096`)
+│       │   └── approvals.rs      # Политика подтверждений опасных команд
 │       ├── dialogue/
-│       │   └── fsm.py            # Автомат состояний диалога, barge-in, follow-up
+│       │   └── fsm.rs            # Автомат состояний диалога, barge-in, follow-up
 │       └── tasks/
-│           └── manager.py        # Менеджер фоновых тредов Codex и уведомлений (Фаза 3)
-├── mcp/                          # Фазы 2–3: независимые MCP-серверы для Codex
+│           └── manager.rs        # Менеджер фоновых сессий OpenCode и уведомлений (Фаза 3)
+├── mcp/                          # Фазы 2–3: независимые MCP-серверы (`mcp.servers.*` в `opencode.json`)
 │   ├── engram_media_mcp/         # Управление Music Assistant + Browser Audio Bridge
-│   └── engram_tasks_mcp/         # Управление фоновыми задачами ENGRAM
+│   ├── engram_tasks_mcp/         # Управление фоновыми задачами ENGRAM
+│   └── engram_memory_mcp/        # Семантическая память Qdrant
 ├── deploy/                       # Docker Compose / systemd для Linux aarch64 (prod) и dev
 └── tests/                        # Тесты критической бизнес-логики
 ```
@@ -76,7 +77,7 @@ engram/
 - **Продолжение диалога (Follow-up):** если ответ ассистента содержит вопрос или активен короткий режим диалога, по завершении `AnnounceFinished` `engram-core` запрашивает повторное прослушивание (`continue_conversation=True`) на окно `5–6 с` без необходимости снова произносить слово активации. Если тишина — возврат в `IDLE` и плавное восстановление громкости музыки.
 - **Перебивание (Barge-in):** если во время `THINKING` или `SPEAKING` от `Pulsar` приходит новый `handle_start` (сработал спотер или кнопка):
   1. немедленно закрывается текущий HTTP TTS-стрим и останавливается синтез;
-  2. в активный голосовой тред `codex app-server` отправляется `turn/interrupt`;
+  2. в активную голосовую сессию `opencode serve` отправляется отмена хода (а в режиме `realtime` — `response.cancel` в WebSocket `qwen3.8-omni-flash-realtime`);
   3. FSM переходит в `LISTENING` для новой реплики пользователя (контекст треда при этом сохраняется).
 
 ---
@@ -106,30 +107,29 @@ stateDiagram-v2
 
 ---
 
-## 4. Контракт `CodexClient` ↔ `codex app-server` (JSON-RPC)
+## 4. Контракт `OpenCodeClient` ↔ `opencode serve` (HTTP REST + SSE)
 
-`engram-core` запускает локальный процесс `codex app-server` (stdio JSON-RPC 2.0) в контролируемом рабочем каталоге `CODEX_WORKDIR`, используя существующую подписочную авторизацию `codex login`.
+`engram-core` общается с локальным `opencode serve` (HTTP REST + SSE на `127.0.0.1:4096`) в рабочем каталоге `OPENCODE_WORKDIR`. Конфигурация генерируется в `opencode.json` (внутри `opencode_home`), API-ключ Alibaba Cloud Model Studio / DashScope подставляется через `{env:OPENCODE_PROVIDER_API_KEY}` из `opencode.api_key` в `engram.yaml` (без OAuth device-code login).
 
-### 4.1. Используемые методы протокола (подтверждены в `openai/codex`)
-- **Старт и проверка авторизации:**
-  - `initialize` → рукопожатие клиента (для human checkpoints при необходимости `experimentalApi: true, requiredHumanApproval: true`).
-  - `account/read` → проверка валидной ChatGPT-сессии на старте (если не авторизован — понятная ошибка в лог/консоль с инструкцией выполнить `codex login`).
-- **Интерактивный голосовой тред (`voice_main`):**
-  - `thread/start` (или `thread/resume` сохранённого `voice_main` threadId) с системной инструкцией ENGRAM (краткий разговорный русский для озвучки, без markdown-таблиц/ссылок в голосе, делегирование долгих задач в `engram-tasks-mcp`, управление медиа через `engram-media-mcp`).
-  - `turn/start` — отправка распознанного текста пользователя (+ лёгкий контекстный заголовок: текущее время, `now_playing`, список активных фоновых задач).
-  - `turn/steer` — передача уточнения в уже выполняющийся ход (если пользователь уточнил задачу, не отменяя её).
-  - `turn/interrupt` — немедленная отмена хода при barge-in или команде «отмени/стоп».
-- **События (notifications):**
-  - `item/agentMessage/delta` → подаётся напрямую в `SentenceChunker` → TTS.
-  - `item/mcpToolCall/progress` → при долгом вызове (> 3 с) позволяет озвучить короткую обратную связь или обновить статус.
-  - `turn/completed` → финализация потока TTS и решение о `FOLLOW_UP`.
-  - `item/commandExecution/requestApproval` → обработка подтверждений безопасности.
+### 4.1. Основные операции и потоки
+- **Старт и проверка готовности:**
+  - Проверка доступности `opencode serve` и валидности конфигурации (`make opencode-status`, `/api/opencode/status`, перезагрузка через `/api/opencode/reload` и `/api/opencode/reload-status`).
+- **Интерактивная голосовая сессия:**
+  - Создание/возобновление постоянной голосовой сессии с системной инструкцией ENGRAM (краткий разговорный русский для озвучки, без markdown-таблиц/ссылок в голосе, делегирование долгих задач в `engram-tasks-mcp`, управление медиа через `engram-media-mcp`, память через `engram-memory-mcp`).
+  - Используется модель `qwen3.8-omni-flash` через `/compatible-mode/v1/chat/completions` (`stream: true`, `reasoning_effort: "low"`, `tool_choice: "auto"`; вариант `-notools` без `tool_choice` используется для фоновой консолидации памяти).
+  - В режиме `voice.pipeline_mode: "realtime"` голосовой тракт идёт через прямой WebSocket к `qwen3.8-omni-flash-realtime` (16 kHz mono PCM16 in / 24 kHz mono PCM16 out, `semantic_vad`, `response.cancel`, голос `Tina`) с единственным инструментом делегирования `ask_engram_agent`, перенаправляющим запросы в постоянную сессию OpenCode.
+  - Передача уточнений и немедленная отмена активного хода при barge-in или команде «отмени/стоп».
+- **События (SSE):**
+  - Текстовые дельты ответа → подаются напрямую в `SentenceChunker` → TTS (в режиме `local`).
+  - События выполнения инструментов → при долгом вызове (> 3 с) позволяют озвучить короткую обратную связь или обновить статус.
+  - Завершение хода → финализация потока TTS и решение о `FOLLOW_UP`.
+  - Запрос подтверждения опасной операции → обработка подтверждений безопасности.
 
 ### 4.2. Политика безопасности и подтверждений
 - Безопасные read-only инструменты (поиск, чтение, управление медиа, просмотр статуса задач) выполняются автоматически.
-- Потенциально деструктивные shell/системные команды, вызвавшие `item/commandExecution/requestApproval`:
+- Потенциально деструктивные shell/системные команды, требующие подтверждения:
   - `engram-core` озвучивает короткий вопрос через `Announce` («Подтверди выполнение команды: … Скажи "подтверждаю" или "отмена"») и открывает короткое окно прослушивания;
-  - при ответе «да/подтверждаю» → отправляет `accept`; при «нет/отмена» или таймауте 15 с → отправляет `decline`.
+  - при ответе «да/подтверждаю» → отправляет подтверждение; при «нет/отмена» или таймауте 15 с → отклоняет операцию.
 
 ---
 
@@ -144,13 +144,13 @@ stateDiagram-v2
 | **TTS (RU)** | `TTSEngine` | **`Silero TTS` (RU)** или **`Piper` (`ru_RU` ONNX)** | `Kokoro` / `F5-TTS` (если позже появится ускорение) | 150–400 мс на первую фразу |
 
 **Целевой бюджет задержки (end-to-end до начала голоса ассистента):**
-- Конец речи (VAD) `700 мс` + STT `~400 мс` + первый токен/предложение Codex `~900–1500 мс` + TTS первой фразы `~250 мс` = **~2.3–2.9 с** на простых запросах.
+- Конец речи (VAD) `700 мс` + STT `~400 мс` + первый токен/предложение OpenCode (`qwen3.8-omni-flash`) `~900–1500 мс` + TTS первой фразы `~250 мс` = **~2.3–2.9 с** на простых запросах (в режиме `realtime` ещё ниже за счёт прямого WebSocket к `qwen3.8-omni-flash-realtime`).
 
 ---
 
 ## 6. Контракты MCP-серверов (Фазы 2–3)
 
-Оба сервера реализуются как стандартные stdio/HTTP MCP-серверы и подключаются к `codex app-server` без изменения логики оркестратора.
+MCP-серверы (`engram-media-mcp`, `engram-tasks-mcp`, `engram-memory-mcp`) реализуются как стандартные stdio/HTTP MCP-серверы и регистрируются в `opencode.json` как `mcp.servers.*` без изменения логики оркестратора.
 
 ### 6.1. `engram-media-mcp` (Фаза 2)
 - `media_search_and_play(query, media_type="track|album|playlist|radio|podcast", source="any")` — поиск и запуск через Music Assistant API на плеере Станции 2.
@@ -160,24 +160,24 @@ stateDiagram-v2
 - `media_now_playing()` — возвращает текущий трек/источник, позицию, состояние (`playing|paused|idle`), громкость и ближайшие элементы очереди.
 
 ### 6.2. `engram-tasks-mcp` (Фаза 3)
-- `task_spawn(title, prompt, cwd=None)` — запускает отдельный фоновый тред в `codex app-server`, немедленно возвращает `task_id` (не блокирует голосовой диалог).
+- `task_spawn(title, prompt, cwd=None)` — запускает отдельную фоновую сессию в `opencode serve`, немедленно возвращает `task_id` (не блокирует голосовой диалог).
 - `task_list(include_completed=False)` — список текущих и недавних задач с их статусом (`running|waiting_approval|completed|failed|cancelled`).
 - `task_status(task_id)` — подробный статус, последняя активность и итоговый результат задачи.
-- `task_steer(task_id, instruction)` — передаёт уточнение в работающую фоновую задачу (`turn/steer`).
-- `task_cancel(task_id)` — останавливает задачу (`turn/interrupt`).
+- `task_steer(task_id, instruction)` — передаёт уточнение в работающую фоновую задачу.
+- `task_cancel(task_id)` — останавливает задачу.
 
 ---
 
 ## 7. Критерии приёмки и обязательные тесты (Фаза 1)
 
 ### Обязательные автоматические тесты (`tests/`)
-1. `test_dialogue_fsm.py` — переходы `IDLE → LISTENING → THINKING → SPEAKING → FOLLOW_UP → IDLE`, barge-in из `THINKING` и `SPEAKING`, отложенная доставка уведомлений фоновых задач до `IDLE`.
-2. `test_sentence_chunker.py` — корректная нарезка потоковых русских дельт (сокращения вроде «т.д.», «10.5», многоточия, знаки препинания, буфер до минимальной длины первой фразы).
-3. `test_codex_client.py` — мок JSON-RPC `codex app-server`: `thread/start`, стриминг `item/agentMessage/delta`, `turn/interrupt`, `turn/steer`, обработка `requestApproval` (accept/decline/timeout).
-4. `test_tasks_manager.py` — параллельное выполнение фоновых тредов, отмена, очередь уведомлений.
+1. `test_dialogue_fsm` — переходы `IDLE → LISTENING → THINKING → SPEAKING → FOLLOW_UP → IDLE`, barge-in из `THINKING` и `SPEAKING`, отложенная доставка уведомлений фоновых задач до `IDLE`.
+2. `test_sentence_chunker` — корректная нарезка потоковых русских дельт (сокращения вроде «т.д.», «10.5», многоточия, знаки препинания, буфер до минимальной длины первой фразы).
+3. `test_opencode_client` — мок HTTP REST + SSE `opencode serve`: создание сессии, стриминг SSE-дельт, отмена хода, обработка подтверждений (accept/decline/timeout).
+4. `test_tasks_manager` — параллельное выполнение фоновых сессий, отмена, очередь уведомлений.
 
 ### Ручная приёмка Фазы 1 (dev-хост + Станция 2 с `Pulsar`)
-- [ ] Станция 2 изолирована от интернета; обращение по ключевому слову запускает диалог с Codex через подписку ChatGPT.
+- [ ] Станция 2 изолирована от интернета; обращение по ключевому слову запускает диалог с OpenCode (`qwen3.8-omni-flash` / `qwen3.8-omni-flash-realtime`).
 - [ ] Первая фраза ответа начинает звучать ≤ 3.5 с на простом запросе.
 - [ ] Работает продолжение диалога без повторного ключевого слова и прерывание ответа посреди фразы (barge-in).
-- [ ] Codex успешно вызывает подключённый MCP-инструмент (например, поиск/браузер) и отвечает голосом по-русски.
+- [ ] OpenCode успешно вызывает подключённый MCP-инструмент (например, поиск/браузер) и отвечает голосом по-русски.
