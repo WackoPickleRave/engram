@@ -11242,17 +11242,15 @@ async fn test_realtime_ws_response_cancel_interrupts_inflight_opencode_delegatio
 
     let mut saw_cancelled_step = false;
     for _ in 0..8 {
-        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
-            if let RealtimeEvent::StepCompleted {
-                step_id,
-                is_failed,
-                ..
-            } = ev
-            {
-                if step_id == "call-cancel-1" && is_failed {
-                    saw_cancelled_step = true;
-                    break;
-                }
+        if let Ok(Some(RealtimeEvent::StepCompleted {
+            step_id,
+            is_failed,
+            ..
+        })) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+        {
+            if step_id == "call-cancel-1" && is_failed {
+                saw_cancelled_step = true;
+                break;
             }
         }
     }
