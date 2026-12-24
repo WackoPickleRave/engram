@@ -557,7 +557,6 @@ dependencies = [
 name = "engram-t3"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "reqwest",
  "serde_json",
  "tokio",
@@ -1590,8 +1589,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2",
- "thiserror",
 ]
 
 [[package]]

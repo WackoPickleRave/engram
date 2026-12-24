@@ -64,8 +64,10 @@ pub enum RealtimeEvent {
 /// Convert little-endian PCM16 bytes into signed 16-bit samples.
 pub fn pcm16_le_bytes_to_i16(bytes: &[u8]) -> Vec<i16> {
     bytes
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| i16::from_le_bytes(c))
         .collect()
 }
 

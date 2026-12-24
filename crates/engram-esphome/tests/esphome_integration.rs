@@ -686,7 +686,7 @@ async fn test_pulsar_voice_run_lifecycle_and_no_spurious_run_end() {
     // Wait for first VoiceStart
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if events.lock().await.voice_starts.len() >= 1 && client.is_voice_run_active() {
+            if !events.lock().await.voice_starts.is_empty() && client.is_voice_run_active() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

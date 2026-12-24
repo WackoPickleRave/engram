@@ -1142,6 +1142,7 @@ struct ActiveSessionTurn {
     completed_tools: HashSet<String>,
     choice_filter: ChoiceBlockFilter,
     visible_text: String,
+    has_unflushed_text: bool,
     choices_emitted: bool,
     turn_started_emitted: bool,
 }
@@ -1156,11 +1157,14 @@ impl ActiveSessionTurn {
             completed_tools: HashSet::new(),
             choice_filter: ChoiceBlockFilter::new(),
             visible_text: String::new(),
+            has_unflushed_text: false,
             choices_emitted: false,
             turn_started_emitted: false,
         }
     }
 }
+
+type TurnWaiterMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>>;
 
 pub struct OpenCodeClient {
     config: OpenCodeConfig,
@@ -1174,7 +1178,7 @@ pub struct OpenCodeClient {
     extra_env: std::sync::RwLock<HashMap<String, String>>,
     session_instructions: Mutex<HashMap<String, String>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveSessionTurn>>>,
-    turn_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>>,
+    turn_waiters: TurnWaiterMap,
     dispatcher_task: Mutex<Option<JoinHandle<()>>>,
     delta_callbacks: Arc<Mutex<Vec<DeltaCallback>>>,
     agent_message_completed_callbacks: Arc<Mutex<Vec<AgentMessageCompletedCallback>>>,
@@ -2044,6 +2048,16 @@ impl OpenCodeClient {
                                 }
                             }
                         }
+                        {
+                            let mut turns = self.active_turns.lock().await;
+                            let t = turns
+                                .entry(session_id.clone())
+                                .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
+                            if t.visible_text.is_empty() && !clean.is_empty() {
+                                t.visible_text = clean.clone();
+                            }
+                            t.has_unflushed_text = false;
+                        }
                         let cbs = self.agent_message_completed_callbacks.lock().await.clone();
                         for cb in cbs {
                             cb(session_id.clone(), turn_id.clone(), Some(clean.clone())).await;
@@ -2083,6 +2097,7 @@ impl OpenCodeClient {
             let vis = turn.choice_filter.push(delta);
             if !vis.is_empty() {
                 turn.visible_text.push_str(&vis);
+                turn.has_unflushed_text = true;
             }
             let ch = if !turn.choices_emitted {
                 if let Some(found) = turn.choice_filter.choices() {
@@ -2227,21 +2242,29 @@ impl OpenCodeClient {
     async fn finalize_turn(&self, session_id: &str, turn_id: Option<String>, params: Value) {
         self.cancel_tool_timers_for_session(session_id).await;
         let finished_turn = self.active_turns.lock().await.remove(session_id);
-        let (final_turn_id, trailing, choices_opt, full_visible) = match finished_turn {
-            Some(mut t) => {
-                let tail = t.choice_filter.finish();
-                if !tail.is_empty() {
-                    t.visible_text.push_str(&tail);
+        let (final_turn_id, trailing, choices_opt, full_visible, should_emit_completed) =
+            match finished_turn {
+                Some(mut t) => {
+                    let tail = t.choice_filter.finish();
+                    if !tail.is_empty() {
+                        t.visible_text.push_str(&tail);
+                        t.has_unflushed_text = true;
+                    }
+                    let ch = if !t.choices_emitted {
+                        t.choice_filter.choices()
+                    } else {
+                        None
+                    };
+                    (
+                        turn_id.or(t.turn_id),
+                        tail,
+                        ch,
+                        t.visible_text,
+                        t.has_unflushed_text,
+                    )
                 }
-                let ch = if !t.choices_emitted {
-                    t.choice_filter.choices()
-                } else {
-                    None
-                };
-                (turn_id.or(t.turn_id), tail, ch, t.visible_text)
-            }
-            None => (turn_id, String::new(), None, String::new()),
-        };
+                None => (turn_id, String::new(), None, String::new(), false),
+            };
 
         if !trailing.is_empty() {
             let cbs = self.delta_callbacks.lock().await.clone();
@@ -2265,7 +2288,7 @@ impl OpenCodeClient {
                 .await;
             }
         }
-        if !full_visible.is_empty() {
+        if should_emit_completed && !full_visible.is_empty() {
             let cbs = self.agent_message_completed_callbacks.lock().await.clone();
             for cb in cbs {
                 cb(
@@ -2918,8 +2941,10 @@ mod tests {
     #[tokio::test]
     async fn client_dispatches_sse_choices_tools_permissions_and_reconnect_sync() {
         let mock = InMemoryMockOpenCodeBackend::new(false);
-        let mut cfg = OpenCodeConfig::default();
-        cfg.permission_mode = "ask".to_string();
+        let cfg = OpenCodeConfig {
+            permission_mode: "ask".to_string(),
+            ..OpenCodeConfig::default()
+        };
         let store = StateStore::new(false);
         let client = OpenCodeClient::new(
             cfg,

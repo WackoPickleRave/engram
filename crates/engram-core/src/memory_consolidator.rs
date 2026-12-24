@@ -662,10 +662,12 @@ mod tests {
     #[tokio::test]
     async fn consolidator_uses_notools_model_variant() {
         let dir = tempfile::tempdir().unwrap();
-        let mut mem_cfg = MemoryConfig::default();
-        mem_cfg.obsidian_vault_path = dir.path().join("vault");
-        mem_cfg.semantic_cache_file = dir.path().join("cache.json");
-        mem_cfg.qdrant_mock = true;
+        let mem_cfg = MemoryConfig {
+            obsidian_vault_path: dir.path().join("vault"),
+            semantic_cache_file: dir.path().join("cache.json"),
+            qdrant_mock: true,
+            ..MemoryConfig::default()
+        };
         let store = QdrantMemoryStore::new(mem_cfg, None);
         store.initialize().await;
 

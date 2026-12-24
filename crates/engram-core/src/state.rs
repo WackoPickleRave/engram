@@ -537,6 +537,12 @@ pub struct OpenCodeSnapshot {
     pub authenticated: bool,
     pub status: String,
     pub account_info: String,
+    pub account: String,
+    pub provider: String,
+    pub working_model: String,
+    pub realtime_model: String,
+    pub reasoning_effort: String,
+    pub tool_choice: String,
     pub tasks: Vec<BackgroundTaskRecord>,
 }
 
@@ -560,6 +566,7 @@ pub struct StatusSnapshot {
     pub config: serde_json::Value,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum ActivityEvent {
@@ -601,6 +608,11 @@ struct StateInner {
     opencode_authenticated: bool,
     opencode_status: String,
     opencode_account_info: String,
+    opencode_provider: String,
+    opencode_working_model: String,
+    opencode_realtime_model: String,
+    opencode_reasoning_effort: String,
+    opencode_tool_choice: String,
     tasks: HashMap<String, BackgroundTaskRecord>,
     task_seq: HashMap<String, u64>,
     next_task_seq: u64,
@@ -664,6 +676,11 @@ impl StateStore {
             opencode_authenticated: false,
             opencode_status: "stopped".to_string(),
             opencode_account_info: String::new(),
+            opencode_provider: crate::config::DEFAULT_OPENCODE_PROVIDER.to_string(),
+            opencode_working_model: crate::config::DEFAULT_OPENCODE_WORKING_MODEL.to_string(),
+            opencode_realtime_model: crate::config::DEFAULT_REALTIME_MODEL.to_string(),
+            opencode_reasoning_effort: "low".to_string(),
+            opencode_tool_choice: "auto".to_string(),
             tasks: HashMap::new(),
             task_seq: HashMap::new(),
             next_task_seq: 1,
@@ -866,6 +883,22 @@ impl StateStore {
 
     pub fn set_opencode_authenticated(&self, authenticated: bool) {
         self.inner.write().unwrap().opencode_authenticated = authenticated;
+    }
+
+    pub fn set_opencode_metadata(
+        &self,
+        provider: impl Into<String>,
+        working_model: impl Into<String>,
+        realtime_model: impl Into<String>,
+        reasoning_effort: impl Into<String>,
+        tool_choice: impl Into<String>,
+    ) {
+        let mut g = self.inner.write().unwrap();
+        g.opencode_provider = provider.into();
+        g.opencode_working_model = working_model.into();
+        g.opencode_realtime_model = realtime_model.into();
+        g.opencode_reasoning_effort = reasoning_effort.into();
+        g.opencode_tool_choice = tool_choice.into();
     }
 
     pub fn set_service_health(
@@ -1387,8 +1420,8 @@ impl StateStore {
         g.latencies.updated_at = Some(iso_utc(None));
     }
 
-    /// Record latency for a WebRTC Realtime turn while keeping local STT/LLM/TTS
-    /// fields `None` so the UI continues displaying WebRTC status.
+    /// Record latency for a Realtime WS turn while keeping local STT/LLM/TTS
+    /// fields `None` so the UI continues displaying Realtime status.
     pub fn set_realtime_turn_latencies(&self, total_ms: Option<f64>, delegation_ms: Option<f64>) {
         let round1 = |v: f64| (v * 10.0).round() / 10.0;
         let mut g = self.inner.write().unwrap();
@@ -1853,6 +1886,35 @@ impl StateStore {
                 authenticated: g.opencode_authenticated,
                 status: g.opencode_status.clone(),
                 account_info: g.opencode_account_info.clone(),
+                account: g.opencode_account_info.clone(),
+                provider: public_config
+                    .as_ref()
+                    .and_then(|c| c.pointer("/opencode/provider").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| g.opencode_provider.clone()),
+                working_model: public_config
+                    .as_ref()
+                    .and_then(|c| c.pointer("/opencode/working_model").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| g.opencode_working_model.clone()),
+                realtime_model: public_config
+                    .as_ref()
+                    .and_then(|c| c.pointer("/voice/realtime_model").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| g.opencode_realtime_model.clone()),
+                reasoning_effort: public_config
+                    .as_ref()
+                    .and_then(|c| {
+                        c.pointer("/opencode/interactive_effort")
+                            .and_then(|v| v.as_str())
+                    })
+                    .map(str::to_string)
+                    .unwrap_or_else(|| g.opencode_reasoning_effort.clone()),
+                tool_choice: public_config
+                    .as_ref()
+                    .and_then(|c| c.pointer("/opencode/tool_choice").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| g.opencode_tool_choice.clone()),
                 tasks,
             },
             t3_watches,
@@ -2222,7 +2284,13 @@ impl StateStore {
                 connected: true,
                 authenticated: true,
                 status: "waiting_approval".into(),
-                account_info: account_str,
+                account_info: account_str.clone(),
+                account: account_str,
+                provider: crate::config::DEFAULT_OPENCODE_PROVIDER.to_string(),
+                working_model: crate::config::DEFAULT_OPENCODE_WORKING_MODEL.to_string(),
+                realtime_model: crate::config::DEFAULT_REALTIME_MODEL.to_string(),
+                reasoning_effort: "low".to_string(),
+                tool_choice: "auto".to_string(),
                 tasks: demo_tasks,
             },
             t3_watches: Vec::new(),

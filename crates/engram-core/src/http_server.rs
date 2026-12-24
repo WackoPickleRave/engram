@@ -42,9 +42,6 @@ use crate::cast::{
     CastStore,
     CastTransport, UnifiedStreamSettings,
 };
-use crate::codex::auth_flow::CodexDeviceAuthManager;
-use crate::codex::rpc_client::CodexRpcClient;
-use crate::codex::task_manager::BackgroundTaskManager;
 use crate::config::{
     load_dialogue_settings, save_dialogue_settings, save_media_playback_settings,
     save_voice_settings, AppConfig, BrowserMusicService, DialogueRuntimeSettings,
@@ -54,13 +51,15 @@ use crate::dialogue::fsm::{AudioClipPublisher, DialogueFsm, FsmState, WebVoiceOu
 use crate::led_frame_hub::{LedFrameHub, LedFrameSubscription, LED_FRAME_BYTES};
 use crate::log_buffer::{
     demo_log_entries, filter_log_entries, LogBuffer, LogQueryFilter, LogSeverity,
-    DEFAULT_LOG_BUFFER_CAPACITY,
+    AVAILABLE_LOG_SOURCES, DEFAULT_LOG_BUFFER_CAPACITY,
 };
 use crate::media_client::MediaClient;
 use crate::memory::{demo_memory_graph, demo_memory_note, read_vault_note, NoteReadError};
 use crate::messengers::{
     default_messengers_file, MessengerError, MessengerInput, MessengersStore,
 };
+use crate::opencode::client::OpenCodeClient;
+use crate::opencode::task_manager::BackgroundTaskManager;
 use crate::t3_watch::T3WatchManager;
 use crate::pulsar_bridge::{LedControlError, LedController, LedPatch, PulsarBridge};
 use crate::room_correction::{
@@ -68,8 +67,9 @@ use crate::room_correction::{
     ToggleRoomCorrectionRequest,
 };
 use crate::skills::{
-    parse_codex_skills_list_response, CodexReloadResponse, CodexReloadStatus, CreateSkillRequest,
-    SkillsError, SkillsManager, WriteSkillFileRequest,
+    parse_opencode_skills_list_response, sync_to_opencode_home, CreateSkillRequest,
+    OpenCodeReloadResponse, OpenCodeReloadStatus, SkillsError, SkillsManager,
+    WriteSkillFileRequest,
 };
 use crate::state::{
     ActiveTurnSnapshot, ActivityEvent, ApprovalRecord, BackgroundTaskRecord, LedPanelState,
@@ -350,8 +350,7 @@ struct ServerAppState {
     log_buffer: LogBuffer,
     clips: Arc<TtsClipRegistry>,
     task_manager: Arc<tokio::sync::RwLock<Option<Arc<BackgroundTaskManager>>>>,
-    codex_client: Arc<tokio::sync::RwLock<Option<Arc<CodexRpcClient>>>>,
-    codex_auth: Arc<tokio::sync::RwLock<Option<Arc<CodexDeviceAuthManager>>>>,
+    opencode_client: Arc<tokio::sync::RwLock<Option<Arc<OpenCodeClient>>>>,
     led_controller: Arc<tokio::sync::RwLock<Option<Arc<dyn LedController>>>>,
     pulsar_bridge: Arc<tokio::sync::RwLock<Option<Arc<PulsarBridge>>>>,
     dialogue_fsm: Arc<tokio::sync::RwLock<Option<Arc<DialogueFsm>>>>,
@@ -413,7 +412,14 @@ impl EngramHttpServer {
             &cfg_arc.station.room_correction_url,
             cfg_arc.station.mock_mode,
         ));
-        let skills_manager = Arc::new(SkillsManager::new(cfg_arc.codex.skills_dir.clone()));
+        let skills_manager = Arc::new(SkillsManager::new(cfg_arc.opencode.skills_dir.clone()));
+        state_store.set_opencode_metadata(
+            &cfg_arc.opencode.provider,
+            &cfg_arc.opencode.working_model,
+            &cfg_arc.voice.realtime_model,
+            &cfg_arc.opencode.interactive_effort,
+            &cfg_arc.opencode.tool_choice,
+        );
         let memory_store = crate::qdrant_memory::QdrantMemoryStore::new(
             cfg_arc.memory.clone(),
             Some(state_store.clone()),
@@ -428,8 +434,7 @@ impl EngramHttpServer {
                 log_buffer,
                 clips,
                 task_manager: Arc::new(tokio::sync::RwLock::new(None)),
-                codex_client: Arc::new(tokio::sync::RwLock::new(None)),
-                codex_auth: Arc::new(tokio::sync::RwLock::new(None)),
+                opencode_client: Arc::new(tokio::sync::RwLock::new(None)),
                 led_controller: Arc::new(tokio::sync::RwLock::new(None)),
                 pulsar_bridge: Arc::new(tokio::sync::RwLock::new(None)),
                 dialogue_fsm: Arc::new(tokio::sync::RwLock::new(None)),
@@ -477,12 +482,8 @@ impl EngramHttpServer {
         *self.app_state.task_manager.write().await = Some(mgr);
     }
 
-    pub async fn set_codex_auth_manager(&self, mgr: Arc<CodexDeviceAuthManager>) {
-        *self.app_state.codex_auth.write().await = Some(mgr);
-    }
-
-    pub async fn set_codex_client(&self, codex: Arc<CodexRpcClient>) {
-        *self.app_state.codex_client.write().await = Some(codex);
+    pub async fn set_opencode_client(&self, opencode: Arc<OpenCodeClient>) {
+        *self.app_state.opencode_client.write().await = Some(opencode);
     }
 
     pub async fn set_led_controller(&self, ctrl: Arc<dyn LedController>) {
@@ -589,9 +590,7 @@ impl EngramHttpServer {
                 "/api/media/music-assistant/connect",
                 post(handle_ma_connect),
             )
-            .route("/api/codex/login/start", post(handle_codex_login_start))
-            .route("/api/codex/login/cancel", post(handle_codex_login_cancel))
-            .route("/api/codex/login/status", get(handle_codex_login_status))
+            .route("/api/opencode/status", get(handle_opencode_status))
             .route("/api/tasks/spawn", post(handle_task_spawn))
             .route("/api/tasks", get(handle_task_list))
             .route("/api/tasks/{task_id}", get(handle_task_status))
@@ -650,8 +649,11 @@ impl EngramHttpServer {
                     .delete(handle_skills_delete_file),
             )
             .route("/api/skills/create", post(handle_skills_create))
-            .route("/api/codex/reload-status", get(handle_codex_reload_status))
-            .route("/api/codex/reload", post(handle_codex_reload))
+            .route(
+                "/api/opencode/reload-status",
+                get(handle_opencode_reload_status),
+            )
+            .route("/api/opencode/reload", post(handle_opencode_reload))
             .route(
                 "/api/media/playback-mode",
                 get(handle_get_media_playback_mode).post(handle_set_media_playback_mode),
@@ -1301,7 +1303,7 @@ fn validate_log_source(raw: Option<&str>) -> Result<String, Response> {
         .filter(|s| !s.is_empty())
         .unwrap_or("core")
         .to_ascii_lowercase();
-    if source == "core" {
+    if AVAILABLE_LOG_SOURCES.contains(&source.as_str()) {
         Ok(source)
     } else {
         Err((
@@ -1309,7 +1311,7 @@ fn validate_log_source(raw: Option<&str>) -> Result<String, Response> {
             Json(json!({
                 "ok": false,
                 "error": format!("unsupported_source: {source}"),
-                "available_sources": ["core"],
+                "available_sources": AVAILABLE_LOG_SOURCES,
             })),
         )
             .into_response())
@@ -1358,7 +1360,7 @@ async fn handle_logs(
             Json(json!({
                 "ok": true,
                 "source": source,
-                "available_sources": ["core"],
+                "available_sources": AVAILABLE_LOG_SOURCES,
                 "log_level": state.config.server.log_level,
                 "capacity": DEFAULT_LOG_BUFFER_CAPACITY,
                 "total_buffered": total_buffered,
@@ -1375,7 +1377,7 @@ async fn handle_logs(
         Json(json!({
             "ok": true,
             "source": source,
-            "available_sources": ["core"],
+            "available_sources": AVAILABLE_LOG_SOURCES,
             "log_level": state.config.server.log_level,
             "capacity": snap.capacity,
             "total_buffered": snap.total_buffered,
@@ -1417,7 +1419,7 @@ async fn handle_logs_stream(
         let entries = filter_log_entries(all.iter(), &filter, DEFAULT_LOG_BUFFER_CAPACITY);
         let initial_payload = json!({
             "source": source,
-            "available_sources": ["core"],
+            "available_sources": AVAILABLE_LOG_SOURCES,
             "log_level": state.config.server.log_level,
             "capacity": DEFAULT_LOG_BUFFER_CAPACITY,
             "total_buffered": total_buffered,
@@ -1451,7 +1453,7 @@ async fn handle_logs_stream(
     let initial_last_seq = snap.latest_seq;
     let initial_payload = json!({
         "source": source,
-        "available_sources": ["core"],
+        "available_sources": AVAILABLE_LOG_SOURCES,
         "log_level": state.config.server.log_level,
         "capacity": snap.capacity,
         "total_buffered": snap.total_buffered,
@@ -1467,34 +1469,42 @@ async fn handle_logs_stream(
         )
     });
 
-    let live_stream = stream::unfold((rx, initial_last_seq), |(mut rx, mut last_seq)| async move {
-        loop {
-            match rx.recv().await {
-                Ok(entry) => {
-                    if entry.seq <= last_seq {
-                        continue;
+    let stream_source = source.clone();
+    let live_stream = stream::unfold(
+        (rx, initial_last_seq, stream_source),
+        |(mut rx, mut last_seq, stream_source)| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(entry) => {
+                        if entry.seq <= last_seq {
+                            continue;
+                        }
+                        if !entry.source.eq_ignore_ascii_case(&stream_source) {
+                            continue;
+                        }
+                        last_seq = entry.seq;
+                        let data =
+                            serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string());
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().event("log").data(data)),
+                            (rx, last_seq, stream_source),
+                        ));
                     }
-                    last_seq = entry.seq;
-                    let data = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string());
-                    return Some((
-                        Ok::<Event, Infallible>(Event::default().event("log").data(data)),
-                        (rx, last_seq),
-                    ));
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        return Some((
+                            Ok::<Event, Infallible>(
+                                Event::default()
+                                    .event("lagged")
+                                    .data(json!({ "skipped": skipped }).to_string()),
+                            ),
+                            (rx, last_seq, stream_source),
+                        ));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    return Some((
-                        Ok::<Event, Infallible>(
-                            Event::default()
-                                .event("lagged")
-                                .data(json!({ "skipped": skipped }).to_string()),
-                        ),
-                        (rx, last_seq),
-                    ));
-                }
-                Err(broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
 
     let combined = futures_util::StreamExt::chain(initial_stream, live_stream);
     (
@@ -1571,7 +1581,7 @@ async fn handle_voice_mode(
 
     let mode = match req.mode.trim() {
         "local" => VoicePipelineMode::Local,
-        "codex_realtime" => VoicePipelineMode::CodexRealtime,
+        "realtime" | "codex_realtime" | "codex-realtime" => VoicePipelineMode::Realtime,
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -3393,7 +3403,7 @@ async fn handle_loudness_leveling(
     }
 }
 
-// --- Codex Device Auth Admin API ---
+// --- OpenCode Status Admin API ---
 
 fn merge_ok(ok: bool, snap: Value) -> Value {
     let mut obj = match snap {
@@ -3404,54 +3414,16 @@ fn merge_ok(ok: bool, snap: Value) -> Value {
     Value::Object(obj)
 }
 
-async fn handle_codex_login_start(State(state): State<ServerAppState>) -> Response {
-    let auth_opt = state.codex_auth.read().await.clone();
-    let Some(auth) = auth_opt else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(json!({ "ok": false, "error": "codex_auth_unavailable" })),
-        )
-            .into_response();
-    };
-    let snap = auth.start(Duration::from_secs(3)).await;
-    let ok = snap.status != "failed";
-    let body = merge_ok(ok, serde_json::to_value(snap).unwrap_or_else(|_| json!({})));
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(body),
-    )
-        .into_response()
-}
-
-async fn handle_codex_login_cancel(State(state): State<ServerAppState>) -> Response {
-    let auth_opt = state.codex_auth.read().await.clone();
-    let Some(auth) = auth_opt else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(json!({ "ok": false, "error": "codex_auth_unavailable" })),
-        )
-            .into_response();
-    };
-    let snap = auth.cancel().await;
-    let body = merge_ok(true, serde_json::to_value(snap).unwrap_or_else(|_| json!({})));
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(body),
-    )
-        .into_response()
-}
-
-async fn handle_codex_login_status(State(state): State<ServerAppState>) -> Response {
-    let auth_opt = state.codex_auth.read().await.clone();
-    let snap = match auth_opt {
-        Some(auth) => auth.snapshot().await,
-        None => state.state_store.get_codex_auth_flow(),
-    };
-    let body = merge_ok(true, serde_json::to_value(snap).unwrap_or_else(|_| json!({})));
+async fn handle_opencode_status(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+) -> Response {
+    let snap = state.state_store.snapshot(
+        q.demo.as_deref(),
+        Some(state.config.to_public_value()),
+        !state.config.server.admin_token.is_empty(),
+    );
+    let body = merge_ok(true, snap["opencode"].clone());
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -3985,7 +3957,7 @@ fn skills_error_response(err: SkillsError) -> Response {
         .into_response()
 }
 
-async fn build_codex_reload_status(state: &ServerAppState) -> CodexReloadStatus {
+async fn build_opencode_reload_status(state: &ServerAppState) -> OpenCodeReloadStatus {
     let fsm = state.dialogue_fsm.read().await.clone();
     let (fsm_state, is_busy, realtime_active) = if let Some(f) = fsm.as_ref() {
         let st = f.state();
@@ -4005,7 +3977,7 @@ async fn build_codex_reload_status(state: &ServerAppState) -> CodexReloadStatus 
         .map(|m| m.list_tasks(false).len())
         .unwrap_or(0);
 
-    CodexReloadStatus {
+    OpenCodeReloadStatus {
         fsm_state,
         is_busy,
         realtime_active,
@@ -4016,9 +3988,9 @@ async fn build_codex_reload_status(state: &ServerAppState) -> CodexReloadStatus 
 }
 
 async fn handle_skills_list(State(state): State<ServerAppState>) -> Response {
-    let codex_status = build_codex_reload_status(&state).await;
+    let opencode_status = build_opencode_reload_status(&state).await;
     let mgr = Arc::clone(&state.skills_manager);
-    match tokio::task::spawn_blocking(move || mgr.list_skills_tree(codex_status)).await {
+    match tokio::task::spawn_blocking(move || mgr.list_skills_tree(opencode_status)).await {
         Ok(tree) => (
             StatusCode::OK,
             [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -4097,8 +4069,8 @@ async fn handle_skills_delete_file(
     }
 }
 
-async fn handle_codex_reload_status(State(state): State<ServerAppState>) -> Response {
-    let status = build_codex_reload_status(&state).await;
+async fn handle_opencode_reload_status(State(state): State<ServerAppState>) -> Response {
+    let status = build_opencode_reload_status(&state).await;
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -4107,22 +4079,29 @@ async fn handle_codex_reload_status(State(state): State<ServerAppState>) -> Resp
         .into_response()
 }
 
-async fn handle_codex_reload(State(state): State<ServerAppState>) -> Response {
+async fn handle_opencode_reload(State(state): State<ServerAppState>) -> Response {
     let _reload_guard = state.skills_manager.reload_lock().lock().await;
     let started_at = std::time::Instant::now();
 
     let mut warnings = state.skills_manager.validate_all_for_reload();
+    if let Err(err) = sync_to_opencode_home(
+        &state.config.opencode.opencode_home,
+        &state.config.opencode.skills_dir,
+    ) {
+        warnings.push(format!("skills_sync_warning: {err}"));
+    }
+
     let fsm = state.dialogue_fsm.read().await.clone();
-    let codex = match state.codex_client.read().await.clone() {
+    let opencode = match state.opencode_client.read().await.clone() {
         Some(c) => Some(c),
-        None => fsm.as_ref().map(|f| Arc::clone(f.codex_client())),
+        None => fsm.as_ref().map(|f| Arc::clone(f.opencode_client())),
     };
 
-    let Some(codex) = codex else {
+    let Some(opencode) = opencode else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(CodexReloadResponse {
+            Json(OpenCodeReloadResponse {
                 ok: false,
                 skills_verified: false,
                 duration_ms: started_at.elapsed().as_millis() as u64,
@@ -4131,17 +4110,17 @@ async fn handle_codex_reload(State(state): State<ServerAppState>) -> Response {
                 thread_reset: false,
                 realtime_reset: false,
                 reloaded_at: chrono::Utc::now().to_rfc3339(),
-                error: Some("codex_client_unavailable".to_string()),
+                error: Some("opencode_client_unavailable".to_string()),
             }),
         )
             .into_response();
     };
 
-    if let Err(err) = codex.reconnect().await {
+    if let Err(err) = opencode.reconnect().await {
         return (
             StatusCode::BAD_GATEWAY,
             [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(CodexReloadResponse {
+            Json(OpenCodeReloadResponse {
                 ok: false,
                 skills_verified: false,
                 duration_ms: started_at.elapsed().as_millis() as u64,
@@ -4150,14 +4129,14 @@ async fn handle_codex_reload(State(state): State<ServerAppState>) -> Response {
                 thread_reset: false,
                 realtime_reset: false,
                 reloaded_at: chrono::Utc::now().to_rfc3339(),
-                error: Some(format!("codex_reconnect_failed: {err}")),
+                error: Some(format!("opencode_reconnect_failed: {err}")),
             }),
         )
             .into_response();
     }
 
-    let (loaded_skills, skills_verified, verify_error) = match codex.list_skills(true).await {
-        Ok(val) => (parse_codex_skills_list_response(&val), true, None),
+    let (loaded_skills, skills_verified, verify_error) = match opencode.list_skills().await {
+        Ok(val) => (parse_opencode_skills_list_response(&val), true, None),
         Err(err) => {
             let msg = format!("skills_list_verification_failed: {err}");
             warnings.push(msg.clone());
@@ -4178,7 +4157,7 @@ async fn handle_codex_reload(State(state): State<ServerAppState>) -> Response {
         return (
             StatusCode::BAD_GATEWAY,
             [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(CodexReloadResponse {
+            Json(OpenCodeReloadResponse {
                 ok: false,
                 skills_verified: false,
                 duration_ms: started_at.elapsed().as_millis() as u64,
@@ -4198,7 +4177,7 @@ async fn handle_codex_reload(State(state): State<ServerAppState>) -> Response {
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(CodexReloadResponse {
+        Json(OpenCodeReloadResponse {
             ok: true,
             skills_verified: true,
             duration_ms: started_at.elapsed().as_millis() as u64,
@@ -4283,7 +4262,7 @@ async fn handle_browser_select(
     )
     .await;
     if resp.status().is_success() {
-        reset_playwright_cli_sessions(&state.config.codex.workdir).await;
+        reset_playwright_cli_sessions(&state.config.opencode.workdir).await;
     }
     resp
 }
@@ -4303,7 +4282,7 @@ async fn handle_browser_restart(
     let token = state.config.server.admin_token.expose();
     let resp = proxy_bridge_json(&state.http_client, Method::POST, &url, None, token).await;
     if resp.status().is_success() {
-        reset_playwright_cli_sessions(&state.config.codex.workdir).await;
+        reset_playwright_cli_sessions(&state.config.opencode.workdir).await;
     }
     resp
 }
@@ -6368,7 +6347,7 @@ mod tests {
     async fn test_voice_mode_api_persistence_and_fallback_reset() {
         use axum::body::to_bytes;
         use tower::ServiceExt;
-        use crate::codex::rpc_client::CodexRpcClient;
+        use crate::opencode::client::OpenCodeClient;
         use crate::config::{load_voice_settings, VoiceSettings};
         use crate::dialogue::fsm::{DialogueFsm, StationBridge};
         use crate::ml_client::MockMlClient;
@@ -6405,12 +6384,12 @@ mod tests {
 
         let srv = Arc::new(EngramHttpServer::new(cfg.clone(), store.clone()));
         let ml = Arc::new(MockMlClient::from_voice_config(&cfg.voice));
-        let codex = CodexRpcClient::new(cfg.codex.clone(), Some(store.clone()), None);
+        let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(store.clone()), None);
         let fsm = DialogueFsm::new(
             cfg.dialogue.clone(),
             store.clone(),
             ml,
-            codex,
+            opencode,
             Arc::new(NoopStation),
             srv.clips(),
             None,
@@ -6430,7 +6409,7 @@ mod tests {
                     .uri("/api/voice/mode")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"mode":"codex_realtime"}"#))
+                    .body(Body::from(r#"{"mode":"realtime"}"#))
                     .unwrap(),
             )
             .await
@@ -6439,12 +6418,12 @@ mod tests {
         let body: Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ok"], true);
-        assert_eq!(body["voice"]["pipeline_mode"], "codex_realtime");
+        assert_eq!(body["voice"]["pipeline_mode"], "realtime");
         assert_eq!(body["voice"]["realtime_status"], "inactive");
         assert!(body["voice"]["realtime_last_fallback_reason"].is_null());
 
         let persisted = load_voice_settings(&voice_settings_path, VoiceSettings::default());
-        assert_eq!(persisted.pipeline_mode, VoicePipelineMode::CodexRealtime);
+        assert_eq!(persisted.pipeline_mode, VoicePipelineMode::Realtime);
     }
 
     #[tokio::test]
@@ -7038,10 +7017,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_skills_crud_validation_and_codex_reload_api() {
+    async fn test_skills_crud_validation_and_opencode_reload_api() {
         use axum::body::to_bytes;
         use tower::ServiceExt;
-        use crate::codex::rpc_client::CodexRpcClient;
+        use crate::opencode::client::OpenCodeClient;
         use crate::dialogue::fsm::{DialogueFsm, StationBridge};
         use crate::ml_client::MockMlClient;
         use crate::skills::MAX_SKILL_FILE_BYTES;
@@ -7052,9 +7031,9 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.server.admin_token = crate::config::SecretString::secret("secret-token");
-        cfg.codex.skills_dir = skills_dir.clone();
-        cfg.codex.mock_mode = true;
-        cfg.codex.codex_home = tmp.path().join("codex");
+        cfg.opencode.skills_dir = skills_dir.clone();
+        cfg.opencode.mock_mode = true;
+        cfg.opencode.opencode_home = tmp.path().join("opencode");
 
         struct NoopStation;
         #[async_trait::async_trait]
@@ -7076,8 +7055,8 @@ mod tests {
         let state = StateStore::new(false);
         let srv = EngramHttpServer::new(cfg.clone(), state.clone());
 
-        let codex = CodexRpcClient::new(cfg.codex.clone(), Some(state.clone()), None);
-        codex.start().await.unwrap();
+        let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(state.clone()), None);
+        opencode.start().await.unwrap();
         let ml: Arc<dyn crate::ml_client::MlBackend> =
             Arc::new(MockMlClient::from_voice_config(&cfg.voice));
         let station: Arc<dyn StationBridge> = Arc::new(NoopStation);
@@ -7085,7 +7064,7 @@ mod tests {
             cfg.dialogue.clone(),
             state.clone(),
             ml,
-            Arc::clone(&codex),
+            Arc::clone(&opencode),
             station,
             srv.clips(),
             None,
@@ -7096,7 +7075,7 @@ mod tests {
         .await;
         fsm.configure_skills_dir(skills_dir.clone());
         srv.set_dialogue_fsm(Arc::clone(&fsm)).await;
-        srv.set_codex_client(Arc::clone(&codex)).await;
+        srv.set_opencode_client(Arc::clone(&opencode)).await;
 
         let app = srv.build_admin_router();
 
@@ -7235,12 +7214,12 @@ mod tests {
             .unwrap();
         assert_eq!(del_main.status(), StatusCode::FORBIDDEN);
 
-        // 7. GET /api/codex/reload-status -> reload_recommended: true
+        // 7. GET /api/opencode/reload-status -> reload_recommended: true
         let status_resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/codex/reload-status")
+                    .uri("/api/opencode/reload-status")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .body(Body::empty())
                     .unwrap(),
@@ -7254,13 +7233,35 @@ mod tests {
         assert_eq!(status_json["reload_recommended"], true);
         assert_eq!(status_json["is_busy"], false);
 
-        // 8. POST /api/codex/reload -> ok: true, clears reload_recommended
+        // 7b. GET /api/opencode/status -> exposes OpenCode metadata expected by Web UI
+        let oc_status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/opencode/status")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oc_status_resp.status(), StatusCode::OK);
+        let oc_status_json: Value =
+            serde_json::from_slice(&to_bytes(oc_status_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(oc_status_json["ok"], true);
+        assert_eq!(oc_status_json["connected"], true);
+        assert_eq!(oc_status_json["provider"], cfg.opencode.provider);
+        assert_eq!(oc_status_json["working_model"], cfg.opencode.working_model);
+        assert_eq!(oc_status_json["realtime_model"], cfg.voice.realtime_model);
+
+        // 8. POST /api/opencode/reload -> ok: true, clears reload_recommended
         let reload_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/codex/reload")
+                    .uri("/api/opencode/reload")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .body(Body::empty())
                     .unwrap(),
@@ -7294,86 +7295,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_codex_reload_fails_when_skills_list_verification_fails() {
+    async fn test_opencode_reload_fails_when_skills_list_verification_fails() {
         use axum::body::to_bytes;
         use tower::ServiceExt;
-        use crate::codex::rpc_client::{CodexRpcClient, CodexTransport};
+        use crate::opencode::client::{
+            ApprovalDecision, OpenCodeBackend, OpenCodeClient, OpenCodeServerInfo,
+            OpenCodeSseEvent, PromptOptions,
+        };
 
-        struct FailingSkillsListTransport {
-            inbound_tx: tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Option<Value>>>>,
-            inbound_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Option<Value>>>>,
-        }
-        impl FailingSkillsListTransport {
-            fn new() -> Self {
-                Self {
-                    inbound_tx: tokio::sync::Mutex::new(None),
-                    inbound_rx: tokio::sync::Mutex::new(None),
-                }
-            }
-        }
+        struct FailingSkillsListBackend;
         #[async_trait::async_trait]
-        impl CodexTransport for FailingSkillsListTransport {
-            async fn start(&self) -> anyhow::Result<()> {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                *self.inbound_tx.lock().await = Some(tx);
-                *self.inbound_rx.lock().await = Some(rx);
+        impl OpenCodeBackend for FailingSkillsListBackend {
+            async fn start(&self) -> anyhow::Result<OpenCodeServerInfo> {
+                self.info().await
+            }
+            async fn stop(&self) -> anyhow::Result<()> {
                 Ok(())
             }
-            async fn send(&self, payload: Value) -> anyhow::Result<()> {
-                let method = payload.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                let Some(id) = payload.get("id").cloned() else {
-                    return Ok(());
-                };
-                let msg = match method {
-                    "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": { "codexHome": "/tmp/mock" } }),
-                    "account/read" => json!({ "jsonrpc": "2.0", "id": id, "result": { "account": { "type": "chatgpt" } } }),
-                    "skills/list" => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32000, "message": "skills/list failed" }
-                    }),
-                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-                };
-                if let Some(tx) = self.inbound_tx.lock().await.as_ref() {
-                    let _ = tx.send(Some(msg));
-                }
+            async fn info(&self) -> anyhow::Result<OpenCodeServerInfo> {
+                Ok(OpenCodeServerInfo {
+                    version: Some("mock-v2".to_string()),
+                    directory: None,
+                    raw: json!({}),
+                })
+            }
+            async fn create_session(
+                &self,
+                _title: Option<&str>,
+                _cwd: Option<&str>,
+                _system: Option<&str>,
+            ) -> anyhow::Result<String> {
+                Ok("ses_fail_skills".to_string())
+            }
+            async fn get_session(&self, session_id: &str) -> anyhow::Result<Value> {
+                Ok(json!({ "id": session_id }))
+            }
+            async fn delete_session(&self, _session_id: &str) -> anyhow::Result<()> {
                 Ok(())
             }
-            async fn receive(&self) -> anyhow::Result<Option<Value>> {
-                let mut g = self.inbound_rx.lock().await;
-                if let Some(rx) = g.as_mut() {
-                    Ok(rx.recv().await.flatten())
-                } else {
-                    Ok(None)
-                }
+            async fn list_messages(&self, _session_id: &str) -> anyhow::Result<Vec<Value>> {
+                Ok(Vec::new())
             }
-            async fn close(&self) -> anyhow::Result<()> {
-                if let Some(tx) = self.inbound_tx.lock().await.take() {
-                    let _ = tx.send(None);
-                }
-                Ok(())
+            async fn prompt(
+                &self,
+                _session_id: &str,
+                _text: &str,
+                _opts: PromptOptions,
+            ) -> anyhow::Result<String> {
+                Ok("turn_1".to_string())
+            }
+            async fn interrupt(&self, _session_id: &str) -> anyhow::Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn compact(&self, _session_id: &str) -> anyhow::Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn reply_permission(
+                &self,
+                _session_id: &str,
+                _request_id: &str,
+                _decision: &ApprovalDecision,
+            ) -> anyhow::Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn reply_form(
+                &self,
+                _session_id: &str,
+                _request_id: &str,
+                _answers: &HashMap<String, Vec<String>>,
+            ) -> anyhow::Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_skills(&self) -> anyhow::Result<Value> {
+                anyhow::bail!("skills/list failed")
+            }
+            async fn subscribe_events(
+                &self,
+            ) -> anyhow::Result<tokio::sync::mpsc::UnboundedReceiver<OpenCodeSseEvent>> {
+                let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                Ok(rx)
             }
         }
 
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = AppConfig::default();
         cfg.server.admin_token = crate::config::SecretString::secret("secret-token");
-        cfg.codex.skills_dir = tmp.path().join("skills");
-        std::fs::create_dir_all(&cfg.codex.skills_dir).unwrap();
+        cfg.opencode.skills_dir = tmp.path().join("skills");
+        cfg.opencode.opencode_home = tmp.path().join("opencode");
+        std::fs::create_dir_all(&cfg.opencode.skills_dir).unwrap();
 
         let state = StateStore::new(false);
         let srv = EngramHttpServer::new(cfg.clone(), state.clone());
-        let transport: Arc<dyn CodexTransport> = Arc::new(FailingSkillsListTransport::new());
-        let codex = CodexRpcClient::new(cfg.codex.clone(), Some(state), Some(transport));
-        codex.start().await.unwrap();
-        srv.set_codex_client(codex).await;
+        let backend: Arc<dyn OpenCodeBackend> = Arc::new(FailingSkillsListBackend);
+        let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(state), Some(backend));
+        opencode.start().await.unwrap();
+        srv.set_opencode_client(opencode).await;
 
         let app = srv.build_admin_router();
         let resp = app
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/codex/reload")
+                    .uri("/api/opencode/reload")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .body(Body::empty())
                     .unwrap(),
@@ -7475,7 +7498,7 @@ mod tests {
         let buf = LogBuffer::new(32);
         buf.push("INFO", "engram_core::fsm", "core", "wake word".into());
         buf.push("WARN", "engram_core::media", "core", "ducking retry".into());
-        buf.push("ERROR", "engram_core::codex", "core", "rpc disconnect".into());
+        buf.push("ERROR", "engram_core::opencode", "core", "sse disconnect".into());
 
         let srv = EngramHttpServer::with_log_buffer(cfg, StateStore::new(false), buf);
 

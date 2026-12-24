@@ -1031,15 +1031,7 @@ impl QdrantMemoryStore {
         };
 
         let body = if !clean_body.is_empty() {
-            if let Some(ex) = &existing {
-                if group == "topic" && !ex.body.is_empty() && ex.body != clean_body {
-                    clean_body
-                } else {
-                    clean_body
-                }
-            } else {
-                clean_body
-            }
+            clean_body
         } else if let Some(ex) = &existing {
             ex.body.clone()
         } else {

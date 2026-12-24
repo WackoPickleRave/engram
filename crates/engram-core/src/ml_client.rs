@@ -341,8 +341,8 @@ impl MockMlClient {
     fn score_rms(frame: &[u8]) -> f64 {
         let mut sum_sq = 0.0f64;
         let mut count = 0usize;
-        for chunk in frame.chunks_exact(2) {
-            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+        for &chunk in frame.as_chunks::<2>().0 {
+            let s = i16::from_le_bytes(chunk) as f64 / 32768.0;
             sum_sq += s * s;
             count += 1;
         }

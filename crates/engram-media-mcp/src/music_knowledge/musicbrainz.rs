@@ -232,7 +232,7 @@ impl MusicBrainzClient {
                 }
             }
         }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         Ok(scored.into_iter().map(|(_, s)| s).collect())
     }
 
@@ -609,10 +609,10 @@ fn parse_artist_relations(v: &Value, self_name: &str) -> ArtistRelations {
                     rels.collaborators.push(target_name.to_string());
                 }
             }
-            "subgroup" | "is person" | "tribute" | "parent" | "supporting musician" => {
-                if seen_related.insert(key) && rels.related_projects.len() < 8 {
-                    rels.related_projects.push(target_name.to_string());
-                }
+            "subgroup" | "is person" | "tribute" | "parent" | "supporting musician"
+                if rels.related_projects.len() < 8 && seen_related.insert(key.clone()) =>
+            {
+                rels.related_projects.push(target_name.to_string());
             }
             _ => {}
         }

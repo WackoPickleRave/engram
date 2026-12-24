@@ -1,5 +1,5 @@
 pub mod cast;
-pub mod codex;
+pub mod opencode;
 pub mod config;
 pub mod dialogue;
 pub mod http_server;

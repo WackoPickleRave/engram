@@ -790,7 +790,7 @@ fn replace_curated_latin_terms(input: &str) -> String {
 
     let single_re = SINGLE_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(WiFi|ENGRAM|Docker|YouTube|Bluetooth|Telegram|HTTPS|HTTP|API|URL|CPU|RAM|SSD|GPS|VPN|AI|TTS|STT|USB|HDMI|MP3|WAV|iOS|macOS|Linux|GitHub|OpenAI|ChatGPT|Codex|Python|Rust|LED|IP|DNS|SSH|JSON|SQL|MCP|CLI|GPU|NPU|ARM64|ARM|Silero|GigaAM|Pulsar)\b",
+            r"(?i)\b(WiFi|ENGRAM|Docker|YouTube|Bluetooth|Telegram|HTTPS|HTTP|API|URL|CPU|RAM|SSD|GPS|VPN|AI|TTS|STT|USB|HDMI|MP3|WAV|iOS|macOS|Linux|GitHub|OpenAI|ChatGPT|OpenCode|Qwen|Python|Rust|LED|IP|DNS|SSH|JSON|SQL|MCP|CLI|GPU|NPU|ARM64|ARM|Silero|GigaAM|Pulsar)\b",
         )
         .unwrap()
     });
@@ -825,7 +825,8 @@ fn replace_curated_latin_terms(input: &str) -> String {
             "github" => "гитхаб",
             "openai" => "оупен эй ай",
             "chatgpt" => "чат джи пи ти",
-            "codex" => "кодекс",
+            "opencode" => "оупен код",
+            "qwen" => "квен",
             "python" => "пайтон",
             "rust" => "раст",
             "led" => "лэд",

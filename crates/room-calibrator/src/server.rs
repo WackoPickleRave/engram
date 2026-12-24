@@ -195,7 +195,7 @@ struct LedStreamGuard(Arc<AtomicUsize>);
 impl LedStreamGuard {
     fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
         counter
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |curr| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |curr| {
                 if curr < MAX_LED_STREAM_CLIENTS {
                     Some(curr + 1)
                 } else {

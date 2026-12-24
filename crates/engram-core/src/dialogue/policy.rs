@@ -403,7 +403,7 @@ impl DialogueContinuationPolicy {
         session: &DialogueSessionState,
         is_local_command: bool,
     ) -> ContinuationDecision {
-        // In CodexRealtime we don't have full assistant text on the first audio chunk.
+        // In VoicePipelineMode::Realtime we don't have full assistant text on the first audio chunk.
         // Assume InformativeAnswer unless hard overrides already force CLOSE.
         self.decide_post_turn(
             user_act,
@@ -622,9 +622,9 @@ impl DialogueDirectiveFilter {
         }
 
         for &(tag, dir) in &Self::TAGS {
-            if trimmed_leading.starts_with(tag) {
+            if let Some(rest) = trimmed_leading.strip_prefix(tag) {
                 self.directive = Some(dir);
-                let rest = trimmed_leading[tag.len()..].to_string();
+                let rest = rest.to_string();
                 self.buf.clear();
                 let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n']);
                 if trimmed.is_empty() {
@@ -692,38 +692,30 @@ impl ChoiceBlockFilter {
             return String::new();
         }
         let mut visible = String::new();
-        let rest = chunk;
 
-        while !rest.is_empty() {
-            if self.in_block {
-                self.block_buf.push_str(rest);
-                if let Some(end_idx) = self.block_buf.find(Self::CLOSE_TAG) {
-                    let json_part = self.block_buf[..end_idx].trim().to_string();
-                    let trailing = self.block_buf[end_idx + Self::CLOSE_TAG.len()..].to_string();
-                    self.block_buf.clear();
-                    self.in_block = false;
-                    if let Some(parsed) = Self::parse_choices_json(&json_part) {
-                        self.choices = Some(parsed);
-                    }
-                    if !trailing.is_empty() {
-                        let more = self.push(&trailing);
-                        visible.push_str(&more);
-                    }
+        if self.in_block {
+            self.block_buf.push_str(chunk);
+            if let Some(end_idx) = self.block_buf.find(Self::CLOSE_TAG) {
+                let json_part = self.block_buf[..end_idx].trim().to_string();
+                let trailing = self.block_buf[end_idx + Self::CLOSE_TAG.len()..].to_string();
+                self.block_buf.clear();
+                self.in_block = false;
+                if let Some(parsed) = Self::parse_choices_json(&json_part) {
+                    self.choices = Some(parsed);
                 }
-                break;
+                if !trailing.is_empty() {
+                    let more = self.push(&trailing);
+                    visible.push_str(&more);
+                }
             }
-
-            if !self.pending.is_empty() {
-                self.pending.push_str(rest);
-                let pending = std::mem::take(&mut self.pending);
-                let out = self.process_plain(&pending);
-                visible.push_str(&out);
-                break;
-            }
-
-            let out = self.process_plain(rest);
+        } else if !self.pending.is_empty() {
+            self.pending.push_str(chunk);
+            let pending = std::mem::take(&mut self.pending);
+            let out = self.process_plain(&pending);
             visible.push_str(&out);
-            break;
+        } else {
+            let out = self.process_plain(chunk);
+            visible.push_str(&out);
         }
 
         visible
@@ -748,9 +740,9 @@ impl ChoiceBlockFilter {
             visible.push_str(&slice[..pos]);
             let after = &slice[pos..];
 
-            if after.starts_with(Self::OPEN_TAG) {
+            if let Some(after_tag) = after.strip_prefix(Self::OPEN_TAG) {
                 self.in_block = true;
-                slice = &after[Self::OPEN_TAG.len()..];
+                slice = after_tag;
             } else if Self::OPEN_TAG.starts_with(after) {
                 self.pending.push_str(after);
                 break;

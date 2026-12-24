@@ -509,10 +509,10 @@ pub fn parse_and_validate_frontmatter(content: &str) -> FrontmatterValidation {
 
 fn unquote_yaml_scalar(raw: &str) -> String {
     let s = raw.trim();
-    if s.len() >= 2 {
-        if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-            return s[1..s.len() - 1].to_string();
-        }
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        return s[1..s.len() - 1].to_string();
     }
     s.to_string()
 }

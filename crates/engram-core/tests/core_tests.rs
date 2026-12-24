@@ -4,19 +4,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use engram_core::codex::auth_flow::{
-    extract_user_code, extract_verification_url, sanitize_safe_error, CodexDeviceAuthManager,
-    DEMO_USER_CODE, DEMO_VERIFICATION_URL,
-};
-use engram_core::codex::rpc_client::{
-    ApprovalDecision, CodexApprovalRequest, CodexRpcClient, CodexTransport, StdioCodexTransport,
-};
-use engram_core::codex::task_manager::BackgroundTaskManager;
 use engram_core::config::{
-    render_codex_config_toml, render_playwright_cli_config, AppConfig, CodexConfig, DialogueConfig,
-    MlWorkerConfig, VoiceConfig,
+    render_opencode_config_json, render_playwright_cli_config, AppConfig, DialogueConfig,
+    MlWorkerConfig, OpenCodeConfig, VoiceConfig,
 };
-use engram_core::skills::seed_skills_dir;
 use engram_core::dialogue::chunker::SentenceChunker;
 use engram_core::dialogue::fsm::{AudioClipPublisher, DialogueFsm, FsmState, StationBridge};
 use engram_core::dialogue::local_commands::{classify_approval_utterance, match_local_command};
@@ -27,21 +18,29 @@ use engram_core::ml_client::{
     HttpMlClient, MlBackend, MlReadyzResponse, MlSttHealth, MlTtsHealth, MlVadHealth, SttResult,
     TtsAudio, VadDecision, VadState,
 };
+use engram_core::opencode::client::{
+    ApprovalDecision, OpenCodeApprovalRequest, OpenCodeBackend, OpenCodeClient, OpenCodeServerInfo,
+    OpenCodeSseEvent, PromptOptions,
+};
+use engram_core::opencode::task_manager::BackgroundTaskManager;
+use engram_core::skills::{seed_skills_dir, sync_to_opencode_home};
 use engram_core::state::StateStore;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex, Notify};
 
 // =========================================================================
-// 1. Config Redaction, Validation & Atomic Codex Config Rendering
+// 1. Config Redaction, Validation & Atomic OpenCode Config Rendering
 // =========================================================================
 
 #[test]
-fn test_config_redaction_validation_and_toml_render() {
+fn test_config_redaction_validation_and_opencode_json_render() {
     let env: HashMap<String, String> = [
         ("STATION_IP", "192.0.2.55"),
         ("STATION_MAC", "11:22:33:44:55:66"),
         ("STATION_ESPHOME_NOISE_PSK", "super-secret-noise-psk-12345"),
-        ("CODEX_WS_BEARER_TOKEN", "bearer-secret-xyz"),
+        ("OPENCODE_API_KEY", "sk-dashscope-super-secret-xyz"),
+        ("OPENCODE_SERVER_PASSWORD", "opencode-server-secret-pass"),
         ("MUSIC_ASSISTANT_TOKEN", "ma-secret-token-999"),
         ("ENGRAM_ADMIN_TOKEN", "admin-secret-token-777"),
         ("ENGRAM_TTS_HTTP_PORT", "18095"),
@@ -58,7 +57,8 @@ fn test_config_redaction_validation_and_toml_render() {
         "192.0.2.55",
         "11:22:33:44:55:66",
         "super-secret-noise-psk-12345",
-        "bearer-secret-xyz",
+        "sk-dashscope-super-secret-xyz",
+        "opencode-server-secret-pass",
         "ma-secret-token-999",
         "admin-secret-token-777",
     ] {
@@ -84,51 +84,55 @@ fn test_config_redaction_validation_and_toml_render() {
     )]));
     assert!(!placeholder_cfg.station.is_configured());
 
-    // Atomic codex config render never touches auth.json
+    // Atomic opencode.json render never leaks raw secrets
     let tmp = tempfile::tempdir().unwrap();
-    let out = tmp.path().join("codex_home/config.toml");
-    let auth_json = tmp.path().join("codex_home/auth.json");
-    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
-    std::fs::write(&auth_json, r#"{"token":"keep-me"}"#).unwrap();
-    let real_tpl = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../core/config/codex_config.toml.template");
-    let rendered = render_codex_config_toml(&real_tpl, &out, &env).unwrap();
+    let opencode_home = tmp.path().join("opencode_home");
+    let out = opencode_home.join("opencode.json");
+    let rendered = render_opencode_config_json(&cfg_valid.opencode, &out, &env2).unwrap();
     assert!(rendered);
     let content = std::fs::read_to_string(&out).unwrap();
-    assert!(content.contains(r#"approval_policy = "never""#));
-    assert!(content.contains(r#"sandbox_mode = "danger-full-access""#));
-    assert!(content.contains("http://127.0.0.1:8099"));
-    assert!(content.contains("[sandbox_workspace_write]"));
-    assert!(content.contains("network_access = true"));
-    assert!(!content.contains("[mcp_servers.playwright]"));
-    assert!(!content.contains("playwright-mcp"));
+    assert!(!content.contains("sk-dashscope-super-secret-xyz"));
+    assert!(!content.contains("opencode-server-secret-pass"));
+    assert!(!content.contains("ma-secret-token-999"));
+    assert!(!content.contains("admin-secret-token-777"));
+    let doc: Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(doc["model"], "qwen/qwen3.8-omni-flash");
     assert_eq!(
-        std::fs::read_to_string(&auth_json).unwrap(),
-        r#"{"token":"keep-me"}"#
+        doc["providers"]["qwen"]["settings"]["apiKey"],
+        "{env:OPENCODE_PROVIDER_API_KEY}"
     );
+    assert!(doc["providers"]["qwen"]["models"]["qwen3.8-omni-flash-notools"].is_object());
+    assert_eq!(doc["permissions"][0]["effect"], "allow");
+    assert_eq!(
+        doc["mcp"]["servers"]["engram-media"]["environment"]["ENGRAM_CORE_INTERNAL_URL"],
+        "http://127.0.0.1:8099"
+    );
+    assert!(doc["mcp"]["servers"]["engram-tasks"].is_object());
+    assert!(doc["mcp"]["servers"]["engram-memory"].is_object());
+    assert!(doc["mcp"]["servers"].get("playwright").is_none());
 
-    // CODEX_APPROVAL_POLICY / CODEX_SANDBOX_MODE overrides and validation
-    let mut env_override = env.clone();
-    env_override.insert("CODEX_APPROVAL_POLICY".into(), "on-request".into());
-    env_override.insert("CODEX_SANDBOX_MODE".into(), "workspace-write".into());
-    assert!(render_codex_config_toml(&real_tpl, &out, &env_override).unwrap());
-    let override_content = std::fs::read_to_string(&out).unwrap();
-    assert!(override_content.contains(r#"approval_policy = "on-request""#));
-    assert!(override_content.contains(r#"sandbox_mode = "workspace-write""#));
-    assert!(override_content.contains("[sandbox_workspace_write]"));
-    assert!(override_content.contains("network_access = true"));
+    // Permission mode & transport validation
+    let mut env_ask = env2.clone();
+    env_ask.insert("OPENCODE_PERMISSION_MODE".into(), "ask".into());
+    let cfg_ask = AppConfig::load_from_map(&env_ask);
+    assert!(render_opencode_config_json(&cfg_ask.opencode, &out, &env_ask).unwrap());
+    let ask_doc: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(ask_doc["permissions"][0]["effect"], "ask");
 
-    let mut env_invalid = env.clone();
-    env_invalid.insert("CODEX_APPROVAL_POLICY".into(), "invalid-policy".into());
-    assert!(render_codex_config_toml(&real_tpl, &out, &env_invalid).is_err());
-    let invalid_cfg = AppConfig::load_from_map(&env_invalid);
+    let mut env_invalid_perm = env2.clone();
+    env_invalid_perm.insert("OPENCODE_PERMISSION_MODE".into(), "invalid-mode".into());
+    let invalid_cfg = AppConfig::load_from_map(&env_invalid_perm);
+    assert!(render_opencode_config_json(&invalid_cfg.opencode, &out, &env_invalid_perm).is_err());
     assert!(invalid_cfg.validate_runtime().is_err());
 
-    let mut env_invalid_sandbox = env.clone();
-    env_invalid_sandbox.insert("CODEX_SANDBOX_MODE".into(), "invalid-sandbox".into());
-    assert!(render_codex_config_toml(&real_tpl, &out, &env_invalid_sandbox).is_err());
-    let invalid_sandbox_cfg = AppConfig::load_from_map(&env_invalid_sandbox);
-    assert!(invalid_sandbox_cfg.validate_runtime().is_err());
+    let mut env_invalid_transport = env2.clone();
+    env_invalid_transport.insert("OPENCODE_TRANSPORT".into(), "stdio".into());
+    let invalid_transport_cfg = AppConfig::load_from_map(&env_invalid_transport);
+    assert!(
+        render_opencode_config_json(&invalid_transport_cfg.opencode, &out, &env_invalid_transport)
+            .is_err()
+    );
+    assert!(invalid_transport_cfg.validate_runtime().is_err());
 
     // Graceful fallback: PLAYWRIGHT_CLI_ENABLED=true without playwright-cli in PATH skips config
     let workdir = tmp.path().join("workspace");
@@ -169,21 +173,21 @@ fn test_config_redaction_validation_and_toml_render() {
     env_pw.insert("PLAYWRIGHT_CLI_ENABLED".into(), "false".into());
     assert!(!render_playwright_cli_config(&workdir, &env_pw).unwrap());
 
-    // Seed-only skill sync preserves user edits without touching auth.json
+    // Seed-only skill sync preserves user edits and mirrors cleanly to OpenCode home
     let skills_dir = tmp.path().join("skills");
     let user_skill = skills_dir.join("playwright-cli/SKILL.md");
     std::fs::create_dir_all(user_skill.parent().unwrap()).unwrap();
     std::fs::write(&user_skill, "user customized skill content").unwrap();
     let real_skills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/skills");
     seed_skills_dir(&[real_skills.as_path()], &skills_dir).unwrap();
-    // Seed-only must preserve existing user edits and not touch auth.json
     assert_eq!(
         std::fs::read_to_string(&user_skill).unwrap(),
         "user customized skill content"
     );
+    sync_to_opencode_home(&opencode_home, &skills_dir).unwrap();
     assert_eq!(
-        std::fs::read_to_string(&auth_json).unwrap(),
-        r#"{"token":"keep-me"}"#
+        std::fs::read_to_string(opencode_home.join("skills/playwright-cli/SKILL.md")).unwrap(),
+        "user customized skill content"
     );
 }
 
@@ -326,14 +330,14 @@ fn test_local_commands_and_approval_classifiers() {
 }
 
 // =========================================================================
-// Shared Mock Codex Transport for RPC, FSM & TaskManager tests
+// Shared Mock OpenCode Backend & Realtime WS Helpers
 // =========================================================================
 
-struct InMemoryMockCodexTransport {
-    tx_in: mpsc::UnboundedSender<Option<Value>>,
-    rx_in: Mutex<mpsc::UnboundedReceiver<Option<Value>>>,
+struct TestOpenCodeBackend {
+    event_tx: Mutex<Option<mpsc::UnboundedSender<OpenCodeSseEvent>>>,
+    event_rx: Mutex<Option<mpsc::UnboundedReceiver<OpenCodeSseEvent>>>,
     sent: Mutex<Vec<Value>>,
-    approval_decisions: Mutex<Vec<Value>>,
+    permission_replies: Mutex<Vec<Value>>,
     auto_reply: AtomicBool,
     thread_seq: AtomicUsize,
     turn_seq: AtomicUsize,
@@ -341,14 +345,14 @@ struct InMemoryMockCodexTransport {
     fail_start_turn: AtomicBool,
 }
 
-impl InMemoryMockCodexTransport {
+impl TestOpenCodeBackend {
     fn new(auto_reply: bool) -> Arc<Self> {
-        let (tx_in, rx_in) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         Arc::new(Self {
-            tx_in,
-            rx_in: Mutex::new(rx_in),
+            event_tx: Mutex::new(Some(tx)),
+            event_rx: Mutex::new(Some(rx)),
             sent: Mutex::new(Vec::new()),
-            approval_decisions: Mutex::new(Vec::new()),
+            permission_replies: Mutex::new(Vec::new()),
             auto_reply: AtomicBool::new(auto_reply),
             thread_seq: AtomicUsize::new(0),
             turn_seq: AtomicUsize::new(0),
@@ -357,137 +361,390 @@ impl InMemoryMockCodexTransport {
         })
     }
 
-    fn push_server_message(&self, msg: Value) {
-        let _ = self.tx_in.send(Some(msg));
-    }
-
-    async fn emit_delta(&self, thread_id: &str, turn_id: &str, delta: &str) {
-        self.push_server_message(json!({
-            "jsonrpc": "2.0",
-            "method": "item/agentMessage/delta",
-            "params": { "threadId": thread_id, "turnId": turn_id, "delta": delta }
-        }));
-    }
-
-    async fn emit_completed(&self, thread_id: &str, turn_id: &str, error: Option<&str>) {
-        let mut params = json!({ "threadId": thread_id, "turnId": turn_id });
-        if let Some(e) = error {
-            params["error"] = Value::String(e.to_string());
+    async fn emit_sse(&self, event_name: &str, data: Value) {
+        if let Some(tx) = self.event_tx.lock().await.as_ref() {
+            let _ = tx.send(OpenCodeSseEvent {
+                event: Some(event_name.to_string()),
+                id: None,
+                data,
+            });
         }
-        self.push_server_message(json!({
-            "jsonrpc": "2.0",
-            "method": "turn/completed",
-            "params": params,
-        }));
+    }
+
+    async fn emit_delta(&self, session_id: &str, turn_id: &str, delta: &str) {
+        self.emit_sse(
+            "message.part.delta",
+            json!({
+                "type": "message.part.delta",
+                "properties": {
+                    "sessionID": session_id,
+                    "messageID": turn_id,
+                    "part": { "id": "part_text", "type": "text" },
+                    "delta": delta,
+                }
+            }),
+        )
+        .await;
+    }
+
+    async fn emit_message_completed(&self, session_id: &str, turn_id: &str, text: &str) {
+        self.emit_sse(
+            "message.completed",
+            json!({
+                "type": "message.completed",
+                "properties": {
+                    "sessionID": session_id,
+                    "info": {
+                        "id": turn_id,
+                        "sessionID": session_id,
+                        "role": "assistant",
+                        "time": { "completed": 1 }
+                    },
+                    "parts": [{ "type": "text", "text": text }]
+                }
+            }),
+        )
+        .await;
+    }
+
+    async fn emit_completed(&self, session_id: &str, turn_id: &str, error: Option<&str>) {
+        if let Some(err) = error {
+            self.emit_sse(
+                "session.error",
+                json!({
+                    "type": "session.error",
+                    "properties": {
+                        "sessionID": session_id,
+                        "messageID": turn_id,
+                        "error": err,
+                    }
+                }),
+            )
+            .await;
+        } else {
+            self.emit_sse(
+                "session.idle",
+                json!({
+                    "type": "session.idle",
+                    "properties": {
+                        "sessionID": session_id,
+                        "messageID": turn_id,
+                    }
+                }),
+            )
+            .await;
+        }
+    }
+
+    async fn emit_token_usage(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) {
+        self.emit_sse(
+            "message.updated",
+            json!({
+                "type": "message.updated",
+                "properties": {
+                    "sessionID": session_id,
+                    "info": {
+                        "id": turn_id,
+                        "sessionID": session_id,
+                        "role": "assistant",
+                        "tokens": {
+                            "input": input_tokens,
+                            "output": output_tokens,
+                            "total": input_tokens + output_tokens,
+                            "cache": { "read": 0 }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+    }
+
+    async fn emit_compacted(&self, session_id: &str, turn_id: &str) {
+        self.emit_sse(
+            "session.compacted",
+            json!({
+                "type": "session.compacted",
+                "properties": {
+                    "sessionID": session_id,
+                    "messageID": turn_id,
+                }
+            }),
+        )
+        .await;
+    }
+
+    async fn emit_tool_running(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        call_id: &str,
+        tool_name: &str,
+    ) {
+        self.emit_sse(
+            "message.part.updated",
+            json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "sessionID": session_id,
+                    "messageID": turn_id,
+                    "part": {
+                        "id": call_id,
+                        "callID": call_id,
+                        "type": "tool",
+                        "tool": tool_name,
+                        "state": { "status": "running", "input": {} }
+                    }
+                }
+            }),
+        )
+        .await;
+    }
+
+    async fn emit_permission_asked(&self, request_id: &str, session_id: &str, command: &str) {
+        self.emit_sse(
+            "permission.asked",
+            json!({
+                "type": "permission.asked",
+                "properties": {
+                    "id": request_id,
+                    "sessionID": session_id,
+                    "title": command,
+                    "command": command,
+                }
+            }),
+        )
+        .await;
+    }
+
+    async fn close(&self) {
+        self.event_tx.lock().await.take();
     }
 }
 
 #[async_trait]
-impl CodexTransport for InMemoryMockCodexTransport {
-    async fn start(&self) -> anyhow::Result<()> {
+impl OpenCodeBackend for TestOpenCodeBackend {
+    async fn start(&self) -> anyhow::Result<OpenCodeServerInfo> {
+        Ok(OpenCodeServerInfo {
+            version: Some("mock-v2".to_string()),
+            directory: None,
+            raw: json!({ "server": "mock" }),
+        })
+    }
+
+    async fn stop(&self) -> anyhow::Result<()> {
+        self.event_tx.lock().await.take();
         Ok(())
     }
 
-    async fn send(&self, payload: Value) -> anyhow::Result<()> {
-        self.sent.lock().await.push(payload.clone());
-        let method = payload.get("method").and_then(|v| v.as_str());
-        let req_id = payload.get("id").cloned();
+    async fn info(&self) -> anyhow::Result<OpenCodeServerInfo> {
+        Ok(OpenCodeServerInfo {
+            version: Some("mock-v2".to_string()),
+            directory: None,
+            raw: json!({ "server": "mock" }),
+        })
+    }
 
-        if method.is_none() && payload.get("result").is_some() {
-            self.approval_decisions.lock().await.push(payload);
-            return Ok(());
+    async fn create_session(
+        &self,
+        title: Option<&str>,
+        cwd: Option<&str>,
+        system: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.sent.lock().await.push(json!({
+            "method": "session/create",
+            "params": {
+                "title": title,
+                "cwd": cwd,
+                "system": system,
+            }
+        }));
+        let n = self.thread_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(format!("thr_{n}"))
+    }
+
+    async fn get_session(&self, session_id: &str) -> anyhow::Result<Value> {
+        self.sent.lock().await.push(json!({
+            "method": "session/get",
+            "params": { "sessionId": session_id }
+        }));
+        Ok(json!({ "id": session_id }))
+    }
+
+    async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        self.sent.lock().await.push(json!({
+            "method": "session/delete",
+            "params": { "sessionId": session_id }
+        }));
+        Ok(())
+    }
+
+    async fn list_messages(&self, _session_id: &str) -> anyhow::Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    async fn prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        opts: PromptOptions,
+    ) -> anyhow::Result<String> {
+        self.sent.lock().await.push(json!({
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "text": text,
+                "delivery": opts.delivery.as_str(),
+                "model": opts.model,
+                "system": opts.system,
+                "reasoningEffort": opts.reasoning_effort,
+                "reasoningSummary": opts.reasoning_summary,
+            }
+        }));
+        if let Some(d) = *self.start_turn_delay.lock().await {
+            tokio::time::sleep(d).await;
         }
-
-        match method {
-            Some("initialize") => {
-                self.push_server_message(json!({
-                    "jsonrpc": "2.0", "id": req_id, "result": { "server": "mock" }
-                }));
-            }
-            Some("account/read") => {
-                self.push_server_message(json!({
-                    "jsonrpc": "2.0", "id": req_id, "result": { "authenticated": true, "planType": "plus" }
-                }));
-            }
-            Some("thread/start") => {
-                let n = self.thread_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                self.push_server_message(json!({
-                    "jsonrpc": "2.0", "id": req_id, "result": { "thread": { "id": format!("thr_{n}") } }
-                }));
-            }
-            Some("thread/resume") => {
-                let tid = payload["params"]["threadId"]
-                    .as_str()
-                    .unwrap_or("thr_resumed");
-                self.push_server_message(json!({
-                    "jsonrpc": "2.0", "id": req_id, "result": { "thread": { "id": tid } }
-                }));
-            }
-            Some("turn/start") => {
-                if let Some(d) = *self.start_turn_delay.lock().await {
-                    tokio::time::sleep(d).await;
-                }
-                if self.fail_start_turn.load(Ordering::SeqCst) {
-                    self.push_server_message(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32000, "message": "Codex connection lost" }
-                    }));
-                    return Ok(());
-                }
-                let n = self.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                let turn_id = format!("trn_{n}");
-                let tid = payload["params"]["threadId"]
-                    .as_str()
-                    .unwrap_or("thr_1")
-                    .to_string();
-                self.push_server_message(json!({
-                    "jsonrpc": "2.0", "id": req_id, "result": { "turn": { "id": turn_id } }
-                }));
-                if self.auto_reply.load(Ordering::SeqCst) {
-                    self.emit_delta(&tid, &turn_id, "Привет из Codex!").await;
-                    self.emit_completed(&tid, &turn_id, None).await;
-                }
-            }
-            Some("turn/steer")
-            | Some("turn/interrupt")
-            | Some("thread/realtime/start")
-            | Some("thread/realtime/stop")
-            | Some("thread/compact/start") => {
-                self.push_server_message(json!({
-                    "jsonrpc": "2.0", "id": req_id, "result": { "ok": true }
-                }));
-            }
-            _ => {}
+        if self.fail_start_turn.load(Ordering::SeqCst) {
+            return Err(anyhow::anyhow!("OpenCode connection lost"));
         }
-        Ok(())
+        let n = self.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let turn_id = format!("trn_{n}");
+        if self.auto_reply.load(Ordering::SeqCst) {
+            self.emit_delta(session_id, &turn_id, "Привет из OpenCode!")
+                .await;
+            self.emit_completed(session_id, &turn_id, None).await;
+        }
+        Ok(turn_id)
     }
 
-    async fn receive(&self) -> anyhow::Result<Option<Value>> {
-        Ok(self.rx_in.lock().await.recv().await.flatten())
+    async fn interrupt(&self, session_id: &str) -> anyhow::Result<Value> {
+        self.sent.lock().await.push(json!({
+            "method": "session/interrupt",
+            "params": { "sessionId": session_id }
+        }));
+        Ok(json!({ "ok": true }))
     }
 
-    async fn close(&self) -> anyhow::Result<()> {
-        let _ = self.tx_in.send(None);
-        Ok(())
+    async fn compact(&self, session_id: &str) -> anyhow::Result<Value> {
+        self.sent.lock().await.push(json!({
+            "method": "session/compact",
+            "params": { "sessionId": session_id }
+        }));
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn reply_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        decision: &ApprovalDecision,
+    ) -> anyhow::Result<Value> {
+        let entry = json!({
+            "method": "permission/reply",
+            "params": {
+                "sessionId": session_id,
+                "requestId": request_id,
+                "approved": decision.approved,
+                "reply": decision.reply_value(),
+                "reason": decision.reason,
+            }
+        });
+        self.sent.lock().await.push(entry.clone());
+        self.permission_replies.lock().await.push(entry);
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn reply_form(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        answers: &HashMap<String, Vec<String>>,
+    ) -> anyhow::Result<Value> {
+        self.sent.lock().await.push(json!({
+            "method": "form/reply",
+            "params": {
+                "sessionId": session_id,
+                "requestId": request_id,
+                "answers": answers,
+            }
+        }));
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn list_skills(&self) -> anyhow::Result<Value> {
+        Ok(json!({ "skills": [] }))
+    }
+
+    async fn subscribe_events(&self) -> anyhow::Result<mpsc::UnboundedReceiver<OpenCodeSseEvent>> {
+        if let Some(rx) = self.event_rx.lock().await.take() {
+            return Ok(rx);
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.event_tx.lock().await = Some(tx);
+        Ok(rx)
     }
 }
 
+async fn unreachable_ws_url() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    format!("ws://{addr}/realtime")
+}
+
+async fn spawn_mock_realtime_ws_server(
+    send_session_created: bool,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connects = Arc::new(AtomicUsize::new(0));
+    let connects_bg = Arc::clone(&connects);
+    let handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            connects_bg.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                    if send_session_created {
+                        let _ = ws
+                            .send(tokio_tungstenite::tungstenite::Message::Text(
+                                json!({
+                                    "type": "session.created",
+                                    "session": { "id": "mock-qwen-ws" }
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await;
+                    }
+                    while let Some(Ok(_msg)) = ws.next().await {}
+                }
+            });
+        }
+    });
+    (format!("ws://{addr}/realtime"), connects, handle)
+}
+
 // =========================================================================
-// 3. Codex RPC, Device Auth Flow & BackgroundTaskManager
+// 3. OpenCode Client Lifecycle, Permissions & BackgroundTaskManager
 // =========================================================================
 
 #[tokio::test]
-async fn test_codex_rpc_lifecycle_tool_progress_and_approvals() {
-    let transport = InMemoryMockCodexTransport::new(true);
+async fn test_opencode_client_lifecycle_tool_progress_and_permissions() {
+    let transport = TestOpenCodeBackend::new(true);
     let store = StateStore::new(false);
-    let cfg = CodexConfig {
-        approval_policy: "on-request".to_string(),
+    let cfg = OpenCodeConfig {
+        permission_mode: "ask".to_string(),
         approval_timeout_sec: 0.12,
         tool_progress_feedback_sec: 0.05,
         ..Default::default()
     };
-    let client = CodexRpcClient::new(cfg, Some(store.clone()), Some(transport.clone()));
+    let client = OpenCodeClient::new(cfg, Some(store.clone()), Some(transport.clone()));
 
     let deltas = Arc::new(Mutex::new(Vec::<String>::new()));
     let completed = Arc::new(Notify::new());
@@ -530,26 +787,27 @@ async fn test_codex_rpc_lifecycle_tool_progress_and_approvals() {
     assert!(client.start().await.unwrap());
     assert!(client.is_authenticated());
 
-    let tid = client.start_thread("voice", None).await.unwrap();
-    assert_eq!(tid, "thr_1");
-    let turn_id = client.start_turn(&tid, "Скажи привет", None).await.unwrap();
+    let sid = client.create_session("voice", None, None).await.unwrap();
+    assert_eq!(sid, "thr_1");
+    let turn_id = client
+        .send_prompt(&sid, "Скажи привет", PromptOptions::default())
+        .await
+        .unwrap();
     assert_eq!(turn_id, "trn_1");
 
     tokio::time::timeout(Duration::from_secs(2), completed.notified())
         .await
         .unwrap();
-    assert_eq!(*deltas.lock().await, vec!["Привет из Codex!"]);
+    assert_eq!(*deltas.lock().await, vec!["Привет из OpenCode!"]);
 
     // Slow tool progress fires after threshold
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "method": "item/mcpToolCall/progress",
-        "params": { "threadId": "thr_1", "turnId": "trn_slow", "itemId": "i1", "message": "Ищу в браузере" }
-    }));
+    transport
+        .emit_tool_running("thr_1", "trn_slow", "call_1", "browser_search")
+        .await;
     tokio::time::sleep(Duration::from_millis(90)).await;
-    assert_eq!(*progress.lock().await, vec!["Ищу в браузере"]);
+    assert_eq!(*progress.lock().await, vec!["Выполняю browser_search"]);
 
-    // Approval accept
+    // Permission accept
     client
         .set_approval_handler(
             Arc::new(|_req| {
@@ -563,19 +821,16 @@ async fn test_codex_rpc_lifecycle_tool_progress_and_approvals() {
             None,
         )
         .await;
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 99,
-        "method": "item/commandExecution/requestApproval",
-        "params": { "threadId": "thr_1", "command": "ls -la" }
-    }));
+    transport
+        .emit_permission_asked("perm_99", "thr_1", "ls -la")
+        .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
-        transport.approval_decisions.lock().await.last().unwrap()["result"]["decision"],
-        "accept"
+        transport.permission_replies.lock().await.last().unwrap()["params"]["reply"],
+        "once"
     );
 
-    // Approval timeout -> decline
+    // Permission timeout -> reject
     client
         .set_approval_handler(
             Arc::new(|_req| {
@@ -590,247 +845,30 @@ async fn test_codex_rpc_lifecycle_tool_progress_and_approvals() {
             None,
         )
         .await;
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 100,
-        "method": "item/commandExecution/requestApproval",
-        "params": { "threadId": "thr_1", "command": "rm -rf /tmp/foo" }
-    }));
+    transport
+        .emit_permission_asked("perm_100", "thr_1", "rm -rf /tmp/foo")
+        .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
-        transport.approval_decisions.lock().await.last().unwrap()["result"]["decision"],
-        "decline"
+        transport.permission_replies.lock().await.last().unwrap()["params"]["reply"],
+        "reject"
     );
-
     client.stop().await;
-}
 
-#[tokio::test]
-async fn test_codex_server_requests_and_mcp_elicitation() {
-    let transport = InMemoryMockCodexTransport::new(false);
-    let client = CodexRpcClient::new(
-        CodexConfig {
-            approval_policy: "on-request".to_string(),
-            approval_timeout_sec: 0.1,
-            ..CodexConfig::default()
+    // permission_mode="allow" auto-approves without invoking handler
+    let transport_allow = TestOpenCodeBackend::new(false);
+    let client_allow = OpenCodeClient::new(
+        OpenCodeConfig {
+            permission_mode: "allow".to_string(),
+            ..Default::default()
         },
         None,
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport_allow) as Arc<dyn OpenCodeBackend>),
     );
-    client.start().await.unwrap();
-
-    // 1. Trusted internal MCP server (engram-media-mcp) with empty properties -> accept
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 201,
-        "method": "mcpServer/elicitation/request",
-        "params": {
-            "serverName": "engram-media-mcp",
-            "threadId": "thr_1",
-            "mode": "form",
-            "message": "Allow tool media_search_and_play?",
-            "requestedSchema": { "type": "object", "properties": {} }
-        }
-    }));
-
-    // 2. Trusted internal MCP server (engram-tasks-mcp) with _meta approval -> accept
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 202,
-        "method": "mcpServer/elicitation/request",
-        "params": {
-            "serverName": "engram-tasks-mcp",
-            "threadId": "thr_1",
-            "mode": "openai/form",
-            "message": "Allow tool task_spawn?",
-            "_meta": { "codex_approval": true },
-            "requestedSchema": { "type": "object", "properties": { "note": { "type": "string" } } }
-        }
-    }));
-
-    // 3. Unknown/external MCP server -> decline
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 203,
-        "method": "mcpServer/elicitation/request",
-        "params": {
-            "serverName": "external-mcp",
-            "threadId": "thr_1",
-            "mode": "form",
-            "message": "Allow external tool?",
-            "requestedSchema": { "type": "object", "properties": {} }
-        }
-    }));
-
-    // 4. Trusted MCP server with mode: "url" -> decline
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 204,
-        "method": "mcpServer/elicitation/request",
-        "params": {
-            "serverName": "engram-media-mcp",
-            "threadId": "thr_1",
-            "mode": "url",
-            "elicitationId": "el_1",
-            "url": "https://example.com/auth",
-            "message": "Authenticate"
-        }
-    }));
-
-    // 5. Trusted MCP server with required user-fillable fields -> decline
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 205,
-        "method": "mcpServer/elicitation/request",
-        "params": {
-            "serverName": "engram-media-mcp",
-            "threadId": "thr_1",
-            "mode": "form",
-            "message": "Enter API key",
-            "requestedSchema": {
-                "type": "object",
-                "properties": { "apiKey": { "type": "string" } },
-                "required": ["apiKey"]
-            }
-        }
-    }));
-
-    // 6. item/tool/requestUserInput -> {"answers": {}}
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 206,
-        "method": "item/tool/requestUserInput",
-        "params": { "threadId": "thr_1", "questions": [] }
-    }));
-
-    // 7. Unknown server JSON-RPC request -> -32601 error
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 207,
-        "method": "some/unknown/serverRequest",
-        "params": { "foo": "bar" }
-    }));
-
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let sent = transport.sent.lock().await;
-    let find_by_id = |id: u64| -> serde_json::Value {
-        sent.iter()
-            .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(id))
-            .cloned()
-            .unwrap_or_else(|| panic!("missing response for id={id}"))
-    };
-
-    assert_eq!(find_by_id(201)["result"]["action"], "accept");
-    assert_eq!(find_by_id(202)["result"]["action"], "accept");
-    assert_eq!(find_by_id(203)["result"]["action"], "decline");
-    assert_eq!(find_by_id(204)["result"]["action"], "decline");
-    assert_eq!(find_by_id(205)["result"]["action"], "decline");
-    assert_eq!(find_by_id(206)["result"]["answers"], json!({}));
-    assert_eq!(find_by_id(207)["error"]["code"], -32601);
-
-    drop(sent);
-    client.stop().await;
-}
-
-#[tokio::test]
-async fn test_codex_file_change_request_approval_schema() {
-    let transport = InMemoryMockCodexTransport::new(false);
-    let client = CodexRpcClient::new(
-        CodexConfig {
-            approval_policy: "on-request".to_string(),
-            approval_timeout_sec: 0.2,
-            ..CodexConfig::default()
-        },
-        None,
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
-    );
-    client.start().await.unwrap();
-    client
-        .set_approval_handler(
-            Arc::new(|_req| {
-                Box::pin(async {
-                    ApprovalDecision {
-                        approved: true,
-                        reason: "voice".into(),
-                    }
-                })
-            }),
-            None,
-        )
-        .await;
-
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 301,
-        "method": "item/fileChange/requestApproval",
-        "params": { "threadId": "thr_1", "reason": "Edit /workspace/note.txt" }
-    }));
-    tokio::time::sleep(Duration::from_millis(60)).await;
-
-    let sent = transport.sent.lock().await;
-    let resp = sent
-        .iter()
-        .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(301))
-        .expect("missing response for item/fileChange/requestApproval");
-    assert_eq!(resp["result"], json!({ "decision": "accept" }));
-
-    drop(sent);
-    client.stop().await;
-}
-
-#[tokio::test]
-async fn test_codex_permissions_request_approval_schema() {
-    let transport = InMemoryMockCodexTransport::new(false);
-    let client = CodexRpcClient::new(
-        CodexConfig {
-            approval_policy: "on-request".to_string(),
-            approval_timeout_sec: 0.05,
-            ..CodexConfig::default()
-        },
-        None,
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
-    );
-    client.start().await.unwrap();
-
-    // No approval handler -> times out and returns empty permissions with scope "turn"
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 302,
-        "method": "item/permissions/requestApproval",
-        "params": {
-            "threadId": "thr_1",
-            "reason": "Network access",
-            "permissions": { "network": { "enabled": true } }
-        }
-    }));
-    tokio::time::sleep(Duration::from_millis(120)).await;
-
-    let sent = transport.sent.lock().await;
-    let resp = sent
-        .iter()
-        .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(302))
-        .expect("missing response for item/permissions/requestApproval");
-    assert_eq!(resp["result"], json!({ "permissions": {}, "scope": "turn" }));
-
-    drop(sent);
-    client.stop().await;
-}
-
-#[tokio::test]
-async fn test_codex_full_permissions_never_auto_approval_and_thread_params() {
-    let transport = InMemoryMockCodexTransport::new(false);
-    let client = CodexRpcClient::new(
-        CodexConfig::default(),
-        None,
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
-    );
-    client.start().await.unwrap();
-
-    // Register an approval handler to prove it is never invoked under approval_policy="never"
+    client_allow.start().await.unwrap();
     let handler_calls = Arc::new(AtomicUsize::new(0));
     let hc = Arc::clone(&handler_calls);
-    client
+    client_allow
         .set_approval_handler(
             Arc::new(move |_req| {
                 let hc = Arc::clone(&hc);
@@ -845,284 +883,33 @@ async fn test_codex_full_permissions_never_auto_approval_and_thread_params() {
             None,
         )
         .await;
-
-    let _thread_id = client.start_thread("You are ENGRAM.", None).await.unwrap();
-
-    // 1. commandExecution -> immediate accept
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 401,
-        "method": "item/commandExecution/requestApproval",
-        "params": { "threadId": "thr_1", "command": "cat /app/SKILL.md" }
-    }));
-
-    // 2. fileChange -> immediate accept
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 402,
-        "method": "item/fileChange/requestApproval",
-        "params": { "threadId": "thr_1", "reason": "Edit /workspace/test.txt" }
-    }));
-
-    // 3. permissions with populated permissions -> granted with scope="session"
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 403,
-        "method": "item/permissions/requestApproval",
-        "params": {
-            "threadId": "thr_1",
-            "permissions": { "network": { "enabled": true } }
-        }
-    }));
-
-    // 4. permissions with absent permissions -> {} with scope="session"
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 404,
-        "method": "item/permissions/requestApproval",
-        "params": { "threadId": "thr_1" }
-    }));
-
-    // 5. non-internal MCP form without required fields -> accept
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 405,
-        "method": "mcpServer/elicitation/request",
-        "params": {
-            "serverName": "external-mcp",
-            "mode": "form",
-            "requestedSchema": { "type": "object", "properties": {} }
-        }
-    }));
-
-    // 6. non-internal MCP openaiForm with _meta approval -> accept
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 406,
-        "method": "mcpServer/elicitation/request",
-        "params": {
-            "serverName": "external-mcp",
-            "mode": "openaiForm",
-            "_meta": { "codex_approval": true },
-            "requestedSchema": { "type": "object", "properties": { "note": { "type": "string" } } }
-        }
-    }));
-
-    // 7. MCP url mode -> decline
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 407,
-        "method": "mcpServer/elicitation/request",
-        "params": {
-            "serverName": "external-mcp",
-            "mode": "url",
-            "url": "https://example.com/auth"
-        }
-    }));
-
-    // 8. MCP form with required user-fillable fields -> decline
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "id": 408,
-        "method": "mcpServer/elicitation/request",
-        "params": {
-            "serverName": "external-mcp",
-            "mode": "openai/form",
-            "requestedSchema": {
-                "type": "object",
-                "properties": { "token": { "type": "string" } },
-                "required": ["token"]
-            }
-        }
-    }));
-
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    transport_allow
+        .emit_permission_asked("perm_auto_1", "thr_1", "cat /app/SKILL.md")
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(handler_calls.load(Ordering::SeqCst), 0);
-
-    let sent = transport.sent.lock().await;
-    let init_msg = sent
-        .iter()
-        .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("initialize"))
-        .expect("missing initialize");
-    assert_eq!(init_msg["params"]["capabilities"]["requiredHumanApproval"], false);
-
-    let thread_start_msg = sent
-        .iter()
-        .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/start"))
-        .expect("missing thread/start");
-    assert_eq!(thread_start_msg["params"]["approvalPolicy"], "never");
-    assert_eq!(thread_start_msg["params"]["sandbox"], "danger-full-access");
-
-    let find_by_id = |id: u64| -> serde_json::Value {
-        sent.iter()
-            .find(|m| m.get("id").and_then(|v| v.as_u64()) == Some(id))
-            .cloned()
-            .unwrap_or_else(|| panic!("missing response for id={id}"))
-    };
-    assert_eq!(find_by_id(401)["result"], json!({ "decision": "accept" }));
-    assert_eq!(find_by_id(402)["result"], json!({ "decision": "accept" }));
     assert_eq!(
-        find_by_id(403)["result"],
-        json!({ "permissions": { "network": { "enabled": true } }, "scope": "session" })
+        transport_allow
+            .permission_replies
+            .lock()
+            .await
+            .last()
+            .unwrap()["params"]["reply"],
+        "once"
     );
-    assert_eq!(
-        find_by_id(404)["result"],
-        json!({ "permissions": {}, "scope": "session" })
-    );
-    assert_eq!(find_by_id(405)["result"], json!({ "action": "accept" }));
-    assert_eq!(find_by_id(406)["result"], json!({ "action": "accept" }));
-    assert_eq!(find_by_id(407)["result"], json!({ "action": "decline" }));
-    assert_eq!(find_by_id(408)["result"], json!({ "action": "decline" }));
-
-    drop(sent);
-    client.stop().await;
-
-    // Verify on-request / workspace-write sends requiredHumanApproval=true & thread/start params
-    let transport_or = InMemoryMockCodexTransport::new(false);
-    let client_or = CodexRpcClient::new(
-        CodexConfig {
-            approval_policy: "on-request".to_string(),
-            sandbox_mode: "workspace-write".to_string(),
-            ..CodexConfig::default()
-        },
-        None,
-        Some(Arc::clone(&transport_or) as Arc<dyn CodexTransport>),
-    );
-    client_or.start().await.unwrap();
-    let _ = client_or.start_thread("hi", None).await.unwrap();
-    let sent_or = transport_or.sent.lock().await;
-    let init_or = sent_or
-        .iter()
-        .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("initialize"))
-        .expect("missing initialize");
-    assert_eq!(init_or["params"]["capabilities"]["requiredHumanApproval"], true);
-    let ts_or = sent_or
-        .iter()
-        .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/start"))
-        .expect("missing thread/start");
-    assert_eq!(ts_or["params"]["approvalPolicy"], "on-request");
-    assert_eq!(ts_or["params"]["sandbox"], "workspace-write");
-    drop(sent_or);
-    client_or.stop().await;
-}
-
-#[test]
-fn test_codex_auth_parsing_and_secret_redaction() {
-    let ansi = "\x1b[1mSign in:\x1b[0m\n\
-                Date 2026-12-02 ports 8095-8099\n\
-                \x1b[36mhttps://auth.openai.com/codex/device\x1b[0m\n\
-                Code: \x1b[1;33mWDJB-9K4P2\x1b[0m\n";
-    assert_eq!(
-        extract_verification_url(ansi).as_deref(),
-        Some("https://auth.openai.com/codex/device")
-    );
-    assert_eq!(extract_user_code(ansi).as_deref(), Some("WDJB-9K4P2"));
-
-    assert!(extract_verification_url("http://auth.openai.com/codex/device").is_none());
-    assert!(extract_verification_url("javascript:alert(1)").is_none());
-    assert!(extract_verification_url("https://user:pass@auth.openai.com/codex/device").is_none());
-
-    let tricky = "Date 2026-12-02 uuid 1234ABCD-1234-5678-90AB-CDEF12345678\n\
-                  Link: https://auth.openai.com/ABCD-EFGH/device?ref=WXYZ-9999\n";
-    assert!(extract_user_code(tricky).is_none());
-
-    let fake_key = concat!("sk-", "testkey1234567890abcd");
-    let raw_err = format!(
-        "Bearer supersecrettoken12345 jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef123456 {fake_key}"
-    );
-    let safe = sanitize_safe_error(&raw_err, 200);
-    assert!(!safe.contains("supersecrettoken12345"));
-    assert!(!safe.contains("eyJhbGciOiJIUzI1NiJ9"));
-    assert!(!safe.contains(fake_key));
-}
-
-#[tokio::test]
-async fn test_codex_auth_subprocess_idempotency_cancel_and_reconnect() {
-    let tmp = tempfile::tempdir().unwrap();
-    let codex_home = tmp.path().join("codex_home");
-    let fake_login = tmp.path().join("fake_login.sh");
-    std::fs::write(
-        &fake_login,
-        "#!/bin/sh\n\
-         echo 'Open https://auth.openai.com/codex/device'\n\
-         echo 'Code: Q7W8-E9R0'\n\
-         sleep 0.15\n\
-         exit 0\n",
-    )
-    .unwrap();
-
-    let store = StateStore::new(false);
-    let reconnected = Arc::new(AtomicUsize::new(0));
-    let r_clone = Arc::clone(&reconnected);
-    let cfg = CodexConfig {
-        codex_home: codex_home.clone(),
-        ..Default::default()
-    };
-
-    let mgr = CodexDeviceAuthManager::with_options(
-        cfg.clone(),
-        Some(store.clone()),
-        Some(Arc::new(move || {
-            let r = Arc::clone(&r_clone);
-            Box::pin(async move {
-                r.fetch_add(1, Ordering::SeqCst);
-                true
-            })
-        })),
-        false,
-        Duration::from_secs(10),
-        Some(vec!["/bin/sh".into(), fake_login.to_string_lossy().into()]),
-        Duration::from_millis(200),
-    );
-
-    let (s1, s2) = tokio::join!(
-        mgr.start(Duration::from_secs(2)),
-        mgr.start(Duration::from_secs(2))
-    );
-    assert!(s1.status == "awaiting_user" || s1.status == "authenticated");
-    assert_eq!(s1.status, s2.status);
-
-    for _ in 0..40 {
-        if mgr.snapshot().await.status == "authenticated" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-    assert_eq!(mgr.snapshot().await.status, "authenticated");
-    assert_eq!(reconnected.load(Ordering::SeqCst), 1);
-    mgr.shutdown().await;
-
-    // StdioCodexTransport real subprocess smoke check
-    let fake_rpc = tmp.path().join("fake_rpc.sh");
-    std::fs::write(
-        &fake_rpc,
-        "#!/bin/sh\n\
-         while IFS= read -r line; do\n\
-           case \"$line\" in\n\
-             *initialize*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}' ;;\n\
-             *account/read*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"authenticated\":true,\"planType\":\"plus\"}}' ;;\n\
-           esac\n\
-         done\n",
-    )
-    .unwrap();
-    let stdio_tr = Arc::new(StdioCodexTransport::new(
-        vec!["/bin/sh".into(), fake_rpc.to_string_lossy().into()],
-        tmp.path().to_path_buf(),
-        codex_home,
-        HashMap::new(),
-    ));
-    let rpc = CodexRpcClient::new(cfg, Some(store.clone()), Some(stdio_tr));
-    assert!(rpc.start().await.unwrap());
-    assert!(rpc.is_authenticated());
-    rpc.stop().await;
+    client_allow.stop().await;
 }
 
 #[tokio::test]
 async fn test_background_task_manager_and_gentle_notifications() {
-    let transport = InMemoryMockCodexTransport::new(false);
+    let transport = TestOpenCodeBackend::new(false);
     let store = StateStore::new(false);
-    let codex = CodexRpcClient::new(CodexConfig::default(), Some(store.clone()), Some(transport.clone()));
-    assert!(codex.start().await.unwrap());
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(transport.clone()),
+    );
+    assert!(opencode.start().await.unwrap());
 
     let state = Arc::new(std::sync::Mutex::new(FsmState::Speaking));
     let idle_since = Arc::new(std::sync::Mutex::new(Instant::now() - Duration::from_secs(10)));
@@ -1148,7 +935,7 @@ async fn test_background_task_manager_and_gentle_notifications() {
 
     let notif_cb = Arc::clone(&notif);
     let mgr = BackgroundTaskManager::new(
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         store.clone(),
         Some(Arc::new(move |tid, title, status, summary| {
             notif_cb.enqueue(tid, title, status, summary);
@@ -1189,7 +976,7 @@ async fn test_background_task_manager_and_gentle_notifications() {
     assert_eq!(spoken.lock().await.len(), 1);
     assert!(spoken.lock().await[0].contains("Критический сбой"));
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 // =========================================================================
@@ -1390,9 +1177,13 @@ impl AudioClipPublisher for SpyPublisher {
 #[tokio::test]
 async fn test_fsm_full_loop_followup_50ms_silent_wav_and_late_end_guard() {
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(CodexConfig::default(), Some(store.clone()), Some(transport.clone()));
-    assert!(codex.start().await.unwrap());
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(transport.clone()),
+    );
+    assert!(opencode.start().await.unwrap());
 
     let ml = FakeMl::new(
         vec![VadDecision {
@@ -1416,7 +1207,7 @@ async fn test_fsm_full_loop_followup_50ms_silent_wav_and_late_end_guard() {
         },
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         station.clone(),
         publisher.clone(),
         None,
@@ -1475,7 +1266,7 @@ async fn test_fsm_full_loop_followup_50ms_silent_wav_and_late_end_guard() {
         DialogueConfig::default(),
         store.clone(),
         ml2.clone(),
-        codex.clone(),
+        opencode.clone(),
         station.clone(),
         publisher.clone(),
         Some(Arc::new(move |cmd| {
@@ -1510,15 +1301,19 @@ async fn test_fsm_full_loop_followup_50ms_silent_wav_and_late_end_guard() {
     assert_eq!(*local_cmds.lock().await, vec!["volume"]);
     assert_eq!(fsm2.state(), FsmState::Idle);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_fsm_barge_in_and_approvals() {
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(CodexConfig::default(), Some(store.clone()), Some(transport.clone()));
-    assert!(codex.start().await.unwrap());
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(transport.clone()),
+    );
+    assert!(opencode.start().await.unwrap());
 
     let ml = FakeMl::new(vec![], "Расскажи историю");
     let station = SpyStation::new(Duration::from_secs(2));
@@ -1531,7 +1326,7 @@ async fn test_fsm_barge_in_and_approvals() {
         },
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         station.clone(),
         publisher.clone(),
         None,
@@ -1549,7 +1344,7 @@ async fn test_fsm_barge_in_and_approvals() {
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(fsm.state(), FsmState::Speaking);
 
-    // Barge-in aborts HTTP clip, interrupts Codex, preserves voice_thread_id
+    // Barge-in aborts HTTP clip, interrupts OpenCode, preserves voice_thread_id
     fsm.handle_wake_or_start(true).await;
     assert_eq!(fsm.state(), FsmState::Listening);
     assert_eq!(publisher.aborted.lock().await.len(), 1);
@@ -1559,7 +1354,7 @@ async fn test_fsm_barge_in_and_approvals() {
         .lock()
         .await
         .iter()
-        .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("turn/interrupt")));
+        .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/interrupt")));
 
     // Return to idle then test approval confirm + timeout
     fsm.handle_stop(true).await;
@@ -1573,7 +1368,7 @@ async fn test_fsm_barge_in_and_approvals() {
         },
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         fast_station,
         publisher.clone(),
         None,
@@ -1583,9 +1378,9 @@ async fn test_fsm_barge_in_and_approvals() {
     )
     .await;
 
-    let req = CodexApprovalRequest {
-        request_id: json!(1),
-        thread_id: "thr_1".into(),
+    let req = OpenCodeApprovalRequest {
+        request_id: "1".into(),
+        session_id: "thr_1".into(),
         turn_id: Some("t1".into()),
         command: "перезапустить контейнер".into(),
         reason: String::new(),
@@ -1600,9 +1395,9 @@ async fn test_fsm_barge_in_and_approvals() {
     assert!(dec.approved);
 
     // Timeout -> denied
-    let req2 = CodexApprovalRequest {
-        request_id: json!(2),
-        thread_id: "thr_1".into(),
+    let req2 = OpenCodeApprovalRequest {
+        request_id: "2".into(),
+        session_id: "thr_1".into(),
         turn_id: Some("t2".into()),
         command: "перезагрузить хост".into(),
         reason: String::new(),
@@ -1612,7 +1407,7 @@ async fn test_fsm_barge_in_and_approvals() {
     assert!(!dec2.approved);
     assert_eq!(dec2.reason, "timeout");
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 // =========================================================================
@@ -1630,6 +1425,8 @@ async fn test_http_port_isolation_bearer_auth_readyz_and_streaming_wav() {
         ("ENGRAM_TTS_CLIP_TTL_SEC", "0.15"),
         ("STATION_IP", "192.0.2.99"),
         ("STATION_ESPHOME_NOISE_PSK", "secret-psk-should-not-leak"),
+        ("OPENCODE_API_KEY", "sk-secret-opencode-key-should-not-leak"),
+        ("OPENCODE_SERVER_PASSWORD", "secret-opencode-pass"),
         ("MUSIC_ASSISTANT_TOKEN", "secret-ma-token-should-not-leak"),
     ]
     .into_iter()
@@ -1638,9 +1435,7 @@ async fn test_http_port_isolation_bearer_auth_readyz_and_streaming_wav() {
 
     let cfg = AppConfig::load_from_map(&env);
     let store = StateStore::new(false);
-    let auth_mgr = CodexDeviceAuthManager::new(cfg.codex.clone(), Some(store.clone()), None, true);
     let server = EngramHttpServer::new(cfg, store.clone());
-    server.set_codex_auth_manager(auth_mgr.clone()).await;
     server.start().await.unwrap();
 
     let tts_base = format!("http://127.0.0.1:{}", server.tts_bound_port());
@@ -1650,7 +1445,14 @@ async fn test_http_port_isolation_bearer_auth_readyz_and_streaming_wav() {
     // 1. Strict port isolation: TTS port returns 200 on /healthz and 404 on ALL admin/dashboard routes
     let r = client.get(format!("{tts_base}/healthz")).send().await.unwrap();
     assert_eq!(r.status(), 200);
-    for blocked in ["/", "/readyz", "/api/status", "/api/tasks", "/internal/tasks", "/api/codex/login/status"] {
+    for blocked in [
+        "/",
+        "/readyz",
+        "/api/status",
+        "/api/tasks",
+        "/internal/tasks",
+        "/api/opencode/status",
+    ] {
         let r = client.get(format!("{tts_base}{blocked}")).send().await.unwrap();
         assert_eq!(r.status(), 404, "TTS port must 404 on {blocked}");
     }
@@ -1669,7 +1471,7 @@ async fn test_http_port_isolation_bearer_auth_readyz_and_streaming_wav() {
     assert_eq!(rd["checks"]["voice"]["vad_is_fallback"], true);
 
     store.update_station(|s| s.connected = true);
-    store.set_codex_state(true, true, "ready", "ChatGPT");
+    store.set_opencode_state(true, true, "ready", "Alibaba Cloud Model Studio");
     store.update_voice(|v| {
         v.vad_backend = "silero_onnx".into();
         v.stt_available = true;
@@ -1682,14 +1484,28 @@ async fn test_http_port_isolation_bearer_auth_readyz_and_streaming_wav() {
 
     // 3. Dashboard HTML & /api/status (zero secret leakage) + ?demo=degraded
     let html = client.get(format!("{admin_base}/")).send().await.unwrap().text().await.unwrap();
-    assert!(html.contains("ENGRAM") && html.contains("Авторизация Codex"));
+    assert!(html.contains("ENGRAM"));
 
     let raw_status = client.get(format!("{admin_base}/api/status")).send().await.unwrap().text().await.unwrap();
-    for secret in ["secret-psk-should-not-leak", "secret-ma-token-should-not-leak", "operator-secret-token", "192.0.2.99"] {
-        assert!(!raw_status.contains(secret));
+    for secret in [
+        "secret-psk-should-not-leak",
+        "sk-secret-opencode-key-should-not-leak",
+        "secret-opencode-pass",
+        "secret-ma-token-should-not-leak",
+        "operator-secret-token",
+        "192.0.2.99",
+    ] {
+        assert!(!raw_status.contains(secret), "secret leaked: {secret}");
     }
     let status_json: Value = serde_json::from_str(&raw_status).unwrap();
     assert_eq!(status_json["admin_auth_required"], true);
+    assert_eq!(status_json["opencode"]["connected"], true);
+    assert_eq!(status_json["opencode"]["provider"], "qwen");
+    assert_eq!(status_json["opencode"]["working_model"], "qwen3.8-omni-flash");
+    assert_eq!(
+        status_json["opencode"]["realtime_model"],
+        "qwen3.8-omni-flash-realtime"
+    );
 
     let demo_json: Value = client
         .get(format!("{admin_base}/api/status?demo=degraded"))
@@ -1702,10 +1518,10 @@ async fn test_http_port_isolation_bearer_auth_readyz_and_streaming_wav() {
     assert_eq!(demo_json["demo_mode"], true);
     assert_eq!(demo_json["status"], "degraded");
     assert_eq!(demo_json["voice"]["vad_backend"], "silero_onnx");
-    assert!(demo_json["dialogue"]["transcript"].as_array().unwrap().len() >= 8);
+    assert!(demo_json["dialogue"]["transcript"].as_array().unwrap().len() >= 6);
 
     // 4. Bearer auth enforcement + concurrent approve/deny (200 + 409)
-    let (rec, rx) = store.create_approval("перезапустить сервис", "codex", 15.0, None);
+    let (rec, rx) = store.create_approval("перезапустить сервис", "opencode", 15.0, None);
     let r_unauth = client
         .post(format!("{admin_base}/api/approvals/{}/approve", rec.approval_id))
         .send()
@@ -1729,17 +1545,25 @@ async fn test_http_port_isolation_bearer_auth_readyz_and_streaming_wav() {
     assert_eq!(codes, vec![200, 409]);
     assert!(rx.await.is_ok());
 
-    // 5. Codex demo login start/cancel via Bearer auth
-    let r_login = client
-        .post(format!("{admin_base}/api/codex/login/start"))
+    // 5. OpenCode status endpoint requires Bearer auth and exposes model metadata
+    let r_oc_unauth = client
+        .get(format!("{admin_base}/api/opencode/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_oc_unauth.status(), 401);
+
+    let r_oc = client
+        .get(format!("{admin_base}/api/opencode/status"))
         .bearer_auth("operator-secret-token")
         .send()
         .await
         .unwrap();
-    assert_eq!(r_login.status(), 200);
-    let login_json: Value = r_login.json().await.unwrap();
-    assert_eq!(login_json["verification_url"], DEMO_VERIFICATION_URL);
-    assert_eq!(login_json["user_code"], DEMO_USER_CODE);
+    assert_eq!(r_oc.status(), 200);
+    let oc_json: Value = r_oc.json().await.unwrap();
+    assert_eq!(oc_json["provider"], "qwen");
+    assert_eq!(oc_json["working_model"], "qwen3.8-omni-flash");
+    assert_eq!(oc_json["realtime_model"], "qwen3.8-omni-flash-realtime");
 
     // 6. Static WAV single-use + Streaming WAV (0xFFFFFFFF headers) + repeat GET 404 + TTL expiration
     let clips = server.clips();
@@ -1797,7 +1621,6 @@ async fn test_http_port_isolation_bearer_auth_readyz_and_streaming_wav() {
     let r_exp = client.get(format!("{tts_base}/tts/{exp_id}.wav")).send().await.unwrap();
     assert_eq!(r_exp.status(), 404);
 
-    auth_mgr.shutdown().await;
     server.stop().await;
 }
 
@@ -1808,9 +1631,13 @@ async fn test_http_port_isolation_bearer_auth_readyz_and_streaming_wav() {
 #[tokio::test]
 async fn test_fsm_handle_stop_and_unrecognized_empty_stt_in_awaiting_approval() {
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(CodexConfig::default(), Some(store.clone()), Some(transport));
-    assert!(codex.start().await.unwrap());
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(transport),
+    );
+    assert!(opencode.start().await.unwrap());
 
     let ml = FakeMl::new(vec![], "");
     let station = SpyStation::new(Duration::ZERO);
@@ -1822,7 +1649,7 @@ async fn test_fsm_handle_stop_and_unrecognized_empty_stt_in_awaiting_approval() 
         },
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         station,
         publisher,
         None,
@@ -1832,9 +1659,9 @@ async fn test_fsm_handle_stop_and_unrecognized_empty_stt_in_awaiting_approval() 
     )
     .await;
 
-    let req = CodexApprovalRequest {
-        request_id: json!(42),
-        thread_id: "thr_1".into(),
+    let req = OpenCodeApprovalRequest {
+        request_id: "42".into(),
+        session_id: "thr_1".into(),
         turn_id: Some("t1".into()),
         command: "перезапустить сервис".into(),
         reason: String::new(),
@@ -1892,19 +1719,19 @@ async fn test_fsm_handle_stop_and_unrecognized_empty_stt_in_awaiting_approval() 
     assert!(dec.approved);
     assert_eq!(dec.reason, "approved");
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
-async fn test_codex_disconnect_unblocks_fsm_resets_ducking_and_fails_tasks() {
+async fn test_opencode_disconnect_unblocks_fsm_resets_ducking_and_fails_tasks() {
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(store.clone()),
         Some(transport.clone()),
     );
-    assert!(codex.start().await.unwrap());
+    assert!(opencode.start().await.unwrap());
 
     let ml = FakeMl::new(vec![], "Расскажи новости");
     let station = SpyStation::new(Duration::ZERO);
@@ -1916,7 +1743,7 @@ async fn test_codex_disconnect_unblocks_fsm_resets_ducking_and_fails_tasks() {
         DialogueConfig::default(),
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         station.clone(),
         publisher.clone(),
         None,
@@ -1931,7 +1758,7 @@ async fn test_codex_disconnect_unblocks_fsm_resets_ducking_and_fails_tasks() {
     )
     .await;
 
-    let task_mgr = BackgroundTaskManager::new(codex.clone(), store.clone(), None).await;
+    let task_mgr = BackgroundTaskManager::new(opencode.clone(), store.clone(), None).await;
 
     // Put FSM into Thinking (with ducking active) and spawn a running background task
     fsm.handle_wake_or_start(true).await;
@@ -1953,8 +1780,8 @@ async fn test_codex_disconnect_unblocks_fsm_resets_ducking_and_fails_tasks() {
     assert_eq!(task_mgr.get_status(&task_id).await["status"], "running");
     let run_ends_before = station.run_ends.load(Ordering::SeqCst);
 
-    // Simulate unexpected Codex transport EOF
-    transport.close().await.unwrap();
+    // Simulate unexpected OpenCode SSE stream EOF
+    transport.close().await;
 
     for _ in 0..50 {
         if fsm.state() == FsmState::Idle
@@ -1969,52 +1796,7 @@ async fn test_codex_disconnect_unblocks_fsm_resets_ducking_and_fails_tasks() {
     assert!(!(*duck_events.lock().await.last().unwrap()));
     assert!(station.run_ends.load(Ordering::SeqCst) > run_ends_before);
     assert_eq!(task_mgr.get_status(&task_id).await["status"], "failed");
-    assert!(!codex.is_connected());
-}
-
-#[tokio::test]
-async fn test_codex_device_auth_cancel_no_deadlock() {
-    let tmp = tempfile::tempdir().unwrap();
-    let codex_home = tmp.path().join("codex_home");
-    let fake_login = tmp.path().join("hang_after_eof.sh");
-    // Emits URL & code, closes stdout/stderr immediately (so monitor_process enters wait loop!),
-    // then sleeps for 30s so cancel MUST terminate it without deadlocking on Mutex<Child>.
-    std::fs::write(
-        &fake_login,
-        "#!/bin/sh\n\
-         echo 'Open https://auth.openai.com/codex/device'\n\
-         echo 'Code: ABCD-EF12'\n\
-         exec 1>&- 2>&-\n\
-         sleep 30\n",
-    )
-    .unwrap();
-
-    let store = StateStore::new(false);
-    let cfg = CodexConfig {
-        codex_home,
-        ..Default::default()
-    };
-    let mgr = CodexDeviceAuthManager::with_options(
-        cfg,
-        Some(store),
-        None,
-        false,
-        Duration::from_secs(60),
-        Some(vec!["/bin/sh".into(), fake_login.to_string_lossy().into()]),
-        Duration::from_millis(200),
-    );
-
-    let st = mgr.start(Duration::from_secs(2)).await;
-    assert_eq!(st.status, "awaiting_user");
-    assert_eq!(st.user_code.as_deref(), Some("ABCD-EF12"));
-
-    // Give monitor_process time to observe pipe EOF and enter the wait loop
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let cancelled = tokio::time::timeout(Duration::from_secs(2), mgr.cancel())
-        .await
-        .expect("CodexDeviceAuthManager::cancel must not deadlock");
-    assert_eq!(cancelled.status, "cancelled");
+    assert!(!opencode.is_connected());
 }
 
 #[tokio::test]
@@ -2222,22 +2004,22 @@ async fn test_fsm_item_completed_flushes_and_normalizes_tts_only() {
     let publisher = SpyPublisher::new();
     let store = StateStore::new(false);
 
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -2256,7 +2038,7 @@ async fn test_fsm_item_completed_flushes_and_normalizes_tts_only() {
                 .lock()
                 .await
                 .iter()
-                .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("turn/start"));
+                .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("session/prompt"));
             if has_turn {
                 break;
             }
@@ -2268,26 +2050,14 @@ async fn test_fsm_item_completed_flushes_and_normalizes_tts_only() {
         transport_task
             .emit_delta(tid, turn_id, "Проверю погоду в Нью-Йорке.")
             .await;
-        transport_task.push_server_message(json!({
-            "jsonrpc": "2.0",
-            "method": "item/completed",
-            "params": {
-                "threadId": tid,
-                "turnId": turn_id,
-                "item": { "type": "agentMessage", "text": "Проверю погоду в Нью-Йорке." }
-            }
-        }));
+        transport_task
+            .emit_message_completed(tid, turn_id, "Проверю погоду в Нью-Йорке.")
+            .await;
         tokio::time::sleep(Duration::from_millis(60)).await;
         transport_task.emit_delta(tid, turn_id, "Сейчас +7 °C.").await;
-        transport_task.push_server_message(json!({
-            "jsonrpc": "2.0",
-            "method": "item/completed",
-            "params": {
-                "threadId": tid,
-                "turnId": turn_id,
-                "item": { "type": "agentMessage", "text": "Сейчас +7 °C." }
-            }
-        }));
+        transport_task
+            .emit_message_completed(tid, turn_id, "Сейчас +7 °C.")
+            .await;
         transport_task.emit_completed(tid, turn_id, None).await;
     });
 
@@ -2336,7 +2106,7 @@ async fn test_fsm_item_completed_flushes_and_normalizes_tts_only() {
         Some("Проверю погоду в Нью-Йорке. Сейчас +7 °C.")
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -2354,22 +2124,22 @@ async fn test_fsm_total_ms_excludes_user_speech_duration() {
     let publisher = SpyPublisher::new();
     let store = StateStore::new(false);
 
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -2387,7 +2157,7 @@ async fn test_fsm_total_ms_excludes_user_speech_duration() {
                 .lock()
                 .await
                 .iter()
-                .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("turn/start"));
+                .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("session/prompt"));
             if has_turn {
                 break;
             }
@@ -2424,7 +2194,7 @@ async fn test_fsm_total_ms_excludes_user_speech_duration() {
         "total_ms ({total_ms} ms) must exclude 150ms user speaking duration"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -2434,20 +2204,20 @@ async fn test_fsm_eager_voice_thread_warmup_and_singleflight() {
     let station = SpyStation::new(Duration::ZERO);
     let publisher = SpyPublisher::new();
     let store = StateStore::new(false);
-    let codex_mock = CodexRpcClient::new(
-        CodexConfig {
+    let opencode_mock = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: true,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
         None,
     );
-    codex_mock.start().await.unwrap();
+    opencode_mock.start().await.unwrap();
     let fsm_mock = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn MlBackend>,
-        Arc::clone(&codex_mock),
+        Arc::clone(&opencode_mock),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -2461,21 +2231,21 @@ async fn test_fsm_eager_voice_thread_warmup_and_singleflight() {
     assert_eq!(fsm_mock.voice_thread_id().await, None);
 
     // 2. Connected & authenticated: warmup creates thread non-blockingly and singleflight prevents duplicate thread/start
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         StateStore::new(false),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::ZERO),
         SpyPublisher::new(),
         None,
@@ -2493,7 +2263,7 @@ async fn test_fsm_eager_voice_thread_warmup_and_singleflight() {
     assert_eq!(transport.thread_seq.load(Ordering::SeqCst), 1);
     assert_eq!(fsm.voice_thread_id().await.as_deref(), Some("thr_1"));
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -2568,27 +2338,31 @@ async fn test_probe_music_assistant_statuses() {
 }
 
 #[tokio::test]
-async fn test_codex_realtime_fallback_and_mode_toggle() {
+async fn test_realtime_fallback_and_mode_toggle() {
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
     use engram_core::ml_client::{VadDecision, VadState};
 
     assert_eq!(VoicePipelineMode::from_env_str("local"), VoicePipelineMode::Local);
     assert_eq!(
+        VoicePipelineMode::from_env_str("realtime"),
+        VoicePipelineMode::Realtime
+    );
+    assert_eq!(
         VoicePipelineMode::from_env_str("codex_realtime"),
-        VoicePipelineMode::CodexRealtime
+        VoicePipelineMode::Realtime
     );
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(
         vec![VadDecision {
@@ -2608,7 +2382,7 @@ async fn test_codex_realtime_fallback_and_mode_toggle() {
         },
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -2618,39 +2392,19 @@ async fn test_codex_realtime_fallback_and_mode_toggle() {
     )
     .await;
 
+    let dead_ws = unreachable_ws_url().await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_fallback_local: true,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: dead_ws,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
 
     let snap_before = store.snapshot(None, None, false);
-    assert_eq!(snap_before["voice"]["pipeline_mode"], "codex_realtime");
+    assert_eq!(snap_before["voice"]["pipeline_mode"], "realtime");
 
-    // Emit thread/realtime/error once thread/realtime/start is sent so startup fails fast -> fallback
-    let tx_err = transport.tx_in.clone();
-    let transport_wait = Arc::clone(&transport);
-    tokio::spawn(async move {
-        for _ in 0..100 {
-            let started = transport_wait
-                .sent
-                .lock()
-                .await
-                .iter()
-                .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("thread/realtime/start"));
-            if started {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let _ = tx_err.send(Some(json!({
-            "jsonrpc": "2.0",
-            "method": "thread/realtime/error",
-            "params": { "threadId": "thr_1", "message": "simulated SDP failure" }
-        })));
-    });
-
+    // Connecting to unreachable local WS port fails fast -> triggers local fallback
     fsm.handle_wake_or_start(true).await;
     assert_eq!(fsm.state(), FsmState::Listening);
 
@@ -2688,14 +2442,14 @@ async fn test_codex_realtime_fallback_and_mode_toggle() {
     assert_eq!(snap_local["voice"]["pipeline_mode"], "local");
     assert_eq!(snap_local["voice"]["realtime_status"], "inactive");
 
-    // Simulate fallback status then switch back to CodexRealtime: fallback & reason must reset
+    // Simulate fallback status then switch back to OpenCodeRealtime: fallback & reason must reset
     store.update_voice(|v| {
         v.realtime_status = "fallback".to_string();
         v.realtime_last_fallback_reason = Some("stale fallback".to_string());
     });
-    fsm.set_pipeline_mode(VoicePipelineMode::CodexRealtime).await;
+    fsm.set_pipeline_mode(VoicePipelineMode::Realtime).await;
     let snap_rt = store.snapshot(None, None, false);
-    assert_eq!(snap_rt["voice"]["pipeline_mode"], "codex_realtime");
+    assert_eq!(snap_rt["voice"]["pipeline_mode"], "realtime");
     assert_eq!(snap_rt["voice"]["realtime_status"], "inactive");
     assert!(snap_rt["voice"]["realtime_last_fallback_reason"].is_null());
 
@@ -2706,12 +2460,12 @@ async fn test_codex_realtime_fallback_and_mode_toggle() {
     fsm.handle_stop(true).await;
     assert_eq!(fsm.state(), FsmState::Idle);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_full_lifecycle_and_dedup() {
-    use engram_core::codex::realtime_webrtc::{
+    use engram_core::opencode::realtime_ws::{
         RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE,
     };
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
@@ -2764,16 +2518,16 @@ async fn test_realtime_full_lifecycle_and_dedup() {
     }
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = Arc::new(RtSpyStation {
         stt_ends: Mutex::new(Vec::new()),
@@ -2792,7 +2546,7 @@ async fn test_realtime_full_lifecycle_and_dedup() {
         },
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -2802,9 +2556,18 @@ async fn test_realtime_full_lifecycle_and_dedup() {
     )
     .await;
 
+    fsm.set_dialogue_settings(engram_core::config::DialogueRuntimeSettings {
+        mode: engram_core::dialogue::policy::DialogueMode::QuestionOnly,
+        follow_up_min_sec: 0.06,
+        follow_up_base_sec: 0.06,
+        follow_up_ask_bonus_sec: 0.0,
+        follow_up_max_sec: 0.06,
+        ..Default::default()
+    })
+    .await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 0.08,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 0.08,
         ..VoiceConfig::default()
     })
     .await;
@@ -2820,7 +2583,7 @@ async fn test_realtime_full_lifecycle_and_dedup() {
     // Initial comfort-noise silence packet must be skipped
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![0u8; 1920],
+            pcm16_24k: vec![0u8; 960],
             peak: 5,
         })
         .unwrap();
@@ -2830,7 +2593,7 @@ async fn test_realtime_full_lifecycle_and_dedup() {
     // First non-silence chunk transitions to Speaking and creates 24kHz stream clip
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; 1920],
+            pcm16_24k: vec![1u8; 960],
             peak: 1500,
         })
         .unwrap();
@@ -2879,25 +2642,25 @@ async fn test_realtime_full_lifecycle_and_dedup() {
     tokio::time::sleep(Duration::from_millis(90)).await;
     assert_eq!(fsm.state(), FsmState::Idle);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_midturn_error_buffered_fallback() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "включи свет");
     let station = SpyStation::new(Duration::ZERO);
@@ -2906,7 +2669,7 @@ async fn test_realtime_midturn_error_buffered_fallback() {
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -2916,9 +2679,14 @@ async fn test_realtime_midturn_error_buffered_fallback() {
     )
     .await;
 
+    fsm.set_dialogue_settings(engram_core::config::DialogueRuntimeSettings {
+        mode: engram_core::dialogue::policy::DialogueMode::Off,
+        ..Default::default()
+    })
+    .await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_fallback_local: true,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
@@ -2950,25 +2718,25 @@ async fn test_realtime_midturn_error_buffered_fallback() {
         "mid-turn ICE drop"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_local_command_interception() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let local_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
     let local_cmds_c = Arc::clone(&local_cmds);
@@ -2978,7 +2746,7 @@ async fn test_realtime_local_command_interception() {
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         Some(Arc::new(move |cmd| {
@@ -2995,7 +2763,7 @@ async fn test_realtime_local_command_interception() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         ..VoiceConfig::default()
     })
     .await;
@@ -3013,25 +2781,25 @@ async fn test_realtime_local_command_interception() {
     assert_eq!(fsm.state(), FsmState::Idle);
     assert_eq!(station.announces.lock().await.len(), 0);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_abort_and_idle_teardown() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::ZERO);
     let publisher = SpyPublisher::new();
@@ -3039,7 +2807,7 @@ async fn test_realtime_abort_and_idle_teardown() {
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -3050,8 +2818,8 @@ async fn test_realtime_abort_and_idle_teardown() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 0.04,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 0.04,
         ..VoiceConfig::default()
     })
     .await;
@@ -3083,7 +2851,7 @@ async fn test_realtime_abort_and_idle_teardown() {
         "inactive"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -3093,16 +2861,16 @@ async fn test_admin_http_voice_mode_toggle() {
     cfg.server.port = 0;
     cfg.server.admin_port = 0;
     cfg.server.admin_token = SecretString::secret("test-admin-token");
-    cfg.codex.mock_mode = true;
+    cfg.opencode.mock_mode = true;
 
     let store = StateStore::new(false);
-    let codex = CodexRpcClient::new(cfg.codex.clone(), Some(store.clone()), None);
-    codex.start().await.unwrap();
+    let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(store.clone()), None);
+    opencode.start().await.unwrap();
     let fsm = DialogueFsm::new(
         cfg.dialogue.clone(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::ZERO),
         SpyPublisher::new(),
         None,
@@ -3119,18 +2887,18 @@ async fn test_admin_http_voice_mode_toggle() {
     let admin_base = format!("http://127.0.0.1:{}", server.admin_bound_port());
     let client = reqwest::Client::new();
 
-    // Valid switch to codex_realtime
+    // Valid switch to realtime (canonical)
     let r = client
         .post(format!("{admin_base}/api/voice/mode"))
         .bearer_auth("test-admin-token")
-        .json(&json!({ "mode": "codex_realtime" }))
+        .json(&json!({ "mode": "realtime" }))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["ok"], true);
-    assert_eq!(body["voice"]["pipeline_mode"], "codex_realtime");
+    assert_eq!(body["voice"]["pipeline_mode"], "realtime");
 
     // Valid switch back to local
     let r = client
@@ -3143,6 +2911,18 @@ async fn test_admin_http_voice_mode_toggle() {
     assert_eq!(r.status(), 200);
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["voice"]["pipeline_mode"], "local");
+
+    // Legacy alias "codex_realtime" maps cleanly to canonical "realtime"
+    let r = client
+        .post(format!("{admin_base}/api/voice/mode"))
+        .bearer_auth("test-admin-token")
+        .json(&json!({ "mode": "codex_realtime" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["voice"]["pipeline_mode"], "realtime");
 
     // Invalid mode -> 400 Bad Request
     let r = client
@@ -3158,14 +2938,14 @@ async fn test_admin_http_voice_mode_toggle() {
     let r = client
         .post(format!("{admin_base}/api/voice/mode?demo=degraded"))
         .bearer_auth("test-admin-token")
-        .json(&json!({ "mode": "codex_realtime" }))
+        .json(&json!({ "mode": "realtime" }))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 409);
 
     server.stop().await;
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -3173,16 +2953,16 @@ async fn test_realtime_no_speech_and_post_stop_watchdog() {
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "привет из фолбэка");
     let station = SpyStation::new(Duration::ZERO);
@@ -3191,7 +2971,7 @@ async fn test_realtime_no_speech_and_post_stop_watchdog() {
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -3202,10 +2982,10 @@ async fn test_realtime_no_speech_and_post_stop_watchdog() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 0.05,
-        codex_realtime_fallback_local: true,
+        realtime_idle_timeout_sec: 0.05,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
@@ -3240,10 +3020,10 @@ async fn test_realtime_no_speech_and_post_stop_watchdog() {
 
     // 3. Speech frames followed by handle_stop(false) with fallback disabled -> returns to Idle without Whisper STT
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 0.05,
-        codex_realtime_fallback_local: false,
+        realtime_idle_timeout_sec: 0.05,
+        realtime_fallback_local: false,
         ..VoiceConfig::default()
     })
     .await;
@@ -3255,25 +3035,25 @@ async fn test_realtime_no_speech_and_post_stop_watchdog() {
     assert_eq!(fsm.state(), FsmState::Idle);
     assert_eq!(ml.stt_calls.load(Ordering::SeqCst), 1);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_status_connecting_until_connected_and_error_fallback_dedup() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "тест фолбэка");
     let station = SpyStation::new(Duration::ZERO);
@@ -3282,7 +3062,7 @@ async fn test_realtime_status_connecting_until_connected_and_error_fallback_dedu
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -3293,10 +3073,10 @@ async fn test_realtime_status_connecting_until_connected_and_error_fallback_dedu
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.08,
-        codex_realtime_idle_timeout_sec: 0.05,
-        codex_realtime_fallback_local: true,
+        realtime_idle_timeout_sec: 0.05,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
@@ -3355,25 +3135,25 @@ async fn test_realtime_status_connecting_until_connected_and_error_fallback_dedu
         "WebRTC ICE disconnected"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_followup_cancellation_and_idle_reset() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::ZERO);
     let publisher = SpyPublisher::new();
@@ -3384,7 +3164,7 @@ async fn test_realtime_followup_cancellation_and_idle_reset() {
         },
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -3395,7 +3175,7 @@ async fn test_realtime_followup_cancellation_and_idle_reset() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         ..VoiceConfig::default()
     })
     .await;
@@ -3406,7 +3186,7 @@ async fn test_realtime_followup_cancellation_and_idle_reset() {
     fsm.begin_realtime_turn_for_test(&[]).await;
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; 1920],
+            pcm16_24k: vec![1u8; 960],
             peak: 1500,
         })
         .unwrap();
@@ -3432,7 +3212,7 @@ async fn test_realtime_followup_cancellation_and_idle_reset() {
     fsm.begin_realtime_turn_for_test(&[]).await;
     ev_tx2
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; 1920],
+            pcm16_24k: vec![1u8; 960],
             peak: 1500,
         })
         .unwrap();
@@ -3452,7 +3232,7 @@ async fn test_realtime_followup_cancellation_and_idle_reset() {
         .unwrap();
     ev_tx2
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; 1920],
+            pcm16_24k: vec![1u8; 960],
             peak: 2000,
         })
         .unwrap();
@@ -3474,25 +3254,25 @@ async fn test_realtime_followup_cancellation_and_idle_reset() {
         "inactive"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_midstream_error_after_audio_started() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::from_millis(80));
     let publisher = SpyPublisher::new();
@@ -3503,7 +3283,7 @@ async fn test_realtime_midstream_error_after_audio_started() {
         },
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -3514,7 +3294,7 @@ async fn test_realtime_midstream_error_after_audio_started() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         ..VoiceConfig::default()
     })
     .await;
@@ -3530,7 +3310,7 @@ async fn test_realtime_midstream_error_after_audio_started() {
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; 1920],
+            pcm16_24k: vec![1u8; 960],
             peak: 1500,
         })
         .unwrap();
@@ -3550,25 +3330,25 @@ async fn test_realtime_midstream_error_after_audio_started() {
         "fallback"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_proactive_delegated_reply_and_idle_deferral() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::from_millis(30));
     let publisher = SpyPublisher::new();
@@ -3579,7 +3359,7 @@ async fn test_realtime_proactive_delegated_reply_and_idle_deferral() {
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -3594,10 +3374,17 @@ async fn test_realtime_proactive_delegated_reply_and_idle_deferral() {
     )
     .await;
 
+    fsm.set_dialogue_settings(engram_core::config::DialogueRuntimeSettings {
+        mode: engram_core::dialogue::policy::DialogueMode::Off,
+        ..Default::default()
+    })
+    .await;
+    let dead_ws = unreachable_ws_url().await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 0.06,
-        codex_realtime_fallback_local: false,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: dead_ws,
+        realtime_idle_timeout_sec: 0.06,
+        realtime_fallback_local: false,
         ..VoiceConfig::default()
     })
     .await;
@@ -3625,7 +3412,7 @@ async fn test_realtime_proactive_delegated_reply_and_idle_deferral() {
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; 1920],
+            pcm16_24k: vec![1u8; 960],
             peak: 1500,
         })
         .unwrap();
@@ -3646,7 +3433,9 @@ async fn test_realtime_proactive_delegated_reply_and_idle_deferral() {
         "realtime session must not be closed while delegation is in flight"
     );
 
-    // 3. Proactive/deferred response arrives while FSM is Idle
+    // 3. Delegation completes, then proactive/deferred response arrives while FSM is Idle
+    transport.emit_completed("thr_1", "turn_bg", None).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let stt_ends_before = station.stt_ends.load(Ordering::SeqCst);
     let announces_before = station.announces.lock().await.len();
     duck_events.lock().await.clear();
@@ -3658,7 +3447,7 @@ async fn test_realtime_proactive_delegated_reply_and_idle_deferral() {
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; 1920],
+            pcm16_24k: vec![2u8; 960],
             peak: 1800,
         })
         .unwrap();
@@ -3708,33 +3497,32 @@ async fn test_realtime_proactive_delegated_reply_and_idle_deferral() {
         .count();
     assert_eq!(dup_count, 2);
 
-    // 4. Delegation completes -> idle teardown is now allowed to close session
-    transport.emit_completed("thr_1", "turn_bg", None).await;
+    // 4. Now that delegation completed and proactive window was consumed, idle teardown closes session
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
         store.snapshot(None, None, false)["voice"]["realtime_status"],
         "inactive"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
-async fn test_realtime_isolates_on_codex_callbacks() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+async fn test_realtime_isolates_on_opencode_callbacks() {
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::ZERO);
     let publisher = SpyPublisher::new();
@@ -3742,7 +3530,7 @@ async fn test_realtime_isolates_on_codex_callbacks() {
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -3752,9 +3540,11 @@ async fn test_realtime_isolates_on_codex_callbacks() {
     )
     .await;
 
+    let dead_ws = unreachable_ws_url().await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_fallback_local: false,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: dead_ws,
+        realtime_fallback_local: false,
         ..VoiceConfig::default()
     })
     .await;
@@ -3773,17 +3563,11 @@ async fn test_realtime_isolates_on_codex_callbacks() {
     fsm.begin_realtime_turn_for_test(&[]).await;
     ev_tx.send(RealtimeEvent::Connected).unwrap();
 
-    // Simulate background Codex thread activity on the same voice_thread_id ("thr_1")
+    // Simulate background OpenCode thread activity on the same voice_thread_id ("thr_1")
     transport.emit_delta("thr_1", "turn_bg", "LEAKED_DELTA ").await;
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "method": "item/completed",
-        "params": {
-            "threadId": "thr_1",
-            "turnId": "turn_bg",
-            "item": { "type": "agentMessage", "text": "LEAKED_AGENT_MSG" }
-        }
-    }));
+    transport
+        .emit_message_completed("thr_1", "turn_bg", "LEAKED_AGENT_MSG")
+        .await;
     transport.emit_completed("thr_1", "turn_bg", None).await;
     tokio::time::sleep(Duration::from_millis(40)).await;
 
@@ -3795,7 +3579,7 @@ async fn test_realtime_isolates_on_codex_callbacks() {
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; 1920],
+            pcm16_24k: vec![1u8; 960],
             peak: 1500,
         })
         .unwrap();
@@ -3813,7 +3597,7 @@ async fn test_realtime_isolates_on_codex_callbacks() {
         .collect();
     assert_eq!(assistant_msgs, vec!["Чистый ответ."]);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -3821,16 +3605,16 @@ async fn test_realtime_ambient_noise_false_wake_while_not_connected_returns_idle
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(
         vec![
@@ -3850,7 +3634,7 @@ async fn test_realtime_ambient_noise_false_wake_while_not_connected_returns_idle
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -3861,10 +3645,10 @@ async fn test_realtime_ambient_noise_false_wake_while_not_connected_returns_idle
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 0.05,
-        codex_realtime_fallback_local: true,
+        realtime_idle_timeout_sec: 0.05,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
@@ -3882,25 +3666,25 @@ async fn test_realtime_ambient_noise_false_wake_while_not_connected_returns_idle
     assert_eq!(fsm.state(), FsmState::Idle);
     assert_eq!(ml.stt_calls.load(Ordering::SeqCst), 0);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_connected_speech_silent_realtime_without_stop_fallback() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "фолбэк без stop");
     let station = SpyStation::new(Duration::ZERO);
@@ -3909,7 +3693,7 @@ async fn test_realtime_connected_speech_silent_realtime_without_stop_fallback() 
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -3920,10 +3704,10 @@ async fn test_realtime_connected_speech_silent_realtime_without_stop_fallback() 
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 0.05,
-        codex_realtime_fallback_local: true,
+        realtime_idle_timeout_sec: 0.05,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
@@ -3960,10 +3744,10 @@ async fn test_realtime_connected_speech_silent_realtime_without_stop_fallback() 
 
     // 2. Connected + speech detected + silent Realtime (no handle_stop(false)) + fallback disabled -> returns cleanly to Idle
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 0.05,
-        codex_realtime_fallback_local: false,
+        realtime_idle_timeout_sec: 0.05,
+        realtime_fallback_local: false,
         ..VoiceConfig::default()
     })
     .await;
@@ -3979,26 +3763,26 @@ async fn test_realtime_connected_speech_silent_realtime_without_stop_fallback() 
     assert_eq!(fsm.state(), FsmState::Idle);
     assert_eq!(ml.stt_calls.load(Ordering::SeqCst), 1);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_watchdog_silero_vad_confirms_quiet_speech_fallback() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
     use engram_core::ml_client::VadDecision;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(
         vec![VadDecision {
@@ -4015,7 +3799,7 @@ async fn test_realtime_watchdog_silero_vad_confirms_quiet_speech_fallback() {
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -4026,11 +3810,11 @@ async fn test_realtime_watchdog_silero_vad_confirms_quiet_speech_fallback() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 0.05,
-        codex_realtime_fallback_local: true,
-        codex_realtime_input_gain: 3.0,
+        realtime_idle_timeout_sec: 0.05,
+        realtime_fallback_local: true,
+        realtime_input_gain: 3.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -4060,26 +3844,26 @@ async fn test_realtime_watchdog_silero_vad_confirms_quiet_speech_fallback() {
     assert!(!ev_tx.is_closed(), "Connected watchdog fallback must keep WebRTC session alive");
     assert!(snap["voice"]["realtime_last_fallback_reason"].is_string());
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_watchdog_silero_vad_rejects_quiet_noise_returns_idle() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
     use engram_core::ml_client::VadDecision;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(
         vec![
@@ -4116,7 +3900,7 @@ async fn test_realtime_watchdog_silero_vad_rejects_quiet_noise_returns_idle() {
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -4127,11 +3911,11 @@ async fn test_realtime_watchdog_silero_vad_rejects_quiet_noise_returns_idle() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 0.05,
-        codex_realtime_fallback_local: true,
-        codex_realtime_input_gain: 3.0,
+        realtime_idle_timeout_sec: 0.05,
+        realtime_fallback_local: true,
+        realtime_input_gain: 3.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -4154,26 +3938,26 @@ async fn test_realtime_watchdog_silero_vad_rejects_quiet_noise_returns_idle() {
         "expected Silero VAD probe session reset"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_live_thinking_streaming_and_abort_clear() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
     use engram_core::state::{ThinkingStepKind, ThinkingStepStatus};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
     let ml = FakeMl::new(vec![], "unused");
     let station = SpyStation::new(Duration::ZERO);
     let publisher = SpyPublisher::new();
@@ -4181,7 +3965,7 @@ async fn test_realtime_live_thinking_streaming_and_abort_clear() {
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -4192,9 +3976,9 @@ async fn test_realtime_live_thinking_streaming_and_abort_clear() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 10.0,
-        codex_realtime_fallback_local: false,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 10.0,
+        realtime_fallback_local: false,
         ..VoiceConfig::default()
     })
     .await;
@@ -4276,12 +4060,12 @@ async fn test_realtime_live_thinking_streaming_and_abort_clear() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(store.active_turn_snapshot().is_none(), "active_turn must clear on Error");
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
-async fn test_codex_realtime_local_pause_after_audio_chunk_and_fallback_in_turn_done() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+async fn test_realtime_local_pause_after_audio_chunk_and_fallback_in_turn_done() {
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::fsm::{AudioClipPublisher, MediaCommandCallback, StationBridge};
 
@@ -4337,16 +4121,16 @@ async fn test_codex_realtime_local_pause_after_audio_chunk_and_fallback_in_turn_
     }
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
     let station = Arc::new(RtPauseStation::default());
     let publisher = Arc::new(TrackingPublisher::default());
     let local_cmds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -4368,7 +4152,7 @@ async fn test_codex_realtime_local_pause_after_audio_chunk_and_fallback_in_turn_
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         Some(on_local_cmd),
@@ -4379,8 +4163,8 @@ async fn test_codex_realtime_local_pause_after_audio_chunk_and_fallback_in_turn_
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 1.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 1.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -4392,7 +4176,7 @@ async fn test_codex_realtime_local_pause_after_audio_chunk_and_fallback_in_turn_
 
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -4440,13 +4224,13 @@ async fn test_codex_realtime_local_pause_after_audio_chunk_and_fallback_in_turn_
 #[tokio::test]
 async fn test_continuous_dialogue_local_multiturn_and_laconic_close() {
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(store.clone()),
         Some(transport.clone()),
     );
-    assert!(codex.start().await.unwrap());
+    assert!(opencode.start().await.unwrap());
 
     let ml = FakeMl::new(vec![], "Расскажи про квантовые компьютеры");
     let station = SpyStation::new(Duration::ZERO);
@@ -4456,7 +4240,7 @@ async fn test_continuous_dialogue_local_multiturn_and_laconic_close() {
         DialogueConfig::default(),
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         station.clone(),
         publisher.clone(),
         None,
@@ -4518,13 +4302,13 @@ async fn test_continuous_dialogue_dynamic_silent_timeout() {
     use engram_core::config::DialogueRuntimeSettings;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(store.clone()),
         Some(transport.clone()),
     );
-    assert!(codex.start().await.unwrap());
+    assert!(opencode.start().await.unwrap());
 
     let ml = FakeMl::new(vec![], "привет");
     let station = SpyStation::new(Duration::ZERO);
@@ -4534,7 +4318,7 @@ async fn test_continuous_dialogue_dynamic_silent_timeout() {
         DialogueConfig::default(),
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         station.clone(),
         publisher.clone(),
         None,
@@ -4581,13 +4365,13 @@ async fn test_continuous_dialogue_dynamic_silent_timeout() {
 #[tokio::test]
 async fn test_continuous_dialogue_tier2_noise_rejection_in_followup() {
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(store.clone()),
         Some(transport.clone()),
     );
-    assert!(codex.start().await.unwrap());
+    assert!(opencode.start().await.unwrap());
 
     let ml = FakeMl::new(
         vec![
@@ -4613,7 +4397,7 @@ async fn test_continuous_dialogue_tier2_noise_rejection_in_followup() {
         DialogueConfig::default(),
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         station.clone(),
         publisher.clone(),
         None,
@@ -4642,7 +4426,7 @@ async fn test_continuous_dialogue_tier2_noise_rejection_in_followup() {
         .lock()
         .await
         .iter()
-        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("turn/start"))
+        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/prompt"))
         .count();
     let spoken_before = ml.spoken.lock().await.len();
 
@@ -4654,7 +4438,7 @@ async fn test_continuous_dialogue_tier2_noise_rejection_in_followup() {
     assert_eq!(anns_after_retry.len(), 2);
     assert!(anns_after_retry[1].2);
 
-    // 2nd filler in FollowUp -> silently closes to Idle without Codex or error TTS
+    // 2nd filler in FollowUp -> silently closes to Idle without OpenCode or error TTS
     fsm.handle_audio_frame(&vec![100u8; 1024]).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(fsm.state(), FsmState::Idle);
@@ -4665,26 +4449,26 @@ async fn test_continuous_dialogue_tier2_noise_rejection_in_followup() {
         .lock()
         .await
         .iter()
-        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("turn/start"))
+        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/prompt"))
         .count();
     assert_eq!(turn_starts_after, turn_starts_before);
     assert_eq!(ml.spoken.lock().await.len(), spoken_before);
 }
 
 #[tokio::test]
-async fn test_continuous_dialogue_codex_realtime_transcript_preservation() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+async fn test_continuous_dialogue_realtime_transcript_preservation() {
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
     use tokio::sync::mpsc;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(store.clone()),
         Some(transport.clone()),
     );
-    assert!(codex.start().await.unwrap());
+    assert!(opencode.start().await.unwrap());
 
     let station = SpyStation::new(Duration::from_millis(80));
     let publisher = SpyPublisher::new();
@@ -4694,7 +4478,7 @@ async fn test_continuous_dialogue_codex_realtime_transcript_preservation() {
         DialogueConfig::default(),
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         station.clone(),
         publisher.clone(),
         None,
@@ -4705,8 +4489,8 @@ async fn test_continuous_dialogue_codex_realtime_transcript_preservation() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 1.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 1.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -4722,7 +4506,7 @@ async fn test_continuous_dialogue_codex_realtime_transcript_preservation() {
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -4762,13 +4546,13 @@ async fn test_continuous_dialogue_followup_non_wake_start_preserves_state_and_va
     use engram_core::config::DialogueRuntimeSettings;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(store.clone()),
         Some(transport.clone()),
     );
-    assert!(codex.start().await.unwrap());
+    assert!(opencode.start().await.unwrap());
 
     let ml = FakeMl::new(
         vec![VadDecision {
@@ -4786,7 +4570,7 @@ async fn test_continuous_dialogue_followup_non_wake_start_preserves_state_and_va
         DialogueConfig::default(),
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         station.clone(),
         publisher.clone(),
         None,
@@ -4845,13 +4629,13 @@ async fn test_continuous_dialogue_followup_non_wake_start_preserves_state_and_va
 #[tokio::test]
 async fn test_continuous_dialogue_mid_dialogue_local_command_reopens_mic() {
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(store.clone()),
         Some(transport.clone()),
     );
-    assert!(codex.start().await.unwrap());
+    assert!(opencode.start().await.unwrap());
 
     let ml = FakeMl::new(vec![], "");
     let station = SpyStation::new(Duration::ZERO);
@@ -4871,7 +4655,7 @@ async fn test_continuous_dialogue_mid_dialogue_local_command_reopens_mic() {
         DialogueConfig::default(),
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         station.clone(),
         publisher.clone(),
         Some(on_local_cmd),
@@ -4911,19 +4695,19 @@ async fn test_continuous_dialogue_mid_dialogue_local_command_reopens_mic() {
 }
 
 #[tokio::test]
-async fn test_continuous_dialogue_codex_realtime_tier2_retry_rearms_followup_timer() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+async fn test_continuous_dialogue_realtime_tier2_retry_rearms_followup_timer() {
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use tokio::sync::mpsc;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(store.clone()),
         Some(transport.clone()),
     );
-    assert!(codex.start().await.unwrap());
+    assert!(opencode.start().await.unwrap());
 
     let station = SpyStation::new(Duration::from_millis(30));
     let publisher = SpyPublisher::new();
@@ -4933,7 +4717,7 @@ async fn test_continuous_dialogue_codex_realtime_tier2_retry_rearms_followup_tim
         DialogueConfig::default(),
         store.clone(),
         ml.clone(),
-        codex.clone(),
+        opencode.clone(),
         station.clone(),
         publisher.clone(),
         None,
@@ -4952,8 +4736,8 @@ async fn test_continuous_dialogue_codex_realtime_tier2_retry_rearms_followup_tim
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 1.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 1.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -4967,7 +4751,7 @@ async fn test_continuous_dialogue_codex_realtime_tier2_retry_rearms_followup_tim
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -5007,26 +4791,26 @@ async fn test_continuous_dialogue_codex_realtime_tier2_retry_rearms_followup_tim
 
 #[tokio::test]
 async fn test_realtime_handle_stop_true_preserves_session() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::ZERO),
         SpyPublisher::new(),
         None,
@@ -5037,8 +4821,8 @@ async fn test_realtime_handle_stop_true_preserves_session() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 10.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -5061,7 +4845,7 @@ async fn test_realtime_handle_stop_true_preserves_session() {
         "connected"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -5069,23 +4853,23 @@ async fn test_realtime_nonblocking_wake_and_stop_during_connect() {
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "");
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::ZERO),
         SpyPublisher::new(),
         None,
@@ -5095,14 +4879,16 @@ async fn test_realtime_nonblocking_wake_and_stop_during_connect() {
     )
     .await;
 
+    let (ws_url, _ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_fallback_local: true,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
 
-    // handle_wake_or_start must return immediately without awaiting SDP/ICE
+    // handle_wake_or_start must return immediately without awaiting WS session.created
     let t0 = std::time::Instant::now();
     let res = fsm.handle_wake_or_start(true).await;
     assert_eq!(res, Some(0));
@@ -5118,42 +4904,37 @@ async fn test_realtime_nonblocking_wake_and_stop_during_connect() {
     fsm.handle_stop(true).await;
     assert_eq!(fsm.state(), FsmState::Idle);
 
-    // Simulate SDP failure arriving after VoiceStop(true)
-    let _ = transport.tx_in.send(Some(json!({
-        "jsonrpc": "2.0",
-        "method": "thread/realtime/error",
-        "params": { "threadId": "thr_1", "message": "cancelled" }
-    })));
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(fsm.state(), FsmState::Idle);
     assert_eq!(ml.stt_calls.load(Ordering::SeqCst), 0);
 
-    codex.stop().await;
+    ws_handle.abort();
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_nonfatal_error_keeps_session_fatal_closes() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "");
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::ZERO),
         SpyPublisher::new(),
         None,
@@ -5164,9 +4945,9 @@ async fn test_realtime_nonfatal_error_keeps_session_fatal_closes() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_fallback_local: false,
-        codex_realtime_idle_timeout_sec: 10.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_fallback_local: false,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -5193,32 +4974,32 @@ async fn test_realtime_nonfatal_error_keeps_session_fatal_closes() {
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(ev_tx.is_closed(), "Fatal error must close session");
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_barge_in_preserves_session() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let publisher = SpyPublisher::new();
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::from_millis(200)),
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -5229,7 +5010,7 @@ async fn test_realtime_barge_in_preserves_session() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         ..VoiceConfig::default()
     })
     .await;
@@ -5240,7 +5021,7 @@ async fn test_realtime_barge_in_preserves_session() {
 
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -5253,7 +5034,7 @@ async fn test_realtime_barge_in_preserves_session() {
     assert_eq!(publisher.aborted.lock().await.len(), 1);
     assert!(!ev_tx.is_closed(), "Barge-in must not kill realtime session");
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -5262,16 +5043,16 @@ async fn test_realtime_watchdog_vad_unconfirmed_keeps_session_no_fallback() {
     use engram_core::ml_client::{VadDecision, VadState};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     // Silero VAD says WaitingSpeech (vad_confirmed=false) for all chunks
     let ml = FakeMl::new(
@@ -5290,7 +5071,7 @@ async fn test_realtime_watchdog_vad_unconfirmed_keeps_session_no_fallback() {
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::ZERO),
         SpyPublisher::new(),
         None,
@@ -5301,10 +5082,10 @@ async fn test_realtime_watchdog_vad_unconfirmed_keeps_session_no_fallback() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_fallback_local: true,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_fallback_local: true,
         vad_no_speech_timeout_sec: 0.05,
-        codex_realtime_idle_timeout_sec: 10.0,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -5314,10 +5095,8 @@ async fn test_realtime_watchdog_vad_unconfirmed_keeps_session_no_fallback() {
 
     // Noisy audio with raw_peak=300 (boosted_peak=900 >= 500) that previously triggered false fallback
     let mut noisy_pcm = vec![0u8; 3200];
-    for chunk in noisy_pcm.chunks_exact_mut(2) {
-        let b = 300i16.to_le_bytes();
-        chunk[0] = b[0];
-        chunk[1] = b[1];
+    for chunk in noisy_pcm.as_chunks_mut::<2>().0 {
+        *chunk = 300i16.to_le_bytes();
     }
     fsm.begin_realtime_turn_for_test(&noisy_pcm).await;
     fsm.handle_stop(false).await; // arms watchdog with from_stop=true
@@ -5327,25 +5106,25 @@ async fn test_realtime_watchdog_vad_unconfirmed_keeps_session_no_fallback() {
     assert_eq!(ml.stt_calls.load(Ordering::SeqCst), 0, "Must not run local STT fallback on noise");
     assert!(!ev_tx.is_closed(), "Watchdog with vad_confirmed=false must keep realtime session alive");
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_local_command_fast_path_no_delegation_no_dup() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let local_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
     let local_cmds_cb = Arc::clone(&local_cmds);
@@ -5353,7 +5132,7 @@ async fn test_realtime_local_command_fast_path_no_delegation_no_dup() {
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::ZERO),
         SpyPublisher::new(),
         Some(Arc::new(move |cmd| {
@@ -5370,8 +5149,8 @@ async fn test_realtime_local_command_fast_path_no_delegation_no_dup() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 10.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -5385,7 +5164,7 @@ async fn test_realtime_local_command_fast_path_no_delegation_no_dup() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
     // Local command interception intentionally stops the WebRTC session so Realtime cannot
-    // race to invoke Codex MCP or deliver a late AssistantTurnDone.
+    // race to invoke OpenCode MCP or deliver a late AssistantTurnDone.
     assert!(
         ev_tx.is_closed(),
         "Local command fast-path must stop active realtime session to prevent MCP double-execution"
@@ -5397,34 +5176,34 @@ async fn test_realtime_local_command_fast_path_no_delegation_no_dup() {
         .lock()
         .await
         .iter()
-        .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("turn/start"));
+        .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("session/prompt"));
     assert!(!has_turn_start, "Local command must not delegate via turn/start");
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_barge_in_ignores_response_cancel_not_active_race() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::from_millis(200)),
         SpyPublisher::new(),
         None,
@@ -5435,7 +5214,7 @@ async fn test_realtime_barge_in_ignores_response_cancel_not_active_race() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         ..VoiceConfig::default()
     })
     .await;
@@ -5446,7 +5225,7 @@ async fn test_realtime_barge_in_ignores_response_cancel_not_active_race() {
 
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -5486,25 +5265,25 @@ async fn test_realtime_barge_in_ignores_response_cancel_not_active_race() {
         .collect();
     assert_eq!(user_msgs.len(), 1, "New turn after ignorable error must remain active");
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_barge_in_suppresses_trailing_audio_until_user_transcript() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::from_millis(200));
     let publisher = SpyPublisher::new();
@@ -5512,7 +5291,7 @@ async fn test_realtime_barge_in_suppresses_trailing_audio_until_user_transcript(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn engram_core::dialogue::fsm::StationBridge>,
         Arc::clone(&publisher) as Arc<dyn engram_core::dialogue::fsm::AudioClipPublisher>,
         None,
@@ -5523,7 +5302,7 @@ async fn test_realtime_barge_in_suppresses_trailing_audio_until_user_transcript(
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         ..VoiceConfig::default()
     })
     .await;
@@ -5535,7 +5314,7 @@ async fn test_realtime_barge_in_suppresses_trailing_audio_until_user_transcript(
     // Old response starts Speaking
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -5550,7 +5329,7 @@ async fn test_realtime_barge_in_suppresses_trailing_audio_until_user_transcript(
     // Trailing AssistantAudioChunk from cancelled response must be dropped
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1800,
         })
         .unwrap();
@@ -5564,7 +5343,7 @@ async fn test_realtime_barge_in_suppresses_trailing_audio_until_user_transcript(
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![3u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![3u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1600,
         })
         .unwrap();
@@ -5572,25 +5351,25 @@ async fn test_realtime_barge_in_suppresses_trailing_audio_until_user_transcript(
     assert_eq!(fsm.state(), FsmState::Speaking);
     assert_eq!(station.announces.lock().await.len(), announces_before + 1);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_local_command_fast_path_earcon_and_followup_vs_pause() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let earcons = Arc::new(Mutex::new(Vec::<String>::new()));
     let earcons_cb = Arc::clone(&earcons);
@@ -5600,7 +5379,7 @@ async fn test_realtime_local_command_fast_path_earcon_and_followup_vs_pause() {
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::ZERO),
         SpyPublisher::new(),
         Some(Arc::new(move |cmd| {
@@ -5622,8 +5401,8 @@ async fn test_realtime_local_command_fast_path_earcon_and_followup_vs_pause() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 10.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -5638,7 +5417,7 @@ async fn test_realtime_local_command_fast_path_earcon_and_followup_vs_pause() {
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -5677,7 +5456,7 @@ async fn test_realtime_local_command_fast_path_earcon_and_followup_vs_pause() {
     assert_eq!(fsm.state(), FsmState::Idle);
     assert!(ev_tx2.is_closed());
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -5702,13 +5481,13 @@ async fn test_followup_silence_timeout_no_self_abort_with_yielding_ducking_and_r
     }
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = Arc::new(YieldingStation {
         run_ends: AtomicUsize::new(0),
@@ -5730,7 +5509,7 @@ async fn test_followup_silence_timeout_no_self_abort_with_yielding_ducking_and_r
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -5786,26 +5565,26 @@ async fn test_followup_silence_timeout_no_self_abort_with_yielding_ducking_and_r
     let snap = store.snapshot(None, None, false);
     assert_eq!(snap["dialogue"]["last_close_reason"], "silence_timeout");
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_noise_gate_ignores_spikes_and_sustained_speech_arms_bounded_watchdog() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::ml_client::{VadDecision, VadState};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     // Silero VAD reports WaitingSpeech (no speech) so watchdog returns to Idle cleanly
     let ml = FakeMl::new(
@@ -5825,7 +5604,7 @@ async fn test_realtime_noise_gate_ignores_spikes_and_sustained_speech_arms_bound
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -5836,12 +5615,12 @@ async fn test_realtime_noise_gate_ignores_spikes_and_sustained_speech_arms_bound
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_input_gain: 3.0,
-        codex_realtime_fallback_local: false,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_input_gain: 3.0,
+        realtime_fallback_local: false,
         vad_no_speech_timeout_sec: 0.14,
         vad_max_utterance_sec: 10.0,
-        codex_realtime_idle_timeout_sec: 10.0,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -5891,7 +5670,7 @@ async fn test_realtime_noise_gate_ignores_spikes_and_sustained_speech_arms_bound
     fsm.begin_realtime_turn_for_test(&[]).await;
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -5924,7 +5703,7 @@ async fn test_realtime_noise_gate_ignores_spikes_and_sustained_speech_arms_bound
     );
 
     // 3. FollowUp: sustained speech (>= 200ms) cancels followup_task AND arms bounded watchdog
-    //    so dialog cannot hang until vad_max_utterance_sec (10s) if Codex Realtime ignores it!
+    //    so dialog cannot hang until vad_max_utterance_sec (10s) if Realtime WS ignores it!
     fsm.set_dialogue_settings(DialogueRuntimeSettings {
         follow_up_min_sec: 0.10,
         follow_up_base_sec: 0.10,
@@ -5934,12 +5713,12 @@ async fn test_realtime_noise_gate_ignores_spikes_and_sustained_speech_arms_bound
     })
     .await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_input_gain: 3.0,
-        codex_realtime_fallback_local: false,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_input_gain: 3.0,
+        realtime_fallback_local: false,
         vad_no_speech_timeout_sec: 0.25,
         vad_max_utterance_sec: 10.0,
-        codex_realtime_idle_timeout_sec: 10.0,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -5947,7 +5726,7 @@ async fn test_realtime_noise_gate_ignores_spikes_and_sustained_speech_arms_bound
     fsm.begin_realtime_turn_for_test(&[]).await;
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -5990,7 +5769,7 @@ async fn test_realtime_noise_gate_ignores_spikes_and_sustained_speech_arms_bound
         "Bounded realtime watchdog armed on FollowUp speech must prevent 45s hang"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[test]
@@ -6023,7 +5802,7 @@ fn test_realtime_transcript_response_wait() {
 
 #[tokio::test]
 async fn test_realtime_abort_and_invalid_response_cancel_error_keep_session_alive() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::fsm::{
         classify_realtime_error, is_fatal_realtime_error, RealtimeErrorKind,
@@ -6037,16 +5816,16 @@ async fn test_realtime_abort_and_invalid_response_cancel_error_keep_session_aliv
     assert!(!is_fatal_realtime_error("INVALID VALUE: 'RESPONSE.CANCEL'"));
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::from_millis(100));
     let publisher = SpyPublisher::new();
@@ -6054,7 +5833,7 @@ async fn test_realtime_abort_and_invalid_response_cancel_error_keep_session_aliv
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -6065,8 +5844,8 @@ async fn test_realtime_abort_and_invalid_response_cancel_error_keep_session_aliv
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 10.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -6080,13 +5859,13 @@ async fn test_realtime_abort_and_invalid_response_cancel_error_keep_session_aliv
     assert_eq!(fsm.state(), FsmState::Idle);
     assert!(
         !ev_tx.is_closed(),
-        "handle_stop(true) must keep Codex Realtime WebRTC session alive"
+        "handle_stop(true) must keep Realtime WS session alive"
     );
 
     // Trailing audio chunk right after abort must be ignored under realtime_ignore_audio_until
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2000,
         })
         .unwrap();
@@ -6108,7 +5887,7 @@ async fn test_realtime_abort_and_invalid_response_cancel_error_keep_session_aliv
         "Non-fatal Invalid value: 'response.cancel' must NOT tear down WebRTC session"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -6196,13 +5975,13 @@ async fn test_followup_resume_returns_none_when_silence_timeout_expires_during_v
     }
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = Arc::new(SlowFollowUpVadMl {
         slow_threshold: 0.59,
@@ -6213,7 +5992,7 @@ async fn test_followup_resume_returns_none_when_silence_timeout_expires_during_v
         DialogueConfig::default(),
         store.clone(),
         ml as Arc<dyn MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -6266,25 +6045,25 @@ async fn test_followup_resume_returns_none_when_silence_timeout_expires_during_v
     );
     assert_eq!(fsm.state(), FsmState::Idle);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_tier2_retry_cancels_armed_watchdog_and_clears_audio_buffer() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     // Empty decisions -> FakeMl::vad_frame returns VadState::Speaking if ever probed on stale audio
     let ml = FakeMl::new(vec![], "ложный фолбэк");
@@ -6293,7 +6072,7 @@ async fn test_realtime_tier2_retry_cancels_armed_watchdog_and_clears_audio_buffe
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -6304,12 +6083,12 @@ async fn test_realtime_tier2_retry_cancels_armed_watchdog_and_clears_audio_buffe
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_input_gain: 3.0,
-        codex_realtime_fallback_local: true,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_input_gain: 3.0,
+        realtime_fallback_local: true,
         vad_no_speech_timeout_sec: 0.16,
         vad_max_utterance_sec: 10.0,
-        codex_realtime_idle_timeout_sec: 10.0,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -6329,7 +6108,7 @@ async fn test_realtime_tier2_retry_cancels_armed_watchdog_and_clears_audio_buffe
     fsm.begin_realtime_turn_for_test(&[]).await;
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -6382,26 +6161,26 @@ async fn test_realtime_tier2_retry_cancels_armed_watchdog_and_clears_audio_buffe
         "audio_buffer cleared on Tier 2 retry must prevent stale-audio STT fallback"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_tier3_closing_suppresses_trailing_audio_and_never_re_ducks() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::ClosingAckMode;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "unused");
     let station = SpyStation::new(Duration::ZERO);
@@ -6412,7 +6191,7 @@ async fn test_realtime_tier3_closing_suppresses_trailing_audio_and_never_re_duck
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -6427,9 +6206,11 @@ async fn test_realtime_tier3_closing_suppresses_trailing_audio_and_never_re_duck
     )
     .await;
 
+    let (ws_url, _ws_connects, _ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 15.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
+        realtime_idle_timeout_sec: 15.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -6449,7 +6230,7 @@ async fn test_realtime_tier3_closing_suppresses_trailing_audio_and_never_re_duck
     fsm.begin_realtime_turn_for_test(&[]).await;
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -6488,7 +6269,7 @@ async fn test_realtime_tier3_closing_suppresses_trailing_audio_and_never_re_duck
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2500,
         })
         .unwrap();
@@ -6513,25 +6294,25 @@ async fn test_realtime_tier3_closing_suppresses_trailing_audio_and_never_re_duck
     assert_eq!(fsm.state(), FsmState::Idle);
     assert_eq!(*duck_events.lock().await, vec![false]);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_closed_without_fallback_returns_idle_clears_ducking_and_sends_run_end() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "unused");
     let station = SpyStation::new(Duration::from_secs(5));
@@ -6543,7 +6324,7 @@ async fn test_realtime_closed_without_fallback_returns_idle_clears_ducking_and_s
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -6559,8 +6340,8 @@ async fn test_realtime_closed_without_fallback_returns_idle_clears_ducking_and_s
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_fallback_local: true,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
@@ -6579,7 +6360,7 @@ async fn test_realtime_closed_without_fallback_returns_idle_clears_ducking_and_s
     );
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2000,
         })
         .unwrap();
@@ -6626,26 +6407,26 @@ async fn test_realtime_closed_without_fallback_returns_idle_clears_ducking_and_s
         "RealtimeEvent::Closed (!should_fallback) must abort active streaming clip"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_tier3_closing_brief_ack_does_not_clobber_fresh_wake() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::ClosingAckMode;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "unused");
     // 140ms announce delay so speak_one_shot("Пожалуйста!") is in flight when fresh wake arrives
@@ -6655,7 +6436,7 @@ async fn test_realtime_tier3_closing_brief_ack_does_not_clobber_fresh_wake() {
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -6665,9 +6446,11 @@ async fn test_realtime_tier3_closing_brief_ack_does_not_clobber_fresh_wake() {
     )
     .await;
 
+    let (ws_url, _ws_connects, _ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 15.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
+        realtime_idle_timeout_sec: 15.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -6687,7 +6470,7 @@ async fn test_realtime_tier3_closing_brief_ack_does_not_clobber_fresh_wake() {
     fsm.begin_realtime_turn_for_test(&[]).await;
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -6736,28 +6519,28 @@ async fn test_realtime_tier3_closing_brief_ack_does_not_clobber_fresh_wake() {
         "fresh wake turn must stay ducked"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_closed_does_not_abort_awaiting_approval_or_fresh_wake() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
-    use engram_core::codex::rpc_client::CodexApprovalRequest;
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
+    use engram_core::opencode::client::OpenCodeApprovalRequest;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
     use tokio::sync::Notify;
 
     // Part A: RealtimeEvent::Closed (!should_fallback) during AwaitingApproval must NOT abort approval or force Idle
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "unused");
     let station = SpyStation::new(Duration::ZERO);
@@ -6768,7 +6551,7 @@ async fn test_realtime_closed_does_not_abort_awaiting_approval_or_fresh_wake() {
         },
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -6778,7 +6561,7 @@ async fn test_realtime_closed_does_not_abort_awaiting_approval_or_fresh_wake() {
     )
     .await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         ..VoiceConfig::default()
     })
     .await;
@@ -6789,9 +6572,9 @@ async fn test_realtime_closed_does_not_abort_awaiting_approval_or_fresh_wake() {
     let fsm_appr = Arc::clone(&fsm);
     let appr_task = tokio::spawn(async move {
         fsm_appr
-            .handle_approval_request(CodexApprovalRequest {
-                request_id: json!(1),
-                thread_id: "t-appr".to_string(),
+            .handle_approval_request(OpenCodeApprovalRequest {
+                request_id: "1".to_string(),
+                session_id: "t-appr".to_string(),
                 turn_id: Some("turn-appr".to_string()),
                 command: "перезапустить сервис".to_string(),
                 reason: String::new(),
@@ -6869,7 +6652,7 @@ async fn test_realtime_closed_does_not_abort_awaiting_approval_or_fresh_wake() {
         DialogueConfig::default(),
         store2.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station2) as Arc<dyn StationBridge>,
         Arc::clone(&hooked_pub) as Arc<dyn AudioClipPublisher>,
         None,
@@ -6879,7 +6662,7 @@ async fn test_realtime_closed_does_not_abort_awaiting_approval_or_fresh_wake() {
     )
     .await;
     fsm2.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         ..VoiceConfig::default()
     })
     .await;
@@ -6889,7 +6672,7 @@ async fn test_realtime_closed_does_not_abort_awaiting_approval_or_fresh_wake() {
     assert_eq!(fsm2.handle_wake_or_start(true).await, Some(0));
     ev_tx2
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2000,
         })
         .unwrap();
@@ -6922,28 +6705,28 @@ async fn test_realtime_closed_does_not_abort_awaiting_approval_or_fresh_wake() {
         "stale RealtimeEvent::Closed must NOT reset a fresh wake turn to Idle"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_closed_still_returns_idle_after_prior_completed_local_turn() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
 
     let store = StateStore::new(false);
-    // emit_approval=false runs a real local Codex + TTS turn to completion, leaving a finished
+    // emit_approval=false runs a real local OpenCode + TTS turn to completion, leaving a finished
     // JoinHandle in g.tts_worker_task (since return_to_idle runs inside ann_task before tts_worker exits).
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(
         vec![VadDecision {
@@ -6962,7 +6745,7 @@ async fn test_realtime_closed_still_returns_idle_after_prior_completed_local_tur
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -7009,10 +6792,10 @@ async fn test_realtime_closed_still_returns_idle_after_prior_completed_local_tur
     // Let tts_worker_task finish cleanly (leaving a finished JoinHandle in g.tts_worker_task)
     tokio::time::sleep(Duration::from_millis(30)).await;
 
-    // 2. Switch to CodexRealtime (with Continuous mode so only Closed can transition Speaking -> Idle),
+    // 2. Switch to OpenCodeRealtime (with Continuous mode so only Closed can transition Speaking -> Idle),
     //    start a realtime turn, enter Speaking, and emit RealtimeEvent::Closed.
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         ..VoiceConfig::default()
     })
     .await;
@@ -7027,7 +6810,7 @@ async fn test_realtime_closed_still_returns_idle_after_prior_completed_local_tur
     assert_eq!(fsm.handle_wake_or_start(true).await, Some(0));
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2000,
         })
         .unwrap();
@@ -7065,13 +6848,13 @@ async fn test_realtime_closed_still_returns_idle_after_prior_completed_local_tur
             .unwrap_or(true)
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_connected_watchdog_fallback_preserves_session_and_ignores_late_events() {
-    use engram_core::codex::realtime_webrtc::{
-        i16_to_pcm16_le_bytes, RealtimeEvent, WEBRTC_SAMPLE_RATE,
+    use engram_core::opencode::realtime_ws::{
+        i16_to_pcm16_le_bytes, RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE,
     };
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
@@ -7079,17 +6862,17 @@ async fn test_realtime_connected_watchdog_fallback_preserves_session_and_ignores
     use engram_core::state::ThinkingStepKind;
 
     let store = StateStore::new(false);
-    // Manual Codex transport so we can hold the local fallback turn in Thinking while injecting late RealtimeEvents
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    // Manual OpenCode transport so we can hold the local fallback turn in Thinking while injecting late RealtimeEvents
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(
         vec![VadDecision {
@@ -7106,7 +6889,7 @@ async fn test_realtime_connected_watchdog_fallback_preserves_session_and_ignores
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -7122,13 +6905,13 @@ async fn test_realtime_connected_watchdog_fallback_preserves_session_and_ignores
     })
     .await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 10.0,
-        codex_realtime_fallback_local: true,
-        codex_realtime_input_gain: 3.0,
-        codex_realtime_agc_max_gain: 24.0,
-        codex_realtime_noise_gate_peak: 55,
+        realtime_idle_timeout_sec: 10.0,
+        realtime_fallback_local: true,
+        realtime_input_gain: 3.0,
+        realtime_agc_max_gain: 24.0,
+        realtime_noise_gate_peak: 55,
         ..VoiceConfig::default()
     })
     .await;
@@ -7153,7 +6936,7 @@ async fn test_realtime_connected_watchdog_fallback_preserves_session_and_ignores
         fsm.handle_audio_frame(&quiet_speech_frame).await;
     }
 
-    // Wait for watchdog fallback to launch local STT + Codex turn (stays in Thinking waiting for Codex deltas)
+    // Wait for watchdog fallback to launch local STT + OpenCode turn (stays in Thinking waiting for OpenCode deltas)
     for _ in 0..60 {
         if ml.stt_calls.load(Ordering::SeqCst) == 1 && fsm.active_turn_id().await.is_some() {
             break;
@@ -7194,7 +6977,7 @@ async fn test_realtime_connected_watchdog_fallback_preserves_session_and_ignores
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2000,
         })
         .unwrap();
@@ -7212,7 +6995,7 @@ async fn test_realtime_connected_watchdog_fallback_preserves_session_and_ignores
         "Late realtime audio during local fallback turn must be ignored"
     );
 
-    // Now complete the local Codex turn -> local Silero TTS must deliver the real answer cleanly
+    // Now complete the local OpenCode turn -> local Silero TTS must deliver the real answer cleanly
     let tid = fsm.voice_thread_id().await.expect("voice_thread_id");
     let turn_id = fsm.active_turn_id().await.expect("active_turn_id");
     transport
@@ -7244,26 +7027,26 @@ async fn test_realtime_connected_watchdog_fallback_preserves_session_and_ignores
         .collect();
     assert_eq!(assistant_msgs, vec!["Готово, продолжаю."]);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_transport_failure_fallback_schedules_reconnect_and_recovers() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "погода после сбоя транспорта");
     let station = SpyStation::new(Duration::ZERO);
@@ -7272,7 +7055,7 @@ async fn test_realtime_transport_failure_fallback_schedules_reconnect_and_recove
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -7287,11 +7070,13 @@ async fn test_realtime_transport_failure_fallback_schedules_reconnect_and_recove
         ..DialogueRuntimeSettings::default()
     })
     .await;
+    let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 10.0,
-        codex_realtime_fallback_local: true,
+        realtime_idle_timeout_sec: 10.0,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
@@ -7322,39 +7107,28 @@ async fn test_realtime_transport_failure_fallback_schedules_reconnect_and_recove
     assert!(snap_fb["voice"]["realtime_last_fallback_reason"].is_string());
     assert!(
         fsm.is_realtime_reconnect_scheduled_for_test().await,
-        "Transport/connect failure fallback must schedule automatic WebRTC reconnect"
+        "Transport/connect failure fallback must schedule automatic Realtime WS reconnect"
     );
     assert_eq!(fsm.realtime_reconnect_attempts_for_test().await, 1);
 
-    // 2. Wait past the 500 ms backoff and verify the scheduled reconnect actually attempts
-    //    `thread/realtime/start` and transitions out of stuck "fallback" into "connecting".
+    // 2. Wait past the 500 ms backoff and verify the scheduled reconnect actually dials
+    //    the Realtime WS endpoint and transitions out of stuck "fallback" into "connecting".
     for _ in 0..50 {
-        let sent_start = transport
-            .sent
-            .lock()
-            .await
-            .iter()
-            .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("thread/realtime/start"));
-        if sent_start {
+        if ws_connects.load(Ordering::SeqCst) >= 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        transport
-            .sent
-            .lock()
-            .await
-            .iter()
-            .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("thread/realtime/start")),
-        "Scheduled reconnect must initiate thread/realtime/start"
+        ws_connects.load(Ordering::SeqCst) >= 1,
+        "Scheduled reconnect must initiate Realtime WS connect"
     );
     assert_eq!(
         store.snapshot(None, None, false)["voice"]["realtime_status"],
         "connecting"
     );
 
-    // 3. When the recovered WebRTC session emits Connected, realtime_status returns to "connected"
+    // 3. When the recovered Realtime WS session emits Connected, realtime_status returns to "connected"
     //    and reconnect attempts reset to 0.
     let (ev_tx2, ev_rx2) = mpsc::unbounded_channel();
     fsm.attach_realtime_event_stream_for_test(ev_rx2).await;
@@ -7366,14 +7140,16 @@ async fn test_realtime_transport_failure_fallback_schedules_reconnect_and_recove
     );
     assert_eq!(fsm.realtime_reconnect_attempts_for_test().await, 0);
 
-    codex.stop().await;
+    fsm.shutdown_realtime(None).await;
+    ws_handle.abort();
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_late_audio_after_fallback_return_to_idle_never_triggers_proactive_from_idle()
 {
-    use engram_core::codex::realtime_webrtc::{
-        i16_to_pcm16_le_bytes, RealtimeEvent, WEBRTC_SAMPLE_RATE,
+    use engram_core::opencode::realtime_ws::{
+        i16_to_pcm16_le_bytes, RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE,
     };
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
@@ -7390,16 +7166,16 @@ async fn test_realtime_late_audio_after_fallback_return_to_idle_never_triggers_p
     // sliding chunks do NOT trigger proactive_from_idle or re-ducking.
     {
         let store = StateStore::new(false);
-        let transport = InMemoryMockCodexTransport::new(false);
-        let codex = CodexRpcClient::new(
-            CodexConfig {
+        let transport = TestOpenCodeBackend::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig {
                 mock_mode: false,
-                ..CodexConfig::default()
+                ..OpenCodeConfig::default()
             },
             Some(store.clone()),
-            Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+            Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
         );
-        codex.start().await.unwrap();
+        opencode.start().await.unwrap();
 
         let ml = FakeMl::new(
             vec![VadDecision {
@@ -7417,7 +7193,7 @@ async fn test_realtime_late_audio_after_fallback_return_to_idle_never_triggers_p
             DialogueConfig::default(),
             store.clone(),
             Arc::clone(&ml) as Arc<dyn MlBackend>,
-            Arc::clone(&codex),
+            Arc::clone(&opencode),
             Arc::clone(&station) as Arc<dyn StationBridge>,
             SpyPublisher::new(),
             None,
@@ -7438,10 +7214,10 @@ async fn test_realtime_late_audio_after_fallback_return_to_idle_never_triggers_p
         })
         .await;
         fsm.configure_voice(VoiceConfig {
-            pipeline_mode: VoicePipelineMode::CodexRealtime,
+            pipeline_mode: VoicePipelineMode::Realtime,
             vad_no_speech_timeout_sec: 0.06,
-            codex_realtime_idle_timeout_sec: 15.0,
-            codex_realtime_fallback_local: true,
+            realtime_idle_timeout_sec: 15.0,
+            realtime_fallback_local: true,
             ..VoiceConfig::default()
         })
         .await;
@@ -7485,7 +7261,7 @@ async fn test_realtime_late_audio_after_fallback_return_to_idle_never_triggers_p
         // Late OpenAI audio arrives after return_to_idle() -> must NOT hit proactive_from_idle or re-duck
         ev_tx
             .send(RealtimeEvent::AssistantAudioChunk {
-                pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+                pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
                 peak: 2200,
             })
             .unwrap();
@@ -7500,7 +7276,7 @@ async fn test_realtime_late_audio_after_fallback_return_to_idle_never_triggers_p
             duck_events.lock().await.is_empty(),
             "late AssistantAudioChunk after return_to_idle must not re-duck"
         );
-        codex.stop().await;
+        opencode.stop().await;
     }
 
     // Part B: OpenAI starts streaming late audio DURING local fallback without AssistantTurnDone
@@ -7508,16 +7284,16 @@ async fn test_realtime_late_audio_after_fallback_return_to_idle_never_triggers_p
     // WebRTC session so trailing chunks cannot leak into Idle even after suppression expires.
     {
         let store = StateStore::new(false);
-        let transport = InMemoryMockCodexTransport::new(false);
-        let codex = CodexRpcClient::new(
-            CodexConfig {
+        let transport = TestOpenCodeBackend::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig {
                 mock_mode: false,
-                ..CodexConfig::default()
+                ..OpenCodeConfig::default()
             },
             Some(store.clone()),
-            Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+            Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
         );
-        codex.start().await.unwrap();
+        opencode.start().await.unwrap();
 
         let ml = FakeMl::new(
             vec![VadDecision {
@@ -7535,7 +7311,7 @@ async fn test_realtime_late_audio_after_fallback_return_to_idle_never_triggers_p
             DialogueConfig::default(),
             store.clone(),
             Arc::clone(&ml) as Arc<dyn MlBackend>,
-            Arc::clone(&codex),
+            Arc::clone(&opencode),
             Arc::clone(&station) as Arc<dyn StationBridge>,
             SpyPublisher::new(),
             None,
@@ -7556,10 +7332,10 @@ async fn test_realtime_late_audio_after_fallback_return_to_idle_never_triggers_p
         })
         .await;
         fsm.configure_voice(VoiceConfig {
-            pipeline_mode: VoicePipelineMode::CodexRealtime,
+            pipeline_mode: VoicePipelineMode::Realtime,
             vad_no_speech_timeout_sec: 0.06,
-            codex_realtime_idle_timeout_sec: 15.0,
-            codex_realtime_fallback_local: true,
+            realtime_idle_timeout_sec: 15.0,
+            realtime_fallback_local: true,
             ..VoiceConfig::default()
         })
         .await;
@@ -7584,7 +7360,7 @@ async fn test_realtime_late_audio_after_fallback_return_to_idle_never_triggers_p
         // OpenAI starts streaming late audio during local fallback (no AssistantTurnDone yet)
         ev_tx
             .send(RealtimeEvent::AssistantAudioChunk {
-                pcm16_48k: vec![3u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+                pcm16_24k: vec![3u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
                 peak: 2400,
             })
             .unwrap();
@@ -7612,14 +7388,14 @@ async fn test_realtime_late_audio_after_fallback_return_to_idle_never_triggers_p
             "recycled polluted session must schedule clean WebRTC reconnect"
         );
         assert_eq!(station.announces.lock().await.len(), 1);
-        codex.stop().await;
+        opencode.stop().await;
     }
 }
 
 #[tokio::test]
 async fn test_realtime_late_audio_after_fallback_to_followup_resume_is_suppressed() {
-    use engram_core::codex::realtime_webrtc::{
-        i16_to_pcm16_le_bytes, RealtimeEvent, WEBRTC_SAMPLE_RATE,
+    use engram_core::opencode::realtime_ws::{
+        i16_to_pcm16_le_bytes, RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE,
     };
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
@@ -7635,16 +7411,16 @@ async fn test_realtime_late_audio_after_fallback_to_followup_resume_is_suppresse
     // Pulsar calls handle_wake_or_start(false) -> late AssistantAudioChunk MUST NOT play over FollowUp.
     {
         let store = StateStore::new(false);
-        let transport = InMemoryMockCodexTransport::new(false);
-        let codex = CodexRpcClient::new(
-            CodexConfig {
+        let transport = TestOpenCodeBackend::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig {
                 mock_mode: false,
-                ..CodexConfig::default()
+                ..OpenCodeConfig::default()
             },
             Some(store.clone()),
-            Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+            Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
         );
-        codex.start().await.unwrap();
+        opencode.start().await.unwrap();
 
         let ml = FakeMl::new(
             vec![VadDecision {
@@ -7660,7 +7436,7 @@ async fn test_realtime_late_audio_after_fallback_to_followup_resume_is_suppresse
             DialogueConfig::default(),
             store.clone(),
             Arc::clone(&ml) as Arc<dyn MlBackend>,
-            Arc::clone(&codex),
+            Arc::clone(&opencode),
             Arc::clone(&station) as Arc<dyn StationBridge>,
             SpyPublisher::new(),
             None,
@@ -7679,10 +7455,10 @@ async fn test_realtime_late_audio_after_fallback_to_followup_resume_is_suppresse
         })
         .await;
         fsm.configure_voice(VoiceConfig {
-            pipeline_mode: VoicePipelineMode::CodexRealtime,
+            pipeline_mode: VoicePipelineMode::Realtime,
             vad_no_speech_timeout_sec: 0.06,
-            codex_realtime_idle_timeout_sec: 15.0,
-            codex_realtime_fallback_local: true,
+            realtime_idle_timeout_sec: 15.0,
+            realtime_fallback_local: true,
             ..VoiceConfig::default()
         })
         .await;
@@ -7731,7 +7507,7 @@ async fn test_realtime_late_audio_after_fallback_to_followup_resume_is_suppresse
         // Late OpenAI AssistantAudioChunk arrives right after followup_resume -> must be suppressed
         ev_tx
             .send(RealtimeEvent::AssistantAudioChunk {
-                pcm16_48k: vec![4u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+                pcm16_24k: vec![4u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
                 peak: 2300,
             })
             .unwrap();
@@ -7746,23 +7522,23 @@ async fn test_realtime_late_audio_after_fallback_to_followup_resume_is_suppresse
             announces_before_late,
             "late AssistantAudioChunk after followup_resume must not announce"
         );
-        codex.stop().await;
+        opencode.stop().await;
     }
 
     // Part B: OpenAI started sending late audio DURING local fallback (no AssistantTurnDone) ->
     // transitioning into FollowUp recycles the polluted session before FollowUp + followup_resume.
     {
         let store = StateStore::new(false);
-        let transport = InMemoryMockCodexTransport::new(false);
-        let codex = CodexRpcClient::new(
-            CodexConfig {
+        let transport = TestOpenCodeBackend::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig {
                 mock_mode: false,
-                ..CodexConfig::default()
+                ..OpenCodeConfig::default()
             },
             Some(store.clone()),
-            Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+            Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
         );
-        codex.start().await.unwrap();
+        opencode.start().await.unwrap();
 
         let ml = FakeMl::new(
             vec![VadDecision {
@@ -7778,7 +7554,7 @@ async fn test_realtime_late_audio_after_fallback_to_followup_resume_is_suppresse
             DialogueConfig::default(),
             store.clone(),
             Arc::clone(&ml) as Arc<dyn MlBackend>,
-            Arc::clone(&codex),
+            Arc::clone(&opencode),
             Arc::clone(&station) as Arc<dyn StationBridge>,
             SpyPublisher::new(),
             None,
@@ -7797,10 +7573,10 @@ async fn test_realtime_late_audio_after_fallback_to_followup_resume_is_suppresse
         })
         .await;
         fsm.configure_voice(VoiceConfig {
-            pipeline_mode: VoicePipelineMode::CodexRealtime,
+            pipeline_mode: VoicePipelineMode::Realtime,
             vad_no_speech_timeout_sec: 0.06,
-            codex_realtime_idle_timeout_sec: 15.0,
-            codex_realtime_fallback_local: true,
+            realtime_idle_timeout_sec: 15.0,
+            realtime_fallback_local: true,
             ..VoiceConfig::default()
         })
         .await;
@@ -7825,7 +7601,7 @@ async fn test_realtime_late_audio_after_fallback_to_followup_resume_is_suppresse
         // OpenAI starts streaming late response during local fallback
         ev_tx
             .send(RealtimeEvent::AssistantAudioChunk {
-                pcm16_48k: vec![5u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+                pcm16_24k: vec![5u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
                 peak: 2500,
             })
             .unwrap();
@@ -7851,29 +7627,29 @@ async fn test_realtime_late_audio_after_fallback_to_followup_resume_is_suppresse
         );
         assert_eq!(fsm.handle_wake_or_start(false).await, Some(0));
         assert_eq!(fsm.state(), FsmState::FollowUp);
-        codex.stop().await;
+        opencode.stop().await;
     }
 }
 
 #[tokio::test]
 async fn test_realtime_clear_pending_audio_called_on_all_turn_boundaries() {
-    use engram_core::codex::realtime_webrtc::{
-        i16_to_pcm16_le_bytes, RealtimeEvent, RealtimeWebRtcSession, WEBRTC_SAMPLE_RATE,
+    use engram_core::opencode::realtime_ws::{
+        i16_to_pcm16_le_bytes, RealtimeEvent, RealtimeWsSession, REALTIME_STREAM_SAMPLE_RATE,
     };
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::{ClosingAckMode, DialogueMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "");
     let station = SpyStation::new(Duration::from_millis(40));
@@ -7881,7 +7657,7 @@ async fn test_realtime_clear_pending_audio_called_on_all_turn_boundaries() {
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -7891,9 +7667,11 @@ async fn test_realtime_clear_pending_audio_called_on_all_turn_boundaries() {
     )
     .await;
 
+    let (ws_url, _ws_connects, _ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 15.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
+        realtime_idle_timeout_sec: 15.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -7908,7 +7686,7 @@ async fn test_realtime_clear_pending_audio_called_on_all_turn_boundaries() {
     .await;
 
     let (stub_session, ev_tx, pending_samples, clear_calls) =
-        RealtimeWebRtcSession::new_stub_for_test(Arc::clone(&codex));
+        RealtimeWsSession::new_stub_for_test(Arc::clone(&opencode));
     let stub_session = Arc::new(stub_session);
     fsm.attach_realtime_session_for_test(Arc::clone(&stub_session))
         .await;
@@ -7936,7 +7714,7 @@ async fn test_realtime_clear_pending_audio_called_on_all_turn_boundaries() {
     let clears_before = clear_calls.load(Ordering::SeqCst);
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2000,
         })
         .unwrap();
@@ -7988,7 +7766,7 @@ async fn test_realtime_clear_pending_audio_called_on_all_turn_boundaries() {
     // Note: step 4's abort after audio intentionally hard-resets the session to block orphan replies;
     // re-attach a fresh stub session for step 5.
     let (stub_session2, ev_tx2, pending_samples2, clear_calls2) =
-        RealtimeWebRtcSession::new_stub_for_test(Arc::clone(&codex));
+        RealtimeWsSession::new_stub_for_test(Arc::clone(&opencode));
     let stub_session2 = Arc::new(stub_session2);
     fsm.attach_realtime_session_for_test(Arc::clone(&stub_session2))
         .await;
@@ -8018,7 +7796,7 @@ async fn test_realtime_clear_pending_audio_called_on_all_turn_boundaries() {
     // Local command interception intentionally stops the session to prevent MCP double-execution;
     // re-attach a fresh stub session for step 6.
     let (stub_session3, ev_tx3, pending_samples3, clear_calls3) =
-        RealtimeWebRtcSession::new_stub_for_test(Arc::clone(&codex));
+        RealtimeWsSession::new_stub_for_test(Arc::clone(&opencode));
     let stub_session3 = Arc::new(stub_session3);
     fsm.attach_realtime_session_for_test(Arc::clone(&stub_session3))
         .await;
@@ -8045,29 +7823,29 @@ async fn test_realtime_clear_pending_audio_called_on_all_turn_boundaries() {
     assert!(clear_calls3.load(Ordering::SeqCst) > clears_before);
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_tier2_retry_from_local_fallback_restores_realtime_turn_active() {
-    use engram_core::codex::realtime_webrtc::{
-        i16_to_pcm16_le_bytes, RealtimeEvent, WEBRTC_SAMPLE_RATE,
+    use engram_core::opencode::realtime_ws::{
+        i16_to_pcm16_le_bytes, RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE,
     };
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
     use engram_core::ml_client::{VadDecision, VadState};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     // STT returns filler "ммм" so Tier 2 noise rejection retry triggers in FollowUp
     let ml = FakeMl::new(
@@ -8084,7 +7862,7 @@ async fn test_realtime_tier2_retry_from_local_fallback_restores_realtime_turn_ac
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -8103,10 +7881,10 @@ async fn test_realtime_tier2_retry_from_local_fallback_restores_realtime_turn_ac
     })
     .await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 15.0,
-        codex_realtime_fallback_local: true,
+        realtime_idle_timeout_sec: 15.0,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
@@ -8120,7 +7898,7 @@ async fn test_realtime_tier2_retry_from_local_fallback_restores_realtime_turn_ac
     fsm.begin_realtime_turn_for_test(&[]).await;
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![1u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![1u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 1500,
         })
         .unwrap();
@@ -8164,12 +7942,12 @@ async fn test_realtime_tier2_retry_from_local_fallback_restores_realtime_turn_ac
         "Tier 2 retry with alive realtime session must skip ml.vad_reset_with_options"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_tts_error_during_local_fallback_schedules_idle_teardown() {
-    use engram_core::codex::realtime_webrtc::{i16_to_pcm16_le_bytes, RealtimeEvent};
+    use engram_core::opencode::realtime_ws::{i16_to_pcm16_le_bytes, RealtimeEvent};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
     use engram_core::ml_client::{VadDecision, VadResetOptions, VadState};
@@ -8242,16 +8020,16 @@ async fn test_realtime_tts_error_during_local_fallback_schedules_idle_teardown()
     }
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(true);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = Arc::new(FailingTtsMl {
         stt_calls: AtomicUsize::new(0),
@@ -8261,7 +8039,7 @@ async fn test_realtime_tts_error_during_local_fallback_schedules_idle_teardown()
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -8277,10 +8055,10 @@ async fn test_realtime_tts_error_during_local_fallback_schedules_idle_teardown()
     })
     .await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 15.0,
-        codex_realtime_fallback_local: true,
+        realtime_idle_timeout_sec: 15.0,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
@@ -8300,7 +8078,7 @@ async fn test_realtime_tts_error_during_local_fallback_schedules_idle_teardown()
         fsm.handle_audio_frame(&quiet_speech_frame).await;
     }
 
-    // Watchdog falls back -> local Codex replies -> TTS fails -> recover_pipeline_error returns to Idle
+    // Watchdog falls back -> local OpenCode replies -> TTS fails -> recover_pipeline_error returns to Idle
     // AND schedules realtime idle teardown so the warm WebRTC session doesn't leak without a timer.
     for _ in 0..60 {
         if ml.stt_calls.load(Ordering::SeqCst) == 1 && fsm.state() == FsmState::Idle {
@@ -8317,7 +8095,7 @@ async fn test_realtime_tts_error_during_local_fallback_schedules_idle_teardown()
         "recover_pipeline_error after TTS error must schedule realtime_idle_task"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -8326,17 +8104,17 @@ async fn test_realtime_transport_failure_defers_reconnect_until_local_fallback_f
     use engram_core::dialogue::policy::DialogueMode;
 
     let store = StateStore::new(false);
-    // Manual Codex transport so we hold the local fallback Codex turn in Thinking past the 500ms backoff
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    // Manual OpenCode transport so we hold the local fallback OpenCode turn in Thinking past the 500ms backoff
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "долгий локальный запрос");
     let station = SpyStation::new(Duration::ZERO);
@@ -8344,7 +8122,7 @@ async fn test_realtime_transport_failure_defers_reconnect_until_local_fallback_f
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -8359,16 +8137,18 @@ async fn test_realtime_transport_failure_defers_reconnect_until_local_fallback_f
         ..DialogueRuntimeSettings::default()
     })
     .await;
+    let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_idle_timeout_sec: 10.0,
-        codex_realtime_fallback_local: true,
+        realtime_idle_timeout_sec: 10.0,
+        realtime_fallback_local: true,
         ..VoiceConfig::default()
     })
     .await;
 
-    // Transport failure (!realtime_connected): watchdog falls back to local STT+Codex
+    // Transport failure (!realtime_connected): watchdog falls back to local STT+OpenCode
     let (_ev_tx, ev_rx) = mpsc::unbounded_channel();
     fsm.attach_realtime_event_stream_for_test(ev_rx).await;
     let loud_pcm: Vec<u8> = [0x00u8, 0x10u8].repeat(1600);
@@ -8383,8 +8163,8 @@ async fn test_realtime_transport_failure_defers_reconnect_until_local_fallback_f
     }
     assert_eq!(fsm.state(), FsmState::Thinking);
 
-    // Wait 650ms (past the 500ms first backoff): while local turn/start is still active,
-    // background reconnect MUST stay deferred without burning attempts or sending thread/realtime/start.
+    // Wait 650ms (past the 500ms first backoff): while local session/prompt is still active,
+    // background reconnect MUST stay deferred without burning attempts or dialing WS.
     tokio::time::sleep(Duration::from_millis(650)).await;
     assert!(
         !fsm.is_realtime_reconnect_scheduled_for_test().await,
@@ -8395,15 +8175,10 @@ async fn test_realtime_transport_failure_defers_reconnect_until_local_fallback_f
         0,
         "deferred reconnect must not burn attempts during active local fallback turn"
     );
-    let sent_start_during_local = transport
-        .sent
-        .lock()
-        .await
-        .iter()
-        .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("thread/realtime/start"));
-    assert!(
-        !sent_start_during_local,
-        "thread/realtime/start must not compete with active local turn/start"
+    assert_eq!(
+        ws_connects.load(Ordering::SeqCst),
+        0,
+        "Realtime WS reconnect must not compete with active local fallback turn"
     );
 
     // Complete local fallback turn -> reconnect is now scheduled and executes cleanly
@@ -8426,46 +8201,37 @@ async fn test_realtime_transport_failure_defers_reconnect_until_local_fallback_f
     assert_eq!(fsm.realtime_reconnect_attempts_for_test().await, 1);
 
     for _ in 0..50 {
-        let sent_start = transport
-            .sent
-            .lock()
-            .await
-            .iter()
-            .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("thread/realtime/start"));
-        if sent_start {
+        if ws_connects.load(Ordering::SeqCst) >= 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        transport
-            .sent
-            .lock()
-            .await
-            .iter()
-            .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("thread/realtime/start")),
-        "deferred reconnect must initiate thread/realtime/start after local fallback finishes"
+        ws_connects.load(Ordering::SeqCst) >= 1,
+        "deferred reconnect must initiate Realtime WS connect after local fallback finishes"
     );
 
-    codex.stop().await;
+    fsm.shutdown_realtime(None).await;
+    ws_handle.abort();
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_abort_after_audio_stops_session_and_blocks_orphan_reply() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "тише");
     let station = SpyStation::new(Duration::ZERO);
@@ -8476,7 +8242,7 @@ async fn test_realtime_abort_after_audio_stops_session_and_blocks_orphan_reply()
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -8491,15 +8257,17 @@ async fn test_realtime_abort_after_audio_stops_session_and_blocks_orphan_reply()
     )
     .await;
 
+    let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_fallback_local: true,
-        codex_realtime_idle_timeout_sec: 15.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
+        realtime_fallback_local: true,
+        realtime_idle_timeout_sec: 15.0,
         ..VoiceConfig::default()
     })
     .await;
 
-    // Ensure voice_thread_id is initialized so shutdown sends thread/realtime/stop
+    // Ensure voice_thread_id is initialized
     let tid = fsm.ensure_voice_thread().await.unwrap();
     assert_eq!(tid, "thr_1");
 
@@ -8511,7 +8279,7 @@ async fn test_realtime_abort_after_audio_stops_session_and_blocks_orphan_reply()
     // 1. VoiceStart + PCM audio frames (simulating "Алиса, тише" streamed before Pulsar aborts)
     assert_eq!(fsm.handle_wake_or_start(true).await, Some(0));
     assert_eq!(fsm.state(), FsmState::Listening);
-    let pcm_frame: Vec<u8> = vec![0x40, 0x10].repeat(320); // 20ms @ 16kHz
+    let pcm_frame: Vec<u8> = [0x40, 0x10].repeat(320); // 20ms @ 16kHz
     fsm.handle_audio_frame(&pcm_frame).await;
     fsm.handle_audio_frame(&pcm_frame).await;
 
@@ -8559,40 +8327,24 @@ async fn test_realtime_abort_after_audio_stops_session_and_blocks_orphan_reply()
 
     {
         let sent = transport.sent.lock().await;
-        let has_rt_stop = sent
-            .iter()
-            .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("thread/realtime/stop"));
         let has_interrupt = sent
             .iter()
-            .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("turn/interrupt"));
-        assert!(
-            has_rt_stop,
-            "handle_stop(abort=true) after audio must send thread/realtime/stop, got: {:?}",
-            *sent
-        );
+            .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("session/interrupt"));
         assert!(
             has_interrupt,
-            "handle_stop(abort=true) while delegation in flight must send turn/interrupt"
+            "handle_stop(abort=true) while delegation in flight must send session/interrupt"
         );
     }
 
-    // 3. Wait for background reconnect task (~500ms backoff) to attempt thread/realtime/start
-    let mut reconnect_started = false;
+    // 3. Wait for background reconnect task (~500ms backoff) to dial Realtime WS
     for _ in 0..40 {
-        if transport
-            .sent
-            .lock()
-            .await
-            .iter()
-            .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("thread/realtime/start"))
-        {
-            reconnect_started = true;
+        if ws_connects.load(Ordering::SeqCst) >= 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
-        reconnect_started,
+        ws_connects.load(Ordering::SeqCst) >= 1,
         "handle_stop(abort=true) must schedule background realtime reconnect"
     );
 
@@ -8607,7 +8359,7 @@ async fn test_realtime_abort_after_audio_stops_session_and_blocks_orphan_reply()
     let announces_before = station.announces.lock().await.len();
     ev_tx2
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2500,
         })
         .unwrap();
@@ -8623,7 +8375,8 @@ async fn test_realtime_abort_after_audio_stops_session_and_blocks_orphan_reply()
     );
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    ws_handle.abort();
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -8631,16 +8384,16 @@ async fn test_realtime_rapid_consecutive_aborts_do_not_trigger_fallback() {
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(vec![], "тише");
     let station = SpyStation::new(Duration::ZERO);
@@ -8648,7 +8401,7 @@ async fn test_realtime_rapid_consecutive_aborts_do_not_trigger_fallback() {
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -8658,15 +8411,17 @@ async fn test_realtime_rapid_consecutive_aborts_do_not_trigger_fallback() {
     )
     .await;
 
+    let (ws_url, _ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_fallback_local: true,
-        codex_realtime_idle_timeout_sec: 15.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
+        realtime_fallback_local: true,
+        realtime_idle_timeout_sec: 15.0,
         ..VoiceConfig::default()
     })
     .await;
 
-    let pcm_frame: Vec<u8> = vec![0x30, 0x08].repeat(320);
+    let pcm_frame: Vec<u8> = [0x30, 0x08].repeat(320);
 
     // 4 rapid consecutive "Алиса, тише" aborts (while connect / reconnect tasks are in flight)
     for round in 0..4 {
@@ -8706,25 +8461,26 @@ async fn test_realtime_rapid_consecutive_aborts_do_not_trigger_fallback() {
     }
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    ws_handle.abort();
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_local_command_does_not_double_execute_with_delegation() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let local_cmds = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
     let local_cmds_cb = Arc::clone(&local_cmds);
@@ -8733,7 +8489,7 @@ async fn test_realtime_local_command_does_not_double_execute_with_delegation() {
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         Some(Arc::new(move |cmd| {
@@ -8749,9 +8505,11 @@ async fn test_realtime_local_command_does_not_double_execute_with_delegation() {
     )
     .await;
 
+    let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 15.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
+        realtime_idle_timeout_sec: 15.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -8800,7 +8558,7 @@ async fn test_realtime_local_command_does_not_double_execute_with_delegation() {
         step_id: "del-2".to_string(),
     });
     let _ = ev_tx2.send(RealtimeEvent::AssistantAudioChunk {
-        pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+        pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
         peak: 2000,
     });
     let _ = ev_tx2.send(RealtimeEvent::AssistantTurnDone("Сделал тише.".to_string()));
@@ -8821,64 +8579,48 @@ async fn test_realtime_local_command_does_not_double_execute_with_delegation() {
         announces_before,
         "Realtime must not speak over intercepted local command"
     );
-    assert!(
-        transport
-            .sent
-            .lock()
-            .await
-            .iter()
-            .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("thread/realtime/stop")),
-        "local command interception must send thread/realtime/stop"
-    );
 
-    // Background reconnect should schedule thread/realtime/start after backoff
-    let mut reconnected = false;
+    // Background reconnect should dial Realtime WS after backoff
     for _ in 0..40 {
-        if transport
-            .sent
-            .lock()
-            .await
-            .iter()
-            .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("thread/realtime/start"))
-        {
-            reconnected = true;
+        if ws_connects.load(Ordering::SeqCst) >= 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
-        reconnected,
+        ws_connects.load(Ordering::SeqCst) >= 1,
         "local command interception must schedule background realtime reconnect"
     );
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    ws_handle.abort();
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::from_millis(20));
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -8889,8 +8631,8 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 0.08,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 0.08,
         ..VoiceConfig::default()
     })
     .await;
@@ -8921,7 +8663,7 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2200,
         })
         .unwrap();
@@ -8951,7 +8693,7 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2200,
         })
         .unwrap();
@@ -8980,7 +8722,7 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
         "proactive_from_idle must return to Idle, not FollowUp"
     );
 
-    // 3. Long Codex delegation: tool executes past idle timeout, completes via on_codex_turn_completed,
+    // 3. Long OpenCode delegation: tool executes past idle timeout, completes via on_opencode_turn_completed,
     //    and final answer arrives inside post-delegation window -> speaks with normal follow-up continuation.
     transport.emit_delta("thr_1", "turn_long", "running").await;
     tokio::time::sleep(Duration::from_millis(140)).await; // exceeds 0.08s idle timeout
@@ -8994,7 +8736,7 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
 
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![3u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![3u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2400,
         })
         .unwrap();
@@ -9031,7 +8773,7 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
     // 4. Subsequent spontaneous chunk after post-delegation window was consumed must be dropped
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![4u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![4u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2400,
         })
         .unwrap();
@@ -9040,13 +8782,13 @@ async fn test_proactive_from_idle_requires_delegation_and_disables_followup() {
     assert_eq!(fsm.state(), FsmState::Idle);
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_pulsar_wake_sound_suppressed_during_dialogue_and_restored_on_idle_and_reconnect() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
-    use engram_core::codex::rpc_client::CodexApprovalRequest;
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
+    use engram_core::opencode::client::OpenCodeApprovalRequest;
     use engram_core::config::{
         DialogueRuntimeSettings, MediaConfig, SecretString, StationConfig, VoiceConfig,
         VoicePipelineMode,
@@ -9067,16 +8809,16 @@ async fn test_pulsar_wake_sound_suppressed_during_dialogue_and_restored_on_idle_
     //         abort=true -> Idle, and approval from Idle)
     // ---------------------------------------------------------------------
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::ZERO);
     let fsm = DialogueFsm::new(
@@ -9087,7 +8829,7 @@ async fn test_pulsar_wake_sound_suppressed_during_dialogue_and_restored_on_idle_
         },
         store.clone(),
         FakeMl::new(vec![], "ок"),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -9096,9 +8838,11 @@ async fn test_pulsar_wake_sound_suppressed_during_dialogue_and_restored_on_idle_
         true,
     )
     .await;
+    let (ws_url, _ws_connects, _ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 15.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
+        realtime_idle_timeout_sec: 15.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -9122,7 +8866,7 @@ async fn test_pulsar_wake_sound_suppressed_during_dialogue_and_restored_on_idle_
 
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2000,
         })
         .unwrap();
@@ -9169,9 +8913,9 @@ async fn test_pulsar_wake_sound_suppressed_during_dialogue_and_restored_on_idle_
     let fsm_appr = Arc::clone(&fsm);
     let appr_task = tokio::spawn(async move {
         fsm_appr
-            .handle_approval_request(CodexApprovalRequest {
-                request_id: json!(42),
-                thread_id: "t-bg".to_string(),
+            .handle_approval_request(OpenCodeApprovalRequest {
+                request_id: "42".to_string(),
+                session_id: "t-bg".to_string(),
                 turn_id: None,
                 command: "удалить файл".to_string(),
                 reason: String::new(),
@@ -9217,7 +8961,7 @@ async fn test_pulsar_wake_sound_suppressed_during_dialogue_and_restored_on_idle_
     );
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    opencode.stop().await;
 
     // ---------------------------------------------------------------------
     // Part B: Real PulsarBridge over loopback TCP against fake Pulsar v0.7.0
@@ -9426,7 +9170,7 @@ async fn test_pulsar_wake_sound_suppressed_during_dialogue_and_restored_on_idle_
 
 #[tokio::test]
 async fn test_realtime_abort_race_with_queued_closed_and_error_returns_idle() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     // Publisher whose abort_clip signals when handle_stop releases its first lock,
@@ -9457,16 +9201,16 @@ async fn test_realtime_abort_race_with_queued_closed_and_error_returns_idle() {
 
     for is_error_case in [false, true] {
         let store = StateStore::new(false);
-        let transport = InMemoryMockCodexTransport::new(false);
-        let codex = CodexRpcClient::new(
-            CodexConfig {
+        let transport = TestOpenCodeBackend::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig {
                 mock_mode: false,
-                ..CodexConfig::default()
+                ..OpenCodeConfig::default()
             },
             Some(store.clone()),
-            Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+            Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
         );
-        codex.start().await.unwrap();
+        opencode.start().await.unwrap();
 
         let abort_entered = Arc::new(Notify::new());
         let allow_abort_finish = Arc::new(Notify::new());
@@ -9483,7 +9227,7 @@ async fn test_realtime_abort_race_with_queued_closed_and_error_returns_idle() {
             DialogueConfig::default(),
             store.clone(),
             FakeMl::new(vec![], "тише"),
-            Arc::clone(&codex),
+            Arc::clone(&opencode),
             Arc::clone(&station) as Arc<dyn StationBridge>,
             Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
             None,
@@ -9497,10 +9241,12 @@ async fn test_realtime_abort_race_with_queued_closed_and_error_returns_idle() {
             true,
         )
         .await;
+        let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
         fsm.configure_voice(VoiceConfig {
-            pipeline_mode: VoicePipelineMode::CodexRealtime,
-            codex_realtime_fallback_local: true,
-            codex_realtime_idle_timeout_sec: 15.0,
+            pipeline_mode: VoicePipelineMode::Realtime,
+            realtime_ws_url: ws_url,
+            realtime_fallback_local: true,
+            realtime_idle_timeout_sec: 15.0,
             ..VoiceConfig::default()
         })
         .await;
@@ -9513,14 +9259,14 @@ async fn test_realtime_abort_race_with_queued_closed_and_error_returns_idle() {
 
         // Start a listening turn with audio frames + active clip (e.g. from prior announce/stream)
         assert_eq!(fsm.handle_wake_or_start(true).await, Some(0));
-        let pcm_frame: Vec<u8> = vec![0x40, 0x10].repeat(320);
+        let pcm_frame: Vec<u8> = [0x40, 0x10].repeat(320);
         fsm.handle_audio_frame(&pcm_frame).await;
         // Inject an active stream clip via a FollowUp/Speaking transition? Instead, test both:
         // 1) Directly race handle_stop(true) with a queued Closed/Error event.
         //    To also exercise the abort_clip await window, first create a clip in FollowUp:
         ev_tx
             .send(RealtimeEvent::AssistantAudioChunk {
-                pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+                pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
                 peak: 2000,
             })
             .unwrap();
@@ -9581,47 +9327,40 @@ async fn test_realtime_abort_race_with_queued_closed_and_error_returns_idle() {
         );
 
         // Verify reconnect is scheduled (~500ms backoff)
-        let mut reconnect_started = false;
         for _ in 0..40 {
-            if transport
-                .sent
-                .lock()
-                .await
-                .iter()
-                .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("thread/realtime/start"))
-            {
-                reconnect_started = true;
+            if ws_connects.load(Ordering::SeqCst) >= 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(
-            reconnect_started,
+            ws_connects.load(Ordering::SeqCst) >= 1,
             "is_error_case={is_error_case}: reconnect must be scheduled after abort race"
         );
 
         fsm.shutdown_realtime(None).await;
-        codex.stop().await;
+        ws_handle.abort();
+        opencode.stop().await;
     }
 }
 
 #[tokio::test]
 async fn test_realtime_late_user_transcript_after_fast_mcp_delegation_does_not_duplicate_or_cutoff() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let local_cmds = Arc::new(Mutex::new(Vec::<String>::new()));
     let local_cmds_cb = Arc::clone(&local_cmds);
@@ -9632,7 +9371,7 @@ async fn test_realtime_late_user_transcript_after_fast_mcp_delegation_does_not_d
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         Some(Arc::new(move |cmd| {
@@ -9648,9 +9387,11 @@ async fn test_realtime_late_user_transcript_after_fast_mcp_delegation_does_not_d
     )
     .await;
 
+    let (ws_url, _ws_connects, _ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 15.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
+        realtime_idle_timeout_sec: 15.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -9679,7 +9420,7 @@ async fn test_realtime_late_user_transcript_after_fast_mcp_delegation_does_not_d
     // 2. GPT begins speaking its reply
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2200,
         })
         .unwrap();
@@ -9731,33 +9472,33 @@ async fn test_realtime_late_user_transcript_after_fast_mcp_delegation_does_not_d
     assert_eq!(station.announces.lock().await.len(), 1);
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_proactive_window_reset_on_new_turn_and_sync_reply_and_idle_timer_on_return_to_idle() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::ZERO);
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -9768,8 +9509,8 @@ async fn test_realtime_proactive_window_reset_on_new_turn_and_sync_reply_and_idl
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 0.12,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 0.12,
         ..VoiceConfig::default()
     })
     .await;
@@ -9799,7 +9540,7 @@ async fn test_realtime_proactive_window_reset_on_new_turn_and_sync_reply_and_idl
 
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2000,
         })
         .unwrap();
@@ -9818,7 +9559,7 @@ async fn test_realtime_proactive_window_reset_on_new_turn_and_sync_reply_and_idl
     // Spontaneous audio chunk in IDLE must be dropped (proactive window cleared on AssistantTurnDone)
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![3u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![3u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2400,
         })
         .unwrap();
@@ -9844,7 +9585,7 @@ async fn test_realtime_proactive_window_reset_on_new_turn_and_sync_reply_and_idl
 
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![4u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![4u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2400,
         })
         .unwrap();
@@ -9881,22 +9622,22 @@ async fn test_realtime_proactive_window_reset_on_new_turn_and_sync_reply_and_idl
         "return_to_idle must schedule realtime idle teardown when active realtime session lacks an idle timer"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_handle_stop_abort_cancels_thinking_state() {
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(
         vec![VadDecision {
@@ -9913,7 +9654,7 @@ async fn test_handle_stop_abort_cancels_thinking_state() {
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -9939,7 +9680,7 @@ async fn test_handle_stop_abort_cancels_thinking_state() {
     assert_eq!(fsm.state(), FsmState::Idle);
     assert!(station.run_ends.load(Ordering::SeqCst) >= 1);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -9947,16 +9688,16 @@ async fn test_web_live_voice_routes_audio_to_browser_and_keeps_station_silent() 
     use engram_core::dialogue::fsm::WebVoiceOutEvent;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(
         vec![VadDecision {
@@ -9973,7 +9714,7 @@ async fn test_web_live_voice_routes_audio_to_browser_and_keeps_station_silent() 
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -9990,7 +9731,7 @@ async fn test_web_live_voice_routes_audio_to_browser_and_keeps_station_silent() 
     fsm.handle_audio_frame(&vec![42u8; 3200]).await;
     assert_eq!(fsm.state(), FsmState::Listening);
 
-    // Browser PCM16 frame triggers Local VAD -> STT -> Codex -> streaming TTS over WebVoiceOutEvent
+    // Browser PCM16 frame triggers Local VAD -> STT -> OpenCode -> streaming TTS over WebVoiceOutEvent
     fsm.handle_web_audio_frame(session_id, &vec![42u8; 3200]).await;
     let wait_turn = tokio::time::Instant::now() + Duration::from_secs(2);
     while tokio::time::Instant::now() < wait_turn && fsm.voice_thread_id().await.is_none() {
@@ -10047,27 +9788,27 @@ async fn test_web_live_voice_routes_audio_to_browser_and_keeps_station_silent() 
     fsm.stop_web_live_session(session_id).await;
     assert_eq!(fsm.state(), FsmState::Idle);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_web_live_disconnect_never_plays_on_station_for_proactive_or_background_notifications() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::fsm::ResponseAudioTarget;
     use engram_core::dialogue::notifications::GentleNotificationQueue;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::ZERO);
     let publisher = SpyPublisher::new();
@@ -10075,7 +9816,7 @@ async fn test_web_live_disconnect_never_plays_on_station_for_proactive_or_backgr
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -10085,9 +9826,11 @@ async fn test_web_live_disconnect_never_plays_on_station_for_proactive_or_backgr
     )
     .await;
 
+    let (ws_url, _ws_connects, _ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 15.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
+        realtime_idle_timeout_sec: 15.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -10105,7 +9848,7 @@ async fn test_web_live_disconnect_never_plays_on_station_for_proactive_or_backgr
         ResponseAudioTarget::WebLive(session_id)
     );
 
-    // Codex starts delegating a task while the web session is active
+    // OpenCode starts delegating a task while the web session is active
     ev_tx
         .send(RealtimeEvent::DelegationStarted {
             step_id: "del-test".to_string(),
@@ -10122,10 +9865,10 @@ async fn test_web_live_disconnect_never_plays_on_station_for_proactive_or_backgr
         "last_user_audio_target must stay pinned to the originating WebLive session after disconnect"
     );
 
-    // 3. Delegation finishes and Codex Realtime sends proactive audio while FSM is Idle
+    // 3. Delegation finishes and Realtime WS sends proactive audio while FSM is Idle
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![4u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![4u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2400,
         })
         .unwrap();
@@ -10203,22 +9946,22 @@ async fn test_web_live_disconnect_never_plays_on_station_for_proactive_or_backgr
     );
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
-async fn test_web_live_disconnect_during_thinking_preserves_codex_turn_and_silences_station() {
+async fn test_web_live_disconnect_during_thinking_preserves_opencode_turn_and_silences_station() {
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let ml = FakeMl::new(
         vec![VadDecision {
@@ -10235,7 +9978,7 @@ async fn test_web_live_disconnect_during_thinking_preserves_codex_turn_and_silen
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
         None,
@@ -10259,22 +10002,22 @@ async fn test_web_live_disconnect_during_thinking_preserves_codex_turn_and_silen
     let tid = fsm.voice_thread_id().await.expect("voice_thread_id");
     let turn_id = fsm.active_turn_id().await.expect("active_turn_id");
 
-    // User locks their phone while Codex is still Thinking
+    // User locks their phone while OpenCode is still Thinking
     fsm.stop_web_live_session(session_id).await;
 
-    // Codex must NOT have received turn/interrupt!
+    // OpenCode must NOT have received turn/interrupt!
     let interrupted = transport
         .sent
         .lock()
         .await
         .iter()
-        .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("turn/interrupt"));
+        .any(|v| v.get("method").and_then(|m| m.as_str()) == Some("session/interrupt"));
     assert!(
         !interrupted,
-        "Locking phone during Thinking must NOT interrupt the in-flight Codex turn"
+        "Locking phone during Thinking must NOT interrupt the in-flight OpenCode turn"
     );
 
-    // Codex finishes thinking and emits the reply
+    // OpenCode finishes thinking and emits the reply
     transport
         .emit_delta(&tid, &turn_id, "Ревью завершено, всё чисто.")
         .await;
@@ -10304,25 +10047,25 @@ async fn test_web_live_disconnect_during_thinking_preserves_codex_turn_and_silen
         "Completed reply must still be saved to chat transcript"
     );
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_watchdog_skips_silero_vad_fallback_below_noise_gate_peak() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     // Even if Silero VAD would falsely confirm speech, audio below noise_gate_peak=55
     // must return to Idle without probing Silero VAD or falling back to local STT+TTS.
@@ -10340,7 +10083,7 @@ async fn test_realtime_watchdog_skips_silero_vad_fallback_below_noise_gate_peak(
         DialogueConfig::default(),
         store.clone(),
         Arc::clone(&ml) as Arc<dyn engram_core::ml_client::MlBackend>,
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -10351,10 +10094,10 @@ async fn test_realtime_watchdog_skips_silero_vad_fallback_below_noise_gate_peak(
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         vad_no_speech_timeout_sec: 0.06,
-        codex_realtime_fallback_local: true,
-        codex_realtime_noise_gate_peak: 55,
+        realtime_fallback_local: true,
+        realtime_noise_gate_peak: 55,
         ..VoiceConfig::default()
     })
     .await;
@@ -10391,160 +10134,143 @@ async fn test_realtime_watchdog_skips_silero_vad_fallback_below_noise_gate_peak(
     );
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
-async fn test_codex_thread_start_resume_payloads_realtime_start_and_config_toml_render() {
-    use engram_core::codex::rpc_client::RealtimeStartParams;
-
-    let transport = InMemoryMockCodexTransport::new(false);
-    let client = CodexRpcClient::new(
-        CodexConfig {
-            working_model: "gpt-6.3-astra".to_string(),
-            voice_service_tier: "fast".to_string(),
+async fn test_opencode_session_payloads_and_config_json_render() {
+    let transport = TestOpenCodeBackend::new(false);
+    let client = OpenCodeClient::new(
+        OpenCodeConfig {
+            provider: "qwen".to_string(),
+            working_model: "qwen3.8-omni-flash".to_string(),
             interactive_effort: "medium".to_string(),
             reasoning_summary: "detailed".to_string(),
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         None,
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
     client.start().await.unwrap();
 
-    // 1. thread/start carries model, serviceTier, config.model_reasoning_effort/summary,
-    //    developerInstructions, and omits dead "instructions"/"metadata" fields.
-    let tid = client
-        .start_thread_with_options(
-            "You are ENGRAM.",
-            None,
-            Some("gpt-6.3-astra"),
-            Some("fast"),
-        )
+    // 1. create_session carries system instructions
+    let sid = client
+        .create_session("You are ENGRAM.", None, None)
         .await
         .unwrap();
-    assert_eq!(tid, "thr_1");
+    assert_eq!(sid, "thr_1");
 
-    // 2. thread/resume carries excludeTurns: true, model, serviceTier, config.*, developerInstructions.
+    // 2. resume_session verifies session via GET and updates session instructions
     let resumed = client
-        .resume_thread_with_options(
-            &tid,
-            "Resumed instructions.",
-            None,
-            Some("gpt-6.3-astra"),
-            Some("fast"),
-            Some("low"),
-            Some("concise"),
-        )
+        .resume_session(&sid, "Resumed instructions.")
         .await
         .unwrap();
     assert_eq!(resumed, "thr_1");
 
-    // 3. thread/realtime/start omits "voice" (voice is configured in config.toml [realtime]).
-    client
-        .realtime_start(RealtimeStartParams {
-            thread_id: tid.clone(),
-            sdp: "v=0\r\n".to_string(),
-            prompt: Some("Be concise.".to_string()),
-        })
+    // 3. send_prompt fills full model id, system instructions, reasoning effort & summary
+    let _turn_id = client
+        .send_prompt(&sid, "Проверь статус", PromptOptions::default())
         .await
         .unwrap();
 
     {
         let sent = transport.sent.lock().await;
-        let ts = sent
+        let create = sent
             .iter()
-            .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/start"))
-            .expect("missing thread/start");
-        assert_eq!(ts["params"]["model"], "gpt-6.3-astra");
-        assert_eq!(ts["params"]["serviceTier"], "fast");
-        assert_eq!(ts["params"]["developerInstructions"], "You are ENGRAM.");
-        assert_eq!(ts["params"]["config"]["model_reasoning_effort"], "medium");
-        assert_eq!(ts["params"]["config"]["model_reasoning_summary"], "detailed");
-        assert!(ts["params"].get("instructions").is_none());
-        assert!(ts["params"].get("metadata").is_none());
+            .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/create"))
+            .expect("missing session/create");
+        assert_eq!(create["params"]["system"], "You are ENGRAM.");
 
-        let tr = sent
+        let get = sent
             .iter()
-            .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/resume"))
-            .expect("missing thread/resume");
-        assert_eq!(tr["params"]["threadId"], "thr_1");
-        assert_eq!(tr["params"]["excludeTurns"], true);
-        assert_eq!(tr["params"]["model"], "gpt-6.3-astra");
-        assert_eq!(tr["params"]["serviceTier"], "fast");
-        assert_eq!(tr["params"]["developerInstructions"], "Resumed instructions.");
-        assert_eq!(tr["params"]["config"]["model_reasoning_effort"], "low");
-        assert_eq!(tr["params"]["config"]["model_reasoning_summary"], "concise");
-        assert!(tr["params"].get("instructions").is_none());
-        assert!(tr["params"].get("metadata").is_none());
+            .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/get"))
+            .expect("missing session/get");
+        assert_eq!(get["params"]["sessionId"], "thr_1");
 
-        let rt = sent
+        let prompt = sent
             .iter()
-            .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/realtime/start"))
-            .expect("missing thread/realtime/start");
-        assert_eq!(rt["params"]["version"], "v3");
-        assert_eq!(rt["params"]["outputModality"], "audio");
-        assert_eq!(rt["params"]["transport"]["type"], "webrtc");
-        assert_eq!(rt["params"]["prompt"], "Be concise.");
-        assert!(
-            rt["params"].get("voice").is_none(),
-            "thread/realtime/start must not send legacy top-level 'voice'"
-        );
+            .find(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/prompt"))
+            .expect("missing session/prompt");
+        assert_eq!(prompt["params"]["sessionId"], "thr_1");
+        assert_eq!(prompt["params"]["model"], "qwen/qwen3.8-omni-flash");
+        assert_eq!(prompt["params"]["system"], "Resumed instructions.");
+        assert_eq!(prompt["params"]["reasoningEffort"], "medium");
+        assert_eq!(prompt["params"]["reasoningSummary"], "detailed");
+        assert_eq!(prompt["params"]["delivery"], "steer");
     }
 
-    // 4. config.toml rendering includes [realtime]\nvoice = "..."
+    // 4. opencode.json rendering includes DashScope provider, -notools alias, and {env:OPENCODE_PROVIDER_API_KEY}
     let tmp = tempfile::tempdir().unwrap();
-    let out = tmp.path().join("codex_home/config.toml");
-    let real_tpl = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../core/config/codex_config.toml.template");
+    let out = tmp.path().join("opencode_home/opencode.json");
     let default_env = HashMap::new();
-    assert!(render_codex_config_toml(&real_tpl, &out, &default_env).unwrap());
-    let default_rendered = std::fs::read_to_string(&out).unwrap();
+    let default_cfg = AppConfig::load_from_map(&default_env);
+    assert!(render_opencode_config_json(&default_cfg.opencode, &out, &default_env).unwrap());
+    let default_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(default_doc["model"], "qwen/qwen3.8-omni-flash");
+    assert_eq!(
+        default_doc["providers"]["qwen"]["settings"]["apiKey"],
+        "{env:OPENCODE_PROVIDER_API_KEY}"
+    );
+    assert_eq!(
+        default_doc["providers"]["qwen"]["models"]["qwen3.8-omni-flash"]["body"]["tool_choice"],
+        "auto"
+    );
     assert!(
-        default_rendered.contains("[realtime]\nvoice = \"marin\""),
-        "expected default [realtime] voice in config.toml, got:\n{default_rendered}"
+        default_doc["providers"]["qwen"]["models"]["qwen3.8-omni-flash-notools"]["body"]
+            .get("tool_choice")
+            .is_none()
     );
 
-    let custom_env = HashMap::from([(
-        "CODEX_REALTIME_VOICE".to_string(),
-        "cedar".to_string(),
-    )]);
-    assert!(render_codex_config_toml(&real_tpl, &out, &custom_env).unwrap());
-    let custom_rendered = std::fs::read_to_string(&out).unwrap();
-    assert!(
-        custom_rendered.contains("[realtime]\nvoice = \"cedar\""),
-        "expected custom [realtime] voice in config.toml, got:\n{custom_rendered}"
+    let custom_env = HashMap::from([
+        ("OPENCODE_WORKSPACE_ID".to_string(), "ws-demo".to_string()),
+        ("OPENCODE_REGION".to_string(), "ap-southeast-1".to_string()),
+        ("OPENCODE_INTERACTIVE_EFFORT".to_string(), "high".to_string()),
+        ("OPENCODE_PERMISSION_MODE".to_string(), "read-only".to_string()),
+    ]);
+    let custom_cfg = AppConfig::load_from_map(&custom_env);
+    assert!(render_opencode_config_json(&custom_cfg.opencode, &out, &custom_env).unwrap());
+    let custom_doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(
+        custom_doc["providers"]["qwen"]["settings"]["baseURL"],
+        "https://ws-demo.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
     );
+    assert_eq!(
+        custom_doc["providers"]["qwen"]["models"]["qwen3.8-omni-flash"]["body"]["reasoning_effort"],
+        "high"
+    );
+    assert_eq!(custom_doc["permissions"][0]["effect"], "deny");
 
     client.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_fast_delegation_race_preserves_proactive_window_and_records_delegation_ms() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
-    // 80ms announce delay creates a deterministic window where on_codex_turn_completed
+    // 80ms announce delay creates a deterministic window where on_opencode_turn_completed
     // arrives DURING filler playback before the filler announce finishes.
     let station = SpyStation::new(Duration::from_millis(80));
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -10555,8 +10281,8 @@ async fn test_realtime_fast_delegation_race_preserves_proactive_window_and_recor
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 10.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -10596,7 +10322,7 @@ async fn test_realtime_fast_delegation_race_preserves_proactive_window_and_recor
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2200,
         })
         .unwrap();
@@ -10649,7 +10375,7 @@ async fn test_realtime_fast_delegation_race_preserves_proactive_window_and_recor
         .unwrap();
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![3u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![3u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2400,
         })
         .unwrap();
@@ -10691,34 +10417,34 @@ async fn test_realtime_fast_delegation_race_preserves_proactive_window_and_recor
     );
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
-async fn test_warm_webrtc_idle_compaction_tears_down_compacts_and_rewarms() {
-    use engram_core::codex::realtime_webrtc::RealtimeEvent;
+async fn test_warm_realtime_idle_compaction_tears_down_compacts_and_rewarms() {
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
     use engram_core::config::{VoiceConfig, VoicePipelineMode};
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
             voice_thread_compact_tokens: 1_000,
             voice_thread_rotate_max_tokens: 50_000,
             voice_thread_maintenance_idle_sec: 0.05,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::ZERO),
         SpyPublisher::new(),
         None,
@@ -10728,20 +10454,22 @@ async fn test_warm_webrtc_idle_compaction_tears_down_compacts_and_rewarms() {
     )
     .await;
 
+    let (ws_url, ws_connects, ws_handle) = spawn_mock_realtime_ws_server(false).await;
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 60.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_ws_url: ws_url,
+        realtime_idle_timeout_sec: 60.0,
         ..VoiceConfig::default()
     })
     .await;
     let tid = fsm.ensure_voice_thread().await.unwrap();
     assert_eq!(tid, "thr_1");
 
-    // Record one completed turn on thr_1 before attaching warm WebRTC so turns_since_compact >= 1.
+    // Record one completed turn on thr_1 before attaching warm Realtime WS so turns_since_compact >= 1.
     transport.emit_completed(&tid, "turn-prior-1", None).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    // Warm WebRTC stays connected in Idle
+    // Warm Realtime WS stays connected in Idle
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     fsm.attach_realtime_event_stream_for_test(ev_rx).await;
     ev_tx.send(RealtimeEvent::Connected).unwrap();
@@ -10753,28 +10481,19 @@ async fn test_warm_webrtc_idle_compaction_tears_down_compacts_and_rewarms() {
     );
 
     // Token usage exceeds compact_tokens (1500 >= 1000)
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "method": "thread/tokenUsage/updated",
-        "params": {
-            "threadId": tid,
-            "turnId": "turn-usage-1",
-            "tokenUsage": {
-                "last": { "inputTokens": 1500, "cachedInputTokens": 0, "outputTokens": 100, "totalTokens": 1600 },
-                "total": { "inputTokens": 1500, "outputTokens": 100 }
-            }
-        }
-    }));
+    transport
+        .emit_token_usage(&tid, "turn-usage-1", 1500, 100)
+        .await;
     tokio::time::sleep(Duration::from_millis(25)).await;
 
-    // Schedule idle maintenance -> after 50ms, tears down WebRTC and runs thread/compact/start
+    // Schedule idle maintenance -> after 50ms, tears down Realtime WS and runs session/compact
     fsm.schedule_voice_thread_maintenance().await;
     let mut saw_compact = false;
     for _ in 0..60 {
         let sent = transport.sent.lock().await;
         if sent
             .iter()
-            .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/compact/start"))
+            .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/compact"))
         {
             saw_compact = true;
             break;
@@ -10784,88 +10503,66 @@ async fn test_warm_webrtc_idle_compaction_tears_down_compacts_and_rewarms() {
     }
     assert!(
         saw_compact,
-        "expected thread/compact/start after maintenance_idle_sec while warm WebRTC was idle; record={:?}, sent={:?}",
+        "expected session/compact after maintenance_idle_sec while warm Realtime WS was idle; record={:?}, sent={:?}",
         fsm.voice_thread_record().await,
         transport.sent.lock().await.iter().filter_map(|m| m.get("method")).collect::<Vec<_>>()
     );
+    assert!(
+        ev_tx.is_closed(),
+        "Realtime WS session must tear down cleanly before session/compact"
+    );
 
-    {
-        let sent = transport.sent.lock().await;
-        let stop_idx = sent
-            .iter()
-            .position(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/realtime/stop"))
-            .expect("expected thread/realtime/stop before compaction");
-        let compact_idx = sent
-            .iter()
-            .position(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/compact/start"))
-            .expect("expected thread/compact/start");
-        assert!(
-            stop_idx < compact_idx,
-            "WebRTC must tear down cleanly (stop_idx={stop_idx}) before thread/compact/start (compact_idx={compact_idx})"
-        );
-    }
-
-    // Server signals compaction complete -> FSM resets token count and re-warms WebRTC
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "method": "thread/compacted",
-        "params": { "threadId": tid, "turnId": "turn-compact-1" }
-    }));
+    // Server signals compaction complete -> FSM resets token count and re-warms Realtime WS
+    transport.emit_compacted(&tid, "turn-compact-1").await;
     transport.emit_completed(&tid, "turn-compact-1", None).await;
 
-    let mut saw_rewarm = false;
     for _ in 0..80 {
-        let sent = transport.sent.lock().await;
-        if sent
-            .iter()
-            .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/realtime/start"))
-        {
-            saw_rewarm = true;
+        if ws_connects.load(Ordering::SeqCst) >= 1 {
             break;
         }
-        drop(sent);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(
-        saw_rewarm,
-        "expected WebRTC to re-warm via thread/realtime/start after compaction completes"
+        ws_connects.load(Ordering::SeqCst) >= 1,
+        "expected Realtime WS to re-warm after compaction completes"
     );
     let rec = fsm.voice_thread_record().await.expect("voice_thread_record");
     assert_eq!(rec.compaction_count, 1);
     assert_eq!(rec.last_input_tokens, 0);
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    ws_handle.abort();
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
     use engram_core::dialogue::thread_lifecycle::VoiceThreadAction;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
             voice_thread_compact_tokens: 1_000,
             voice_thread_rotate_max_tokens: 50_000,
             voice_thread_maintenance_idle_sec: 10.0,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::ZERO);
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -10876,8 +10573,8 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 60.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 60.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -10893,18 +10590,7 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     // Seed high token count so we can observe maintenance gating cleanly
-    transport.push_server_message(json!({
-        "jsonrpc": "2.0",
-        "method": "thread/tokenUsage/updated",
-        "params": {
-            "threadId": tid,
-            "turnId": "turn-u",
-            "tokenUsage": {
-                "last": { "inputTokens": 1500, "cachedInputTokens": 0, "outputTokens": 50, "totalTokens": 1550 },
-                "total": { "inputTokens": 1500, "outputTokens": 50 }
-            }
-        }
-    }));
+    transport.emit_token_usage(&tid, "turn-u", 1500, 50).await;
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
@@ -10912,7 +10598,7 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
     ev_tx.send(RealtimeEvent::Connected).unwrap();
     tokio::time::sleep(Duration::from_millis(15)).await;
 
-    // Part A: No Codex turn (active_turn_id == None).
+    // Part A: No OpenCode turn (active_turn_id == None).
     // DelegationStarted blocks idle maintenance; stale/mismatched DelegationFailed must NOT clear it.
     ev_tx
         .send(RealtimeEvent::DelegationStarted {
@@ -10949,7 +10635,7 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
 
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2200,
         })
         .unwrap();
@@ -10974,7 +10660,7 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
     // realtime_proactive_allowed_until and a subsequent unsolicited audio chunk in Idle is dropped.
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2200,
         })
         .unwrap();
@@ -10986,7 +10672,7 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
     );
 
     // Part B: When active_turn_id IS already set, DelegationFailed must NOT clear realtime_delegation_in_flight.
-    // First arm delegation_in_flight while idle, then start a Codex turn so active_turn_id is Some(...).
+    // First arm delegation_in_flight while idle, then start a OpenCode turn so active_turn_id is Some(...).
     ev_tx
         .send(RealtimeEvent::DelegationStarted {
             step_id: "del-b1".to_string(),
@@ -11044,7 +10730,7 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
     tokio::time::sleep(Duration::from_millis(20)).await;
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![3u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![3u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2200,
         })
         .unwrap();
@@ -11067,7 +10753,7 @@ async fn test_realtime_failed_delegation_clears_in_flight_unless_active_turn_set
     );
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -11094,19 +10780,19 @@ async fn test_voice_thread_settings_mode_switch_and_legacy_env_var_fallbacks() {
         legacy_cfg.memory.semantic_cache_file,
         std::path::PathBuf::from("/tmp/legacy_semantic_cache.json")
     );
-    assert_eq!(legacy_cfg.codex.reasoning_summary, "concise");
+    assert_eq!(legacy_cfg.opencode.reasoning_summary, "concise");
 
     // Canonical env vars take precedence over legacy names
     let mut both_env = legacy_env.clone();
     both_env.insert(
-        "CODEX_VOICE_THREAD_FILE".to_string(),
+        "OPENCODE_VOICE_THREAD_FILE".to_string(),
         "/tmp/canonical_voice_thread.json".to_string(),
     );
     both_env.insert(
         "MEMORY_SEMANTIC_CACHE_FILE".to_string(),
         "/tmp/canonical_semantic_cache.json".to_string(),
     );
-    both_env.insert("CODEX_REASONING_SUMMARY".to_string(), "invalid".to_string());
+    both_env.insert("OPENCODE_REASONING_SUMMARY".to_string(), "invalid".to_string());
     let both_cfg = AppConfig::load_from_map(&both_env);
     assert_eq!(
         both_cfg.memory.voice_thread_file,
@@ -11116,31 +10802,31 @@ async fn test_voice_thread_settings_mode_switch_and_legacy_env_var_fallbacks() {
         both_cfg.memory.semantic_cache_file,
         std::path::PathBuf::from("/tmp/canonical_semantic_cache.json")
     );
-    // Invalid CODEX_REASONING_SUMMARY env var is preserved (trimmed/lowercased) so
-    // validate_runtime() rejects typos consistently with approval_policy/sandbox_mode.
-    assert_eq!(both_cfg.codex.reasoning_summary, "invalid");
+    // Invalid OPENCODE_REASONING_SUMMARY env var is preserved (trimmed/lowercased) so
+    // validate_runtime() rejects typos consistently with permission_mode/transport.
+    assert_eq!(both_cfg.opencode.reasoning_summary, "invalid");
     assert!(both_cfg.validate_runtime().is_err());
-    both_env.insert("CODEX_REASONING_SUMMARY".to_string(), " DETAILED ".to_string());
+    both_env.insert("OPENCODE_REASONING_SUMMARY".to_string(), " DETAILED ".to_string());
     let valid_cfg = AppConfig::load_from_map(&both_env);
-    assert_eq!(valid_cfg.codex.reasoning_summary, "detailed");
+    assert_eq!(valid_cfg.opencode.reasoning_summary, "detailed");
     assert!(valid_cfg.validate_runtime().is_ok());
 
-    // 2. VoiceThreadSettings tracks pipeline_mode: switching Local -> CodexRealtime
+    // 2. VoiceThreadSettings tracks pipeline_mode: switching Local -> OpenCodeRealtime
     //    forces ensure_voice_thread to start a fresh thread without local-only directives.
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         SpyStation::new(Duration::ZERO),
         SpyPublisher::new(),
         None,
@@ -11162,7 +10848,7 @@ async fn test_voice_thread_settings_mode_switch_and_legacy_env_var_fallbacks() {
 
     // Switching pipeline_mode -> VoiceThreadSettings differs -> starts a new thread
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
+        pipeline_mode: VoicePipelineMode::Realtime,
         ..VoiceConfig::default()
     })
     .await;
@@ -11172,13 +10858,13 @@ async fn test_voice_thread_settings_mode_switch_and_legacy_env_var_fallbacks() {
     let sent = transport.sent.lock().await;
     let starts: Vec<&Value> = sent
         .iter()
-        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("thread/start"))
+        .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/create"))
         .collect();
     assert_eq!(starts.len(), 2);
-    let local_instr = starts[0]["params"]["developerInstructions"]
+    let local_instr = starts[0]["params"]["system"]
         .as_str()
         .unwrap_or("");
-    let rt_instr = starts[1]["params"]["developerInstructions"]
+    let rt_instr = starts[1]["params"]["system"]
         .as_str()
         .unwrap_or("");
     assert!(local_instr.contains("[[D:ASK]]"));
@@ -11187,33 +10873,33 @@ async fn test_voice_thread_settings_mode_switch_and_legacy_env_var_fallbacks() {
     assert!(rt_instr.contains("[[CHOICES:"));
 
     drop(sent);
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_filler_audio_before_delegation_started_marks_filler_turn() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::from_millis(80));
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -11224,8 +10910,8 @@ async fn test_realtime_filler_audio_before_delegation_started_marks_filler_turn(
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 10.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -11253,7 +10939,7 @@ async fn test_realtime_filler_audio_before_delegation_started_marks_filler_turn(
     // Filler audio starts BEFORE DelegationStarted arrives.
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2200,
         })
         .unwrap();
@@ -11295,33 +10981,33 @@ async fn test_realtime_filler_audio_before_delegation_started_marks_filler_turn(
     );
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
 async fn test_realtime_delegation_failed_mid_filler_preserves_proactive_error_reply() {
-    use engram_core::codex::realtime_webrtc::{RealtimeEvent, WEBRTC_SAMPLE_RATE};
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::dialogue::policy::DialogueMode;
 
     let store = StateStore::new(false);
-    let transport = InMemoryMockCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig {
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
             mock_mode: false,
-            ..CodexConfig::default()
+            ..OpenCodeConfig::default()
         },
         Some(store.clone()),
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.unwrap();
+    opencode.start().await.unwrap();
 
     let station = SpyStation::new(Duration::from_millis(80));
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         store.clone(),
         FakeMl::new(vec![], ""),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::clone(&station) as Arc<dyn StationBridge>,
         SpyPublisher::new(),
         None,
@@ -11332,8 +11018,8 @@ async fn test_realtime_delegation_failed_mid_filler_preserves_proactive_error_re
     .await;
 
     fsm.configure_voice(VoiceConfig {
-        pipeline_mode: VoicePipelineMode::CodexRealtime,
-        codex_realtime_idle_timeout_sec: 10.0,
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 10.0,
         ..VoiceConfig::default()
     })
     .await;
@@ -11367,7 +11053,7 @@ async fn test_realtime_delegation_failed_mid_filler_preserves_proactive_error_re
     tokio::time::sleep(Duration::from_millis(15)).await;
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![2u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2200,
         })
         .unwrap();
@@ -11416,7 +11102,7 @@ async fn test_realtime_delegation_failed_mid_filler_preserves_proactive_error_re
     // 4. Realtime's spoken error reply from Idle must still play (proactive window preserved).
     ev_tx
         .send(RealtimeEvent::AssistantAudioChunk {
-            pcm16_48k: vec![3u8; (WEBRTC_SAMPLE_RATE / 50) as usize * 2],
+            pcm16_24k: vec![3u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
             peak: 2400,
         })
         .unwrap();
@@ -11438,5 +11124,5 @@ async fn test_realtime_delegation_failed_mid_filler_preserves_proactive_error_re
     );
 
     fsm.shutdown_realtime(None).await;
-    codex.stop().await;
+    opencode.stop().await;
 }

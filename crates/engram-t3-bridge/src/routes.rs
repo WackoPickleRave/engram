@@ -58,7 +58,7 @@ fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
             "missing or invalid Authorization header",
         ));
     };
-    let ok = provided.as_bytes().len() == state.token.as_bytes().len()
+    let ok = provided.len() == state.token.len()
         && bool::from(provided.as_bytes().ct_eq(state.token.as_bytes()));
     if !ok {
         return Err(err_resp(
