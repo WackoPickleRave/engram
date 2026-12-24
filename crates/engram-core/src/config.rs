@@ -485,8 +485,8 @@ impl Default for VoiceConfig {
             vad_max_utterance_sec: 45.0,
             stt_engine: "gigaam_onnx".to_string(),
             stt_model: "v2_ctc".to_string(),
-            tts_engine: "silero".to_string(),
-            tts_speaker: "baya".to_string(),
+            tts_engine: "supertonic".to_string(),
+            tts_speaker: "F1".to_string(),
             tts_sample_rate: 24000,
             tts_streaming_single_http: true,
             pipeline_mode: VoicePipelineMode::Local,
@@ -1187,8 +1187,21 @@ impl AppConfig {
                 vad_max_utterance_sec: get_f64("VAD_MAX_UTTERANCE_SEC", 45.0),
                 stt_engine: get_str("STT_ENGINE", "gigaam_onnx"),
                 stt_model: get_str("STT_MODEL", "v2_ctc"),
-                tts_engine: get_str("TTS_ENGINE", "silero"),
-                tts_speaker: get_str("TTS_SPEAKER", "baya"),
+                tts_engine: get_str("TTS_ENGINE", "supertonic"),
+                tts_speaker: {
+                    let eng = get_str("TTS_ENGINE", "supertonic").to_ascii_lowercase();
+                    if eng == "supertonic" {
+                        get("TTS_VOICE")
+                            .or_else(|| get("TTS_SPEAKER"))
+                            .unwrap_or("F1")
+                            .to_string()
+                    } else {
+                        get("TTS_SPEAKER")
+                            .or_else(|| get("TTS_VOICE"))
+                            .unwrap_or("baya")
+                            .to_string()
+                    }
+                },
                 tts_sample_rate: get_u32("TTS_SAMPLE_RATE", 24000),
                 tts_streaming_single_http: get_bool("TTS_STREAMING_SINGLE_HTTP", true),
                 pipeline_mode: VoicePipelineMode::from_env_str(&get_str(

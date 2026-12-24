@@ -200,9 +200,15 @@ pub struct TtsYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_threads: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -654,8 +660,11 @@ impl YamlConfig {
             }
             if let Some(tts) = &voice.tts {
                 put_str(&mut map, "TTS_ENGINE", &tts.engine);
+                put_str(&mut map, "TTS_VOICE", &tts.voice);
                 put_str(&mut map, "TTS_SPEAKER", &tts.speaker);
                 put_display(&mut map, "TTS_SAMPLE_RATE", &tts.sample_rate);
+                put_display(&mut map, "TTS_SPEED", &tts.speed);
+                put_display(&mut map, "TTS_SUPERTONIC_STEPS", &tts.steps);
                 put_display(&mut map, "TTS_NUM_THREADS", &tts.num_threads);
                 put_bool(&mut map, "TTS_STREAMING_SINGLE_HTTP", &tts.streaming_single_http);
             }
@@ -996,6 +1005,10 @@ mod tests {
         let env_map = cfg.to_env_map();
         assert_eq!(env_map.get("ENGRAM_ADMIN_PUBLIC_PORT").map(String::as_str), Some("18099"));
         assert_eq!(env_map.get("STT_ENGINE").map(String::as_str), Some("gigaam_onnx"));
+        assert_eq!(env_map.get("TTS_ENGINE").map(String::as_str), Some("supertonic"));
+        assert_eq!(env_map.get("TTS_VOICE").map(String::as_str), Some("F1"));
+        assert_eq!(env_map.get("TTS_SPEED").map(String::as_str), Some("1.05"));
+        assert_eq!(env_map.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("5"));
         assert_eq!(env_map.get("VOICE_PIPELINE_MODE").map(String::as_str), Some("realtime"));
         assert_eq!(env_map.get("REALTIME_VOICE").map(String::as_str), Some("Tina"));
         assert_eq!(

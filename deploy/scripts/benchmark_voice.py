@@ -58,10 +58,20 @@ def run_benchmark(iterations: int, llm_budget_ms: float) -> dict[str, object]:
         stt_model=os.environ.get("STT_MODEL", "v2_rnnt"),
         models_dir=models_dir,
     )
+    tts_engine = os.environ.get("TTS_ENGINE", "supertonic").strip() or "supertonic"
+    env_voice = os.environ.get("TTS_VOICE", "").strip()
+    env_speaker = os.environ.get("TTS_SPEAKER", "").strip()
+    tts_speaker = (
+        (env_voice or env_speaker or "F1")
+        if tts_engine.lower() == "supertonic"
+        else (env_speaker or env_voice or "baya")
+    )
     tts = create_tts_engine(
-        tts_engine=os.environ.get("TTS_ENGINE", "silero"),
-        tts_speaker=os.environ.get("TTS_SPEAKER", "baya"),
+        tts_engine=tts_engine,
+        tts_speaker=tts_speaker,
         tts_sample_rate=int(os.environ.get("TTS_SAMPLE_RATE", "24000")),
+        tts_speed=float(os.environ.get("TTS_SPEED", "1.05")),
+        tts_total_steps=int(os.environ.get("TTS_SUPERTONIC_STEPS", "5")),
         models_dir=models_dir,
     )
 

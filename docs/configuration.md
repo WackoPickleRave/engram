@@ -111,9 +111,12 @@ make check-config
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
-| `voice.tts.engine` | `TTS_ENGINE` | `"silero"` | `silero`, `piper` | Движок локального синтеза речи. |
-| `voice.tts.speaker` | `TTS_SPEAKER` | `"baya"` | string | Имя голоса/спикера (для Silero, например `baya`, `xenia`, `aidar`). |
-| `voice.tts.sample_rate` | `TTS_SAMPLE_RATE` | `24000` | int `>= 8000` | Частота дискретизации синтезированного WAV (Гц). |
+| `voice.tts.engine` | `TTS_ENGINE` | `"supertonic"` | `supertonic`, `silero`, `piper` | Движок локального синтеза речи (по умолчанию `supertonic` — Supertonic 3 ONNX CPU, без PyTorch). |
+| `voice.tts.voice` | `TTS_VOICE` | `"F1"` | `M1–M5`, `F1–F5` | Пресет голоса для Supertonic 3 (приоритетнее `speaker` при `engine: "supertonic"`). |
+| `voice.tts.speaker` | `TTS_SPEAKER` | `"baya"` | string | Имя голоса/спикера (для `silero`/`piper` или fallback, если `voice` не задан). |
+| `voice.tts.sample_rate` | `TTS_SAMPLE_RATE` | `24000` | int `>= 8000` | Частота дискретизации синтезированного WAV (Гц; Supertonic 3 ресэмплируется с 44.1 кГц). |
+| `voice.tts.speed` | `TTS_SPEED` | `1.05` | float `0.7–2.0` | Скорость речи для Supertonic 3. |
+| `voice.tts.steps` | `TTS_SUPERTONIC_STEPS` | `5` | int `1–100` | Число шагов диффузии Supertonic 3 (`5` — быстрый CPU-баланс, `8–12` — выше качество). |
 | `voice.tts.num_threads` | `TTS_NUM_THREADS` | `null` | int `>= 1` или `null` | Число CPU-потоков для TTS (`null` = авто, `min(4, cpu_count)`). |
 | `voice.tts.streaming_single_http` | `TTS_STREAMING_SINGLE_HTTP` | `true` | bool | Стримить ответ по предложениям в рамках одного HTTP-соединения для снижения задержки первого слова. |
 

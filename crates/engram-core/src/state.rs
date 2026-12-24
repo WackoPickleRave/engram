@@ -2192,7 +2192,7 @@ impl StateStore {
             ServiceHealthItem::new("engram-core", "ok", "HTTP and FSM active (demo degraded mode)"),
             ServiceHealthItem::new("pulsar", "offline", "Disconnected: STATION_IP unreachable (simulated)"),
             ServiceHealthItem::new("opencode-server", "degraded", "Waiting for pending user approval"),
-            ServiceHealthItem::new("voice-pipeline", "ok", "Silero VAD + GigaAM ONNX + Silero TTS"),
+            ServiceHealthItem::new("voice-pipeline", "ok", "Silero VAD + GigaAM ONNX + Supertonic 3 TTS"),
             ServiceHealthItem::new("music-assistant", "offline", "Bridge unreachable (simulated)"),
             ServiceHealthItem::new("browser-audio-bridge", "offline", "Stream stopped (simulated)"),
         ];
@@ -2232,7 +2232,7 @@ impl StateStore {
                 stt_engine: "gigaam_onnx:v2_rnnt".into(),
                 stt_available: true,
                 stt_detail: "loaded (demo)".into(),
-                tts_engine: "silero:baya".into(),
+                tts_engine: "supertonic:F1".into(),
                 tts_available: true,
                 tts_detail: "loaded (demo)".into(),
                 ..VoiceSubsystemState::default()

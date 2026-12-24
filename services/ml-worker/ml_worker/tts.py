@@ -1,16 +1,18 @@
-"""Local CPU/ONNX Russian TTS adapters (Silero TTS `baya` + Piper ONNX fallback)."""
+"""Local CPU/ONNX Russian TTS adapters (Supertonic 3 default, plus Silero TTS and Piper ONNX)."""
 
 from __future__ import annotations
 
 import importlib.util
 import io
 import logging
+import math
 import os
 import shutil
 import threading
 import time
 import urllib.request
 import wave
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,18 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 SILERO_TTS_RU_V4_URL = "https://models.silero.ai/models/tts/ru/v4_ru.pt"
+
+SUPERTONIC_DEFAULT_MODEL = "supertonic-3"
+SUPERTONIC_VOICES = ("M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5")
+SUPERTONIC_DEFAULT_VOICE = "F1"
+SUPERTONIC_DEFAULT_LANG = "ru"
+SUPERTONIC_MIN_SPEED = 0.7
+SUPERTONIC_MAX_SPEED = 2.0
+SUPERTONIC_DEFAULT_SPEED = 1.05
+SUPERTONIC_MIN_STEPS = 1
+SUPERTONIC_MAX_STEPS = 100
+SUPERTONIC_DEFAULT_STEPS = 5
+SUPERTONIC_NATIVE_SAMPLE_RATE = 44100
 
 
 def _download_file_atomic(url: str, dest: Path, *, timeout_sec: float = 60.0) -> bool:
@@ -37,7 +51,7 @@ def _download_file_atomic(url: str, dest: Path, *, timeout_sec: float = 60.0) ->
 
 
 def resolve_tts_num_threads() -> int:
-    """Resolve CPU thread count for Silero TTS from TTS_NUM_THREADS or a safe auto-default."""
+    """Resolve CPU thread count for local TTS from TTS_NUM_THREADS or a safe auto-default."""
     raw = os.environ.get("TTS_NUM_THREADS", "").strip()
     if raw:
         try:
@@ -281,13 +295,256 @@ class PiperOnnxTTS:
         )
 
 
+def normalize_supertonic_voice(voice: str | None) -> str:
+    """Validate Supertonic 3 preset voice (`M1`..`M5`, `F1`..`F5`), defaulting to `F1`."""
+    raw = (voice or "").strip()
+    if not raw:
+        return SUPERTONIC_DEFAULT_VOICE
+    upper = raw.upper()
+    if upper in SUPERTONIC_VOICES:
+        return upper
+    logger.warning(
+        "Unsupported Supertonic voice %r (expected one of %s); defaulting to %s.",
+        raw,
+        ", ".join(SUPERTONIC_VOICES),
+        SUPERTONIC_DEFAULT_VOICE,
+    )
+    return SUPERTONIC_DEFAULT_VOICE
+
+
+def clamp_supertonic_speed(speed: float) -> float:
+    """Clamp Supertonic speech speed to [0.7, 2.0], falling back to 1.05 on non-finite values."""
+    if not math.isfinite(speed):
+        return SUPERTONIC_DEFAULT_SPEED
+    return max(SUPERTONIC_MIN_SPEED, min(SUPERTONIC_MAX_SPEED, float(speed)))
+
+
+def clamp_supertonic_steps(total_steps: int) -> int:
+    """Clamp Supertonic diffusion steps to [1, 100]."""
+    return max(SUPERTONIC_MIN_STEPS, min(SUPERTONIC_MAX_STEPS, int(total_steps)))
+
+
+def _float32_to_pcm16(wav: np.ndarray, *, src_rate: int, dst_rate: int) -> bytes:
+    """Convert mono float32 waveform (shape `(1, N)` or `(N,)`) to target-rate PCM16 LE bytes."""
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.ndim == 2 and arr.shape[0] == 1:
+        arr = arr[0]
+    elif arr.ndim == 2 and arr.shape[1] == 1:
+        arr = arr[:, 0]
+    elif arr.ndim != 1:
+        arr = arr.reshape(-1)
+    if arr.size == 0:
+        return b""
+    if not np.all(np.isfinite(arr)):
+        arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
+
+    if src_rate > 0 and dst_rate > 0 and src_rate != dst_rate:
+        n_src = arr.shape[0]
+        n_dst = max(1, int(round(n_src * float(dst_rate) / float(src_rate))))
+        if n_src == 1 or n_dst == 1:
+            arr = np.full(n_dst, arr[0], dtype=np.float32)
+        else:
+            # shortcut: unwindowed FFT resample assumes near-silent TTS endpoints, upgrade to polyphase FIR if edge clicks appear
+            spec = np.fft.rfft(arr.astype(np.float64, copy=False))
+            n_bins = n_dst // 2 + 1
+            if n_bins < spec.shape[0]:
+                resized = spec[:n_bins].copy()
+                if n_dst % 2 == 0:
+                    resized[-1] = resized[-1].real
+            else:
+                resized = np.zeros(n_bins, dtype=np.complex128)
+                resized[: spec.shape[0]] = spec
+                if n_src % 2 == 0 and n_bins > spec.shape[0]:
+                    resized[spec.shape[0] - 1] *= 0.5
+            arr = (np.fft.irfft(resized, n=n_dst) * (float(n_dst) / float(n_src))).astype(
+                np.float32
+            )
+
+    clipped = np.clip(arr, -1.0, 1.0)
+    return np.rint(clipped * 32767.0).astype("<i2").tobytes()
+
+
+class SupertonicTtsEngine:
+    """Supertonic 3 ONNX CPU multilingual TTS (`Supertone/supertonic-3`, `lang="ru"`)."""
+
+    def __init__(
+        self,
+        *,
+        voice: str = SUPERTONIC_DEFAULT_VOICE,
+        sample_rate: int = 24000,
+        lang: str = SUPERTONIC_DEFAULT_LANG,
+        speed: float = SUPERTONIC_DEFAULT_SPEED,
+        total_steps: int = SUPERTONIC_DEFAULT_STEPS,
+        models_dir: Path | None = None,
+        num_threads: int | None = None,
+        backend_loader: Callable[[], Any] | None = None,
+    ) -> None:
+        self._voice = normalize_supertonic_voice(voice)
+        self._sample_rate = sample_rate if sample_rate > 0 else 24000
+        self._lang = (lang or SUPERTONIC_DEFAULT_LANG).strip().lower() or SUPERTONIC_DEFAULT_LANG
+        self._speed = clamp_supertonic_speed(speed)
+        self._total_steps = clamp_supertonic_steps(total_steps)
+        self._models_dir = models_dir
+        if num_threads is not None and num_threads > 0:
+            self._num_threads: int | None = num_threads
+        elif os.environ.get("TTS_NUM_THREADS", "").strip():
+            self._num_threads = resolve_tts_num_threads()
+        elif os.environ.get("SUPERTONIC_INTRA_OP_THREADS", "").strip():
+            self._num_threads = None
+        else:
+            self._num_threads = resolve_tts_num_threads()
+        self._backend_loader = backend_loader
+        self._tts: Any | None = None
+        self._voice_style: Any | None = None
+        self._load_lock = threading.Lock()
+
+    @property
+    def name(self) -> str:
+        return f"supertonic:{self._voice}"
+
+    @property
+    def voice(self) -> str:
+        return self._voice
+
+    @property
+    def speaker(self) -> str:
+        return self._voice
+
+    @property
+    def sample_rate(self) -> int:
+        return self._sample_rate
+
+    @property
+    def speed(self) -> float:
+        return self._speed
+
+    @property
+    def total_steps(self) -> int:
+        return self._total_steps
+
+    @property
+    def lang(self) -> str:
+        return self._lang
+
+    def _resolve_model_dir(self) -> Path | None:
+        env_dir = os.environ.get("SUPERTONIC_CACHE_DIR", "").strip()
+        if env_dir:
+            return Path(env_dir).expanduser()
+        if self._models_dir is not None:
+            return self._models_dir / "supertonic3"
+        return None
+
+    def is_available(self) -> tuple[bool, str]:
+        if self._tts is not None or self._backend_loader is not None:
+            return (
+                True,
+                f"ready (voice={self._voice}, steps={self._total_steps}, speed={self._speed:.2f})",
+            )
+        if importlib.util.find_spec("supertonic") is None:
+            return (
+                False,
+                "Package 'supertonic' is not installed (install optional extra 'voice' or switch TTS_ENGINE=silero|piper).",
+            )
+        if importlib.util.find_spec("onnxruntime") is None:
+            return (
+                False,
+                "Package 'onnxruntime' is not installed for Supertonic TTS.",
+            )
+        model_dir = self._resolve_model_dir()
+        if model_dir is not None and (model_dir / "onnx" / "vocoder.onnx").is_file():
+            return True, f"loaded local weights ({model_dir})"
+        return True, f"ready (lazy download into {model_dir or 'supertonic cache'})"
+
+    def _ensure_loaded(self) -> tuple[Any, Any]:
+        if self._tts is not None and self._voice_style is not None:
+            return self._tts, self._voice_style
+        with self._load_lock:
+            if self._tts is not None and self._voice_style is not None:
+                return self._tts, self._voice_style
+            if self._tts is None:
+                if self._backend_loader is not None:
+                    self._tts = self._backend_loader()
+                else:
+                    ok, detail = self.is_available()
+                    if not ok:
+                        raise RuntimeError(detail)
+                    from supertonic import TTS
+
+                    model_dir = self._resolve_model_dir()
+                    if model_dir is not None:
+                        model_dir.mkdir(parents=True, exist_ok=True)
+                    logger.info(
+                        "Loading Supertonic 3 ONNX TTS (voice=%s, lang=%s, steps=%d, speed=%.2f, dir=%s)...",
+                        self._voice,
+                        self._lang,
+                        self._total_steps,
+                        self._speed,
+                        model_dir or "default cache",
+                    )
+                    self._tts = TTS(
+                        model=SUPERTONIC_DEFAULT_MODEL,
+                        model_dir=model_dir,
+                        auto_download=True,
+                        intra_op_num_threads=self._num_threads,
+                        inter_op_num_threads=1,
+                    )
+            if self._voice_style is None:
+                self._voice_style = self._tts.get_voice_style(self._voice)
+            return self._tts, self._voice_style
+
+    def warmup(self) -> bool:
+        ok, _ = self.is_available()
+        if not ok:
+            return False
+        self.synthesize_sync("Привет.")
+        return True
+
+    def synthesize_sync(self, text: str) -> TTSAudio:
+        started = time.perf_counter()
+        cleaned = text.strip()
+        if not cleaned:
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            return TTSAudio(
+                pcm16=b"", sample_rate=self._sample_rate, engine=self.name, latency_ms=elapsed_ms
+            )
+        if self._tts is None and self._backend_loader is None:
+            ok, _ = self.is_available()
+            if not ok:
+                logger.warning("Supertonic TTS unavailable; emitting fallback PCM.")
+                pcm = _synthetic_placeholder_pcm(cleaned, self._sample_rate)
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return TTSAudio(
+                    pcm16=pcm,
+                    sample_rate=self._sample_rate,
+                    engine=self.name,
+                    latency_ms=elapsed_ms,
+                )
+        tts, style = self._ensure_loaded()
+        wav, _duration = tts.synthesize(
+            text=cleaned,
+            voice_style=style,
+            total_steps=self._total_steps,
+            speed=self._speed,
+            lang=self._lang,
+        )
+        src_sr = int(getattr(tts, "sample_rate", SUPERTONIC_NATIVE_SAMPLE_RATE))
+        pcm = _float32_to_pcm16(wav, src_rate=src_sr, dst_rate=self._sample_rate)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return TTSAudio(
+            pcm16=pcm, sample_rate=self._sample_rate, engine=self.name, latency_ms=elapsed_ms
+        )
+
+
 def create_tts_engine(
     *,
-    tts_engine: str = "silero",
-    tts_speaker: str = "baya",
+    tts_engine: str = "supertonic",
+    tts_speaker: str = SUPERTONIC_DEFAULT_VOICE,
     tts_sample_rate: int = 24000,
+    tts_speed: float = SUPERTONIC_DEFAULT_SPEED,
+    tts_total_steps: int = SUPERTONIC_DEFAULT_STEPS,
+    tts_lang: str = SUPERTONIC_DEFAULT_LANG,
     models_dir: Path | None = None,
-) -> SileroTTS | PiperOnnxTTS:
+) -> SupertonicTtsEngine | SileroTTS | PiperOnnxTTS:
     engine = tts_engine.strip().lower()
     if engine == "piper":
         return PiperOnnxTTS(
@@ -295,12 +552,27 @@ def create_tts_engine(
             sample_rate=tts_sample_rate,
             models_dir=models_dir,
         )
-    primary = SileroTTS(speaker=tts_speaker, sample_rate=tts_sample_rate, models_dir=models_dir)
-    ok, _ = primary.is_available()
-    if not ok:
-        fallback = PiperOnnxTTS(models_dir=models_dir)
-        fb_ok, _ = fallback.is_available()
-        if fb_ok:
-            logger.warning("Silero TTS unavailable; falling back to Piper ONNX.")
-            return fallback
-    return primary
+    if engine == "silero":
+        primary = SileroTTS(
+            speaker=tts_speaker.strip() or "baya",
+            sample_rate=tts_sample_rate,
+            models_dir=models_dir,
+        )
+        ok, _ = primary.is_available()
+        if not ok:
+            fallback = PiperOnnxTTS(models_dir=models_dir)
+            fb_ok, _ = fallback.is_available()
+            if fb_ok:
+                logger.warning("Silero TTS unavailable; falling back to Piper ONNX.")
+                return fallback
+        return primary
+    if engine and engine != "supertonic":
+        logger.warning("Unknown TTS_ENGINE %r; defaulting to 'supertonic'.", tts_engine)
+    return SupertonicTtsEngine(
+        voice=tts_speaker,
+        sample_rate=tts_sample_rate,
+        lang=tts_lang,
+        speed=tts_speed,
+        total_steps=tts_total_steps,
+        models_dir=models_dir,
+    )

@@ -71,9 +71,11 @@ voice:
     model: "v2_ctc"
     quantization: "int8"    # int8 | none
   tts:
-    engine: "silero"        # silero | piper
-    speaker: "baya"
+    engine: "supertonic"    # supertonic | silero | piper
+    voice: "F1"             # Supertonic 3 preset voice: M1-M5, F1-F5
     sample_rate: 24000
+    speed: 1.05             # Supertonic speech speed (0.7..2.0)
+    steps: 5                # Supertonic diffusion steps (1..100; 5 = fast CPU default)
     num_threads: null       # null = auto (min(4, cpu_count))
     streaming_single_http: true
   realtime:

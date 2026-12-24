@@ -48,7 +48,7 @@
   - `engram-esphome` — типизированный ESPHome Native API клиент (`prost` + `tokio` + `snow`, plaintext и Noise PSK).
   - `engram-core` — оркестратор диалога (FSM), barge-in, стриминг TTS WAV, HTTP/SSE адаптер `opencode serve`, прямой WebSocket-клиент `qwen3.8-omni-flash-realtime`, менеджер фоновых задач и изолированные HTTP-серверы (`:8095` LAN TTS / `:8099` loopback Admin & Dashboard `web/dashboard.html`).
   - `engram-media-mcp`, `engram-tasks-mcp` и `engram-memory-mcp` — нативные Rust MCP-серверы (`stdio` / HTTP JSON-RPC 2.0, регистрируются как `mcp.servers.*` в `opencode.json`).
-- **Тонкий ML-воркер (`services/ml-worker/`, Python CPU/ONNX, без CUDA):** изолированный внутренний HTTP-сервис (`:8093`) для `Silero VAD` (per-`session_id`), `GigaAM ONNX` / `faster-whisper int8` (STT) и `Silero TTS` / `Piper` (TTS).
+- **Тонкий ML-воркер (`services/ml-worker/`, Python CPU/ONNX, без CUDA):** изолированный внутренний HTTP-сервис (`:8093`) для `Silero VAD` (per-`session_id`), `GigaAM ONNX` / `faster-whisper int8` (STT) и `Supertonic 3` (по умолчанию) / `Silero TTS` / `Piper` (TTS).
 - **Интеллектуальное ядро:** `OpenCode` V2 (`opencode serve`, HTTP REST + SSE на `127.0.0.1:4096`) + **Qwen 3.8 Omni** — постоянная интерактивная голосовая сессия + параллельные фоновые агентные сессии, MCP, CLI.
 - **Мультимедиа:** `Music Assistant` (`Sendspin`) + `Browser Audio Bridge` (`services/browser-audio-bridge/`) для произвольного веб-контента.
 
@@ -60,7 +60,7 @@
   1. **Голосовой слой (`qwen3.8-omni-flash-realtime`)** — прямой WebSocket (`wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime`, 16 kHz mono PCM16 на вход, 24 kHz mono PCM16 на выход, `semantic_vad`, `response.cancel`, голос по умолчанию `Tina`; без WebRTC/Opus). Отвечает за живой приём речи, быструю голосовую реакцию и естественную озвучку результата. Единственный инструмент — `ask_engram_agent`, делегирующий действия в постоянную сессию OpenCode.
   2. **Рабочий / агентский слой (`qwen3.8-omni-flash` в OpenCode)** — вызывается через `/compatible-mode/v1/chat/completions` (`stream: true`, `reasoning_effort: "low"`, `tool_choice: "auto"`; вариант без инструментов `-notools` опускает `tool_choice` для фоновой консолидации памяти). Выполняет скиллы, MCP-инструменты, память Qdrant, браузер `playwright-cli` и фоновые задачи, возвращая готовый результат в realtime для озвучки.
   - *Почему используются обе родственные модели:* Alibaba Cloud Model Studio не отдаёт `qwen3.8-omni-flash-realtime` через Chat Completions и не включает `reasoning`/`tool_choice` на Realtime WebSocket.
-- **Режим `local` (и `fallback_local`):** локальный STT (`GigaAM ONNX` / `faster-whisper`) → напрямую `qwen3.8-omni-flash` через OpenCode → локальный TTS (`Silero` / `Piper`).
+- **Режим `local` (и `fallback_local`):** локальный STT (`GigaAM ONNX` / `faster-whisper`) → напрямую `qwen3.8-omni-flash` через OpenCode → локальный TTS (`Supertonic 3` / `Silero` / `Piper`).
 
 Рабочая модель задаётся в `engram.yaml` через `opencode.working_model` (или `OPENCODE_WORKING_MODEL`), а realtime-модель и параметры подключения — через `voice.realtime.{model, ws_url, voice, turn_detection}`.
 

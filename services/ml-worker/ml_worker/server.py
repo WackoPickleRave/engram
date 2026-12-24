@@ -13,7 +13,12 @@ from aiohttp import web
 
 from ml_worker.config_yaml import apply_yaml_config
 from ml_worker.stt import create_stt_engine
-from ml_worker.tts import create_tts_engine
+from ml_worker.tts import (
+    SUPERTONIC_DEFAULT_SPEED,
+    SUPERTONIC_DEFAULT_STEPS,
+    SUPERTONIC_DEFAULT_VOICE,
+    create_tts_engine,
+)
 from ml_worker.vad import SileroVADEngine
 
 logger = logging.getLogger(__name__)
@@ -77,10 +82,19 @@ class MLWorkerService:
             stt_quantization=os.environ.get("STT_QUANTIZATION", "int8"),
             models_dir=models_dir,
         )
+        tts_engine = os.environ.get("TTS_ENGINE", "supertonic").strip() or "supertonic"
+        env_voice = os.environ.get("TTS_VOICE", "").strip()
+        env_speaker = os.environ.get("TTS_SPEAKER", "").strip()
+        if tts_engine.lower() == "supertonic":
+            tts_speaker = env_voice or env_speaker or SUPERTONIC_DEFAULT_VOICE
+        else:
+            tts_speaker = env_speaker or env_voice or "baya"
         tts = create_tts_engine(
-            tts_engine=os.environ.get("TTS_ENGINE", "silero"),
-            tts_speaker=os.environ.get("TTS_SPEAKER", "baya"),
+            tts_engine=tts_engine,
+            tts_speaker=tts_speaker,
             tts_sample_rate=_env_int("TTS_SAMPLE_RATE", 24000),
+            tts_speed=_env_float("TTS_SPEED", SUPERTONIC_DEFAULT_SPEED),
+            tts_total_steps=_env_int("TTS_SUPERTONIC_STEPS", SUPERTONIC_DEFAULT_STEPS),
             models_dir=models_dir,
         )
         return cls(vad=vad, stt=stt, tts=tts)
@@ -90,6 +104,19 @@ class MLWorkerService:
         stt_ok, stt_detail = self.stt.is_available()
         tts_ok, tts_detail = self.tts.is_available()
         ready = bool(vad_real and stt_ok and tts_ok)
+        tts_meta: dict[str, Any] = {
+            "engine": self.tts.name,
+            "speaker": getattr(self.tts, "speaker", ""),
+            "voice": getattr(self.tts, "voice", getattr(self.tts, "speaker", "")),
+            "sample_rate": int(self.tts.sample_rate),
+            "available": tts_ok,
+            "warmed_up": self._tts_warmed_up,
+            "detail": tts_detail,
+        }
+        if hasattr(self.tts, "speed"):
+            tts_meta["speed"] = float(self.tts.speed)
+        if hasattr(self.tts, "total_steps"):
+            tts_meta["total_steps"] = int(self.tts.total_steps)
         return {
             "ready": ready,
             "status": "ok" if ready else "degraded",
@@ -105,14 +132,7 @@ class MLWorkerService:
                 "warmed_up": self._stt_warmed_up,
                 "detail": stt_detail,
             },
-            "tts": {
-                "engine": self.tts.name,
-                "speaker": getattr(self.tts, "speaker", ""),
-                "sample_rate": int(self.tts.sample_rate),
-                "available": tts_ok,
-                "warmed_up": self._tts_warmed_up,
-                "detail": tts_detail,
-            },
+            "tts": tts_meta,
         }
 
     async def warmup(self) -> None:
