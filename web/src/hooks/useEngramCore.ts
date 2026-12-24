@@ -228,8 +228,9 @@ export function useEngramCore(options: {
           if (Array.isArray(snap.dialogue?.transcript)) {
             setTranscript(snap.dialogue.transcript.slice(-MAX_TRANSCRIPT));
           }
-          if (Array.isArray(snap.codex?.tasks)) {
-            setTasks(snap.codex.tasks);
+          const nextTasks = snap.opencode?.tasks ?? snap.tasks;
+          if (Array.isArray(nextTasks)) {
+            setTasks(nextTasks);
           }
           if (Array.isArray(snap.t3_watches)) {
             setT3Watches(snap.t3_watches);

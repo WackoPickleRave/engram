@@ -279,12 +279,12 @@ export function SkillsView({
       is_busy?: boolean;
       realtime_active?: boolean;
       active_background_tasks?: number;
-    }>("/api/codex/reload-status", { demoMode, onUnauthorized });
+    }>("/api/opencode/reload-status", { demoMode, onUnauthorized });
     setReloadStatusLoading(false);
     if (res.ok && res.data) {
       const w: string[] = [];
-      if (res.data.is_busy) w.push("Codex сейчас обрабатывает запрос.");
-      if (res.data.realtime_active) w.push("Активна Realtime-сессия (WebRTC).");
+      if (res.data.is_busy) w.push("OpenCode сейчас обрабатывает запрос.");
+      if (res.data.realtime_active) w.push("Активна Realtime-сессия (WebSocket).");
       if ((res.data.active_background_tasks || 0) > 0) {
         w.push(`Активных фоновых задач: ${res.data.active_background_tasks}.`);
       }
@@ -292,7 +292,7 @@ export function SkillsView({
     }
   };
 
-  const runCodexReload = async () => {
+  const runOpencodeReload = async () => {
     setReloadPhase("running");
     setReloadErr("");
     setReloadResultText("");
@@ -302,13 +302,13 @@ export function SkillsView({
       loaded_skills?: unknown[];
       warnings?: string[];
       error?: string;
-    }>("/api/codex/reload", { method: "POST", demoMode, onUnauthorized });
+    }>("/api/opencode/reload", { method: "POST", demoMode, onUnauthorized });
 
     if (res.ok && res.data?.ok === true && res.data?.skills_verified === true) {
       setReloadPhase("success");
       setReloadRecommended(false);
       const count = res.data.loaded_skills?.length ?? 0;
-      setReloadResultText(`Codex перезагружен. Загружено скиллов: ${count}.`);
+      setReloadResultText(`OpenCode перезагружен. Загружено скиллов: ${count}.`);
     } else {
       setReloadPhase("error");
       setReloadErr(
@@ -323,7 +323,7 @@ export function SkillsView({
       {/* Left: Skills List (hidden on mobile when editor is open) */}
       <div className={`lg:col-span-4 ${mobileEditorOpen ? "hidden lg:block" : "block"}`}>
         <Card
-          label="CODEX SKILLS"
+          label="OPENCODE SKILLS"
           title="Библиотека скиллов"
           action={
             <Button
@@ -380,7 +380,7 @@ export function SkillsView({
 
             {skills.length === 0 && !listLoading && (
               <div className="rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-4 text-xs text-[var(--text-3)]">
-                Соседних скиллов пока нет. Создайте новый скилл, чтобы расширить возможности Codex.
+                Соседних скиллов пока нет. Создайте новый скилл, чтобы расширить возможности OpenCode.
               </div>
             )}
 
@@ -449,7 +449,7 @@ export function SkillsView({
                 icon="reload"
                 onClick={() => void openReloadModal()}
               >
-                Перезагрузить Codex
+                Перезагрузить OpenCode
               </Button>
             </div>
           }
@@ -615,7 +615,7 @@ export function SkillsView({
               className="andeus-field"
               value={newDesc}
               onChange={(e) => setNewDesc(e.target.value)}
-              placeholder="Когда Codex должен использовать скилл…"
+              placeholder="Когда OpenCode должен использовать скилл…"
             />
           </div>
           {createErr && (
@@ -710,11 +710,11 @@ export function SkillsView({
         </div>
       </Dialog>
 
-      {/* Codex Reload Dialog */}
+      {/* OpenCode Reload Dialog */}
       <Dialog
         open={reloadOpen}
         onClose={reloadPhase === "running" ? undefined : () => setReloadOpen(false)}
-        title="ПЕРЕЗАГРУЗИТЬ CODEX?"
+        title="ПЕРЕЗАГРУЗИТЬ OPENCODE?"
         width={460}
         actions={
           <div className="flex justify-end gap-2">
@@ -723,7 +723,7 @@ export function SkillsView({
                 <Button variant="secondary" onClick={() => setReloadOpen(false)}>
                   Отмена
                 </Button>
-                <Button variant="primary" onClick={() => void runCodexReload()}>
+                <Button variant="primary" onClick={() => void runOpencodeReload()}>
                   Перезагрузить
                 </Button>
               </>
@@ -738,7 +738,7 @@ export function SkillsView({
                 <Button variant="secondary" onClick={() => setReloadOpen(false)}>
                   Закрыть
                 </Button>
-                <Button variant="primary" onClick={() => void runCodexReload()}>
+                <Button variant="primary" onClick={() => void runOpencodeReload()}>
                   Повторить
                 </Button>
               </>
@@ -747,10 +747,10 @@ export function SkillsView({
         }
       >
         <div className="space-y-3 text-sm text-[var(--text-2)]">
-          <p>Codex перечитает сохранённые скиллы и обновит рабочую среду.</p>
+          <p>OpenCode перечитает сохранённые скиллы и обновит рабочую среду.</p>
           {reloadStatusLoading && (
             <div className="text-xs text-[var(--text-3)]">
-              Проверка текущего состояния Codex…
+              Проверка текущего состояния OpenCode…
             </div>
           )}
           {reloadWarnings.length > 0 && (

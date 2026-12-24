@@ -146,7 +146,7 @@ describe("logs SSE parser & filtering", () => {
       seq: 3,
       timestamp: "2026-12-08T08:00:02.000Z",
       level: "ERROR",
-      target: "engram_core::codex::rpc_client",
+      target: "engram_core::opencode::client",
       source: "core",
       message: "rpc disconnect",
     };

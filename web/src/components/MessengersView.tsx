@@ -177,7 +177,7 @@ export function MessengersView({
             <div className="text-xs text-[var(--text-3)]">
               {isDemoActive
                 ? "Недоступно в демо-режиме"
-                : "Пока пусто. Добавьте веб-версии мессенджеров — Codex сможет только читать их."}
+                : "Пока пусто. Добавьте веб-версии мессенджеров — OpenCode сможет только читать их."}
             </div>
           )}
           {entries.map((item) => (
@@ -223,7 +223,7 @@ export function MessengersView({
             </div>
           ))}
           <div className="pt-1 text-[11px] text-[var(--text-3)]">
-            Изменения применяются сразу без перезагрузки Codex. По встроенному навыку{" "}
+            Изменения применяются сразу без перезагрузки OpenCode. По встроенному навыку{" "}
             <span className="font-mono">messengers</span> ассистент только читает чаты и ничего не
             отправляет и не меняет.
           </div>

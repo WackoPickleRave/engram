@@ -403,7 +403,7 @@ export function LogsView({
             icon="search"
             value={searchQuery}
             onChange={setSearchQuery}
-            placeholder="Текст, модуль (fsm, codex, media)…"
+            placeholder="Текст, модуль (fsm, opencode, media)…"
           />
         </div>
 

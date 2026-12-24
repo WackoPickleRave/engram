@@ -136,8 +136,17 @@ function renderNode(node: React.ReactElement) {
 
 const SAMPLE_STATUS: StatusSnapshot = {
   station: { connected: true },
-  voice: { pipeline_mode: "codex_realtime", realtime_status: "ready" },
-  codex: { authenticated: false },
+  voice: { pipeline_mode: "realtime", realtime_status: "ready" },
+  opencode: {
+    connected: false,
+    authenticated: false,
+    status: "disconnected",
+    provider: "dashscope",
+    working_model: "qwen3-coder-plus",
+    realtime_model: "qwen-omni-turbo-realtime",
+    reasoning_effort: "low",
+    tool_choice: "auto",
+  },
   services: [
     { name: "engram-core", status: "ok" },
     { name: "ml-worker", status: "ok" },
@@ -238,7 +247,7 @@ describe("SystemView desktop vs mobile drill-down navigation", () => {
     const { container, cleanup } = renderNode(
       <SystemView
         {...makeSystemProps({
-          statusSnap: { ...SAMPLE_STATUS, codex: { authenticated: false } },
+          statusSnap: { ...SAMPLE_STATUS, opencode: { connected: false, authenticated: false } },
           authRequiredBanner: true,
         })}
       />
@@ -298,7 +307,13 @@ describe("SystemView desktop vs mobile drill-down navigation", () => {
     try {
       expect(container.querySelector('nav[aria-label="Разделы системы"]')).toBeNull();
       expect(container.querySelector("h1")?.textContent).toBe("Сервисы и Аккаунт");
-      expect(container.textContent).toContain("Codex (ChatGPT) и токен");
+      expect(container.textContent).toContain("OpenCode (Qwen Omni)");
+      expect(container.textContent).toContain("qwen3-coder-plus");
+      expect(container.textContent).toContain("qwen-omni-turbo-realtime");
+      expect(container.textContent).toContain("reasoning: low");
+      expect(container.textContent).toContain("tool_choice: auto");
+      expect(container.textContent).toContain("Перезагрузить OpenCode");
+      expect(container.textContent).not.toContain("Device Auth");
 
       const backBtn = container.querySelector<HTMLButtonElement>(
         'button[aria-label="Назад к разделу Система"]'

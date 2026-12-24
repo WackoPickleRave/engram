@@ -33,6 +33,7 @@ import type {
   DialogueSettings,
   RoomCorrectionState,
   StatusSnapshot,
+  VoicePipelineMode,
 } from "@/types/engram";
 
 const DEFAULT_DIALOGUE: DialogueSettings = {
@@ -129,8 +130,9 @@ export function SystemView({
   };
 
   const [tokenInput, setTokenInput] = useState(token);
-  const [copyFeedback, setCopyFeedback] = useState("");
-  const [codexErr, setCodexErr] = useState("");
+  const [opencodeReloading, setOpencodeReloading] = useState(false);
+  const [opencodeFeedback, setOpencodeFeedback] = useState("");
+  const [opencodeErr, setOpencodeErr] = useState("");
   const [voiceFeedback, setVoiceFeedback] = useState("");
 
   const [barkConfigured, setBarkConfigured] = useState(false);
@@ -294,7 +296,7 @@ export function SystemView({
     }
   };
 
-  const setVoiceMode = async (mode: "local" | "codex_realtime") => {
+  const setVoiceMode = async (mode: VoicePipelineMode) => {
     if (isDemoActive) return;
     setVoiceFeedback("Переключение…");
     const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/voice/mode", {
@@ -351,23 +353,23 @@ export function SystemView({
     }
   };
 
-  const startCodexLogin = async () => {
-    if (isDemoActive) return;
-    setCodexErr("");
-    const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/codex/login/start", {
+  const reloadOpencode = async () => {
+    if (isDemoActive || opencodeReloading) return;
+    setOpencodeReloading(true);
+    setOpencodeErr("");
+    setOpencodeFeedback("");
+    const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/opencode/reload", {
       method: "POST",
+      demoMode,
       onUnauthorized,
     });
-    if (!res.ok || res.data?.ok === false) {
-      setCodexErr(res.error || "Не удалось начать авторизацию");
+    setOpencodeReloading(false);
+    if (res.ok && res.data?.ok !== false) {
+      setOpencodeFeedback("OpenCode перезагружен");
+      onRefreshStatus();
+    } else if (!res.unauthorized) {
+      setOpencodeErr(res.data?.error || res.error || "Не удалось перезагрузить OpenCode");
     }
-    onRefreshStatus();
-  };
-
-  const cancelCodexLogin = async () => {
-    if (isDemoActive) return;
-    await apiFetch("/api/codex/login/cancel", { method: "POST", onUnauthorized });
-    onRefreshStatus();
   };
 
   const toggleRc = async (enabled: boolean) => {
@@ -425,16 +427,13 @@ export function SystemView({
     return `Ночь · ${n}%`;
   };
 
-  const codex = statusSnap?.codex;
-  const authFlow = codex?.auth_flow;
-  const awaitingDevice =
-    authFlow?.status === "awaiting_user" &&
-    Boolean(authFlow.verification_url) &&
-    Boolean(authFlow.user_code);
+  const opencode = statusSnap?.opencode;
+  const opencodeReady =
+    Boolean(opencode?.connected ?? opencode?.authenticated) &&
+    opencode?.authenticated !== false;
 
-  const voiceMode = (statusSnap?.voice?.pipeline_mode || "local") as
-    | "local"
-    | "codex_realtime";
+  const voiceMode: VoicePipelineMode =
+    statusSnap?.voice?.pipeline_mode === "realtime" ? "realtime" : "local";
   const dlgSnap = statusSnap?.dialogue;
   const dlgLiveText =
     dlgSnap && dlgSnap.fsm_state !== "IDLE" && (dlgSnap.turn_count || 0) > 0
@@ -445,7 +444,9 @@ export function SystemView({
   const servicesOkCount = services.filter((s) => s.status === "ok").length;
   const servicesNeedsAttention =
     authRequiredBanner ||
-    (Boolean(codex) && codex?.authenticated === false && !isDemoActive);
+    (Boolean(opencode) &&
+      (opencode?.authenticated === false || opencode?.connected === false) &&
+      !isDemoActive);
 
   const dialogueModeShort =
     dialogue.mode === "continuous"
@@ -454,16 +455,16 @@ export function SystemView({
         ? "вопросы"
         : "выкл";
   const voiceSubtitle = `${
-    voiceMode === "codex_realtime" ? "Codex Realtime" : "Локальный"
+    voiceMode === "realtime" ? "Qwen Omni Realtime" : "Локальный"
   } · диалог: ${dialogueModeShort}${rc?.enabled ? " · DSP" : ""}`;
 
   const servicesSubtitle = authRequiredBanner
     ? "Требуется токен оператора"
-    : codex?.authenticated === false && !isDemoActive
-      ? "Codex: требуется вход"
+    : opencode && (opencode.authenticated === false || opencode.connected === false) && !isDemoActive
+      ? "OpenCode: требуется настройка"
       : services.length > 0
-        ? `${codex?.authenticated ? "Codex активен" : "Codex"} · ${servicesOkCount}/${services.length} сервисов`
-        : "Codex, Bark и сервисы";
+        ? `${opencodeReady ? "OpenCode активен" : "OpenCode"} · ${servicesOkCount}/${services.length} сервисов`
+        : "OpenCode, Bark и сервисы";
 
   const activeSectionTitle =
     SYSTEM_TABS.find((t) => t.value === subTab)?.label ?? "Система";
@@ -678,7 +679,7 @@ export function SystemView({
             title="Режим и диалог"
             action={
               <Badge tone="ink">
-                {voiceMode === "codex_realtime" ? "Realtime" : "Локальный"}
+                {voiceMode === "realtime" ? "Realtime" : "Локальный"}
               </Badge>
             }
           >
@@ -686,14 +687,18 @@ export function SystemView({
               <Segmented
                 label="Пайплайн"
                 value={voiceMode}
-                onChange={(m) => void setVoiceMode(m as "local" | "codex_realtime")}
+                onChange={(m) => void setVoiceMode(m as VoicePipelineMode)}
                 options={[
                   { value: "local", label: "Локальный (STT + TTS)", disabled: isDemoActive },
-                  { value: "codex_realtime", label: "Codex Realtime", disabled: isDemoActive },
+                  {
+                    value: "realtime",
+                    label: "Qwen Omni Realtime (WebSocket)",
+                    disabled: isDemoActive,
+                  },
                 ]}
               />
               <div className="text-xs text-[var(--text-3)]">
-                Режим: {statusSnap?.voice?.pipeline_mode || "local"} · WebRTC:{" "}
+                Режим: {statusSnap?.voice?.pipeline_mode || "local"} · WebSocket:{" "}
                 {statusSnap?.voice?.realtime_status || "inactive"}
               </div>
               {voiceFeedback && (
@@ -1004,21 +1009,63 @@ export function SystemView({
 
       {!showMobileMenu && subTab === "services_account" && (
         <div className="grid grid-cols-1 items-start gap-[var(--page-gap)] lg:grid-cols-2">
-          {/* Left column: Codex Auth, Bark Push Notifications, and Site Credentials Vault */}
+          {/* Left column: OpenCode Status, Bark Push Notifications, and Site Credentials Vault */}
           <div className="flex flex-col gap-[var(--page-gap)]">
-            {/* Codex Auth & Operator Token */}
+            {/* OpenCode (Qwen Omni) Status, Reload & Operator Token */}
             <Card
             label="ДОСТУП И АВТОРИЗАЦИЯ"
-            title="Codex (ChatGPT) и токен"
+            title="OpenCode (Qwen Omni)"
             action={
-              <Badge tone={codex?.authenticated ? "positive" : "accent"} led>
-                {codex?.authenticated ? "Авторизован" : "Требуется вход"}
+              <Badge tone={opencodeReady ? "positive" : "accent"} led>
+                {opencodeReady
+                  ? "Подключён"
+                  : opencode?.authenticated === false
+                    ? "Нет API-ключа"
+                    : "Не подключён"}
               </Badge>
             }
           >
-            <div className="text-xs text-[var(--text-2)]">
-              {codex?.account_info ||
-                (codex?.authenticated ? "Подписка ChatGPT активна" : "Не выполнен вход")}
+            <div className="space-y-1.5 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3 text-xs text-[var(--text-2)]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Статус</span>
+                <span className="font-medium text-[var(--text-1)]">
+                  {opencode?.status || (opencodeReady ? "ready" : "offline")}
+                  {opencode?.account ? ` · ${opencode.account}` : ""}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Авторизация</span>
+                <span className="font-medium text-[var(--text-1)]">
+                  {opencode?.authenticated
+                    ? "API-ключ активен (engram.yaml)"
+                    : "API-ключ не настроен"}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Провайдер</span>
+                <span className="font-mono text-[var(--text-1)]">
+                  {opencode?.provider || "—"}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Рабочая модель</span>
+                <span className="font-mono text-[var(--text-1)]">
+                  {opencode?.working_model || "—"}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Realtime-модель</span>
+                <span className="font-mono text-[var(--text-1)]">
+                  {opencode?.realtime_model || "—"}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Параметры</span>
+                <span className="font-mono text-[var(--text-1)]">
+                  reasoning: {opencode?.reasoning_effort || "low"} · tool_choice:{" "}
+                  {opencode?.tool_choice || "auto"}
+                </span>
+              </div>
             </div>
 
             {isDemoActive && (
@@ -1027,81 +1074,29 @@ export function SystemView({
               </div>
             )}
 
-            {(codexErr || authFlow?.error) && (
+            {opencodeErr && (
               <div className="rounded-[4px] border border-[var(--negative)] bg-[var(--negative-tint)] p-3 text-xs text-[var(--negative)]">
-                {codexErr || authFlow?.error}
+                {opencodeErr}
               </div>
             )}
 
-            {!awaitingDevice ? (
-              <div>
-                <Button
-                  variant="primary"
-                  size="m"
-                  disabled={isDemoActive}
-                  onClick={() => void startCodexLogin()}
-                >
-                  Начать Device Auth
-                </Button>
-              </div>
-            ) : (
-              <div className="space-y-3 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3.5 text-xs">
-                <div>
-                  <div className="text-[var(--text-3)]">1. Откройте ссылку авторизации:</div>
-                  {authFlow?.verification_url?.startsWith("https://") ? (
-                    <a
-                      href={authFlow.verification_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="mt-1 inline-block font-semibold text-[var(--signal-orange)] underline"
-                    >
-                      {authFlow.verification_url}
-                    </a>
-                  ) : (
-                    <span>—</span>
-                  )}
-                </div>
-
-                <div>
-                  <div className="text-[var(--text-3)]">2. Введите одноразовый код:</div>
-                  <div className="mt-1.5 flex items-center gap-2">
-                    <Screen padding={8}>
-                      <code className="font-mono text-base font-bold tracking-widest text-[var(--screen-orange)]">
-                        {authFlow?.user_code}
-                      </code>
-                    </Screen>
-                    <Button
-                      variant="secondary"
-                      size="s"
-                      icon="copy"
-                      onClick={async () => {
-                        if (!authFlow?.user_code) return;
-                        try {
-                          await navigator.clipboard.writeText(authFlow.user_code);
-                          setCopyFeedback("Код скопирован");
-                        } catch {
-                          setCopyFeedback("Не удалось скопировать");
-                        }
-                      }}
-                    >
-                      Копировать
-                    </Button>
-                  </div>
-                  {copyFeedback && (
-                    <div className="mt-1 text-[var(--positive)]">{copyFeedback}</div>
-                  )}
-                </div>
-
-                <Button
-                  variant="secondary"
-                  size="s"
-                  disabled={isDemoActive}
-                  onClick={() => void cancelCodexLogin()}
-                >
-                  Отменить вход
-                </Button>
+            {opencodeFeedback && (
+              <div className="text-xs font-medium text-[var(--positive)]" aria-live="polite">
+                {opencodeFeedback}
               </div>
             )}
+
+            <div>
+              <Button
+                variant="primary"
+                size="m"
+                icon="reload"
+                disabled={isDemoActive || opencodeReloading}
+                onClick={() => void reloadOpencode()}
+              >
+                {opencodeReloading ? "Перезагрузка…" : "Перезагрузить OpenCode"}
+              </Button>
+            </div>
 
             <div className="space-y-2.5 border-t border-[var(--border-hair)] pt-3">
               <Input

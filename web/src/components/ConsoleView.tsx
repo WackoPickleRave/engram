@@ -174,9 +174,10 @@ export function ConsoleView({
     isDemoActive || !ledPanel || ledPanel.source === "offline" || ledPanel.source === "demo";
   const brightnessPct = Math.round((ledPanel?.brightness ?? 0.75) * 100);
 
-  const codexNeedsLogin =
-    Boolean(statusSnap?.codex) &&
-    statusSnap?.codex?.authenticated === false &&
+  const opencodeNeedsAttention =
+    Boolean(statusSnap?.opencode) &&
+    (statusSnap?.opencode?.authenticated === false ||
+      statusSnap?.opencode?.connected === false) &&
     !isDemoActive;
 
   const visibleApprovals = useMemo(() => {
@@ -659,7 +660,7 @@ export function ConsoleView({
               />
             </div>
 
-            {codexNeedsLogin && (
+            {opencodeNeedsAttention && (
               <div
                 className="flex items-center justify-between gap-3 rounded-[6px] border p-3"
                 style={{
@@ -669,14 +670,16 @@ export function ConsoleView({
               >
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-[var(--text-1)]">
-                    Codex не авторизован
+                    {statusSnap?.opencode?.authenticated === false
+                      ? "OpenCode не авторизован"
+                      : "OpenCode не подключён"}
                   </div>
                   <div className="text-[11px] text-[var(--text-2)]">
-                    Подключите подписку ChatGPT
+                    Проверьте API-ключ и статус Qwen Omni
                   </div>
                 </div>
                 <Button variant="primary" size="s" icon="lock" onClick={onOpenAccount}>
-                  Войти
+                  Настроить
                 </Button>
               </div>
             )}
@@ -729,19 +732,19 @@ export function ConsoleView({
               />
             </div>
             <div className="truncate text-[11px] text-[var(--text-3)]">
-              {statusSnap?.voice?.pipeline_mode === "codex_realtime" &&
+              {statusSnap?.voice?.pipeline_mode === "realtime" &&
               typeof latencies?.stt_ms !== "number" &&
               typeof latencies?.llm_first_token_ms !== "number" &&
               typeof latencies?.tts_first_audio_ms !== "number" ? (
                 <>
-                  Codex Realtime · WebRTC: {statusSnap?.voice?.realtime_status || "inactive"}
+                  Qwen Omni Realtime · WebSocket: {statusSnap?.voice?.realtime_status || "inactive"}
                   {statusSnap?.voice?.realtime_voice
                     ? ` · голос: ${statusSnap.voice.realtime_voice}`
                     : ""}
                 </>
               ) : (
                 <>
-                  {statusSnap?.voice?.pipeline_mode === "codex_realtime" ? "Fallback · " : ""}
+                  {statusSnap?.voice?.pipeline_mode === "realtime" ? "Fallback · " : ""}
                   VAD: {statusSnap?.voice?.vad_backend || "—"} · STT:{" "}
                   {statusSnap?.voice?.stt_engine || "—"} · TTS:{" "}
                   {statusSnap?.voice?.tts_engine || "—"}
@@ -1192,27 +1195,27 @@ export function ConsoleView({
                     );
                   })}
 
-                  {/* Codex-style Active Thinking & Streaming Block */}
+                  {/* OpenCode-style Active Thinking & Streaming Block */}
                   {activeTurn && (
                     <div className="flex flex-col items-start">
                       <div className="w-full max-w-[92%] rounded-[6px] border border-white/15 bg-white/[0.045] px-4 py-3.5 text-sm text-[var(--screen-ink)]">
-                        {/* Shimmering Codex Phase Header */}
+                        {/* Shimmering OpenCode Phase Header */}
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
                             <span className="relative flex h-2.5 w-2.5">
                               <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--screen-orange)] opacity-75" />
                               <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[var(--screen-orange)]" />
                             </span>
-                            <span className="codex-shimmer text-xs font-semibold tracking-wide">
+                            <span className="opencode-shimmer text-xs font-semibold tracking-wide">
                               {activeTurn.phase === "calling_tool"
-                                ? "Codex вызывает инструмент…"
+                                ? "OpenCode вызывает инструмент…"
                                 : activeTurn.phase === "waiting_approval"
-                                  ? "Codex ждёт подтверждения…"
+                                  ? "OpenCode ждёт подтверждения…"
                                   : activeTurn.phase === "waiting_input"
-                                    ? "Codex ждёт вашего выбора…"
+                                    ? "OpenCode ждёт вашего выбора…"
                                     : activeTurn.phase === "responding"
-                                      ? "Codex отвечает…"
-                                      : "Codex думает…"}
+                                      ? "OpenCode отвечает…"
+                                      : "OpenCode думает…"}
                             </span>
                           </div>
 
@@ -1231,7 +1234,7 @@ export function ConsoleView({
                           )}
                         </div>
 
-                        {/* Vertical Codex Steps Timeline */}
+                        {/* Vertical OpenCode Steps Timeline */}
                         {activeTurn.steps && activeTurn.steps.length > 0 && (
                           <div className="mt-2.5 ml-1 space-y-1.5 border-l border-white/15 pl-3 text-xs">
                             {activeTurn.steps.slice(-8).map((s, idx) => {
@@ -1244,7 +1247,7 @@ export function ConsoleView({
                                   <span
                                     className={`flex items-center gap-2 ${
                                       isRunning
-                                        ? "codex-shimmer font-medium"
+                                        ? "opencode-shimmer font-medium"
                                         : "text-[var(--screen-dim)]"
                                     }`}
                                   >
@@ -1284,7 +1287,7 @@ export function ConsoleView({
                     </div>
                   )}
 
-                  {/* Mid-turn Codex Interactive User Input Requests (item/tool/requestUserInput) */}
+                  {/* Mid-turn OpenCode Interactive User Input Requests (item/tool/requestUserInput) */}
                   {pendingUserInputs.map((req) => {
                     const inFlight = Boolean(userInputsInFlight[req.request_id]);
                     const drafts = userInputDrafts[req.request_id] || {};

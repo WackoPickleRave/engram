@@ -1,3 +1,5 @@
+export type VoicePipelineMode = "local" | "realtime";
+
 export type VoiceState =
   | "idle"
   | "listening"
@@ -202,7 +204,7 @@ export interface StatusSnapshot {
     };
   };
   voice?: {
-    pipeline_mode?: "local" | "codex_realtime" | string;
+    pipeline_mode?: VoicePipelineMode | string;
     realtime_status?: string;
     realtime_voice?: string;
     realtime_last_fallback_reason?: string | null;
@@ -211,17 +213,19 @@ export interface StatusSnapshot {
     tts_engine?: string;
   };
   media?: MediaState;
-  codex?: {
+  opencode?: {
+    connected?: boolean;
     authenticated?: boolean;
-    account_info?: string;
-    auth_flow?: {
-      status?: "idle" | "starting" | "awaiting_user" | string;
-      verification_url?: string;
-      user_code?: string;
-      error?: string | null;
-    };
+    status?: string;
+    account?: string | null;
+    provider?: string;
+    working_model?: string;
+    realtime_model?: string;
+    reasoning_effort?: string;
+    tool_choice?: string;
     tasks?: BackgroundTask[];
   };
+  tasks?: BackgroundTask[];
   approvals?: Approval[];
   user_inputs?: UserInputRequest[];
   t3_watches?: T3Watch[];
