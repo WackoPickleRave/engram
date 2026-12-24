@@ -37,7 +37,6 @@ UBUNTU_CORE_APT_PKGS = (
     "build-essential",
     "pkg-config",
     "cmake",
-    "libopus-dev",
     "libprotobuf-dev",
     "protobuf-compiler",
     "ffmpeg",
