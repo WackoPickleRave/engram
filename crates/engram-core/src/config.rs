@@ -455,8 +455,12 @@ pub struct VoiceConfig {
     pub vad_max_utterance_sec: f64,
     pub stt_engine: String,
     pub stt_model: String,
+    pub stt_quantization: String,
     pub tts_engine: String,
+    pub tts_voice: String,
     pub tts_speaker: String,
+    pub tts_speed: f64,
+    pub tts_steps: u32,
     pub tts_sample_rate: u32,
     pub tts_streaming_single_http: bool,
     pub pipeline_mode: VoicePipelineMode,
@@ -486,8 +490,12 @@ impl Default for VoiceConfig {
             vad_max_utterance_sec: 45.0,
             stt_engine: "gigaam_onnx".to_string(),
             stt_model: "v2_ctc".to_string(),
+            stt_quantization: "int8".to_string(),
             tts_engine: "supertonic".to_string(),
-            tts_speaker: "F1".to_string(),
+            tts_voice: "F1".to_string(),
+            tts_speaker: "baya".to_string(),
+            tts_speed: 1.05,
+            tts_steps: 5,
             tts_sample_rate: 24000,
             tts_streaming_single_http: true,
             pipeline_mode: VoicePipelineMode::Local,
@@ -505,6 +513,160 @@ impl Default for VoiceConfig {
             realtime_output_gain: 3.5,
             voice_settings_file: PathBuf::from("/var/lib/engram/data/voice_settings.json"),
         }
+    }
+}
+
+pub const VALID_STT_ENGINES: &[&str] = &["gigaam_onnx", "faster_whisper"];
+pub const VALID_STT_QUANTIZATIONS: &[&str] = &["int8", "none"];
+pub const VALID_TTS_ENGINES: &[&str] = &["supertonic", "silero", "piper"];
+pub const VALID_SUPERTONIC_VOICES: &[&str] = &[
+    "M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5",
+];
+pub const VALID_TTS_SAMPLE_RATES: &[u32] = &[16000, 22050, 24000, 44100];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceLocalVadSettings {
+    pub threshold: f64,
+    pub min_speech_ms: u32,
+    pub silence_end_ms: u32,
+    pub no_speech_timeout_sec: f64,
+    pub max_utterance_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceLocalSttSettings {
+    pub engine: String,
+    pub model: String,
+    pub quantization: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceLocalTtsSettings {
+    pub engine: String,
+    pub voice: String,
+    pub speaker: String,
+    pub speed: f64,
+    pub steps: u32,
+    pub sample_rate: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceLocalSettings {
+    pub vad: VoiceLocalVadSettings,
+    pub stt: VoiceLocalSttSettings,
+    pub tts: VoiceLocalTtsSettings,
+}
+
+impl VoiceLocalSettings {
+    pub fn from_voice_config(cfg: &VoiceConfig) -> Self {
+        Self {
+            vad: VoiceLocalVadSettings {
+                threshold: cfg.vad_threshold,
+                min_speech_ms: cfg.vad_min_speech_ms,
+                silence_end_ms: cfg.vad_silence_end_ms,
+                no_speech_timeout_sec: cfg.vad_no_speech_timeout_sec,
+                max_utterance_sec: cfg.vad_max_utterance_sec,
+            },
+            stt: VoiceLocalSttSettings {
+                engine: cfg.stt_engine.clone(),
+                model: cfg.stt_model.clone(),
+                quantization: cfg.stt_quantization.clone(),
+            },
+            tts: VoiceLocalTtsSettings {
+                engine: cfg.tts_engine.clone(),
+                voice: cfg.tts_voice.clone(),
+                speaker: cfg.tts_speaker.clone(),
+                speed: cfg.tts_speed,
+                steps: cfg.tts_steps,
+                sample_rate: cfg.tts_sample_rate,
+            },
+        }
+    }
+
+    pub fn apply_to_voice_config(&self, cfg: &mut VoiceConfig) {
+        cfg.vad_threshold = self.vad.threshold;
+        cfg.vad_min_speech_ms = self.vad.min_speech_ms;
+        cfg.vad_silence_end_ms = self.vad.silence_end_ms;
+        cfg.vad_no_speech_timeout_sec = self.vad.no_speech_timeout_sec;
+        cfg.vad_max_utterance_sec = self.vad.max_utterance_sec;
+        cfg.stt_engine = self.stt.engine.clone();
+        cfg.stt_model = self.stt.model.clone();
+        cfg.stt_quantization = self.stt.quantization.clone();
+        cfg.tts_engine = self.tts.engine.clone();
+        cfg.tts_voice = self.tts.voice.clone();
+        cfg.tts_speaker = self.tts.speaker.clone();
+        cfg.tts_speed = self.tts.speed;
+        cfg.tts_steps = self.tts.steps;
+        cfg.tts_sample_rate = self.tts.sample_rate;
+    }
+
+    pub fn stt_or_tts_changed(&self, other: &Self) -> bool {
+        self.stt != other.stt
+            || self.tts.engine != other.tts.engine
+            || self.tts.voice != other.tts.voice
+            || self.tts.speaker != other.tts.speaker
+            || (self.tts.speed - other.tts.speed).abs() > 1e-6
+            || self.tts.steps != other.tts.steps
+            || self.tts.sample_rate != other.tts.sample_rate
+    }
+
+    pub fn normalize(&mut self) {
+        self.stt.engine = self.stt.engine.trim().to_string();
+        self.stt.model = self.stt.model.trim().to_string();
+        self.stt.quantization = self.stt.quantization.trim().to_string();
+        self.tts.engine = self.tts.engine.trim().to_string();
+        self.tts.voice = self.tts.voice.trim().to_string();
+        self.tts.speaker = self.tts.speaker.trim().to_string();
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.vad.threshold.is_finite() || !(0.05..=0.95).contains(&self.vad.threshold) {
+            return Err("vad_threshold_out_of_range".to_string());
+        }
+        if !(50..=1000).contains(&self.vad.min_speech_ms) {
+            return Err("vad_min_speech_ms_out_of_range".to_string());
+        }
+        if !(200..=2500).contains(&self.vad.silence_end_ms) {
+            return Err("vad_silence_end_ms_out_of_range".to_string());
+        }
+        if !self.vad.no_speech_timeout_sec.is_finite()
+            || !(1.0..=20.0).contains(&self.vad.no_speech_timeout_sec)
+        {
+            return Err("vad_no_speech_timeout_sec_out_of_range".to_string());
+        }
+        if !self.vad.max_utterance_sec.is_finite()
+            || !(5.0..=120.0).contains(&self.vad.max_utterance_sec)
+        {
+            return Err("vad_max_utterance_sec_out_of_range".to_string());
+        }
+        if !VALID_STT_ENGINES.contains(&self.stt.engine.as_str()) {
+            return Err("invalid_stt_engine".to_string());
+        }
+        if self.stt.model.is_empty() || self.stt.model.chars().any(char::is_control) {
+            return Err("invalid_stt_model".to_string());
+        }
+        if !VALID_STT_QUANTIZATIONS.contains(&self.stt.quantization.as_str()) {
+            return Err("invalid_stt_quantization".to_string());
+        }
+        if !VALID_TTS_ENGINES.contains(&self.tts.engine.as_str()) {
+            return Err("invalid_tts_engine".to_string());
+        }
+        if !VALID_SUPERTONIC_VOICES.contains(&self.tts.voice.as_str()) {
+            return Err("invalid_tts_voice".to_string());
+        }
+        if self.tts.speaker.is_empty() || self.tts.speaker.chars().any(char::is_control) {
+            return Err("invalid_tts_speaker".to_string());
+        }
+        if !self.tts.speed.is_finite() || !(0.7..=2.0).contains(&self.tts.speed) {
+            return Err("tts_speed_out_of_range".to_string());
+        }
+        if !(1..=100).contains(&self.tts.steps) {
+            return Err("tts_steps_out_of_range".to_string());
+        }
+        if !VALID_TTS_SAMPLE_RATES.contains(&self.tts.sample_rate) {
+            return Err("invalid_tts_sample_rate".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -1195,21 +1357,17 @@ impl AppConfig {
                 vad_max_utterance_sec: get_f64("VAD_MAX_UTTERANCE_SEC", 45.0),
                 stt_engine: get_str("STT_ENGINE", "gigaam_onnx"),
                 stt_model: get_str("STT_MODEL", "v2_ctc"),
+                stt_quantization: get_str("STT_QUANTIZATION", "int8"),
                 tts_engine: get_str("TTS_ENGINE", "supertonic"),
-                tts_speaker: {
-                    let eng = get_str("TTS_ENGINE", "supertonic").to_ascii_lowercase();
-                    if eng == "supertonic" {
-                        get("TTS_VOICE")
-                            .or_else(|| get("TTS_SPEAKER"))
-                            .unwrap_or("F1")
-                            .to_string()
-                    } else {
-                        get("TTS_SPEAKER")
-                            .or_else(|| get("TTS_VOICE"))
-                            .unwrap_or("baya")
-                            .to_string()
-                    }
-                },
+                tts_voice: get("TTS_VOICE")
+                    .or_else(|| {
+                        get("TTS_SPEAKER").filter(|v| VALID_SUPERTONIC_VOICES.contains(v))
+                    })
+                    .unwrap_or("F1")
+                    .to_string(),
+                tts_speaker: get("TTS_SPEAKER").unwrap_or("baya").to_string(),
+                tts_speed: get_f64("TTS_SPEED", 1.05),
+                tts_steps: get_u32("TTS_SUPERTONIC_STEPS", 5),
                 tts_sample_rate: get_u32("TTS_SAMPLE_RATE", 24000),
                 tts_streaming_single_http: get_bool("TTS_STREAMING_SINGLE_HTTP", true),
                 pipeline_mode: VoicePipelineMode::from_env_str(&get_str(

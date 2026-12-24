@@ -1038,9 +1038,35 @@ fn last_content_line_in_range(lines: &[String], start: usize, end: usize) -> Opt
     (start..end).rev().find(|&i| !is_blank_or_comment(&lines[i]))
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct YamlVoiceLocalPatch {
+    pub vad_threshold: Option<f64>,
+    pub vad_min_speech_ms: Option<u32>,
+    pub vad_silence_end_ms: Option<u32>,
+    pub vad_no_speech_timeout_sec: Option<f64>,
+    pub vad_max_utterance_sec: Option<f64>,
+    pub stt_engine: Option<String>,
+    pub stt_model: Option<String>,
+    pub stt_quantization: Option<String>,
+    pub tts_engine: Option<String>,
+    pub tts_voice: Option<String>,
+    pub tts_speaker: Option<String>,
+    pub tts_speed: Option<f64>,
+    pub tts_steps: Option<u32>,
+    pub tts_sample_rate: Option<u32>,
+}
+
+fn format_yaml_f64(v: f64) -> String {
+    let rounded = (v * 10_000.0).round() / 10_000.0;
+    if rounded.fract() == 0.0 {
+        format!("{rounded:.1}")
+    } else {
+        format!("{rounded:.4}").trim_end_matches('0').to_string()
+    }
+}
+
 // shortcut: line-based YAML section updater assumes standard 2-space block mappings; upgrade to a CST YAML editor if flow-style sections need in-place editing
-fn upsert_yaml_scalar(lines: &mut Vec<String>, path: &[&str], value: &str) {
-    let quoted = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+fn upsert_yaml_raw(lines: &mut Vec<String>, path: &[&str], rendered: &str) {
     let mut range_start = 0usize;
     let mut range_end = lines.len();
     let mut parent_indent: Option<usize> = None;
@@ -1063,7 +1089,7 @@ fn upsert_yaml_scalar(lines: &mut Vec<String>, path: &[&str], value: &str) {
 
         if let Some(idx) = found {
             if is_leaf {
-                lines[idx] = format!("{}{}: {}", " ".repeat(child_indent), seg, quoted);
+                lines[idx] = format!("{}{}: {}", " ".repeat(child_indent), seg, rendered);
                 return;
             }
             // Normalize inline empty map/null header (e.g. `realtime: {}`) so children can be nested.
@@ -1086,7 +1112,7 @@ fn upsert_yaml_scalar(lines: &mut Vec<String>, path: &[&str], value: &str) {
             let mut ind = child_indent;
             for (offset, &rem) in path[depth..].iter().enumerate() {
                 if offset + 1 == path[depth..].len() {
-                    new_lines.push(format!("{}{}: {}", " ".repeat(ind), rem, quoted));
+                    new_lines.push(format!("{}{}: {}", " ".repeat(ind), rem, rendered));
                 } else {
                     new_lines.push(format!("{}{}:", " ".repeat(ind), rem));
                     ind += 2;
@@ -1098,9 +1124,12 @@ fn upsert_yaml_scalar(lines: &mut Vec<String>, path: &[&str], value: &str) {
     }
 }
 
-/// Atomically update `opencode.api_key`, `voice.realtime.api_key`, and/or `opencode.workspace_id`
-/// in `engram.yaml` while preserving comments and unrelated configuration.
-pub fn update_yaml_credentials(path: &Path, patch: &YamlCredentialsPatch) -> anyhow::Result<()> {
+fn upsert_yaml_scalar(lines: &mut Vec<String>, path: &[&str], value: &str) {
+    let quoted = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    upsert_yaml_raw(lines, path, &quoted);
+}
+
+fn update_yaml_lines(path: &Path, mutate: impl FnOnce(&mut Vec<String>)) -> anyhow::Result<()> {
     let existing = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1113,15 +1142,7 @@ pub fn update_yaml_credentials(path: &Path, patch: &YamlCredentialsPatch) -> any
     };
 
     let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
-    if let Some(ref key) = patch.opencode_api_key {
-        upsert_yaml_scalar(&mut lines, &["opencode", "api_key"], key);
-    }
-    if let Some(ref ws) = patch.workspace_id {
-        upsert_yaml_scalar(&mut lines, &["opencode", "workspace_id"], ws);
-    }
-    if let Some(ref key) = patch.alibaba_api_key {
-        upsert_yaml_scalar(&mut lines, &["voice", "realtime", "api_key"], key);
-    }
+    mutate(&mut lines);
 
     let mut updated = lines.join("\n");
     if !updated.ends_with('\n') {
@@ -1161,6 +1182,82 @@ pub fn update_yaml_credentials(path: &Path, patch: &YamlCredentialsPatch) -> any
         f.sync_all()?;
     }
     Ok(())
+}
+
+/// Atomically update `opencode.api_key`, `voice.realtime.api_key`, and/or `opencode.workspace_id`
+/// in `engram.yaml` while preserving comments and unrelated configuration.
+pub fn update_yaml_credentials(path: &Path, patch: &YamlCredentialsPatch) -> anyhow::Result<()> {
+    update_yaml_lines(path, |lines| {
+        if let Some(ref key) = patch.opencode_api_key {
+            upsert_yaml_scalar(lines, &["opencode", "api_key"], key);
+        }
+        if let Some(ref ws) = patch.workspace_id {
+            upsert_yaml_scalar(lines, &["opencode", "workspace_id"], ws);
+        }
+        if let Some(ref key) = patch.alibaba_api_key {
+            upsert_yaml_scalar(lines, &["voice", "realtime", "api_key"], key);
+        }
+    })
+}
+
+/// Atomically update `voice.vad.*`, `voice.stt.*`, and/or `voice.tts.*` fields in `engram.yaml`
+/// while preserving comments and unrelated configuration.
+pub fn update_yaml_voice_local_settings(
+    path: &Path,
+    patch: &YamlVoiceLocalPatch,
+) -> anyhow::Result<()> {
+    update_yaml_lines(path, |lines| {
+        if let Some(v) = patch.vad_threshold {
+            upsert_yaml_raw(lines, &["voice", "vad", "threshold"], &format_yaml_f64(v));
+        }
+        if let Some(v) = patch.vad_min_speech_ms {
+            upsert_yaml_raw(lines, &["voice", "vad", "min_speech_ms"], &v.to_string());
+        }
+        if let Some(v) = patch.vad_silence_end_ms {
+            upsert_yaml_raw(lines, &["voice", "vad", "silence_end_ms"], &v.to_string());
+        }
+        if let Some(v) = patch.vad_no_speech_timeout_sec {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "vad", "no_speech_timeout_sec"],
+                &format_yaml_f64(v),
+            );
+        }
+        if let Some(v) = patch.vad_max_utterance_sec {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "vad", "max_utterance_sec"],
+                &format_yaml_f64(v),
+            );
+        }
+        if let Some(ref v) = patch.stt_engine {
+            upsert_yaml_scalar(lines, &["voice", "stt", "engine"], v);
+        }
+        if let Some(ref v) = patch.stt_model {
+            upsert_yaml_scalar(lines, &["voice", "stt", "model"], v);
+        }
+        if let Some(ref v) = patch.stt_quantization {
+            upsert_yaml_scalar(lines, &["voice", "stt", "quantization"], v);
+        }
+        if let Some(ref v) = patch.tts_engine {
+            upsert_yaml_scalar(lines, &["voice", "tts", "engine"], v);
+        }
+        if let Some(ref v) = patch.tts_voice {
+            upsert_yaml_scalar(lines, &["voice", "tts", "voice"], v);
+        }
+        if let Some(ref v) = patch.tts_speaker {
+            upsert_yaml_scalar(lines, &["voice", "tts", "speaker"], v);
+        }
+        if let Some(v) = patch.tts_speed {
+            upsert_yaml_raw(lines, &["voice", "tts", "speed"], &format_yaml_f64(v));
+        }
+        if let Some(v) = patch.tts_steps {
+            upsert_yaml_raw(lines, &["voice", "tts", "steps"], &v.to_string());
+        }
+        if let Some(v) = patch.tts_sample_rate {
+            upsert_yaml_raw(lines, &["voice", "tts", "sample_rate"], &v.to_string());
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1436,5 +1533,77 @@ opencode:
         assert_eq!(min_env.get("OPENCODE_API_KEY").map(String::as_str), Some("sk-min-oc"));
         assert_eq!(min_env.get("REALTIME_API_KEY").map(String::as_str), Some("sk-min-ali"));
         assert_eq!(min_env.get("OPENCODE_WORKSPACE_ID").map(String::as_str), Some("ws-min"));
+    }
+
+    #[test]
+    fn update_yaml_voice_local_settings_updates_inserts_and_preserves_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        fs::write(
+            &yaml_path,
+            r#"# top comment
+station:
+  ip: "192.0.2.10" # keep station comment
+voice:
+  pipeline_mode: "local"
+  vad:
+    threshold: 0.5
+    min_speech_ms: 150
+  tts:
+    engine: "supertonic"
+    voice: "F1"
+    speed: 1.05
+    steps: 5
+  realtime:
+    voice: "Tina"
+opencode:
+  working_model: "qwen3.8-omni-flash"
+"#,
+        )
+        .unwrap();
+
+        update_yaml_voice_local_settings(
+            &yaml_path,
+            &YamlVoiceLocalPatch {
+                vad_threshold: Some(0.6500000000000001),
+                vad_min_speech_ms: Some(200),
+                vad_silence_end_ms: Some(900),
+                vad_no_speech_timeout_sec: Some(8.0),
+                vad_max_utterance_sec: Some(60.0),
+                stt_engine: Some("faster_whisper".to_string()),
+                stt_model: Some("small".to_string()),
+                stt_quantization: Some("none".to_string()),
+                tts_engine: Some("supertonic".to_string()),
+                tts_voice: Some("M3".to_string()),
+                tts_speaker: Some("kseniya".to_string()),
+                tts_speed: Some(1.2),
+                tts_steps: Some(10),
+                tts_sample_rate: Some(44100),
+            },
+        )
+        .unwrap();
+
+        let raw = fs::read_to_string(&yaml_path).unwrap();
+        assert!(raw.contains("# top comment"));
+        assert!(raw.contains("ip: \"192.0.2.10\" # keep station comment"));
+        assert!(raw.contains("voice: \"Tina\""));
+        assert!(raw.contains("working_model: \"qwen3.8-omni-flash\""));
+        assert!(raw.contains("threshold: 0.65\n"));
+
+        let env = YamlConfig::load_file(&yaml_path).unwrap().to_env_map();
+        assert_eq!(env.get("VAD_THRESHOLD").map(String::as_str), Some("0.65"));
+        assert_eq!(env.get("VAD_MIN_SPEECH_MS").map(String::as_str), Some("200"));
+        assert_eq!(env.get("VAD_SILENCE_END_MS").map(String::as_str), Some("900"));
+        assert_eq!(env.get("VAD_NO_SPEECH_TIMEOUT_SEC").map(String::as_str), Some("8"));
+        assert_eq!(env.get("VAD_MAX_UTTERANCE_SEC").map(String::as_str), Some("60"));
+        assert_eq!(env.get("STT_ENGINE").map(String::as_str), Some("faster_whisper"));
+        assert_eq!(env.get("STT_MODEL").map(String::as_str), Some("small"));
+        assert_eq!(env.get("STT_QUANTIZATION").map(String::as_str), Some("none"));
+        assert_eq!(env.get("TTS_ENGINE").map(String::as_str), Some("supertonic"));
+        assert_eq!(env.get("TTS_VOICE").map(String::as_str), Some("M3"));
+        assert_eq!(env.get("TTS_SPEAKER").map(String::as_str), Some("kseniya"));
+        assert_eq!(env.get("TTS_SPEED").map(String::as_str), Some("1.2"));
+        assert_eq!(env.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("10"));
+        assert_eq!(env.get("TTS_SAMPLE_RATE").map(String::as_str), Some("44100"));
     }
 }

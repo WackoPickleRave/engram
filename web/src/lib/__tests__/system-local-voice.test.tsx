@@ -1,0 +1,278 @@
+// @vitest-environment jsdom
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SystemView } from "@/components/SystemView";
+import type { StatusSnapshot, VoiceLocalSettings } from "@/types/engram";
+
+(globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+
+function mockDesktopMatchMedia() {
+  Object.defineProperty(window, "matchMedia", {
+    writable: true,
+    configurable: true,
+    value: vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes("min-width"),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })),
+  });
+}
+
+function renderNode(node: React.ReactElement) {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  act(() => {
+    root.render(node);
+  });
+  return {
+    container,
+    cleanup() {
+      act(() => {
+        root.unmount();
+      });
+      container.remove();
+    },
+  };
+}
+
+function setSelectValue(select: HTMLSelectElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
+  act(() => {
+    setter?.call(select, value);
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+function clickSliderAtRatio(container: HTMLElement, labelText: string, ratio: number) {
+  const labelSpan = Array.from(container.querySelectorAll("span")).find(
+    (el) => el.textContent?.trim() === labelText
+  );
+  expect(labelSpan, `Slider label "${labelText}" not found`).toBeTruthy();
+  const sliderRoot = labelSpan!.parentElement!.parentElement!;
+  const track = sliderRoot.firstElementChild as HTMLElement;
+  expect(track).toBeTruthy();
+  track.getBoundingClientRect = () =>
+    ({
+      left: 0,
+      top: 0,
+      width: 200,
+      height: 24,
+      right: 200,
+      bottom: 24,
+      x: 0,
+      y: 0,
+      toJSON: () => {},
+    }) as DOMRect;
+  act(() => {
+    track.dispatchEvent(
+      new MouseEvent("pointerdown", { bubbles: true, clientX: Math.round(200 * ratio) })
+    );
+    window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+  });
+}
+
+function makeStatus(pipeline_mode: "local" | "realtime"): StatusSnapshot {
+  return {
+    station: { connected: true },
+    voice: {
+      pipeline_mode,
+      realtime_configured: true,
+      realtime_status: pipeline_mode === "realtime" ? "connected" : "inactive",
+    },
+    opencode: {
+      connected: true,
+      authenticated: true,
+      opencode_api_key_set: true,
+      alibaba_api_key_set: true,
+      workspace_id: "ws-1",
+      status: "ready",
+    },
+    services: [{ name: "engram-core", status: "ok" }],
+  };
+}
+
+const INITIAL_SETTINGS: VoiceLocalSettings = {
+  vad: {
+    threshold: 0.5,
+    min_speech_ms: 150,
+    silence_end_ms: 700,
+    no_speech_timeout_sec: 6.0,
+    max_utterance_sec: 45.0,
+  },
+  stt: {
+    engine: "gigaam_onnx",
+    model: "v2_ctc",
+    quantization: "int8",
+  },
+  tts: {
+    engine: "supertonic",
+    voice: "F1",
+    speaker: "baya",
+    speed: 1.05,
+    steps: 5,
+    sample_rate: 24000,
+  },
+};
+
+describe("SystemView local voice settings (VAD, STT, TTS)", () => {
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    mockDesktopMatchMedia();
+    window.scrollTo = vi.fn();
+    fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/api/voice/local-settings" && (!init?.method || init.method === "GET")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({ ok: true, settings: INITIAL_SETTINGS }),
+        };
+      }
+      if (url === "/api/voice/local-settings" && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body));
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            ok: true,
+            settings: parsed,
+            restart_required: true,
+            applied_live: true,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ ok: true }),
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("hides local VAD/STT/TTS card when pipeline_mode is realtime", async () => {
+    const { container, cleanup } = renderNode(
+      <SystemView
+        initialSubTab="voice_audio"
+        statusSnap={makeStatus("realtime")}
+        demoMode={false}
+        isDemoActive={false}
+        token=""
+        authFeedback=""
+        onSaveToken={vi.fn()}
+        onToggleDemo={vi.fn()}
+        onUnauthorized={vi.fn()}
+        onRefreshStatus={vi.fn()}
+      />
+    );
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(container.textContent).not.toContain("Локальная речь (VAD, STT и TTS)");
+      expect(container.textContent).not.toContain("Порог уверенности VAD");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("renders local VAD/STT/TTS controls in local mode and POSTs updated JSON on Save", async () => {
+    const onRefreshStatus = vi.fn();
+    const { container, cleanup } = renderNode(
+      <SystemView
+        initialSubTab="voice_audio"
+        statusSnap={makeStatus("local")}
+        demoMode={false}
+        isDemoActive={false}
+        token=""
+        authFeedback=""
+        onSaveToken={vi.fn()}
+        onToggleDemo={vi.fn()}
+        onUnauthorized={vi.fn()}
+        onRefreshStatus={onRefreshStatus}
+      />
+    );
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(container.textContent).toContain("Локальная речь (VAD, STT и TTS)");
+      expect(container.textContent).toContain("Порог уверенности VAD");
+
+      // Change VAD threshold from 0.50 -> 0.70 (ratio = (0.70 - 0.05) / (0.95 - 0.05) = 0.65 / 0.90)
+      clickSliderAtRatio(container, "Порог уверенности VAD", 0.65 / 0.9);
+
+      // Change TTS voice from F1 -> M3
+      const voiceSelect = Array.from(container.querySelectorAll<HTMLLabelElement>("label"))
+        .find((l) => l.textContent?.includes("Голос"))
+        ?.querySelector<HTMLSelectElement>("select");
+      expect(voiceSelect).toBeTruthy();
+      setSelectValue(voiceSelect!, "M3");
+
+      // Change TTS speed from 1.05 -> 1.35 (ratio = (1.35 - 0.70) / (2.00 - 0.70) = 0.5)
+      clickSliderAtRatio(container, "Скорость", 0.5);
+
+      // Change TTS steps from 5 -> 10 (ratio = (10 - 1) / (20 - 1) = 9/19)
+      clickSliderAtRatio(container, "Шаги качества", 9 / 19);
+
+      const saveBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+        (b) => b.textContent?.trim() === "Сохранить"
+      );
+      expect(saveBtn).toBeTruthy();
+
+      await act(async () => {
+        saveBtn!.click();
+      });
+
+      const postCall = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/voice/local-settings" && init?.method === "POST"
+      );
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String(postCall![1].body))).toEqual({
+        vad: {
+          threshold: 0.7,
+          min_speech_ms: 150,
+          silence_end_ms: 700,
+          no_speech_timeout_sec: 6,
+          max_utterance_sec: 45,
+        },
+        stt: {
+          engine: "gigaam_onnx",
+          model: "v2_ctc",
+          quantization: "int8",
+        },
+        tts: {
+          engine: "supertonic",
+          voice: "M3",
+          speaker: "baya",
+          speed: 1.35,
+          steps: 10,
+          sample_rate: 24000,
+        },
+      });
+
+      expect(container.textContent).toContain(
+        "Сохранено в engram.yaml; параметры VAD применены сразу."
+      );
+      expect(container.textContent).toContain("перезапустите engram-ml-worker");
+      expect(onRefreshStatus).toHaveBeenCalled();
+    } finally {
+      cleanup();
+    }
+  });
+});

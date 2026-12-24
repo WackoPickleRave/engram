@@ -24,7 +24,7 @@ use crate::opencode::realtime_ws::{
 use crate::config::{
     sanitize_realtime_noise_gate_peak, BrowserMusicService, DialogueConfig,
     DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, MemoryConfig, SecretString,
-    VoiceConfig, VoicePipelineMode,
+    VoiceConfig, VoiceLocalSettings, VoicePipelineMode,
 };
 use crate::dialogue::chunker::SentenceChunker;
 use crate::dialogue::local_commands::{
@@ -1081,6 +1081,19 @@ impl DialogueFsm {
             v.realtime_voice = rt_voice;
             v.realtime_configured = rt_configured;
         });
+    }
+
+    pub async fn local_voice_settings(&self) -> VoiceLocalSettings {
+        let vc = self.voice_config.lock().await;
+        VoiceLocalSettings::from_voice_config(&vc)
+    }
+
+    pub async fn update_local_voice_settings(&self, next: &VoiceLocalSettings) -> bool {
+        let mut vc = self.voice_config.lock().await;
+        let prev = VoiceLocalSettings::from_voice_config(&vc);
+        let restart_required = prev.stt_or_tts_changed(next);
+        next.apply_to_voice_config(&mut vc);
+        restart_required
     }
 
     /// Update the Alibaba Cloud Realtime API key at runtime. Shuts down any active

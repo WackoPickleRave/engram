@@ -45,8 +45,8 @@ use crate::cast::{
 use crate::config::{
     load_dialogue_settings, render_opencode_config_json, save_dialogue_settings,
     save_media_playback_settings, save_voice_settings, AppConfig, BrowserMusicService,
-    DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, VoicePipelineMode,
-    VoiceSettings,
+    DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, VoiceLocalSettings,
+    VoicePipelineMode, VoiceSettings,
 };
 use crate::dialogue::fsm::{AudioClipPublisher, DialogueFsm, FsmState, WebVoiceOutEvent};
 use crate::led_frame_hub::{LedFrameHub, LedFrameSubscription, LED_FRAME_BYTES};
@@ -367,6 +367,7 @@ struct ServerAppState {
     memory_consolidator: Arc<tokio::sync::RwLock<Option<Arc<crate::memory_consolidator::MemoryConsolidator>>>>,
     yaml_config_path: Arc<tokio::sync::RwLock<Option<PathBuf>>>,
     yaml_write_lock: Arc<tokio::sync::Mutex<()>>,
+    local_voice_settings: Arc<tokio::sync::RwLock<VoiceLocalSettings>>,
     render_env_map: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
     http_client: reqwest::Client,
     stream_http_client: reqwest::Client,
@@ -436,6 +437,7 @@ impl EngramHttpServer {
         let default_phone_notifier = crate::notify::BarkNotifier::new(cfg_arc.bark.clone())
             .ok()
             .map(|n| Arc::new(n) as Arc<dyn crate::notify::PhoneNotifier>);
+        let initial_local_voice = VoiceLocalSettings::from_voice_config(&cfg_arc.voice);
         Self {
             app_state: ServerAppState {
                 config: cfg_arc,
@@ -459,6 +461,7 @@ impl EngramHttpServer {
                 memory_consolidator: Arc::new(tokio::sync::RwLock::new(None)),
                 yaml_config_path: Arc::new(tokio::sync::RwLock::new(None)),
                 yaml_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                local_voice_settings: Arc::new(tokio::sync::RwLock::new(initial_local_voice)),
                 render_env_map: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
                 http_client: reqwest::Client::builder()
                     .timeout(Duration::from_secs(25))
@@ -582,6 +585,10 @@ impl EngramHttpServer {
             .route("/api/approvals/{approval_id}/deny", post(handle_deny))
             .route("/api/station/led", post(handle_station_led))
             .route("/api/voice/mode", post(handle_voice_mode))
+            .route(
+                "/api/voice/local-settings",
+                get(handle_voice_local_settings_get).post(handle_voice_local_settings_post),
+            )
             .route(
                 "/api/dialogue/settings",
                 get(handle_dialogue_settings_get).post(handle_dialogue_settings_post),
@@ -1668,6 +1675,228 @@ async fn handle_voice_mode(
     }
     let snap = state.state_store.snapshot(None, None, false);
     Json(json!({ "ok": true, "voice": snap["voice"] })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct VoiceLocalVadPatchRequest {
+    threshold: Option<f64>,
+    min_speech_ms: Option<u32>,
+    silence_end_ms: Option<u32>,
+    no_speech_timeout_sec: Option<f64>,
+    max_utterance_sec: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+struct VoiceLocalSttPatchRequest {
+    engine: Option<String>,
+    model: Option<String>,
+    quantization: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct VoiceLocalTtsPatchRequest {
+    engine: Option<String>,
+    voice: Option<String>,
+    speaker: Option<String>,
+    speed: Option<f64>,
+    steps: Option<u32>,
+    sample_rate: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct VoiceLocalSettingsPatchRequest {
+    vad: Option<VoiceLocalVadPatchRequest>,
+    stt: Option<VoiceLocalSttPatchRequest>,
+    tts: Option<VoiceLocalTtsPatchRequest>,
+}
+
+async fn handle_voice_local_settings_get(State(state): State<ServerAppState>) -> Response {
+    let settings = if let Some(fsm) = state.dialogue_fsm.read().await.clone() {
+        fsm.local_voice_settings().await
+    } else {
+        state.local_voice_settings.read().await.clone()
+    };
+    Json(json!({ "ok": true, "settings": settings })).into_response()
+}
+
+async fn handle_voice_local_settings_post(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+    body: Result<Json<VoiceLocalSettingsPatchRequest>, JsonRejection>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid_json: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let fsm = state.dialogue_fsm.read().await.clone();
+    let current = if let Some(ref f) = fsm {
+        f.local_voice_settings().await
+    } else {
+        state.local_voice_settings.read().await.clone()
+    };
+
+    let mut next = current.clone();
+    let mut yaml_patch = crate::yaml_config::YamlVoiceLocalPatch::default();
+    let mut any_field = false;
+
+    if let Some(vad) = req.vad {
+        if let Some(v) = vad.threshold {
+            next.vad.threshold = v;
+            yaml_patch.vad_threshold = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = vad.min_speech_ms {
+            next.vad.min_speech_ms = v;
+            yaml_patch.vad_min_speech_ms = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = vad.silence_end_ms {
+            next.vad.silence_end_ms = v;
+            yaml_patch.vad_silence_end_ms = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = vad.no_speech_timeout_sec {
+            next.vad.no_speech_timeout_sec = v;
+            yaml_patch.vad_no_speech_timeout_sec = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = vad.max_utterance_sec {
+            next.vad.max_utterance_sec = v;
+            yaml_patch.vad_max_utterance_sec = Some(v);
+            any_field = true;
+        }
+    }
+    if let Some(stt) = req.stt {
+        if let Some(v) = stt.engine {
+            let trimmed = v.trim().to_string();
+            next.stt.engine = trimmed.clone();
+            yaml_patch.stt_engine = Some(trimmed);
+            any_field = true;
+        }
+        if let Some(v) = stt.model {
+            let trimmed = v.trim().to_string();
+            next.stt.model = trimmed.clone();
+            yaml_patch.stt_model = Some(trimmed);
+            any_field = true;
+        }
+        if let Some(v) = stt.quantization {
+            let trimmed = v.trim().to_string();
+            next.stt.quantization = trimmed.clone();
+            yaml_patch.stt_quantization = Some(trimmed);
+            any_field = true;
+        }
+    }
+    if let Some(tts) = req.tts {
+        if let Some(v) = tts.engine {
+            let trimmed = v.trim().to_string();
+            next.tts.engine = trimmed.clone();
+            yaml_patch.tts_engine = Some(trimmed);
+            any_field = true;
+        }
+        if let Some(v) = tts.voice {
+            let trimmed = v.trim().to_string();
+            next.tts.voice = trimmed.clone();
+            yaml_patch.tts_voice = Some(trimmed);
+            any_field = true;
+        }
+        if let Some(v) = tts.speaker {
+            let trimmed = v.trim().to_string();
+            next.tts.speaker = trimmed.clone();
+            yaml_patch.tts_speaker = Some(trimmed);
+            any_field = true;
+        }
+        if let Some(v) = tts.speed {
+            next.tts.speed = v;
+            yaml_patch.tts_speed = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = tts.steps {
+            next.tts.steps = v;
+            yaml_patch.tts_steps = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = tts.sample_rate {
+            next.tts.sample_rate = v;
+            yaml_patch.tts_sample_rate = Some(v);
+            any_field = true;
+        }
+    }
+
+    if !any_field {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "no_fields_to_update" })),
+        )
+            .into_response();
+    }
+
+    next.normalize();
+    if let Err(err) = next.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response();
+    }
+
+    let yaml_path = match state.yaml_config_path.read().await.clone() {
+        Some(p) => p,
+        None => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "yaml_config_path_not_configured" })),
+            )
+                .into_response();
+        }
+    };
+
+    {
+        let _guard = state.yaml_write_lock.lock().await;
+        if let Err(err) =
+            crate::yaml_config::update_yaml_voice_local_settings(&yaml_path, &yaml_patch)
+        {
+            warn!(
+                "Failed to persist local voice settings to {}: {err}",
+                yaml_path.display()
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("yaml_write_failed: {err}") })),
+            )
+                .into_response();
+        }
+    }
+
+    let restart_required = current.stt_or_tts_changed(&next);
+    *state.local_voice_settings.write().await = next.clone();
+    let applied_live = if let Some(ref f) = fsm {
+        f.update_local_voice_settings(&next).await;
+        true
+    } else {
+        false
+    };
+
+    Json(json!({
+        "ok": true,
+        "settings": next,
+        "restart_required": restart_required,
+        "applied_live": applied_live,
+    }))
+    .into_response()
 }
 
 async fn handle_dialogue_settings_get(State(state): State<ServerAppState>) -> Response {
@@ -6871,6 +7100,196 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rt_blocked.status(), StatusCode::BAD_REQUEST);
+
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_voice_local_settings_validation_persist_and_live_vad() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        struct NoopStation;
+        #[async_trait]
+        impl crate::dialogue::fsm::StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(
+                &self,
+                _media_url: &str,
+                _text: &str,
+                _start_conversation: bool,
+                _timeout: Duration,
+            ) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        std::fs::write(
+            &yaml_path,
+            "# keep header\nstation:\n  ip: \"192.0.2.10\"\nvoice:\n  pipeline_mode: \"local\"\n  vad:\n    threshold: 0.5\n    min_speech_ms: 150\n    silence_end_ms: 700\n    no_speech_timeout_sec: 6.0\n    max_utterance_sec: 45.0\n  stt:\n    engine: \"gigaam_onnx\"\n    model: \"v2_ctc\"\n    quantization: \"int8\"\n  tts:\n    engine: \"supertonic\"\n    voice: \"F1\"\n    speed: 1.05\n    steps: 5\n    sample_rate: 24000\nopencode:\n  api_key: \"sk-never-leak-this\"\n",
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_token = crate::config::SecretString::secret("adm-secret");
+        cfg.opencode.mock_mode = true;
+
+        let store = StateStore::new(false);
+        let srv = Arc::new(EngramHttpServer::new(cfg.clone(), store.clone()));
+        srv.set_yaml_config_path(Some(yaml_path.clone())).await;
+
+        let ml = Arc::new(crate::ml_client::MockMlClient::from_voice_config(&cfg.voice));
+        let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(store.clone()), None);
+        opencode.start().await.unwrap();
+        let fsm = DialogueFsm::new(
+            cfg.dialogue.clone(),
+            store.clone(),
+            ml,
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        fsm.configure_voice(cfg.voice.clone()).await;
+        srv.set_dialogue_fsm(Arc::clone(&fsm)).await;
+
+        let router = srv.build_admin_router();
+
+        // 1. GET returns current local settings without secrets
+        let get_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_bytes = to_bytes(get_resp.into_body(), 16384).await.unwrap();
+        assert!(!String::from_utf8_lossy(&get_bytes).contains("sk-never-leak-this"));
+        let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
+        assert_eq!(get_json["ok"], true);
+        assert_eq!(get_json["settings"]["vad"]["threshold"], 0.5);
+        assert_eq!(get_json["settings"]["tts"]["voice"], "F1");
+
+        // 2. Unauthenticated POST is rejected with 401
+        let unauth_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"vad":{"threshold":0.6}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Out-of-range / invalid enum values return 400
+        for bad_body in [
+            r#"{"vad":{"threshold":0.99}}"#,
+            r#"{"vad":{"min_speech_ms":10}}"#,
+            r#"{"stt":{"engine":"unknown_stt"}}"#,
+            r#"{"stt":{"quantization":"fp16"}}"#,
+            r#"{"tts":{"engine":"invalid_tts"}}"#,
+            r#"{"tts":{"voice":"Z9"}}"#,
+            r#"{"tts":{"speed":3.0}}"#,
+            r#"{"tts":{"steps":0}}"#,
+            r#"{"tts":{"sample_rate":8000}}"#,
+        ] {
+            let bad = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/voice/local-settings")
+                        .header(header::AUTHORIZATION, "Bearer adm-secret")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "body={bad_body}");
+        }
+
+        // 4. VAD-only update persists to YAML, applies live to FSM, and does NOT require worker restart
+        let vad_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"vad":{"threshold":0.65,"min_speech_ms":220,"silence_end_ms":850,"no_speech_timeout_sec":7.5,"max_utterance_sec":50.0}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vad_resp.status(), StatusCode::OK);
+        let vad_json: Value =
+            serde_json::from_slice(&to_bytes(vad_resp.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(vad_json["ok"], true);
+        assert_eq!(vad_json["applied_live"], true);
+        assert_eq!(vad_json["restart_required"], false);
+        assert_eq!(fsm.local_voice_settings().await.vad.threshold, 0.65);
+        assert_eq!(fsm.local_voice_settings().await.vad.min_speech_ms, 220);
+
+        // 5. STT + TTS update sets restart_required=true and persists to YAML preserving comments/secrets
+        let stt_tts_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"stt":{"engine":"faster_whisper","model":"small","quantization":"none"},"tts":{"engine":"supertonic","voice":"M2","speaker":"kseniya","speed":1.25,"steps":12,"sample_rate":44100}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stt_tts_resp.status(), StatusCode::OK);
+        let stt_tts_json: Value =
+            serde_json::from_slice(&to_bytes(stt_tts_resp.into_body(), 16384).await.unwrap())
+                .unwrap();
+        assert_eq!(stt_tts_json["ok"], true);
+        assert_eq!(stt_tts_json["applied_live"], true);
+        assert_eq!(stt_tts_json["restart_required"], true);
+        assert_eq!(stt_tts_json["settings"]["tts"]["voice"], "M2");
+        assert_eq!(stt_tts_json["settings"]["tts"]["steps"], 12);
+
+        let disk_raw = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(disk_raw.contains("# keep header"));
+        assert!(disk_raw.contains("sk-never-leak-this"));
+        let disk_env = crate::yaml_config::YamlConfig::load_file(&yaml_path)
+            .unwrap()
+            .to_env_map();
+        assert_eq!(disk_env.get("VAD_THRESHOLD").map(String::as_str), Some("0.65"));
+        assert_eq!(disk_env.get("STT_ENGINE").map(String::as_str), Some("faster_whisper"));
+        assert_eq!(disk_env.get("TTS_VOICE").map(String::as_str), Some("M2"));
+        assert_eq!(disk_env.get("TTS_SPEED").map(String::as_str), Some("1.25"));
+        assert_eq!(disk_env.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("12"));
+        assert_eq!(disk_env.get("TTS_SAMPLE_RATE").map(String::as_str), Some("44100"));
 
         opencode.stop().await;
     }

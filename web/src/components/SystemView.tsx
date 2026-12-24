@@ -33,6 +33,7 @@ import type {
   DialogueSettings,
   RoomCorrectionState,
   StatusSnapshot,
+  VoiceLocalSettings,
   VoicePipelineMode,
 } from "@/types/engram";
 
@@ -46,6 +47,46 @@ const DEFAULT_DIALOGUE: DialogueSettings = {
   follow_up_vad_min_speech_ms: 220,
   closing_ack_mode: "brief",
 };
+
+const DEFAULT_VOICE_LOCAL: VoiceLocalSettings = {
+  vad: {
+    threshold: 0.5,
+    min_speech_ms: 150,
+    silence_end_ms: 700,
+    no_speech_timeout_sec: 6.0,
+    max_utterance_sec: 45.0,
+  },
+  stt: {
+    engine: "gigaam_onnx",
+    model: "v2_ctc",
+    quantization: "int8",
+  },
+  tts: {
+    engine: "supertonic",
+    voice: "F1",
+    speaker: "baya",
+    speed: 1.05,
+    steps: 5,
+    sample_rate: 24000,
+  },
+};
+
+const SUPERTONIC_VOICE_OPTIONS = [
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "M1",
+  "M2",
+  "M3",
+  "M4",
+  "M5",
+] as const;
+
+const SILERO_SPEAKER_OPTIONS = ["baya", "kseniya", "xenia", "aidar", "eugene"] as const;
+
+const TTS_SAMPLE_RATE_OPTIONS = [16000, 22050, 24000, 44100] as const;
 
 export type SystemSubTab =
   | "voice_audio"
@@ -152,6 +193,11 @@ export function SystemView({
   const [dialogue, setDialogue] = useState<DialogueSettings>(DEFAULT_DIALOGUE);
   const [dialogueFeedback, setDialogueFeedback] = useState("");
 
+  const [localVoice, setLocalVoice] = useState<VoiceLocalSettings>(DEFAULT_VOICE_LOCAL);
+  const [localVoiceBusy, setLocalVoiceBusy] = useState(false);
+  const [localVoiceFeedback, setLocalVoiceFeedback] = useState("");
+  const [localVoiceFeedbackError, setLocalVoiceFeedbackError] = useState(false);
+
   const [musicMode, setMusicMode] = useState<"link" | "browser">("link");
   const [musicService, setMusicService] = useState("youtube_music");
   const [musicFeedback, setMusicFeedback] = useState("");
@@ -256,6 +302,22 @@ export function SystemView({
     }
   }, [onUnauthorized]);
 
+  const loadLocalVoice = useCallback(async () => {
+    if (isDemoActive) return;
+    const res = await apiFetch<{ ok?: boolean; settings?: VoiceLocalSettings }>(
+      "/api/voice/local-settings",
+      { demoMode, onUnauthorized }
+    );
+    if (res.ok && res.data?.settings) {
+      const s = res.data.settings;
+      setLocalVoice({
+        vad: { ...DEFAULT_VOICE_LOCAL.vad, ...s.vad },
+        stt: { ...DEFAULT_VOICE_LOCAL.stt, ...s.stt },
+        tts: { ...DEFAULT_VOICE_LOCAL.tts, ...s.tts },
+      });
+    }
+  }, [demoMode, isDemoActive, onUnauthorized]);
+
   const loadMusicMode = useCallback(async () => {
     const res = await apiFetch<{
       mode?: "link" | "browser";
@@ -283,9 +345,10 @@ export function SystemView({
 
   useEffect(() => {
     void loadDialogue();
+    void loadLocalVoice();
     void loadMusicMode();
     void loadRoomCorrection();
-  }, [loadDialogue, loadMusicMode, loadRoomCorrection]);
+  }, [loadDialogue, loadLocalVoice, loadMusicMode, loadRoomCorrection]);
 
   useEffect(() => {
     if (!rc?.calibrating) return;
@@ -306,6 +369,48 @@ export function SystemView({
       setDialogueFeedback("Сохранено");
     } else {
       setDialogueFeedback(res.error || "Ошибка сохранения");
+    }
+  };
+
+  const saveLocalVoice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (localVoiceBusy || isDemoActive) return;
+    setLocalVoiceBusy(true);
+    setLocalVoiceFeedback("");
+    setLocalVoiceFeedbackError(false);
+    const res = await apiFetch<{
+      ok?: boolean;
+      settings?: VoiceLocalSettings;
+      restart_required?: boolean;
+      applied_live?: boolean;
+      error?: string;
+    }>("/api/voice/local-settings", {
+      method: "POST",
+      body: localVoice,
+      demoMode,
+      onUnauthorized,
+    });
+    setLocalVoiceBusy(false);
+    if (res.ok && res.data?.ok) {
+      if (res.data.settings) {
+        const s = res.data.settings;
+        setLocalVoice({
+          vad: { ...DEFAULT_VOICE_LOCAL.vad, ...s.vad },
+          stt: { ...DEFAULT_VOICE_LOCAL.stt, ...s.stt },
+          tts: { ...DEFAULT_VOICE_LOCAL.tts, ...s.tts },
+        });
+      }
+      setLocalVoiceFeedback(
+        res.data.restart_required
+          ? "Сохранено в engram.yaml; параметры VAD применены сразу. Для новых параметров STT/TTS перезапустите engram-ml-worker."
+          : "Сохранено в engram.yaml; параметры VAD применены сразу."
+      );
+      onRefreshStatus();
+    } else if (!res.unauthorized) {
+      setLocalVoiceFeedbackError(true);
+      setLocalVoiceFeedback(
+        res.data?.error || res.error || "Не удалось сохранить настройки локальной речи"
+      );
     }
   };
 
@@ -981,6 +1086,367 @@ export function SystemView({
               </form>
             )}
           </Card>
+
+          {/* Local Speech Pipeline Settings (VAD, STT, TTS) */}
+          {voiceMode === "local" && (
+            <div className="lg:col-span-2">
+              <Card
+                label="ЛОКАЛЬНЫЙ ПАЙПЛАЙН"
+                title="Локальная речь (VAD, STT и TTS)"
+                action={<Badge tone="neutral">сохраняется в engram.yaml</Badge>}
+              >
+                <form onSubmit={saveLocalVoice} className="space-y-4">
+                  {/* VAD */}
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-[var(--text-1)]">
+                        VAD (обнаружение речи)
+                      </span>
+                      <Badge tone="positive">применяется сразу</Badge>
+                    </div>
+
+                    <div className="space-y-1">
+                      <Slider
+                        width="100%"
+                        min={0.05}
+                        max={0.95}
+                        step={0.05}
+                        value={localVoice.vad.threshold}
+                        disabled={isDemoActive || localVoiceBusy}
+                        label="Порог уверенности VAD"
+                        format={(v) => v.toFixed(2)}
+                        onChange={(v) =>
+                          setLocalVoice((prev) => ({
+                            ...prev,
+                            vad: {
+                              ...prev.vad,
+                              threshold: Math.round(v * 100) / 100,
+                            },
+                          }))
+                        }
+                      />
+                      <div className="text-xs text-[var(--text-3)]">
+                        Ниже — выше чувствительность к тихой речи; выше — меньше ложных срабатываний на шум.
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                      <label className="flex flex-col gap-1 text-xs text-[var(--text-2)]">
+                        <span>Мин. длительность речи (мс)</span>
+                        <input
+                          type="number"
+                          min={50}
+                          max={1000}
+                          step={10}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoice.vad.min_speech_ms}
+                          onChange={(e) => {
+                            const v = parseInt(e.target.value, 10);
+                            if (Number.isFinite(v)) {
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                vad: { ...prev.vad, min_speech_ms: v },
+                              }));
+                            }
+                          }}
+                          className="andeus-field tabular w-full"
+                        />
+                      </label>
+
+                      <label className="flex flex-col gap-1 text-xs text-[var(--text-2)]">
+                        <span>Пауза конца фразы (мс)</span>
+                        <input
+                          type="number"
+                          min={200}
+                          max={2500}
+                          step={50}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoice.vad.silence_end_ms}
+                          onChange={(e) => {
+                            const v = parseInt(e.target.value, 10);
+                            if (Number.isFinite(v)) {
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                vad: { ...prev.vad, silence_end_ms: v },
+                              }));
+                            }
+                          }}
+                          className="andeus-field tabular w-full"
+                        />
+                      </label>
+
+                      <label className="flex flex-col gap-1 text-xs text-[var(--text-2)]">
+                        <span>Таймаут тишины (с)</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={20}
+                          step={0.5}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoice.vad.no_speech_timeout_sec}
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            if (Number.isFinite(v)) {
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                vad: { ...prev.vad, no_speech_timeout_sec: v },
+                              }));
+                            }
+                          }}
+                          className="andeus-field tabular w-full"
+                        />
+                      </label>
+
+                      <label className="flex flex-col gap-1 text-xs text-[var(--text-2)]">
+                        <span>Макс. длина фразы (с)</span>
+                        <input
+                          type="number"
+                          min={5}
+                          max={120}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoice.vad.max_utterance_sec}
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            if (Number.isFinite(v)) {
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                vad: { ...prev.vad, max_utterance_sec: v },
+                              }));
+                            }
+                          }}
+                          className="andeus-field tabular w-full"
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* STT */}
+                  <div className="space-y-3 border-t border-[var(--border-hair)] pt-3">
+                    <div className="text-sm font-semibold text-[var(--text-1)]">
+                      STT (голос в текст)
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <Select
+                        label="Движок"
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoice.stt.engine}
+                        options={[
+                          { value: "gigaam_onnx", label: "GigaAM ONNX (gigaam_onnx)" },
+                          { value: "faster_whisper", label: "Faster-Whisper (faster_whisper)" },
+                        ]}
+                        onChange={(e) =>
+                          setLocalVoice((prev) => ({
+                            ...prev,
+                            stt: {
+                              ...prev.stt,
+                              engine: e.target.value as VoiceLocalSettings["stt"]["engine"],
+                            },
+                          }))
+                        }
+                      />
+                      <Input
+                        label="Модель"
+                        value={localVoice.stt.model}
+                        disabled={isDemoActive || localVoiceBusy}
+                        placeholder="v2_ctc"
+                        onChange={(val) =>
+                          setLocalVoice((prev) => ({
+                            ...prev,
+                            stt: { ...prev.stt, model: val },
+                          }))
+                        }
+                      />
+                      <Select
+                        label="Квантование"
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoice.stt.quantization}
+                        options={[
+                          { value: "int8", label: "int8 (быстрее на CPU)" },
+                          { value: "none", label: "none (без квантования)" },
+                        ]}
+                        onChange={(e) =>
+                          setLocalVoice((prev) => ({
+                            ...prev,
+                            stt: {
+                              ...prev.stt,
+                              quantization: e.target.value as VoiceLocalSettings["stt"]["quantization"],
+                            },
+                          }))
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  {/* TTS */}
+                  <div className="space-y-3 border-t border-[var(--border-hair)] pt-3">
+                    <div className="text-sm font-semibold text-[var(--text-1)]">
+                      TTS (текст в голос)
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <Select
+                        label="Движок"
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoice.tts.engine}
+                        options={[
+                          { value: "supertonic", label: "Supertonic 3 (supertonic)" },
+                          { value: "silero", label: "Silero (silero)" },
+                          { value: "piper", label: "Piper (piper)" },
+                        ]}
+                        onChange={(e) =>
+                          setLocalVoice((prev) => ({
+                            ...prev,
+                            tts: {
+                              ...prev.tts,
+                              engine: e.target.value as VoiceLocalSettings["tts"]["engine"],
+                            },
+                          }))
+                        }
+                      />
+
+                      {localVoice.tts.engine === "supertonic" && (
+                        <Select
+                          label="Голос"
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoice.tts.voice}
+                          options={SUPERTONIC_VOICE_OPTIONS.map((v) => ({ value: v, label: v }))}
+                          onChange={(e) =>
+                            setLocalVoice((prev) => ({
+                              ...prev,
+                              tts: {
+                                ...prev.tts,
+                                voice: e.target.value as VoiceLocalSettings["tts"]["voice"],
+                              },
+                            }))
+                          }
+                        />
+                      )}
+
+                      {localVoice.tts.engine === "silero" && (
+                        <Select
+                          label="Диктор"
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoice.tts.speaker}
+                          options={[
+                            ...SILERO_SPEAKER_OPTIONS.map((sp) => ({ value: sp, label: sp })),
+                            ...(!SILERO_SPEAKER_OPTIONS.includes(
+                              localVoice.tts.speaker as (typeof SILERO_SPEAKER_OPTIONS)[number]
+                            ) && localVoice.tts.speaker
+                              ? [{ value: localVoice.tts.speaker, label: localVoice.tts.speaker }]
+                              : []),
+                          ]}
+                          onChange={(e) =>
+                            setLocalVoice((prev) => ({
+                              ...prev,
+                              tts: { ...prev.tts, speaker: e.target.value },
+                            }))
+                          }
+                        />
+                      )}
+
+                      {localVoice.tts.engine === "piper" && (
+                        <Input
+                          label="Диктор / модель"
+                          value={localVoice.tts.speaker}
+                          disabled={isDemoActive || localVoiceBusy}
+                          placeholder="ru_RU-dmitri-medium"
+                          onChange={(val) =>
+                            setLocalVoice((prev) => ({
+                              ...prev,
+                              tts: { ...prev.tts, speaker: val },
+                            }))
+                          }
+                        />
+                      )}
+
+                      <Select
+                        label="Частота дискретизации"
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={String(localVoice.tts.sample_rate)}
+                        options={TTS_SAMPLE_RATE_OPTIONS.map((sr) => ({
+                          value: String(sr),
+                          label: `${sr} Гц`,
+                        }))}
+                        onChange={(e) => {
+                          const sr = parseInt(e.target.value, 10) as VoiceLocalSettings["tts"]["sample_rate"];
+                          if (Number.isFinite(sr)) {
+                            setLocalVoice((prev) => ({
+                              ...prev,
+                              tts: { ...prev.tts, sample_rate: sr },
+                            }));
+                          }
+                        }}
+                      />
+                    </div>
+
+                    {localVoice.tts.engine === "supertonic" && (
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <Slider
+                          width="100%"
+                          min={0.7}
+                          max={2.0}
+                          step={0.05}
+                          value={localVoice.tts.speed}
+                          disabled={isDemoActive || localVoiceBusy}
+                          label="Скорость"
+                          format={(v) => `${v.toFixed(2)}×`}
+                          onChange={(v) =>
+                            setLocalVoice((prev) => ({
+                              ...prev,
+                              tts: {
+                                ...prev.tts,
+                                speed: Math.round(v * 100) / 100,
+                              },
+                            }))
+                          }
+                        />
+                        <Slider
+                          width="100%"
+                          min={1}
+                          max={Math.max(20, localVoice.tts.steps)}
+                          step={1}
+                          value={localVoice.tts.steps}
+                          disabled={isDemoActive || localVoiceBusy}
+                          label="Шаги качества"
+                          format={(v) => `${Math.round(v)}`}
+                          onChange={(v) =>
+                            setLocalVoice((prev) => ({
+                              ...prev,
+                              tts: { ...prev.tts, steps: Math.round(v) },
+                            }))
+                          }
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Save */}
+                  <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border-hair)] pt-3">
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="s"
+                      disabled={isDemoActive || localVoiceBusy}
+                    >
+                      {localVoiceBusy ? "Сохранение…" : "Сохранить"}
+                    </Button>
+                    {localVoiceFeedback && (
+                      <span
+                        className={`text-xs font-medium ${
+                          localVoiceFeedbackError
+                            ? "text-[var(--negative)]"
+                            : "text-[var(--positive)]"
+                        }`}
+                        aria-live="polite"
+                      >
+                        {localVoiceFeedback}
+                      </span>
+                    )}
+                  </div>
+                </form>
+              </Card>
+            </div>
+          )}
 
           {/* Room Correction (CamillaDSP) */}
           <div className="lg:col-span-2">

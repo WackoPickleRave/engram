@@ -247,6 +247,35 @@ export interface DialogueSettings {
   closing_ack_mode: "brief" | "silent";
 }
 
+export interface VoiceLocalVadSettings {
+  threshold: number;
+  min_speech_ms: number;
+  silence_end_ms: number;
+  no_speech_timeout_sec: number;
+  max_utterance_sec: number;
+}
+
+export interface VoiceLocalSttSettings {
+  engine: "gigaam_onnx" | "faster_whisper";
+  model: string;
+  quantization: "int8" | "none";
+}
+
+export interface VoiceLocalTtsSettings {
+  engine: "supertonic" | "silero" | "piper";
+  voice: "M1" | "M2" | "M3" | "M4" | "M5" | "F1" | "F2" | "F3" | "F4" | "F5";
+  speaker: string;
+  speed: number;
+  steps: number;
+  sample_rate: 16000 | 22050 | 24000 | 44100;
+}
+
+export interface VoiceLocalSettings {
+  vad: VoiceLocalVadSettings;
+  stt: VoiceLocalSttSettings;
+  tts: VoiceLocalTtsSettings;
+}
+
 export interface RoomCorrectionBand {
   freq_hz: number;
   gain_db: number;
