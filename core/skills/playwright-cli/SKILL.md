@@ -34,3 +34,16 @@ playwright-cli click <ref>
 playwright-cli fill <ref> "text"
 playwright-cli close
 ```
+
+## Visual Inspection (`view_image`)
+
+When a DOM snapshot is not enough (canvas/player UI, layout checks, captchas, or buttons without clear labels), capture a screenshot of the shared browser and inspect it with Codex's built-in `view_image` tool:
+
+```sh
+playwright-cli screenshot --filename /tmp/engram-page.png
+```
+
+- Pass `--full-page` for scrollable pages or a `<ref>` target to capture a single element.
+- If coordinate interaction is needed after inspecting the image, use `playwright-cli mousemove <x> <y>`, `mousedown`, `mouseup`, and `mousewheel <dx> <dy>`.
+- Do **not** screenshot login/password forms after `fill_failed` or while sensitive unmasked input may be visible (follow [browser-workflow](../browser-workflow/SKILL.md)).
+- Remove or overwrite `/tmp/engram-page.png` when finished.
