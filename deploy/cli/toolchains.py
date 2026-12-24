@@ -37,7 +37,7 @@ _RUSTUP_UPDATE_RE = re.compile(
 
 @dataclass
 class ComponentStatus:
-    key: str  # "rust" | "node" | "opencode" | "playwright-cli" | "browser"
+    key: str  # "rust" | "node" | "opencode" | "playwright-cli" | "uv" | "browser"
     label: str
     state: str  # "ok" | "missing" | "outdated"
     installed_version: Version | None = None
@@ -67,12 +67,21 @@ def format_version(ver: Version) -> str:
     return f"{ver[0]}.{ver[1]}.{ver[2]}"
 
 
-def _ensure_cargo_in_path() -> None:
-    cargo_bin = str(Path.home() / ".cargo" / "bin")
+def _ensure_dir_in_path(bin_dir: Path) -> None:
+    bin_str = str(bin_dir)
     current = os.environ.get("PATH", "")
     parts = current.split(os.pathsep) if current else []
-    if cargo_bin not in parts and Path(cargo_bin).is_dir():
-        os.environ["PATH"] = f"{cargo_bin}{os.pathsep}{current}" if current else cargo_bin
+    if bin_str not in parts and bin_dir.is_dir():
+        os.environ["PATH"] = f"{bin_str}{os.pathsep}{current}" if current else bin_str
+
+
+def _ensure_cargo_in_path() -> None:
+    _ensure_dir_in_path(Path.home() / ".cargo" / "bin")
+
+
+def _ensure_uv_in_path() -> None:
+    _ensure_cargo_in_path()
+    _ensure_dir_in_path(Path.home() / ".local" / "bin")
 
 
 def _capture_stdout(cmd: list[str], timeout: float = 5.0) -> str | None:
@@ -291,6 +300,28 @@ def detect_playwright_cli_status(*, check_remote: bool = True) -> ComponentStatu
     )
 
 
+def detect_uv_status() -> ComponentStatus:
+    _ensure_uv_in_path()
+    uv_bin = shutil.which("uv")
+    if not uv_bin:
+        return ComponentStatus(
+            key="uv",
+            label="uv (Python package manager)",
+            state="missing",
+            reason="not installed (https://astral.sh/uv)",
+        )
+
+    out = _capture_stdout([uv_bin, "--version"])
+    ver = parse_version(out or "")
+    return ComponentStatus(
+        key="uv",
+        label="uv (Python package manager)",
+        state="ok",
+        installed_version=ver,
+        binary_path=uv_bin,
+    )
+
+
 def detect_browser_status(host: HostInfo) -> ComponentStatus:
     kind, bin_path = _find_browser_binary(host)
     if not bin_path:
@@ -337,6 +368,8 @@ def required_component_keys(dep: DeploymentConfig) -> list[str]:
         keys.append("opencode")
         # shortcut: always checked for host core regardless of opencode.playwright_cli_enabled; plumb yaml flag if callers pass config
         keys.append("playwright-cli")
+    if "core" in host_svcs or "browser" in host_svcs or "ml-worker" in host_svcs:
+        keys.append("uv")
     if "browser" in host_svcs:
         keys.append("browser")
     return keys
@@ -358,6 +391,8 @@ def inspect_host_toolchains(
             statuses.append(detect_opencode_status(check_remote=check_remote))
         elif key == "playwright-cli":
             statuses.append(detect_playwright_cli_status(check_remote=check_remote))
+        elif key == "uv":
+            statuses.append(detect_uv_status())
         elif key == "browser":
             statuses.append(detect_browser_status(host))
     return statuses
@@ -481,6 +516,38 @@ def install_or_update_playwright_cli(*, update: bool) -> bool:
         update=update,
         extra_env={"PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"},
     )
+
+
+def install_or_update_uv(host: HostInfo, *, update: bool) -> bool:
+    _ensure_uv_in_path()
+    uv_bin = shutil.which("uv")
+    if update and uv_bin:
+        print("[toolchain] Updating uv via `uv self update`...")
+        res = run_cmd([uv_bin, "self", "update"], check=False)
+        if res.returncode == 0:
+            return True
+
+    if update and host.os_name == "darwin" and shutil.which("brew"):
+        print("[toolchain] Updating uv via Homebrew (`brew upgrade uv`)...")
+        res = run_cmd(["brew", "upgrade", "uv"], check=False)
+        if res.returncode == 0:
+            return True
+
+    if not shutil.which("curl") and host.is_ubuntu_debian and shutil.which("apt-get"):
+        run_cmd(_sudo_prefix() + ["apt-get", "update"], check=False)
+        run_cmd(_sudo_prefix() + ["apt-get", "install", "-y", "--no-install-recommends", "curl", "ca-certificates"], check=False)
+
+    if not shutil.which("curl"):
+        print(
+            "[toolchain] Error: `curl` not found, please install uv manually from https://docs.astral.sh/uv/getting-started/installation/",
+            file=sys.stderr,
+        )
+        return False
+
+    print("[toolchain] Installing uv via official Astral installer...")
+    res = run_cmd(["sh", "-c", "curl -LsSf https://astral.sh/uv/install.sh | sh"], check=False)
+    _ensure_uv_in_path()
+    return res.returncode == 0
 
 
 def _install_browser_ubuntu(browser_kind: str, host: HostInfo, *, update: bool) -> bool:
@@ -613,7 +680,7 @@ def ensure_host_toolchains(
     if not keys:
         return []
 
-    print("\nChecking host components (Rust, Node.js, OpenCode, Playwright CLI, browser)...")
+    print("\nChecking host components (Rust, Node.js, OpenCode, Playwright CLI, uv, browser)...")
     statuses = inspect_host_toolchains(dep, host, check_remote=True)
 
     for st in statuses:
@@ -657,6 +724,9 @@ def ensure_host_toolchains(
             elif st.key == "playwright-cli":
                 ok = install_or_update_playwright_cli(update=False)
                 st = detect_playwright_cli_status(check_remote=False) if ok else st
+            elif st.key == "uv":
+                ok = install_or_update_uv(host, update=False)
+                st = detect_uv_status() if ok else st
             elif st.key == "browser":
                 choice = prompt_choice(
                     "Which browser would you like to install for browser-audio-bridge?",
@@ -695,6 +765,9 @@ def ensure_host_toolchains(
             elif st.key == "playwright-cli":
                 ok = install_or_update_playwright_cli(update=True)
                 st = detect_playwright_cli_status(check_remote=False) if ok else st
+            elif st.key == "uv":
+                ok = install_or_update_uv(host, update=True)
+                st = detect_uv_status() if ok else st
             elif st.key == "browser":
                 kind = st.browser_kind or "chromium"
                 ok = install_or_update_browser(host, kind, update=True)
