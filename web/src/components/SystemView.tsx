@@ -1097,45 +1097,38 @@ export function SystemView({
               <Card
                 label="ЛОКАЛЬНЫЙ ПАЙПЛАЙН"
                 title="Локальная речь (VAD, STT и TTS)"
-                action={<Badge tone="neutral">сохраняется в engram.yaml</Badge>}
               >
                 <form onSubmit={saveLocalVoice} className="space-y-4">
                   {/* VAD */}
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-sm font-semibold text-[var(--text-1)]">
-                        VAD (обнаружение речи)
-                      </span>
-                      <Badge tone="positive">применяется сразу</Badge>
+                  <div className="space-y-2.5">
+                    <div className="text-sm font-semibold text-[var(--text-1)]">
+                      VAD (обнаружение речи)
                     </div>
 
-                    <div className="space-y-1">
-                      <Slider
-                        width="100%"
-                        min={0.05}
-                        max={0.95}
-                        step={0.05}
-                        value={localVoice.vad.threshold}
-                        disabled={isDemoActive || localVoiceBusy}
-                        label="Порог уверенности VAD"
-                        format={(v) => v.toFixed(2)}
-                        onChange={(v) =>
-                          setLocalVoice((prev) => ({
-                            ...prev,
-                            vad: {
-                              ...prev.vad,
-                              threshold: Math.round(v * 100) / 100,
-                            },
-                          }))
-                        }
-                      />
-                      <div className="text-xs text-[var(--text-3)]">
-                        Ниже — выше чувствительность к тихой речи; выше — меньше ложных срабатываний на шум.
+                    <div className="flex flex-wrap items-end gap-3">
+                      <div className="min-w-[220px] flex-[2_1_220px]">
+                        <Slider
+                          width="100%"
+                          min={0.05}
+                          max={0.95}
+                          step={0.05}
+                          value={localVoice.vad.threshold}
+                          disabled={isDemoActive || localVoiceBusy}
+                          label="Порог уверенности VAD"
+                          format={(v) => v.toFixed(2)}
+                          onChange={(v) =>
+                            setLocalVoice((prev) => ({
+                              ...prev,
+                              vad: {
+                                ...prev.vad,
+                                threshold: Math.round(v * 100) / 100,
+                              },
+                            }))
+                          }
+                        />
                       </div>
-                    </div>
 
-                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                      <label className="flex flex-col gap-1 text-xs text-[var(--text-2)]">
+                      <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
                         <span>Мин. длительность речи (мс)</span>
                         <input
                           type="number"
@@ -1157,7 +1150,7 @@ export function SystemView({
                         />
                       </label>
 
-                      <label className="flex flex-col gap-1 text-xs text-[var(--text-2)]">
+                      <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
                         <span>Пауза конца фразы (мс)</span>
                         <input
                           type="number"
@@ -1179,7 +1172,7 @@ export function SystemView({
                         />
                       </label>
 
-                      <label className="flex flex-col gap-1 text-xs text-[var(--text-2)]">
+                      <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
                         <span>Таймаут тишины (с)</span>
                         <input
                           type="number"
@@ -1201,7 +1194,7 @@ export function SystemView({
                         />
                       </label>
 
-                      <label className="flex flex-col gap-1 text-xs text-[var(--text-2)]">
+                      <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
                         <span>Макс. длина фразы (с)</span>
                         <input
                           type="number"
@@ -1222,6 +1215,10 @@ export function SystemView({
                           className="andeus-field tabular w-full"
                         />
                       </label>
+                    </div>
+
+                    <div className="text-xs text-[var(--text-3)]">
+                      Ниже — выше чувствительность к тихой речи; выше — меньше ложных срабатываний на шум.
                     </div>
                   </div>
 
@@ -1287,159 +1284,175 @@ export function SystemView({
                     <div className="text-sm font-semibold text-[var(--text-1)]">
                       TTS (текст в голос)
                     </div>
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                      <Select
-                        label="Движок"
-                        disabled={isDemoActive || localVoiceBusy}
-                        value={localVoice.tts.engine}
-                        options={[
-                          { value: "supertonic", label: "Supertonic 3 (supertonic)" },
-                          { value: "silero", label: "Silero (silero)" },
-                          { value: "piper", label: "Piper (piper)" },
-                        ]}
-                        onChange={(e) =>
-                          setLocalVoice((prev) => ({
-                            ...prev,
-                            tts: {
-                              ...prev.tts,
-                              engine: e.target.value as VoiceLocalSettings["tts"]["engine"],
-                            },
-                          }))
-                        }
-                      />
-
-                      {localVoice.tts.engine === "supertonic" && (
+                    <div className="flex flex-wrap items-end gap-3">
+                      <div className="min-w-[170px] flex-[1_1_170px]">
                         <Select
-                          label="Голос"
+                          label="Движок"
                           disabled={isDemoActive || localVoiceBusy}
-                          value={localVoice.tts.voice}
-                          options={SUPERTONIC_VOICE_OPTIONS.map((v) => ({ value: v, label: v }))}
-                          onChange={(e) =>
-                            setLocalVoice((prev) => ({
-                              ...prev,
-                              tts: {
-                                ...prev.tts,
-                                voice: e.target.value as VoiceLocalSettings["tts"]["voice"],
-                              },
-                            }))
-                          }
-                        />
-                      )}
-
-                      {localVoice.tts.engine === "silero" && (
-                        <Select
-                          label="Диктор"
-                          disabled={isDemoActive || localVoiceBusy}
-                          value={localVoice.tts.speaker}
+                          value={localVoice.tts.engine}
                           options={[
-                            ...SILERO_SPEAKER_OPTIONS.map((sp) => ({ value: sp, label: sp })),
-                            ...(!SILERO_SPEAKER_OPTIONS.includes(
-                              localVoice.tts.speaker as (typeof SILERO_SPEAKER_OPTIONS)[number]
-                            ) && localVoice.tts.speaker
-                              ? [{ value: localVoice.tts.speaker, label: localVoice.tts.speaker }]
-                              : []),
+                            { value: "supertonic", label: "Supertonic 3 (supertonic)" },
+                            { value: "silero", label: "Silero (silero)" },
+                            { value: "piper", label: "Piper (piper)" },
                           ]}
                           onChange={(e) =>
                             setLocalVoice((prev) => ({
                               ...prev,
-                              tts: { ...prev.tts, speaker: e.target.value },
-                            }))
-                          }
-                        />
-                      )}
-
-                      {localVoice.tts.engine === "piper" && (
-                        <Input
-                          label="Диктор / модель"
-                          value={localVoice.tts.speaker}
-                          disabled={isDemoActive || localVoiceBusy}
-                          placeholder="ru_RU-dmitri-medium"
-                          onChange={(val) =>
-                            setLocalVoice((prev) => ({
-                              ...prev,
-                              tts: { ...prev.tts, speaker: val },
-                            }))
-                          }
-                        />
-                      )}
-
-                      <Select
-                        label="Частота дискретизации"
-                        disabled={isDemoActive || localVoiceBusy}
-                        value={String(localVoice.tts.sample_rate)}
-                        options={TTS_SAMPLE_RATE_OPTIONS.map((sr) => ({
-                          value: String(sr),
-                          label: `${sr} Гц`,
-                        }))}
-                        onChange={(e) => {
-                          const sr = parseInt(e.target.value, 10) as VoiceLocalSettings["tts"]["sample_rate"];
-                          if (Number.isFinite(sr)) {
-                            setLocalVoice((prev) => ({
-                              ...prev,
-                              tts: { ...prev.tts, sample_rate: sr },
-                            }));
-                          }
-                        }}
-                      />
-                    </div>
-
-                    <Select
-                      label="Нормализация текста"
-                      disabled={isDemoActive || localVoiceBusy}
-                      value={localVoice.tts.normalization}
-                      options={[
-                        { value: "none", label: "Не делать нормализацию" },
-                        { value: "tts", label: "Делать для TTS" },
-                        { value: "chat_and_tts", label: "Делать и в чате и для TTS" },
-                      ]}
-                      onChange={(e) =>
-                        setLocalVoice((prev) => ({
-                          ...prev,
-                          tts: {
-                            ...prev.tts,
-                            normalization: e.target.value as VoiceLocalSettings["tts"]["normalization"],
-                          },
-                        }))
-                      }
-                    />
-
-                    {localVoice.tts.engine === "supertonic" && (
-                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                        <Slider
-                          width="100%"
-                          min={0.7}
-                          max={2.0}
-                          step={0.05}
-                          value={localVoice.tts.speed}
-                          disabled={isDemoActive || localVoiceBusy}
-                          label="Скорость"
-                          format={(v) => `${v.toFixed(2)}×`}
-                          onChange={(v) =>
-                            setLocalVoice((prev) => ({
-                              ...prev,
                               tts: {
                                 ...prev.tts,
-                                speed: Math.round(v * 100) / 100,
+                                engine: e.target.value as VoiceLocalSettings["tts"]["engine"],
                               },
                             }))
                           }
                         />
-                        <Slider
-                          width="100%"
-                          min={1}
-                          max={Math.max(20, localVoice.tts.steps)}
-                          step={1}
-                          value={localVoice.tts.steps}
+                      </div>
+
+                      {localVoice.tts.engine === "supertonic" && (
+                        <div className="min-w-[130px] flex-[1_1_130px]">
+                          <Select
+                            label="Голос"
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.voice}
+                            options={SUPERTONIC_VOICE_OPTIONS.map((v) => ({ value: v, label: v }))}
+                            onChange={(e) =>
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  voice: e.target.value as VoiceLocalSettings["tts"]["voice"],
+                                },
+                              }))
+                            }
+                          />
+                        </div>
+                      )}
+
+                      {localVoice.tts.engine === "silero" && (
+                        <div className="min-w-[130px] flex-[1_1_130px]">
+                          <Select
+                            label="Диктор"
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.speaker}
+                            options={[
+                              ...SILERO_SPEAKER_OPTIONS.map((sp) => ({ value: sp, label: sp })),
+                              ...(!SILERO_SPEAKER_OPTIONS.includes(
+                                localVoice.tts.speaker as (typeof SILERO_SPEAKER_OPTIONS)[number]
+                              ) && localVoice.tts.speaker
+                                ? [{ value: localVoice.tts.speaker, label: localVoice.tts.speaker }]
+                                : []),
+                            ]}
+                            onChange={(e) =>
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: { ...prev.tts, speaker: e.target.value },
+                              }))
+                            }
+                          />
+                        </div>
+                      )}
+
+                      {localVoice.tts.engine === "piper" && (
+                        <div className="min-w-[160px] flex-[1_1_160px]">
+                          <Input
+                            label="Диктор / модель"
+                            value={localVoice.tts.speaker}
+                            disabled={isDemoActive || localVoiceBusy}
+                            placeholder="ru_RU-dmitri-medium"
+                            onChange={(val) =>
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: { ...prev.tts, speaker: val },
+                              }))
+                            }
+                          />
+                        </div>
+                      )}
+
+                      <div className="min-w-[140px] flex-[1_1_140px]">
+                        <Select
+                          label="Частота дискретизации"
                           disabled={isDemoActive || localVoiceBusy}
-                          label="Шаги качества"
-                          format={(v) => `${Math.round(v)}`}
-                          onChange={(v) =>
+                          value={String(localVoice.tts.sample_rate)}
+                          options={TTS_SAMPLE_RATE_OPTIONS.map((sr) => ({
+                            value: String(sr),
+                            label: `${sr} Гц`,
+                          }))}
+                          onChange={(e) => {
+                            const sr = parseInt(e.target.value, 10) as VoiceLocalSettings["tts"]["sample_rate"];
+                            if (Number.isFinite(sr)) {
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: { ...prev.tts, sample_rate: sr },
+                              }));
+                            }
+                          }}
+                        />
+                      </div>
+
+                      <div className="min-w-[200px] flex-[1.4_1_200px]">
+                        <Select
+                          label="Нормализация текста"
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoice.tts.normalization}
+                          options={[
+                            { value: "none", label: "Не делать нормализацию" },
+                            { value: "tts", label: "Делать для TTS" },
+                            { value: "chat_and_tts", label: "Делать и в чате и для TTS" },
+                          ]}
+                          onChange={(e) =>
                             setLocalVoice((prev) => ({
                               ...prev,
-                              tts: { ...prev.tts, steps: Math.round(v) },
+                              tts: {
+                                ...prev.tts,
+                                normalization: e.target.value as VoiceLocalSettings["tts"]["normalization"],
+                              },
                             }))
                           }
                         />
+                      </div>
+                    </div>
+
+                    {localVoice.tts.engine === "supertonic" && (
+                      <div className="flex flex-wrap items-end gap-4">
+                        <div className="min-w-[200px] flex-[1_1_200px]">
+                          <Slider
+                            width="100%"
+                            min={0.7}
+                            max={2.0}
+                            step={0.05}
+                            value={localVoice.tts.speed}
+                            disabled={isDemoActive || localVoiceBusy}
+                            label="Скорость"
+                            format={(v) => `${v.toFixed(2)}×`}
+                            onChange={(v) =>
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  speed: Math.round(v * 100) / 100,
+                                },
+                              }))
+                            }
+                          />
+                        </div>
+                        <div className="min-w-[200px] flex-[1_1_200px]">
+                          <Slider
+                            width="100%"
+                            min={1}
+                            max={Math.max(20, localVoice.tts.steps)}
+                            step={1}
+                            value={localVoice.tts.steps}
+                            disabled={isDemoActive || localVoiceBusy}
+                            label="Шаги качества"
+                            format={(v) => `${Math.round(v)}`}
+                            onChange={(v) =>
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: { ...prev.tts, steps: Math.round(v) },
+                              }))
+                            }
+                          />
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1715,11 +1728,8 @@ export function SystemView({
               className="space-y-3 border-t border-[var(--border-hair)] pt-3"
               autoComplete="off"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold uppercase tracking-wide text-[var(--text-2)]">
-                  API-ключи провайдеров
-                </span>
-                <Badge tone="neutral">сохраняется в engram.yaml</Badge>
+              <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-2)]">
+                API-ключи провайдеров
               </div>
 
               <div className="space-y-1.5 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3">
