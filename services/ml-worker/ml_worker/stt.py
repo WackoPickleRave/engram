@@ -52,6 +52,10 @@ class GigaAMOnnxSTT:
     def model_name(self) -> str:
         return self._model_name
 
+    @property
+    def quantization(self) -> str | None:
+        return self._quantization
+
     def is_available(self) -> tuple[bool, str]:
         if importlib.util.find_spec("onnx_asr") is None:
             return (

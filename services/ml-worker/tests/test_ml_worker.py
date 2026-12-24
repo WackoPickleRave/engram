@@ -621,3 +621,153 @@ def test_create_tts_engine_selection_and_yaml_env_wiring(
     assert rd["tts"]["speaker"] == "F3"
     assert rd["tts"]["speed"] == pytest.approx(1.2)
     assert rd["tts"]["total_steps"] == 7
+
+
+@pytest.mark.asyncio
+async def test_config_reload_supertonic_in_place_and_engine_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ML_WORKER_SKIP_WARMUP", "1")
+    loader_calls = 0
+    style_calls: list[str] = []
+    synth_calls: list[dict[str, Any]] = []
+
+    class _FakeSupertonicBackend:
+        sample_rate = 44100
+
+        def get_voice_style(self, voice_name: str) -> dict[str, str]:
+            style_calls.append(voice_name)
+            return {"style": voice_name}
+
+        def synthesize(
+            self,
+            *,
+            text: str,
+            voice_style: Any,
+            total_steps: int,
+            speed: float,
+            lang: str,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            synth_calls.append(
+                {
+                    "text": text,
+                    "voice_style": voice_style,
+                    "total_steps": total_steps,
+                    "speed": speed,
+                    "lang": lang,
+                }
+            )
+            return np.zeros((1, 441), dtype=np.float32), np.array([0.01], dtype=np.float32)
+
+    def _load_backend() -> _FakeSupertonicBackend:
+        nonlocal loader_calls
+        loader_calls += 1
+        return _FakeSupertonicBackend()
+
+    vad = SileroVADEngine(models_dir=None)
+    stt = _StubSTT()
+    tts = SupertonicTtsEngine(
+        voice="F1",
+        sample_rate=24000,
+        speed=1.05,
+        total_steps=5,
+        backend_loader=_load_backend,
+    )
+    # Prime the backend so ONNX is already loaded
+    tts.synthesize_sync("Привет")
+    assert loader_calls == 1
+    assert style_calls == ["F1"]
+
+    svc = MLWorkerService(vad=vad, stt=stt, tts=tts)
+    runner = web.AppRunner(svc.build_app())
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    base = f"http://127.0.0.1:{port}"
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            # 1. Invalid voice returns 400 and leaves engine untouched
+            async with session.post(
+                f"{base}/v1/config/reload",
+                json={"tts": {"engine": "supertonic", "voice": "Z9"}},
+            ) as resp:
+                assert resp.status == 400
+                err = await resp.json()
+                assert err["ok"] is False
+                assert err["error"] == "invalid_tts_voice"
+            assert svc.tts is tts
+            assert tts.voice == "F1"
+
+            # 2. In-place Supertonic hot-reload updates voice/speed/steps with ZERO ONNX reload
+            async with session.post(
+                f"{base}/v1/config/reload",
+                json={
+                    "tts": {
+                        "engine": "supertonic",
+                        "voice": "m3",
+                        "speed": 1.35,
+                        "steps": 12,
+                        "sample_rate": 24000,
+                    }
+                },
+            ) as resp:
+                assert resp.status == 200
+                data = await resp.json()
+                assert data["ok"] is True
+                assert data["tts"]["engine"] == "supertonic:M3"
+                assert data["tts"]["voice"] == "M3"
+                assert data["tts"]["speed"] == pytest.approx(1.35)
+                assert data["tts"]["total_steps"] == 12
+                assert data["tts"]["sample_rate"] == 24000
+
+            assert svc.tts is tts
+            assert loader_calls == 1
+            assert style_calls == ["F1", "M3"]
+
+            async with session.post(f"{base}/v1/tts/synthesize", json={"text": "Тест"}) as rt:
+                assert rt.status == 200
+                assert rt.headers["X-Engine"] == "supertonic:M3"
+            assert synth_calls[-1]["voice_style"] == {"style": "M3"}
+            assert synth_calls[-1]["total_steps"] == 12
+            assert synth_calls[-1]["speed"] == pytest.approx(1.35)
+
+            # 3. Switching TTS engine and STT engine replaces engines cleanly
+            async with session.post(
+                f"{base}/v1/config/reload",
+                json={
+                    "stt": {
+                        "engine": "faster_whisper",
+                        "model": "small",
+                        "quantization": "none",
+                    },
+                    "tts": {
+                        "engine": "silero",
+                        "speaker": "xenia",
+                        "sample_rate": 24000,
+                    },
+                },
+            ) as resp:
+                assert resp.status == 200
+                data = await resp.json()
+                assert data["ok"] is True
+                assert data["stt"]["engine"] == "faster_whisper:small"
+                assert data["stt"]["model"] == "small"
+                assert data["tts"]["engine"] == "silero:xenia"
+                assert data["tts"]["speaker"] == "xenia"
+            assert svc.tts is not tts
+            assert isinstance(svc.tts, SileroTTS)
+
+            # 4. Silero speaker update keeps same SileroTTS instance
+            silero_inst = svc.tts
+            async with session.post(
+                f"{base}/v1/config/reload",
+                json={"tts": {"engine": "silero", "speaker": "baya", "sample_rate": 24000}},
+            ) as resp:
+                assert resp.status == 200
+                data = await resp.json()
+                assert data["tts"]["engine"] == "silero:baya"
+            assert svc.tts is silero_inst
+    finally:
+        await runner.cleanup()

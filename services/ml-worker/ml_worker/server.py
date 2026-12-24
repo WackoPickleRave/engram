@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import sys
 from pathlib import Path
@@ -12,16 +13,58 @@ from typing import Any
 from aiohttp import web
 
 from ml_worker.config_yaml import apply_yaml_config
-from ml_worker.stt import create_stt_engine
+from ml_worker.stt import FasterWhisperSTT, GigaAMOnnxSTT, create_stt_engine
 from ml_worker.tts import (
     SUPERTONIC_DEFAULT_SPEED,
     SUPERTONIC_DEFAULT_STEPS,
     SUPERTONIC_DEFAULT_VOICE,
+    SUPERTONIC_VOICES,
+    PiperOnnxTTS,
+    SileroTTS,
+    SupertonicTtsEngine,
+    clamp_supertonic_speed,
+    clamp_supertonic_steps,
     create_tts_engine,
 )
 from ml_worker.vad import SileroVADEngine
 
 logger = logging.getLogger(__name__)
+
+_VALID_STT_ENGINES = {"gigaam_onnx", "faster_whisper"}
+_VALID_STT_QUANTIZATIONS = {"int8", "none", "", "fp32"}
+_VALID_TTS_ENGINES = {"supertonic", "silero", "piper"}
+_VALID_TTS_SAMPLE_RATES = {16000, 22050, 24000, 44100}
+
+
+def _normalize_quant(raw: str | None) -> str | None:
+    norm = (raw or "").strip().lower()
+    return None if norm in {"", "none", "fp32", "off", "false"} else norm
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _current_stt_identity(stt: Any) -> tuple[str, str, str | None]:
+    if isinstance(stt, GigaAMOnnxSTT):
+        return "gigaam_onnx", stt.model_name, stt.quantization
+    if isinstance(stt, FasterWhisperSTT):
+        return "faster_whisper", stt.model_name, None
+    parts = str(getattr(stt, "name", "")).split(":")
+    engine = parts[0].strip().lower() if parts else ""
+    model = getattr(stt, "model_name", parts[1] if len(parts) > 1 else "")
+    quant = _normalize_quant(parts[2]) if len(parts) > 2 else None
+    return engine, str(model), quant
+
+
+def _current_tts_kind(tts: Any) -> str:
+    if isinstance(tts, SupertonicTtsEngine):
+        return "supertonic"
+    if isinstance(tts, SileroTTS):
+        return "silero"
+    if isinstance(tts, PiperOnnxTTS):
+        return "piper"
+    return str(getattr(tts, "name", "")).split(":", 1)[0].strip().lower()
 
 
 def _env_float(name: str, default: float) -> float:
@@ -53,10 +96,12 @@ class MLWorkerService:
         vad: SileroVADEngine,
         stt: Any,
         tts: Any,
+        models_dir: Path | None = None,
     ) -> None:
         self.vad = vad
         self.stt = stt
         self.tts = tts
+        self._models_dir = models_dir
         self._vad_lock = asyncio.Lock()
         self._stt_lock = asyncio.Lock()
         self._tts_lock = asyncio.Lock()
@@ -97,7 +142,7 @@ class MLWorkerService:
             tts_total_steps=_env_int("TTS_SUPERTONIC_STEPS", SUPERTONIC_DEFAULT_STEPS),
             models_dir=models_dir,
         )
-        return cls(vad=vad, stt=stt, tts=tts)
+        return cls(vad=vad, stt=stt, tts=tts, models_dir=models_dir)
 
     def readiness_payload(self) -> dict[str, Any]:
         vad_real = self.vad.backend == "silero_onnx"
@@ -188,6 +233,7 @@ class MLWorkerService:
         app.router.add_post("/v1/vad/frame", self._handle_vad_frame)
         app.router.add_post("/v1/stt/transcribe", self._handle_stt_transcribe)
         app.router.add_post("/v1/tts/synthesize", self._handle_tts_synthesize)
+        app.router.add_post("/v1/config/reload", self._handle_config_reload)
         return app
 
     async def _handle_healthz(self, _req: web.Request) -> web.Response:
@@ -290,6 +336,243 @@ class MLWorkerService:
         except Exception as exc:
             logger.exception("TTS synthesize error: %s", exc)
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    async def _handle_config_reload(self, req: web.Request) -> web.Response:
+        try:
+            body = await req.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+
+        stt_raw = body.get("stt")
+        tts_raw = body.get("tts")
+
+        stt_update: tuple[str, str, str | None] | None = None
+        if stt_raw is not None:
+            if not isinstance(stt_raw, dict):
+                return web.json_response({"ok": False, "error": "invalid_stt_config"}, status=400)
+            cur_engine, cur_model, cur_quant = _current_stt_identity(self.stt)
+            if "engine" in stt_raw and stt_raw["engine"] is not None:
+                if not isinstance(stt_raw["engine"], str):
+                    return web.json_response({"ok": False, "error": "invalid_stt_engine"}, status=400)
+                stt_engine = stt_raw["engine"].strip().lower()
+                if stt_engine not in _VALID_STT_ENGINES:
+                    return web.json_response({"ok": False, "error": "invalid_stt_engine"}, status=400)
+            else:
+                stt_engine = cur_engine or "gigaam_onnx"
+
+            if "model" in stt_raw and stt_raw["model"] is not None:
+                if not isinstance(stt_raw["model"], str):
+                    return web.json_response({"ok": False, "error": "invalid_stt_model"}, status=400)
+                stt_model = stt_raw["model"].strip()
+                if not stt_model or _has_control_chars(stt_model):
+                    return web.json_response({"ok": False, "error": "invalid_stt_model"}, status=400)
+            else:
+                stt_model = cur_model or ("small" if stt_engine == "faster_whisper" else "v2_ctc")
+
+            if "quantization" in stt_raw and stt_raw["quantization"] is not None:
+                if not isinstance(stt_raw["quantization"], str):
+                    return web.json_response(
+                        {"ok": False, "error": "invalid_stt_quantization"}, status=400
+                    )
+                raw_q = stt_raw["quantization"].strip().lower()
+                if raw_q not in _VALID_STT_QUANTIZATIONS:
+                    return web.json_response(
+                        {"ok": False, "error": "invalid_stt_quantization"}, status=400
+                    )
+                stt_quant = _normalize_quant(raw_q)
+            else:
+                stt_quant = cur_quant
+            stt_update = (stt_engine, stt_model, stt_quant)
+
+        tts_update: tuple[str, str | None, str | None, float | None, int | None, int] | None = None
+        if tts_raw is not None:
+            if not isinstance(tts_raw, dict):
+                return web.json_response({"ok": False, "error": "invalid_tts_config"}, status=400)
+            cur_tts_engine = _current_tts_kind(self.tts)
+            if "engine" in tts_raw and tts_raw["engine"] is not None:
+                if not isinstance(tts_raw["engine"], str):
+                    return web.json_response({"ok": False, "error": "invalid_tts_engine"}, status=400)
+                tts_engine = tts_raw["engine"].strip().lower()
+                if tts_engine not in _VALID_TTS_ENGINES:
+                    return web.json_response({"ok": False, "error": "invalid_tts_engine"}, status=400)
+            else:
+                tts_engine = cur_tts_engine or "supertonic"
+
+            tts_voice: str | None = None
+            if "voice" in tts_raw and tts_raw["voice"] is not None:
+                if not isinstance(tts_raw["voice"], str):
+                    return web.json_response({"ok": False, "error": "invalid_tts_voice"}, status=400)
+                cand_voice = tts_raw["voice"].strip().upper()
+                if tts_engine == "supertonic" and cand_voice not in SUPERTONIC_VOICES:
+                    return web.json_response({"ok": False, "error": "invalid_tts_voice"}, status=400)
+                tts_voice = cand_voice
+
+            tts_speaker: str | None = None
+            if "speaker" in tts_raw and tts_raw["speaker"] is not None:
+                if not isinstance(tts_raw["speaker"], str):
+                    return web.json_response({"ok": False, "error": "invalid_tts_speaker"}, status=400)
+                cand_speaker = tts_raw["speaker"].strip()
+                if not cand_speaker or _has_control_chars(cand_speaker):
+                    return web.json_response({"ok": False, "error": "invalid_tts_speaker"}, status=400)
+                tts_speaker = cand_speaker
+
+            tts_speed: float | None = None
+            if "speed" in tts_raw and tts_raw["speed"] is not None:
+                raw_speed = tts_raw["speed"]
+                if (
+                    isinstance(raw_speed, bool)
+                    or not isinstance(raw_speed, (int, float))
+                    or not math.isfinite(float(raw_speed))
+                ):
+                    return web.json_response({"ok": False, "error": "invalid_tts_speed"}, status=400)
+                tts_speed = clamp_supertonic_speed(float(raw_speed))
+
+            tts_steps: int | None = None
+            if "steps" in tts_raw and tts_raw["steps"] is not None:
+                raw_steps = tts_raw["steps"]
+                if isinstance(raw_steps, bool) or not isinstance(raw_steps, int):
+                    return web.json_response({"ok": False, "error": "invalid_tts_steps"}, status=400)
+                tts_steps = clamp_supertonic_steps(raw_steps)
+
+            if "sample_rate" in tts_raw and tts_raw["sample_rate"] is not None:
+                raw_sr = tts_raw["sample_rate"]
+                if (
+                    isinstance(raw_sr, bool)
+                    or not isinstance(raw_sr, int)
+                    or raw_sr not in _VALID_TTS_SAMPLE_RATES
+                ):
+                    return web.json_response(
+                        {"ok": False, "error": "invalid_tts_sample_rate"}, status=400
+                    )
+                tts_sample_rate = raw_sr
+            else:
+                tts_sample_rate = int(self.tts.sample_rate)
+
+            tts_update = (
+                tts_engine,
+                tts_voice,
+                tts_speaker,
+                tts_speed,
+                tts_steps,
+                tts_sample_rate,
+            )
+
+        if stt_update is not None:
+            stt_engine, stt_model, stt_quant = stt_update
+            effective_model = (
+                "small"
+                if stt_engine == "faster_whisper" and stt_model in {"v2_rnnt", "v2_ctc"}
+                else stt_model
+            )
+            async with self._stt_lock:
+                cur_engine, cur_model, cur_quant = _current_stt_identity(self.stt)
+                cur_key = (cur_engine, cur_model, cur_quant if cur_engine == "gigaam_onnx" else None)
+                next_key = (
+                    stt_engine,
+                    effective_model,
+                    stt_quant if stt_engine == "gigaam_onnx" else None,
+                )
+                if next_key != cur_key:
+                    models_dir = self._models_dir or getattr(self.stt, "_models_dir", None)
+                    self.stt = create_stt_engine(
+                        stt_engine=stt_engine,
+                        stt_model=stt_model,
+                        stt_quantization=stt_quant,
+                        models_dir=models_dir,
+                    )
+                    self._stt_warmed_up = False
+                    logger.info("Hot-reloaded STT engine -> %s", self.stt.name)
+
+        if tts_update is not None:
+            tts_engine, tts_voice, tts_speaker, tts_speed, tts_steps, tts_sample_rate = tts_update
+            async with self._tts_lock:
+                if (
+                    isinstance(self.tts, SupertonicTtsEngine)
+                    and tts_engine == "supertonic"
+                    and tts_sample_rate == self.tts.sample_rate
+                ):
+                    await asyncio.to_thread(
+                        self.tts.update_params,
+                        voice=tts_voice,
+                        speed=tts_speed,
+                        total_steps=tts_steps,
+                    )
+                    logger.info(
+                        "Hot-reloaded Supertonic TTS params in place -> %s (speed=%.2f, steps=%d)",
+                        self.tts.name,
+                        self.tts.speed,
+                        self.tts.total_steps,
+                    )
+                elif (
+                    isinstance(self.tts, SileroTTS)
+                    and tts_engine == "silero"
+                    and tts_sample_rate == self.tts.sample_rate
+                ):
+                    if tts_speaker is not None and tts_speaker != self.tts.speaker:
+                        self.tts.set_speaker(tts_speaker)
+                        logger.info("Hot-reloaded Silero TTS speaker in place -> %s", self.tts.name)
+                elif (
+                    isinstance(self.tts, PiperOnnxTTS)
+                    and tts_engine == "piper"
+                    and tts_sample_rate == self.tts.sample_rate
+                ):
+                    desired_voice = (
+                        tts_speaker
+                        if (tts_speaker is not None and "ru_" in tts_speaker)
+                        else self.tts.speaker
+                    )
+                    if desired_voice != self.tts.speaker:
+                        models_dir = self._models_dir or getattr(self.tts, "_models_dir", None)
+                        self.tts = create_tts_engine(
+                            tts_engine="piper",
+                            tts_speaker=desired_voice,
+                            tts_sample_rate=tts_sample_rate,
+                            models_dir=models_dir,
+                        )
+                        self._tts_warmed_up = False
+                        logger.info("Hot-reloaded Piper TTS engine -> %s", self.tts.name)
+                else:
+                    models_dir = self._models_dir or getattr(self.tts, "_models_dir", None)
+                    if tts_engine == "supertonic":
+                        chosen_speaker = tts_voice or SUPERTONIC_DEFAULT_VOICE
+                    elif tts_engine == "piper":
+                        chosen_speaker = tts_speaker or "ru_RU-dmitri-medium"
+                    else:
+                        chosen_speaker = tts_speaker or "baya"
+                    self.tts = create_tts_engine(
+                        tts_engine=tts_engine,
+                        tts_speaker=chosen_speaker,
+                        tts_sample_rate=tts_sample_rate,
+                        tts_speed=(
+                            tts_speed
+                            if tts_speed is not None
+                            else getattr(self.tts, "speed", SUPERTONIC_DEFAULT_SPEED)
+                        ),
+                        tts_total_steps=(
+                            tts_steps
+                            if tts_steps is not None
+                            else getattr(self.tts, "total_steps", SUPERTONIC_DEFAULT_STEPS)
+                        ),
+                        models_dir=models_dir,
+                    )
+                    self._tts_warmed_up = False
+                    logger.info(
+                        "Hot-reloaded TTS engine -> %s (sample_rate=%d)",
+                        self.tts.name,
+                        self.tts.sample_rate,
+                    )
+
+        payload = self.readiness_payload()
+        return web.json_response(
+            {
+                "ok": True,
+                "stt": payload["stt"],
+                "tts": payload["tts"],
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 def cli() -> None:

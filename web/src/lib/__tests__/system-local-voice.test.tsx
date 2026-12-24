@@ -145,7 +145,7 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
           json: async () => ({
             ok: true,
             settings: parsed,
-            restart_required: true,
+            restart_required: false,
             applied_live: true,
           }),
         };
@@ -266,11 +266,73 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
         },
       });
 
-      expect(container.textContent).toContain(
-        "Сохранено в engram.yaml; параметры VAD применены сразу."
-      );
-      expect(container.textContent).toContain("перезапустите engram-ml-worker");
+      expect(container.textContent).toContain("Сохранено в engram.yaml и применено сразу.");
+      expect(container.textContent).not.toContain("перезапустите engram-ml-worker");
       expect(onRefreshStatus).toHaveBeenCalled();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("shows restart hint and reload_error when ml-worker reload fails", async () => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/api/voice/local-settings" && (!init?.method || init.method === "GET")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({ ok: true, settings: INITIAL_SETTINGS }),
+        };
+      }
+      if (url === "/api/voice/local-settings" && init?.method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            ok: true,
+            settings: INITIAL_SETTINGS,
+            restart_required: true,
+            applied_live: true,
+            reload_error: "ml-worker unreachable",
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ ok: true }),
+      };
+    });
+
+    const { container, cleanup } = renderNode(
+      <SystemView
+        initialSubTab="voice_audio"
+        statusSnap={makeStatus("local")}
+        demoMode={false}
+        isDemoActive={false}
+        token=""
+        authFeedback=""
+        onSaveToken={vi.fn()}
+        onToggleDemo={vi.fn()}
+        onUnauthorized={vi.fn()}
+        onRefreshStatus={vi.fn()}
+      />
+    );
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const saveBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+        (b) => b.textContent?.trim() === "Сохранить"
+      );
+      expect(saveBtn).toBeTruthy();
+      await act(async () => {
+        saveBtn!.click();
+      });
+      expect(container.textContent).toContain("перезапустите engram-ml-worker");
+      expect(container.textContent).toContain("ml-worker unreachable");
     } finally {
       cleanup();
     }

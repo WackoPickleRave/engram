@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{MlWorkerConfig, VoiceConfig};
+use crate::config::{MlWorkerConfig, VoiceConfig, VoiceLocalSettings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,6 +97,13 @@ pub struct MlReadyzResponse {
     pub tts: MlTtsHealth,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct MlConfigReloadResponse {
+    pub ok: bool,
+    pub stt: MlSttHealth,
+    pub tts: MlTtsHealth,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct VadResetOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,6 +135,12 @@ pub trait MlBackend: Send + Sync + 'static {
     async fn stt_transcribe(&self, pcm16: &[u8], sample_rate: u32) -> Result<SttResult>;
     async fn tts_synthesize(&self, text: &str) -> Result<TtsAudio>;
     fn tts_sample_rate(&self) -> u32;
+    async fn reload_config(
+        &self,
+        _settings: &VoiceLocalSettings,
+    ) -> Result<MlConfigReloadResponse> {
+        Err(anyhow!("reload_config not supported by this ML backend"))
+    }
 }
 
 pub struct HttpMlClient {
@@ -153,6 +166,35 @@ impl HttpMlClient {
             ml_timeout: Duration::from_secs_f64(ml_cfg.timeout_sec.max(1.0)),
             tts_sample_rate: AtomicU32::new(voice_cfg.tts_sample_rate),
         })
+    }
+
+    pub async fn reload_config(
+        &self,
+        settings: &VoiceLocalSettings,
+    ) -> Result<MlConfigReloadResponse> {
+        let resp = self
+            .client
+            .post(format!("{}/v1/config/reload", self.base_url))
+            .timeout(self.ml_timeout)
+            .json(&serde_json::json!({
+                "stt": &settings.stt,
+                "tts": &settings.tts,
+            }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "ML worker /v1/config/reload HTTP {status}: {text}"
+            ));
+        }
+        let parsed: MlConfigReloadResponse = resp.json().await?;
+        if parsed.tts.sample_rate > 0 {
+            self.tts_sample_rate
+                .store(parsed.tts.sample_rate, Ordering::Relaxed);
+        }
+        Ok(parsed)
     }
 }
 
@@ -290,6 +332,13 @@ impl MlBackend for HttpMlClient {
     fn tts_sample_rate(&self) -> u32 {
         self.tts_sample_rate.load(Ordering::Relaxed)
     }
+
+    async fn reload_config(
+        &self,
+        settings: &VoiceLocalSettings,
+    ) -> Result<MlConfigReloadResponse> {
+        HttpMlClient::reload_config(self, settings).await
+    }
 }
 
 /// Deterministic in-memory mock ML backend for `ENGRAM_ML_MOCK=1` and tests.
@@ -321,7 +370,7 @@ pub struct MockMlClient {
     silence_end_ms: f64,
     no_speech_timeout_ms: f64,
     max_utterance_ms: f64,
-    sample_rate: u32,
+    sample_rate: AtomicU32,
     sessions: Mutex<HashMap<String, MockVadSession>>,
 }
 
@@ -333,7 +382,7 @@ impl MockMlClient {
             silence_end_ms: cfg.vad_silence_end_ms as f64,
             no_speech_timeout_ms: cfg.vad_no_speech_timeout_sec * 1000.0,
             max_utterance_ms: cfg.vad_max_utterance_sec * 1000.0,
-            sample_rate: cfg.tts_sample_rate,
+            sample_rate: AtomicU32::new(cfg.tts_sample_rate),
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -377,7 +426,7 @@ impl MlBackend for MockMlClient {
             tts: MlTtsHealth {
                 engine: "mock_tts".to_string(),
                 speaker: "mock".to_string(),
-                sample_rate: self.sample_rate,
+                sample_rate: self.sample_rate.load(Ordering::Relaxed),
                 available: true,
                 detail: "mock".to_string(),
             },
@@ -522,17 +571,69 @@ impl MlBackend for MockMlClient {
     }
 
     async fn tts_synthesize(&self, text: &str) -> Result<TtsAudio> {
-        let samples = ((self.sample_rate as f64) * 0.05) as usize;
+        let sr = self.sample_rate.load(Ordering::Relaxed);
+        let samples = ((sr as f64) * 0.05) as usize;
         let pcm16 = vec![0u8; samples * 2 + (text.len().min(64) * 2)];
         Ok(TtsAudio {
             pcm16,
-            sample_rate: self.sample_rate,
+            sample_rate: sr,
             engine: "mock_tts".to_string(),
             latency_ms: 10.0,
         })
     }
 
     fn tts_sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Relaxed)
+    }
+
+    async fn reload_config(
+        &self,
+        settings: &VoiceLocalSettings,
+    ) -> Result<MlConfigReloadResponse> {
+        let stt_engine = if settings.stt.engine == "gigaam_onnx"
+            && !settings.stt.quantization.is_empty()
+            && settings.stt.quantization != "none"
+        {
+            format!(
+                "{}:{}:{}",
+                settings.stt.engine, settings.stt.model, settings.stt.quantization
+            )
+        } else {
+            format!("{}:{}", settings.stt.engine, settings.stt.model)
+        };
+        let (tts_engine, speaker, detail) = if settings.tts.engine == "supertonic" {
+            (
+                format!("supertonic:{}", settings.tts.voice),
+                settings.tts.voice.clone(),
+                format!(
+                    "ready (voice={}, steps={}, speed={:.2})",
+                    settings.tts.voice, settings.tts.steps, settings.tts.speed
+                ),
+            )
+        } else {
+            (
+                format!("{}:{}", settings.tts.engine, settings.tts.speaker),
+                settings.tts.speaker.clone(),
+                "mock".to_string(),
+            )
+        };
         self.sample_rate
+            .store(settings.tts.sample_rate, Ordering::Relaxed);
+        Ok(MlConfigReloadResponse {
+            ok: true,
+            stt: MlSttHealth {
+                engine: stt_engine,
+                model: settings.stt.model.clone(),
+                available: true,
+                detail: "mock".to_string(),
+            },
+            tts: MlTtsHealth {
+                engine: tts_engine,
+                speaker,
+                sample_rate: settings.tts.sample_rate,
+                available: true,
+                detail,
+            },
+        })
     }
 }

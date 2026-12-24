@@ -383,6 +383,7 @@ export function SystemView({
       settings?: VoiceLocalSettings;
       restart_required?: boolean;
       applied_live?: boolean;
+      reload_error?: string;
       error?: string;
     }>("/api/voice/local-settings", {
       method: "POST",
@@ -402,8 +403,10 @@ export function SystemView({
       }
       setLocalVoiceFeedback(
         res.data.restart_required
-          ? "Сохранено в engram.yaml; параметры VAD применены сразу. Для новых параметров STT/TTS перезапустите engram-ml-worker."
-          : "Сохранено в engram.yaml; параметры VAD применены сразу."
+          ? `Сохранено в engram.yaml; параметры VAD применены сразу. Для новых параметров STT/TTS перезапустите engram-ml-worker.${
+              res.data.reload_error ? ` (${res.data.reload_error})` : ""
+            }`
+          : "Сохранено в engram.yaml и применено сразу."
       );
       onRefreshStatus();
     } else if (!res.unauthorized) {

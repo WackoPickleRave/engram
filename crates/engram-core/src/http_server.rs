@@ -1881,7 +1881,7 @@ async fn handle_voice_local_settings_post(
         }
     }
 
-    let restart_required = current.stt_or_tts_changed(&next);
+    let stt_or_tts_changed = current.stt_or_tts_changed(&next);
     *state.local_voice_settings.write().await = next.clone();
     let applied_live = if let Some(ref f) = fsm {
         f.update_local_voice_settings(&next).await;
@@ -1890,13 +1890,45 @@ async fn handle_voice_local_settings_post(
         false
     };
 
-    Json(json!({
+    let (restart_required, reload_error): (bool, Option<String>) = if stt_or_tts_changed {
+        if let Some(ref f) = fsm {
+            match f.ml_backend().reload_config(&next).await {
+                Ok(rep) => {
+                    state.state_store.update_voice(|v| {
+                        v.stt_engine = rep.stt.engine.clone();
+                        v.stt_available = rep.stt.available;
+                        v.stt_detail = rep.stt.detail.clone();
+                        v.tts_engine = rep.tts.engine.clone();
+                        v.tts_available = rep.tts.available;
+                        v.tts_detail = rep.tts.detail.clone();
+                    });
+                    (false, None)
+                }
+                Err(err) => {
+                    warn!("ML worker hot-reload failed after saving engram.yaml: {err}");
+                    (
+                        true,
+                        Some(crate::state::truncate_utf8_bytes(&err.to_string(), 240)),
+                    )
+                }
+            }
+        } else {
+            (true, Some("ml_worker_not_attached".to_string()))
+        }
+    } else {
+        (false, None)
+    };
+
+    let mut resp = json!({
         "ok": true,
         "settings": next,
         "restart_required": restart_required,
         "applied_live": applied_live,
-    }))
-    .into_response()
+    });
+    if let Some(err) = reload_error {
+        resp["reload_error"] = json!(err);
+    }
+    Json(resp).into_response()
 }
 
 async fn handle_dialogue_settings_get(State(state): State<ServerAppState>) -> Response {
@@ -7252,7 +7284,7 @@ mod tests {
         assert_eq!(fsm.local_voice_settings().await.vad.threshold, 0.65);
         assert_eq!(fsm.local_voice_settings().await.vad.min_speech_ms, 220);
 
-        // 5. STT + TTS update sets restart_required=true and persists to YAML preserving comments/secrets
+        // 5. STT + TTS update hot-reloads ml-worker (restart_required=false), updates StateStore, and persists to YAML
         let stt_tts_resp = router
             .clone()
             .oneshot(
@@ -7274,9 +7306,21 @@ mod tests {
                 .unwrap();
         assert_eq!(stt_tts_json["ok"], true);
         assert_eq!(stt_tts_json["applied_live"], true);
-        assert_eq!(stt_tts_json["restart_required"], true);
+        assert_eq!(stt_tts_json["restart_required"], false);
+        assert!(stt_tts_json.get("reload_error").is_none());
         assert_eq!(stt_tts_json["settings"]["tts"]["voice"], "M2");
         assert_eq!(stt_tts_json["settings"]["tts"]["steps"], 12);
+        let snap = store.snapshot(None, None, false);
+        assert_eq!(snap["voice"]["stt_engine"], "faster_whisper:small");
+        assert_eq!(snap["voice"]["tts_engine"], "supertonic:M2");
+        assert!(snap["voice"]["tts_detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("voice=M2"));
+        assert!(snap["voice"]["tts_detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("steps=12"));
 
         let disk_raw = std::fs::read_to_string(&yaml_path).unwrap();
         assert!(disk_raw.contains("# keep header"));
@@ -7290,6 +7334,89 @@ mod tests {
         assert_eq!(disk_env.get("TTS_SPEED").map(String::as_str), Some("1.25"));
         assert_eq!(disk_env.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("12"));
         assert_eq!(disk_env.get("TTS_SAMPLE_RATE").map(String::as_str), Some("44100"));
+
+        // 6. When ml-worker reload fails, YAML is still saved and response sets restart_required=true + reload_error
+        struct OfflineReloadMl(crate::ml_client::MockMlClient);
+        #[async_trait]
+        impl crate::ml_client::MlBackend for OfflineReloadMl {
+            async fn healthz(&self) -> anyhow::Result<bool> {
+                self.0.healthz().await
+            }
+            async fn readyz(&self) -> anyhow::Result<crate::ml_client::MlReadyzResponse> {
+                self.0.readyz().await
+            }
+            async fn vad_reset(&self, session_id: &str) -> anyhow::Result<()> {
+                self.0.vad_reset(session_id).await
+            }
+            async fn vad_frame(
+                &self,
+                session_id: &str,
+                pcm16: &[u8],
+            ) -> anyhow::Result<crate::ml_client::VadDecision> {
+                self.0.vad_frame(session_id, pcm16).await
+            }
+            async fn stt_transcribe(
+                &self,
+                pcm16: &[u8],
+                sample_rate: u32,
+            ) -> anyhow::Result<crate::ml_client::SttResult> {
+                self.0.stt_transcribe(pcm16, sample_rate).await
+            }
+            async fn tts_synthesize(&self, text: &str) -> anyhow::Result<crate::ml_client::TtsAudio> {
+                self.0.tts_synthesize(text).await
+            }
+            fn tts_sample_rate(&self) -> u32 {
+                self.0.tts_sample_rate()
+            }
+            async fn reload_config(
+                &self,
+                _settings: &VoiceLocalSettings,
+            ) -> anyhow::Result<crate::ml_client::MlConfigReloadResponse> {
+                Err(anyhow::anyhow!("ml-worker offline"))
+            }
+        }
+        let offline_ml = Arc::new(OfflineReloadMl(
+            crate::ml_client::MockMlClient::from_voice_config(&cfg.voice),
+        ));
+        let offline_fsm = DialogueFsm::new(
+            cfg.dialogue.clone(),
+            store.clone(),
+            offline_ml,
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        offline_fsm.configure_voice(cfg.voice.clone()).await;
+        srv.set_dialogue_fsm(offline_fsm).await;
+
+        let err_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"tts":{"voice":"F4"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_resp.status(), StatusCode::OK);
+        let err_json: Value =
+            serde_json::from_slice(&to_bytes(err_resp.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(err_json["ok"], true);
+        assert_eq!(err_json["restart_required"], true);
+        assert_eq!(err_json["reload_error"], "ml-worker offline");
+        let disk_env_after = crate::yaml_config::YamlConfig::load_file(&yaml_path)
+            .unwrap()
+            .to_env_map();
+        assert_eq!(disk_env_after.get("TTS_VOICE").map(String::as_str), Some("F4"));
 
         opencode.stop().await;
     }

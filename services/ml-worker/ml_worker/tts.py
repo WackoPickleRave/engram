@@ -112,6 +112,13 @@ class SileroTTS:
     def sample_rate(self) -> int:
         return self._sample_rate
 
+    def set_speaker(self, speaker: str) -> None:
+        cleaned = speaker.strip()
+        if not cleaned:
+            raise ValueError("Silero speaker must be non-empty")
+        with self._load_lock:
+            self._speaker = cleaned
+
     def is_available(self) -> tuple[bool, str]:
         if importlib.util.find_spec("torch") is None:
             return (
@@ -425,6 +432,35 @@ class SupertonicTtsEngine:
     @property
     def lang(self) -> str:
         return self._lang
+
+    def update_params(
+        self,
+        voice: str | None = None,
+        speed: float | None = None,
+        total_steps: int | None = None,
+    ) -> None:
+        new_voice: str | None = None
+        if voice is not None:
+            cand = voice.strip().upper()
+            if cand not in SUPERTONIC_VOICES:
+                raise ValueError(
+                    f"Unsupported Supertonic voice {voice!r} (expected one of {', '.join(SUPERTONIC_VOICES)})"
+                )
+            new_voice = cand
+        new_speed = clamp_supertonic_speed(speed) if speed is not None else None
+        new_steps = clamp_supertonic_steps(total_steps) if total_steps is not None else None
+
+        with self._load_lock:
+            if new_voice is not None and new_voice != self._voice:
+                if self._tts is not None:
+                    self._voice_style = self._tts.get_voice_style(new_voice)
+                else:
+                    self._voice_style = None
+                self._voice = new_voice
+            if new_speed is not None:
+                self._speed = new_speed
+            if new_steps is not None:
+                self._total_steps = new_steps
 
     def _resolve_model_dir(self) -> Path | None:
         env_dir = os.environ.get("SUPERTONIC_CACHE_DIR", "").strip()

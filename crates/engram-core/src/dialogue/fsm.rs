@@ -1088,6 +1088,10 @@ impl DialogueFsm {
         VoiceLocalSettings::from_voice_config(&vc)
     }
 
+    pub fn ml_backend(&self) -> Arc<dyn MlBackend> {
+        Arc::clone(&self.ml)
+    }
+
     pub async fn update_local_voice_settings(&self, next: &VoiceLocalSettings) -> bool {
         let mut vc = self.voice_config.lock().await;
         let prev = VoiceLocalSettings::from_voice_config(&vc);
