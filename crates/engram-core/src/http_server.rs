@@ -2590,11 +2590,20 @@ async fn handle_dialogue_tts(
         Ok(tts) if !tts.pcm16.is_empty() => {
             let wav = build_wav_from_pcm16(&tts.pcm16, tts.sample_rate);
             let clip_id = state.clips.register_web_wav(wav);
-            Json(json!({
+            let synth_ms = (tts.latency_ms * 10.0).round() / 10.0;
+            let mut resp = Json(json!({
                 "ok": true,
                 "audio_url": format!("/api/dialogue/voice-clip/{clip_id}.wav"),
+                "tts_synth_ms": synth_ms,
             }))
-            .into_response()
+            .into_response();
+            if let Ok(val) = axum::http::HeaderValue::from_str(&format!("{synth_ms:.1}")) {
+                resp.headers_mut().insert(
+                    axum::http::HeaderName::from_static("x-tts-synth-ms"),
+                    val,
+                );
+            }
+            resp
         }
         Ok(_) => (
             StatusCode::UNPROCESSABLE_ENTITY,

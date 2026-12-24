@@ -153,6 +153,7 @@ export function useWebVoiceChat({
   const [isPttPressed, setIsPttPressed] = useState(false);
   const [isTransmitting, setIsTransmitting] = useState(false);
   const [error, setError] = useState("");
+  const [loadingEntryId, setLoadingEntryId] = useState<string | null>(null);
   const [playingEntryId, setPlayingEntryId] = useState<string | null>(null);
 
   // Voice WebSocket & Push-to-Talk refs
@@ -190,6 +191,7 @@ export function useWebVoiceChat({
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const blobUrlRef = useRef<string | null>(null);
   const playbackGenRef = useRef(0);
+  const oneShotAbortRef = useRef<AbortController | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activeOneShotSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const clipUrlCacheRef = useRef<Map<string, string>>(new Map());
@@ -326,6 +328,10 @@ export function useWebVoiceChat({
 
   const stopOneShotPlayback = useCallback(() => {
     playbackGenRef.current += 1;
+    if (oneShotAbortRef.current) {
+      oneShotAbortRef.current.abort();
+      oneShotAbortRef.current = null;
+    }
     const el = audioElRef.current;
     if (el) {
       el.onended = null;
@@ -346,6 +352,7 @@ export function useWebVoiceChat({
       activeOneShotSourceRef.current.disconnect();
       activeOneShotSourceRef.current = null;
     }
+    setLoadingEntryId(null);
     setPlayingEntryId(null);
     setStatus((prev) => (!isCallOpenRef.current && prev === "speaking" ? "idle" : prev));
   }, [revokeBlobUrl]);
@@ -983,14 +990,23 @@ export function useWebVoiceChat({
 
   // One-shot clip playback for the "Озвучить" button on individual chat messages.
   const playClipUrl = useCallback(
-    async (clipUrl: string, entryId?: string | null) => {
-      stopOneShotPlayback();
-      const gen = ++playbackGenRef.current;
+    async (
+      clipUrl: string,
+      entryId?: string | null,
+      opts?: { gen?: number; signal?: AbortSignal }
+    ) => {
+      let gen: number;
+      if (opts?.gen !== undefined) {
+        gen = opts.gen;
+      } else {
+        stopOneShotPlayback();
+        gen = ++playbackGenRef.current;
+      }
       setAudioSessionType("playback");
 
       const headers = buildRequestHeaders({ Accept: "audio/wav" });
-      const res = await fetch(clipUrl, { headers });
-      if (gen !== playbackGenRef.current) return;
+      const res = await fetch(clipUrl, { headers, signal: opts?.signal });
+      if (gen !== playbackGenRef.current || opts?.signal?.aborted) return;
       if (res.status === 401) {
         onUnauthorized?.();
         throw new Error("unauthorized");
@@ -999,7 +1015,7 @@ export function useWebVoiceChat({
         throw new Error(`HTTP ${res.status}`);
       }
       const arrBuf = await res.arrayBuffer();
-      if (gen !== playbackGenRef.current) return;
+      if (gen !== playbackGenRef.current || opts?.signal?.aborted) return;
 
       let primaryErr: unknown = null;
       const el = ensureAudioElement();
@@ -1010,21 +1026,35 @@ export function useWebVoiceChat({
         el.onended = () => {
           if (gen !== playbackGenRef.current) return;
           revokeBlobUrl();
+          setLoadingEntryId(null);
           setPlayingEntryId(null);
           setStatus((prev) => (!isCallOpenRef.current && prev === "speaking" ? "idle" : prev));
         };
         el.onerror = () => {
           if (gen !== playbackGenRef.current) return;
           revokeBlobUrl();
+          setLoadingEntryId(null);
           setPlayingEntryId(null);
           setStatus((prev) => (!isCallOpenRef.current && prev === "speaking" ? "idle" : prev));
         };
         el.src = objectUrl;
         el.currentTime = 0;
-        if (!isCallOpenRef.current) setStatus("speaking");
-        if (entryId) setPlayingEntryId(entryId);
         try {
           await el.play();
+          if (gen !== playbackGenRef.current || opts?.signal?.aborted) {
+            el.onended = null;
+            el.onerror = null;
+            try {
+              el.pause();
+            } catch {
+              // ignore
+            }
+            revokeBlobUrl();
+            return;
+          }
+          if (!isCallOpenRef.current) setStatus("speaking");
+          setLoadingEntryId(null);
+          if (entryId) setPlayingEntryId(entryId);
           return;
         } catch (err) {
           primaryErr = err;
@@ -1043,29 +1073,31 @@ export function useWebVoiceChat({
       if ((ctx.state as string) !== "running") {
         await resumeContextWithTimeout(ctx, 800);
       }
-      if (gen !== playbackGenRef.current) return;
+      if (gen !== playbackGenRef.current || opts?.signal?.aborted) return;
       if ((ctx.state as string) !== "running") {
         throw primaryErr ?? new DOMException("Audio playback blocked", "NotAllowedError");
       }
 
       const audioBuf = await ctx.decodeAudioData(arrBuf.slice(0));
-      if (gen !== playbackGenRef.current) return;
+      if (gen !== playbackGenRef.current || opts?.signal?.aborted) return;
 
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
       src.connect(ctx.destination);
       activeOneShotSourceRef.current = src;
-      if (!isCallOpenRef.current) setStatus("speaking");
-      if (entryId) setPlayingEntryId(entryId);
 
       src.onended = () => {
         if (activeOneShotSourceRef.current === src) {
           activeOneShotSourceRef.current = null;
+          setLoadingEntryId(null);
           setPlayingEntryId(null);
           setStatus((prev) => (!isCallOpenRef.current && prev === "speaking" ? "idle" : prev));
         }
       };
       src.start(0);
+      if (!isCallOpenRef.current) setStatus("speaking");
+      setLoadingEntryId(null);
+      if (entryId) setPlayingEntryId(entryId);
     },
     [ensureAudioContext, ensureAudioElement, onUnauthorized, revokeBlobUrl, stopOneShotPlayback]
   );
@@ -1073,43 +1105,71 @@ export function useWebVoiceChat({
   const speakEntryText = useCallback(
     async (entryId: string, text: string) => {
       if (disabled) return;
-      unlockAudio("playback");
-      if (playingEntryId === entryId) {
+      if (playingEntryId === entryId || loadingEntryId === entryId) {
         stopOneShotPlayback();
         return;
       }
+      unlockAudio("playback");
+      stopOneShotPlayback();
+      const gen = ++playbackGenRef.current;
+      const controller = new AbortController();
+      oneShotAbortRef.current = controller;
       setError("");
+      setLoadingEntryId(entryId);
       try {
         const cached = clipUrlCacheRef.current.get(entryId);
         if (cached) {
           try {
-            await playClipUrl(cached, entryId);
+            await playClipUrl(cached, entryId, { gen, signal: controller.signal });
             return;
           } catch {
+            if (controller.signal.aborted || gen !== playbackGenRef.current) return;
             clipUrlCacheRef.current.delete(entryId);
           }
         }
-        const res = await apiFetch<{ ok?: boolean; audio_url?: string; error?: string }>(
-          "/api/dialogue/tts",
-          {
-            method: "POST",
-            body: { text },
-            onUnauthorized,
-          }
-        );
+        const res = await apiFetch<{
+          ok?: boolean;
+          audio_url?: string;
+          tts_synth_ms?: number;
+          error?: string;
+        }>("/api/dialogue/tts", {
+          method: "POST",
+          body: { text },
+          onUnauthorized,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || gen !== playbackGenRef.current) return;
         if (!res.ok || !res.data?.audio_url) {
+          setLoadingEntryId(null);
           setError(`Не удалось озвучить: ${res.error || "TTS недоступен"}`);
           return;
         }
         clipUrlCacheRef.current.set(entryId, res.data.audio_url);
-        await playClipUrl(res.data.audio_url, entryId);
+        onCompleted?.();
+        await playClipUrl(res.data.audio_url, entryId, { gen, signal: controller.signal });
       } catch (err) {
+        if (controller.signal.aborted || gen !== playbackGenRef.current) return;
+        setLoadingEntryId(null);
+        setPlayingEntryId(null);
         setError(
           `Ошибка воспроизведения: ${err instanceof Error ? err.message : String(err)}`
         );
+      } finally {
+        if (oneShotAbortRef.current === controller) {
+          oneShotAbortRef.current = null;
+        }
       }
     },
-    [disabled, onUnauthorized, playClipUrl, playingEntryId, stopOneShotPlayback, unlockAudio]
+    [
+      disabled,
+      loadingEntryId,
+      onCompleted,
+      onUnauthorized,
+      playClipUrl,
+      playingEntryId,
+      stopOneShotPlayback,
+      unlockAudio,
+    ]
   );
 
   // Unmount-only cleanup (empty deps so toggling call state never triggers teardown).
@@ -1154,6 +1214,7 @@ export function useWebVoiceChat({
     isTransmitting,
     error,
     clearError,
+    loadingEntryId,
     playingEntryId,
     isSupported,
     isSecureContext,

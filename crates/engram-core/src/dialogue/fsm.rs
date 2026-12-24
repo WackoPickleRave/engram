@@ -4052,7 +4052,17 @@ impl DialogueFsm {
         }
         // Cap single-clip synthesis length so very long code-heavy replies stay snappy.
         let capped: String = spoken.chars().take(1800).collect();
-        self.ml.tts_synthesize(&capped).await
+        let tts_audio = self.ml.tts_synthesize(&capped).await?;
+        self.state_store
+            .record_tts_chunk_latency(tts_audio.latency_ms);
+        info!(
+            chunk_ms = format_args!("{:.1}", tts_audio.latency_ms),
+            bytes = tts_audio.pcm16.len(),
+            chars = capped.chars().count(),
+            engine = %tts_audio.engine,
+            "Web TTS synthesized"
+        );
+        Ok(tts_audio)
     }
 
     /// Submit a Push-to-Talk message from the Web UI into the active OpenCode dialogue session
@@ -4988,6 +4998,13 @@ impl DialogueFsm {
 
     async fn synthesize_with_metrics(&self, phrase: &str) -> anyhow::Result<crate::ml_client::TtsAudio> {
         let tts_audio = self.ml.tts_synthesize(phrase).await?;
+        info!(
+            chunk_ms = format_args!("{:.1}", tts_audio.latency_ms),
+            bytes = tts_audio.pcm16.len(),
+            chars = phrase.chars().count(),
+            engine = %tts_audio.engine,
+            "TTS chunk synthesized"
+        );
         let mut g = self.inner.lock().await;
         if !g.first_audio_seen {
             g.first_audio_seen = true;
@@ -5002,6 +5019,9 @@ impl DialogueFsm {
                 Some(tts_audio.latency_ms),
                 Some(total_ms),
             );
+        } else {
+            self.state_store
+                .record_tts_chunk_latency(tts_audio.latency_ms);
         }
         Ok(tts_audio)
     }
@@ -5520,7 +5540,17 @@ impl DialogueFsm {
         }
 
         let tts_audio = match self.ml.tts_synthesize(&tts_text).await {
-            Ok(a) => a,
+            Ok(a) => {
+                self.state_store.record_tts_chunk_latency(a.latency_ms);
+                info!(
+                    chunk_ms = format_args!("{:.1}", a.latency_ms),
+                    bytes = a.pcm16.len(),
+                    chars = tts_text.chars().count(),
+                    engine = %a.engine,
+                    "One-shot TTS synthesized"
+                );
+                a
+            }
             Err(err) => {
                 warn!("speak_one_shot TTS failed: {err}");
                 let should_idle = {
@@ -8477,7 +8507,14 @@ mod tests {
         let snap1 = store.snapshot(None, None, false);
         assert_eq!(snap1["dialogue"]["latencies"]["stt_ms"], 728.4);
         assert_eq!(snap1["dialogue"]["latencies"]["llm_first_token_ms"], 3138.4);
+        assert_eq!(snap1["dialogue"]["latencies"]["tts_chunk_ms"], 438.4);
         assert_eq!(snap1["dialogue"]["latencies"]["total_ms"], 4874.0);
+
+        // Subsequent TTS chunk updates tts_chunk_ms while preserving turn fields
+        store.record_tts_chunk_latency(215.67);
+        let snap_chunk = store.snapshot(None, None, false);
+        assert_eq!(snap_chunk["dialogue"]["latencies"]["tts_chunk_ms"], 215.7);
+        assert_eq!(snap_chunk["dialogue"]["latencies"]["tts_first_audio_ms"], 438.4);
 
         // Realtime turn replaces total_ms and clears stale local STT/LLM/TTS fields
         store.set_turn_latencies(None, None, None, Some(1120.6));
@@ -8485,6 +8522,7 @@ mod tests {
         assert!(snap2["dialogue"]["latencies"]["stt_ms"].is_null());
         assert!(snap2["dialogue"]["latencies"]["llm_first_token_ms"].is_null());
         assert!(snap2["dialogue"]["latencies"]["tts_first_audio_ms"].is_null());
+        assert!(snap2["dialogue"]["latencies"]["tts_chunk_ms"].is_null());
         assert_eq!(snap2["dialogue"]["latencies"]["total_ms"], 1120.6);
     }
 

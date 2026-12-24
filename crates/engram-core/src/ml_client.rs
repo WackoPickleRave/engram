@@ -313,14 +313,10 @@ impl MlBackend for HttpMlClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("ml-worker")
             .to_string();
-        let latency_ms = resp
-            .headers()
-            .get("x-latency-ms")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<f64>().ok())
-            .unwrap_or_else(|| started.elapsed().as_secs_f64() * 1000.0);
         self.tts_sample_rate.store(sample_rate, Ordering::Relaxed);
         let pcm16 = resp.bytes().await?.to_vec();
+        // Wall-clock delay from sending the chunk to TTS until synthesized bytes arrive.
+        let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(TtsAudio {
             pcm16,
             sample_rate,

@@ -163,6 +163,8 @@ pub struct LatencyMetrics {
     pub stt_ms: Option<f64>,
     pub llm_first_token_ms: Option<f64>,
     pub tts_first_audio_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_chunk_ms: Option<f64>,
     pub total_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_ms: Option<f64>,
@@ -1454,8 +1456,17 @@ impl StateStore {
         g.latencies.stt_ms = stt_ms.map(round1);
         g.latencies.llm_first_token_ms = llm_first_token_ms.map(round1);
         g.latencies.tts_first_audio_ms = tts_first_audio_ms.map(round1);
+        g.latencies.tts_chunk_ms = tts_first_audio_ms.map(round1);
         g.latencies.total_ms = total_ms.map(round1);
         g.latencies.delegation_ms = None;
+        g.latencies.updated_at = Some(iso_utc(None));
+    }
+
+    /// Record wall-clock latency for the most recent synthesized TTS chunk.
+    pub fn record_tts_chunk_latency(&self, chunk_ms: f64) {
+        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+        let mut g = self.inner.write().unwrap();
+        g.latencies.tts_chunk_ms = Some(round1(chunk_ms));
         g.latencies.updated_at = Some(iso_utc(None));
     }
 
@@ -1467,6 +1478,7 @@ impl StateStore {
         g.latencies.stt_ms = None;
         g.latencies.llm_first_token_ms = None;
         g.latencies.tts_first_audio_ms = None;
+        g.latencies.tts_chunk_ms = None;
         g.latencies.total_ms = total_ms.map(round1);
         g.latencies.delegation_ms = delegation_ms.map(round1);
         g.latencies.updated_at = Some(iso_utc(None));
@@ -1480,6 +1492,7 @@ impl StateStore {
         g.latencies.stt_ms = None;
         g.latencies.llm_first_token_ms = None;
         g.latencies.tts_first_audio_ms = None;
+        g.latencies.tts_chunk_ms = None;
         g.latencies.delegation_ms = Some(round1(delegation_ms));
         g.latencies.updated_at = Some(iso_utc(None));
     }
@@ -2295,6 +2308,7 @@ impl StateStore {
                     stt_ms: Some(385.0),
                     llm_first_token_ms: Some(940.0),
                     tts_first_audio_ms: Some(260.0),
+                    tts_chunk_ms: Some(260.0),
                     total_ms: Some(2285.0),
                     delegation_ms: None,
                     updated_at: Some(iso_utc(Some(now - ChronoDuration::seconds(15)))),

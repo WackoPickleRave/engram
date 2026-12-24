@@ -199,6 +199,7 @@ export interface StatusSnapshot {
       llm_first_token_ms?: number | null;
       delegation_ms?: number | null;
       tts_first_audio_ms?: number | null;
+      tts_chunk_ms?: number | null;
       total_ms?: number | null;
       updated_at?: string | null;
     };

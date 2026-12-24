@@ -48,6 +48,33 @@ function VolumeSvg({ muted = false, size = 15 }: { muted?: boolean; size?: numbe
   );
 }
 
+function SpinnerSvg({ size = 12 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2.5}
+      strokeLinecap="round"
+      className="animate-spin"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="9" opacity={0.25} />
+      <path d="M21 12a9 9 0 0 0-9-9" />
+    </svg>
+  );
+}
+
+function StopSvg({ size = 12 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <rect x="6" y="6" width="12" height="12" rx="2" />
+    </svg>
+  );
+}
+
 export function ConsoleView({
   statusSnap,
   ledPanel,
@@ -396,6 +423,7 @@ export function ConsoleView({
   const currentVolume = typeof media?.volume === "number" ? media.volume : null;
 
   const latencies = statusSnap?.dialogue?.latencies;
+  const ttsChunkMs = latencies?.tts_chunk_ms ?? latencies?.tts_first_audio_ms;
   const totalMs = latencies?.total_ms;
   const totalLabel =
     typeof totalMs === "number" ? `${(totalMs / 1000).toFixed(2)} с` : "—";
@@ -723,10 +751,10 @@ export function ConsoleView({
                 }
               />
               <Metric
-                label="TTS"
+                label="TTS (кусок)"
                 value={
-                  typeof latencies?.tts_first_audio_ms === "number"
-                    ? `${Math.round(latencies.tts_first_audio_ms)} мс`
+                  typeof ttsChunkMs === "number"
+                    ? `${Math.round(ttsChunkMs)} мс`
                     : "—"
                 }
               />
@@ -735,7 +763,7 @@ export function ConsoleView({
               {statusSnap?.voice?.pipeline_mode === "realtime" &&
               typeof latencies?.stt_ms !== "number" &&
               typeof latencies?.llm_first_token_ms !== "number" &&
-              typeof latencies?.tts_first_audio_ms !== "number" ? (
+              typeof ttsChunkMs !== "number" ? (
                 <>
                   Qwen Omni Realtime · WebSocket: {statusSnap?.voice?.realtime_status || "inactive"}
                   {statusSnap?.voice?.realtime_voice
@@ -1162,32 +1190,46 @@ export function ConsoleView({
                                   Ответ прерван
                                 </span>
                               )}
-                              {!isUser && !isSystem && !isDemoActive && entry.text.trim().length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => void webVoice.speakEntryText(entry.id, entry.text)}
-                                  title={
-                                    webVoice.playingEntryId === entry.id
-                                      ? "Остановить озвучку"
-                                      : "Прослушать на этом устройстве"
-                                  }
-                                  aria-label="Прослушать на этом устройстве"
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[10px] transition-colors hover:bg-white/10 hover:text-[var(--screen-ink)]"
-                                  style={{
-                                    color:
-                                      webVoice.playingEntryId === entry.id
-                                        ? "var(--screen-orange)"
-                                        : undefined,
-                                  }}
-                                >
-                                  <VolumeSvg size={12} />
-                                  <span>
-                                    {webVoice.playingEntryId === entry.id
-                                      ? "Стоп"
-                                      : "Озвучить"}
-                                  </span>
-                                </button>
-                              )}
+                              {!isUser && !isSystem && !isDemoActive && entry.text.trim().length > 0 && (() => {
+                                const isEntryLoading = webVoice.loadingEntryId === entry.id;
+                                const isEntryPlaying = webVoice.playingEntryId === entry.id;
+                                const label = isEntryLoading
+                                  ? "Отменить подготовку озвучки"
+                                  : isEntryPlaying
+                                    ? "Остановить озвучку"
+                                    : "Прослушать на этом устройстве";
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => void webVoice.speakEntryText(entry.id, entry.text)}
+                                    title={label}
+                                    aria-label={label}
+                                    aria-busy={isEntryLoading || undefined}
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[10px] transition-colors hover:bg-white/10 hover:text-[var(--screen-ink)]"
+                                    style={{
+                                      color:
+                                        isEntryLoading || isEntryPlaying
+                                          ? "var(--screen-orange)"
+                                          : undefined,
+                                    }}
+                                  >
+                                    {isEntryLoading ? (
+                                      <SpinnerSvg size={12} />
+                                    ) : isEntryPlaying ? (
+                                      <StopSvg size={12} />
+                                    ) : (
+                                      <VolumeSvg size={12} />
+                                    )}
+                                    <span>
+                                      {isEntryLoading
+                                        ? "Подготовка…"
+                                        : isEntryPlaying
+                                          ? "Стоп"
+                                          : "Озвучить"}
+                                    </span>
+                                  </button>
+                                );
+                              })()}
                             </div>
                           </div>
                         </div>
@@ -1497,13 +1539,17 @@ export function ConsoleView({
                   onSubmit={(e) => void handleChatSubmit(e)}
                   className="flex items-stretch gap-1.5 sm:gap-2"
                 >
-                  {webVoice.playingEntryId ? (
+                  {webVoice.playingEntryId || webVoice.loadingEntryId ? (
                     <Button
                       type="button"
                       variant="secondary"
                       size="s"
                       onClick={webVoice.stopPlayback}
-                      aria-label="Остановить озвучку"
+                      aria-label={
+                        webVoice.loadingEntryId
+                          ? "Отменить подготовку озвучки"
+                          : "Остановить озвучку"
+                      }
                       style={{ height: "auto" }}
                       className="shrink-0 min-h-[38px] sm:min-h-[40px]"
                     >
