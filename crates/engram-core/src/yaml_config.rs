@@ -1827,7 +1827,7 @@ voice:
   pipeline_mode: "realtime"
   realtime:
     voice: "Tina"
-    output_gain: 3.5
+    output_gain: 3.0
 "#,
         )
         .unwrap();

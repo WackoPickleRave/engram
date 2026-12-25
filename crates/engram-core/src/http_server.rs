@@ -7773,14 +7773,14 @@ voice:
   pipeline_mode: "realtime"
   realtime:
     api_key: "sk-never-leak-gain"
-    output_gain: 3.5
+    output_gain: 3.0
 "#,
         )
         .unwrap();
 
         let mut cfg = AppConfig::default();
         cfg.server.admin_token = crate::config::SecretString::secret("adm-gain-token");
-        cfg.voice.realtime_output_gain = 3.5;
+        cfg.voice.realtime_output_gain = 3.0;
 
         let store = StateStore::new(false);
         let srv = EngramHttpServer::new(cfg.clone(), store.clone());
@@ -7828,7 +7828,7 @@ voice:
         assert!(!String::from_utf8_lossy(&get_bytes).contains("sk-never-leak-gain"));
         let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
         assert_eq!(get_json["ok"], true);
-        assert_eq!(get_json["output_gain"], 3.5);
+        assert_eq!(get_json["output_gain"], 3.0);
         assert_eq!(get_json["min"], 0.5);
         assert_eq!(get_json["max"], 10.0);
 

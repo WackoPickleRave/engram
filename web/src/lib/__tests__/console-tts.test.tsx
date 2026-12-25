@@ -682,13 +682,13 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
     });
 
     try {
-      rerenderWithOutputGain(3.5);
+      rerenderWithOutputGain(3.0);
       const getMsgTtsBtn = () =>
         Array.from(container.querySelectorAll('[role="log"] button')).find((b) =>
           /Озвучить|Подготовка…|Стоп/.test(b.textContent || "")
         ) as HTMLButtonElement;
 
-      // 1st click at 3.5x -> synthesizes clip #1
+      // 1st click at 3.0x -> synthesizes clip #1
       act(() => {
         getMsgTtsBtn().click();
       });
@@ -699,7 +699,7 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
       });
       await flushMicrotasks(8);
 
-      // 2nd click at same 3.5x -> reuses cached clip #1
+      // 2nd click at same 3.0x -> reuses cached clip #1
       act(() => {
         getMsgTtsBtn().click();
       });

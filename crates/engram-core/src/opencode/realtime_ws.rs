@@ -119,10 +119,10 @@ pub fn apply_output_gain_24k(pcm16_24k: &[u8], output_gain: f32) -> (Vec<u8>, u1
     (i16_to_pcm16_le_bytes(&samples), raw_peak)
 }
 
-/// Map `voice.realtime.output_gain` (`0.5..=10.0`, default `3.5`) onto a soft-limited local TTS
-/// gain multiplier where `3.5` equals `1.0×` unity (`0.5` -> `~0.14×`, `10.0` -> `~2.86×`).
+/// Map `voice.realtime.output_gain` (`0.5..=10.0`, default `3.0`) onto a soft-limited local TTS
+/// gain multiplier where `3.0` equals `1.0×` unity (`0.5` -> `~0.17×`, `10.0` -> `~3.33×`).
 ///
-/// shortcut: reuses `voice.realtime.output_gain` scaled around 3.5x unity for local TTS; split into a separate `voice.tts.output_gain` key if users need independent Realtime vs local TTS gain
+/// shortcut: reuses `voice.realtime.output_gain` scaled around 3.0x unity for local TTS; split into a separate `voice.tts.output_gain` key if users need independent Realtime vs local TTS gain
 pub fn local_tts_gain_from_output_gain(output_gain: f32) -> f32 {
     let sanitized = crate::config::sanitize_realtime_output_gain(f64::from(output_gain));
     sanitized / crate::config::DEFAULT_REALTIME_OUTPUT_GAIN
@@ -161,7 +161,7 @@ pub fn active_speech_rms(pcm16: &[u8]) -> Option<f64> {
 }
 
 /// Normalize local TTS active-speech RMS toward `-18.0 dBFS` (capped at `+9.0 dB` boost /
-/// `-6.0 dB` attenuation), then apply the user's `output_gain` trim (`3.5` = `0 dB` unity)
+/// `-6.0 dB` attenuation), then apply the user's `output_gain` trim (`3.0` = `0 dB` unity)
 /// through the `0.90` soft-knee limiter.
 ///
 /// shortcut: per-chunk active-speech RMS normalization without cross-chunk envelope smoothing; add leaky-integrator cross-chunk AGC if multi-sentence local TTS shows audible level jumps
@@ -449,7 +449,7 @@ impl Default for RealtimeWsConfig {
             input_gain: 3.0,
             agc_max_gain: 48.0,
             noise_gate_peak: DEFAULT_NOISE_GATE_PEAK,
-            output_gain: 3.5,
+            output_gain: crate::config::DEFAULT_REALTIME_OUTPUT_GAIN,
             connect_timeout: DEFAULT_WS_CONNECT_TIMEOUT,
         }
     }
@@ -1576,10 +1576,10 @@ mod tests {
 
     #[test]
     fn test_local_tts_gain_mapping_and_soft_limiter_prevent_harsh_clipping() {
-        assert!((local_tts_gain_from_output_gain(3.5) - 1.0).abs() < 1e-6);
-        assert!((local_tts_gain_from_output_gain(0.5) - (0.5 / 3.5)).abs() < 1e-6);
-        assert!((local_tts_gain_from_output_gain(10.0) - (10.0 / 3.5)).abs() < 1e-6);
-        // Non-finite falls back to default 3.5 -> unity 1.0x
+        assert!((local_tts_gain_from_output_gain(3.0) - 1.0).abs() < 1e-6);
+        assert!((local_tts_gain_from_output_gain(0.5) - (0.5 / 3.0)).abs() < 1e-6);
+        assert!((local_tts_gain_from_output_gain(10.0) - (10.0 / 3.0)).abs() < 1e-6);
+        // Non-finite falls back to default 3.0 -> unity 1.0x
         assert!((local_tts_gain_from_output_gain(f32::NAN) - 1.0).abs() < 1e-6);
 
         let raw_samples = [0_i16, 10_000, -10_000, 20_000, -20_000];
@@ -1587,7 +1587,7 @@ mod tests {
 
         // Unity leaves PCM bytes bit-exact
         let mut unity = raw_bytes.clone();
-        apply_pcm16_soft_gain_in_place(&mut unity, local_tts_gain_from_output_gain(3.5));
+        apply_pcm16_soft_gain_in_place(&mut unity, local_tts_gain_from_output_gain(3.0));
         assert_eq!(unity, raw_bytes);
 
         // Attenuation at 0.5x scales down linearly
@@ -1595,10 +1595,10 @@ mod tests {
         apply_pcm16_soft_gain_in_place(&mut quiet, local_tts_gain_from_output_gain(0.5));
         let quiet_i16 = pcm16_le_bytes_to_i16(&quiet);
         assert_eq!(quiet_i16[0], 0);
-        assert!((1_380..=1_480).contains(&quiet_i16[1]));
+        assert!((1_620..=1_720).contains(&quiet_i16[1]));
         assert_eq!(quiet_i16[2], -quiet_i16[1]);
 
-        // Boost at 10.0x (~2.86x) raises mid-level signal cleanly and preserves ordering
+        // Boost at 10.0x (~3.33x) raises mid-level signal cleanly and preserves ordering
         // without hard-clipping 20k into flat 32767 alongside 10k.
         let mut loud = raw_bytes.clone();
         apply_pcm16_soft_gain_in_place(&mut loud, local_tts_gain_from_output_gain(10.0));
@@ -1622,7 +1622,7 @@ mod tests {
                 .unwrap_or(0)
         };
 
-        // 1. Raw quiet speech (~-25.8 dBFS active RMS) surrounded by silence boosts to ~-18.0 dBFS at unity (3.5)
+        // 1. Raw quiet speech (~-25.8 dBFS active RMS) surrounded by silence boosts to ~-18.0 dBFS at unity (3.0)
         let mut speech_samples = vec![0_i16; 480]; // 20 ms leading silence
         for i in 0..2400 {
             let s = ((i as f64 * 0.17).sin() * 2376.0).round() as i16; // sine peak 2376 -> RMS ≈ -25.8 dBFS
@@ -1633,7 +1633,7 @@ mod tests {
         assert!((rms_dbfs(&raw_speech) - (-25.8)).abs() < 0.6);
 
         let mut unity = raw_speech.clone();
-        normalize_local_tts_pcm16_in_place(&mut unity, 3.5);
+        normalize_local_tts_pcm16_in_place(&mut unity, 3.0);
         let unity_db = rms_dbfs(&unity);
         assert!(
             (-18.5..=-17.5).contains(&unity_db),
@@ -1662,7 +1662,7 @@ mod tests {
 
         // 3. All-silent, sub-gate noise, and empty chunks pass through safely without NaN/Inf/pumping
         let mut empty: Vec<u8> = Vec::new();
-        normalize_local_tts_pcm16_in_place(&mut empty, 3.5);
+        normalize_local_tts_pcm16_in_place(&mut empty, 3.0);
         assert!(empty.is_empty());
 
         let mut silent = vec![0_u8; 480];
@@ -1671,7 +1671,7 @@ mod tests {
 
         let sub_gate_raw = i16_to_pcm16_le_bytes(&[80, -80, 120, -120, 0, 50]);
         let mut sub_gate = sub_gate_raw.clone();
-        normalize_local_tts_pcm16_in_place(&mut sub_gate, 3.5);
+        normalize_local_tts_pcm16_in_place(&mut sub_gate, 3.0);
         assert_eq!(sub_gate, sub_gate_raw, "sub-gate floor must not be auto-boosted");
 
         // 4. Short quiet chunk caps auto-boost at +9.0 dB so noise is never over-pumped
@@ -1681,7 +1681,7 @@ mod tests {
         let short_raw = i16_to_pcm16_le_bytes(&short_quiet_samples);
         let raw_short_rms = active_speech_rms(&short_raw).unwrap();
         let mut short_norm = short_raw.clone();
-        normalize_local_tts_pcm16_in_place(&mut short_norm, 3.5);
+        normalize_local_tts_pcm16_in_place(&mut short_norm, 3.0);
         let norm_short_rms = active_speech_rms(&short_norm).unwrap();
         let boost_db = 20.0 * (norm_short_rms / raw_short_rms).log10();
         assert!(

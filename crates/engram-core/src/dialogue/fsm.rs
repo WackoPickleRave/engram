@@ -8821,8 +8821,8 @@ mod tests {
                 .unwrap_or(0)
         };
 
-        // Default 3.5 -> active-speech RMS normalized to ~-18 dBFS (~5800 peak for sine)
-        fsm.set_realtime_output_gain(3.5).await;
+        // Default 3.0 -> active-speech RMS normalized to ~-18 dBFS (~5800 peak for sine)
+        fsm.set_realtime_output_gain(3.0).await;
         let web_unity = fsm.synthesize_web_tts("Тест").await.unwrap();
         let stream_unity = fsm.synthesize_with_metrics("Тест").await.unwrap();
         let unity_rms_db =
@@ -8835,14 +8835,14 @@ mod tests {
         );
         assert_eq!(peak_of(&web_unity.pcm16), peak_of(&stream_unity.pcm16));
 
-        // Minimum 0.5 -> ~0.143x attenuation relative to normalized unity
+        // Minimum 0.5 -> ~0.167x attenuation relative to normalized unity
         fsm.set_realtime_output_gain(0.5).await;
         let web_quiet = fsm.synthesize_web_tts("Тест").await.unwrap();
         let stream_quiet = fsm.synthesize_with_metrics("Тест").await.unwrap();
         assert!(peak_of(&web_quiet.pcm16) > 0 && peak_of(&web_quiet.pcm16) < peak_of(&web_unity.pcm16) / 4);
         assert_eq!(peak_of(&web_quiet.pcm16), peak_of(&stream_quiet.pcm16));
 
-        // Maximum 10.0 -> ~2.857x boost above normalized unity with soft tanh ceiling (< full-scale)
+        // Maximum 10.0 -> ~3.333x boost above normalized unity with soft tanh ceiling (< full-scale)
         fsm.set_realtime_output_gain(10.0).await;
         let web_loud = fsm.synthesize_web_tts("Тест").await.unwrap();
         let stream_loud = fsm.synthesize_with_metrics("Тест").await.unwrap();

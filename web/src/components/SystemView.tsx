@@ -336,11 +336,11 @@ export function SystemView({
   const [opencodeFeedback, setOpencodeFeedback] = useState("");
   const [opencodeErr, setOpencodeErr] = useState("");
   const [voiceFeedback, setVoiceFeedback] = useState("");
-  const [outputGain, setOutputGain] = useState(3.5);
+  const [outputGain, setOutputGain] = useState(3.0);
   const [outputGainFeedback, setOutputGainFeedback] = useState("");
   const [outputGainFeedbackError, setOutputGainFeedbackError] = useState(false);
   const outputGainDraggingRef = useRef(false);
-  const lastSavedOutputGainRef = useRef(3.5);
+  const lastSavedOutputGainRef = useRef(3.0);
   const outputGainInFlightRef = useRef(false);
   const pendingOutputGainRef = useRef<number | null>(null);
 
@@ -1221,7 +1221,7 @@ export function SystemView({
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-3)]">
                 <span>
                   Усиление голоса (Realtime ×{outputGain.toFixed(1)}, локальный TTS ×
-                  {(outputGain / 3.5).toFixed(2)}) · мягкий лимитер
+                  {(outputGain / 3.0).toFixed(2)}) · мягкий лимитер
                 </span>
                 {outputGainFeedback && (
                   <span

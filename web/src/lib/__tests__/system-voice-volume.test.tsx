@@ -213,7 +213,7 @@ describe("SystemView voice volume (voice.realtime.output_gain)", () => {
           ok: true,
           status: 200,
           headers: new Headers({ "content-type": "application/json" }),
-          json: async () => ({ ok: true, output_gain: 3.5 }),
+          json: async () => ({ ok: true, output_gain: 3.0 }),
         };
       }
       if (url === "/api/voice/output-gain" && init?.method === "POST") {
@@ -254,7 +254,7 @@ describe("SystemView voice volume (voice.realtime.output_gain)", () => {
       const volumeSlider = container.querySelector<HTMLElement>(
         '[role="slider"][aria-label="Громкость голоса"]'
       )!;
-      expect(volumeSlider.getAttribute("aria-valuenow")).toBe("3.5");
+      expect(volumeSlider.getAttribute("aria-valuenow")).toBe("3");
 
       await act(async () => {
         volumeSlider.dispatchEvent(
@@ -263,7 +263,7 @@ describe("SystemView voice volume (voice.realtime.output_gain)", () => {
         await Promise.resolve();
       });
 
-      expect(volumeSlider.getAttribute("aria-valuenow")).toBe("3.5");
+      expect(volumeSlider.getAttribute("aria-valuenow")).toBe("3");
       expect(container.textContent).toContain("yaml_write_failed");
     } finally {
       cleanup();
@@ -280,7 +280,7 @@ describe("SystemView voice volume (voice.realtime.output_gain)", () => {
           ok: true,
           status: 200,
           headers: new Headers({ "content-type": "application/json" }),
-          json: async () => ({ ok: true, output_gain: 3.5, min: 0.5, max: 10.0 }),
+          json: async () => ({ ok: true, output_gain: 3.0, min: 0.5, max: 10.0 }),
         };
       }
       if (url === "/api/voice/output-gain" && init?.method === "POST") {
@@ -345,7 +345,7 @@ describe("SystemView voice volume (voice.realtime.output_gain)", () => {
           toJSON: () => {},
         }) as DOMRect;
 
-      // Drag from 3.5 -> 7.0 via pointerdown + pointermove + pointerup
+      // Drag from 3.0 -> 7.0 via pointerdown + pointermove + pointerup
       await act(async () => {
         volumeSlider.dispatchEvent(
           new MouseEvent("pointerdown", { bubbles: true, clientX: 60 })
@@ -362,7 +362,7 @@ describe("SystemView voice volume (voice.realtime.output_gain)", () => {
 
       expect(postedValues).toEqual([7.0]);
       expect(volumeSlider.getAttribute("aria-valuenow")).toBe("7");
-      expect(container.textContent).toContain("локальный TTS ×2.00");
+      expect(container.textContent).toContain("локальный TTS ×2.33");
 
       // While first POST (7.0) is still in flight, rapidly step to 7.1 then 7.2 via keyboard
       await act(async () => {
