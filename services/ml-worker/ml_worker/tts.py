@@ -331,6 +331,41 @@ def clamp_supertonic_steps(total_steps: int) -> int:
     return max(SUPERTONIC_MIN_STEPS, min(SUPERTONIC_MAX_STEPS, int(total_steps)))
 
 
+def trim_silence_f32(
+    pcm: np.ndarray,
+    sample_rate: int,
+    threshold: float = 0.008,
+    lead_pad_ms: float = 20.0,
+    trail_pad_ms: float = 40.0,
+    fade_ms: float = 5.0,
+) -> np.ndarray:
+    """Trim leading and trailing silence from a float32 waveform with short edge pads and fades."""
+    arr = np.asarray(pcm, dtype=np.float32)
+    if arr.ndim != 1:
+        arr = arr.reshape(-1)
+    if arr.size == 0 or sample_rate <= 0:
+        return arr
+
+    audible = np.flatnonzero(np.abs(arr) > threshold)
+    if audible.size == 0:
+        return arr
+
+    lead_samples = max(0, int(round(sample_rate * lead_pad_ms / 1000.0)))
+    trail_samples = max(0, int(round(sample_rate * trail_pad_ms / 1000.0)))
+    start = max(0, int(audible[0]) - lead_samples)
+    end = min(arr.size, int(audible[-1]) + 1 + trail_samples)
+
+    trimmed = arr[start:end].copy()
+    fade_samples = min(max(0, int(round(sample_rate * fade_ms / 1000.0))), trimmed.size // 2)
+    if fade_samples > 0:
+        ramp = np.linspace(0.0, 1.0, fade_samples, endpoint=False, dtype=np.float32)
+        if start > 0:
+            trimmed[:fade_samples] *= ramp
+        if end < arr.size:
+            trimmed[-fade_samples:] *= ramp[::-1]
+    return trimmed
+
+
 def _float32_to_pcm16(wav: np.ndarray, *, src_rate: int, dst_rate: int) -> bytes:
     """Convert mono float32 waveform (shape `(1, N)` or `(N,)`) to target-rate PCM16 LE bytes."""
     arr = np.asarray(wav, dtype=np.float32)
@@ -564,6 +599,7 @@ class SupertonicTtsEngine:
             lang=self._lang,
         )
         src_sr = int(getattr(tts, "sample_rate", SUPERTONIC_NATIVE_SAMPLE_RATE))
+        wav = trim_silence_f32(wav, src_sr)
         pcm = _float32_to_pcm16(wav, src_rate=src_sr, dst_rate=self._sample_rate)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return TTSAudio(

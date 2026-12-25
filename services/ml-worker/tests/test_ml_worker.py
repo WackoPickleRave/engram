@@ -21,6 +21,7 @@ from ml_worker.tts import (
     TTSAudio,
     create_tts_engine,
     resolve_tts_num_threads,
+    trim_silence_f32,
 )
 from ml_worker.vad import FRAME_BYTES, SAMPLE_RATE, SileroVADEngine
 
@@ -565,6 +566,35 @@ def test_supertonic_resample_44100_to_24000_pcm16_and_empty_text() -> None:
     native_audio = tts_native.synthesize_sync("Тест")
     assert native_audio.sample_rate == 44100
     assert len(native_audio.pcm16) == 4410 * 2
+
+
+def test_trim_silence_f32_trims_lead_and_trail_and_keeps_all_silent() -> None:
+    sr = 24000
+    pad_300ms = np.zeros(int(sr * 0.300), dtype=np.float32)
+    tone_len = int(sr * 0.100)
+    t = np.arange(tone_len, dtype=np.float32) / float(sr)
+    tone = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    clip = np.concatenate([pad_300ms, tone, pad_300ms])
+
+    trimmed = trim_silence_f32(clip, sr, threshold=0.008, lead_pad_ms=20.0, trail_pad_ms=40.0, fade_ms=5.0)
+    audible = np.flatnonzero(np.abs(trimmed) > 0.008)
+    assert audible.size > 0
+    lead_ms = audible[0] * 1000.0 / sr
+    trail_ms = (trimmed.size - 1 - audible[-1]) * 1000.0 / sr
+    assert lead_ms == pytest.approx(20.0, abs=1.0)
+    assert trail_ms == pytest.approx(40.0, abs=1.0)
+    assert trimmed[0] == pytest.approx(0.0)
+    assert trimmed[-1] == pytest.approx(0.0)
+
+    # All-silent clip is returned untouched (never dropped)
+    silent = np.full(int(sr * 0.25), 0.001, dtype=np.float32)
+    untouched = trim_silence_f32(silent, sr)
+    assert untouched.shape == silent.shape
+    assert np.array_equal(untouched, silent)
+
+    # Empty clip does not crash
+    empty = np.array([], dtype=np.float32)
+    assert trim_silence_f32(empty, sr).size == 0
 
 
 def test_create_tts_engine_selection_and_yaml_env_wiring(
