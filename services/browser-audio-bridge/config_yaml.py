@@ -73,6 +73,8 @@ def resolve_bridge_yaml_values(env: MutableMapping[str, str] | None = None) -> t
                 ("XVFB_RESOLUTION", ("media", "browser_bridge", "xvfb_resolution")),
                 ("BROWSER_WINDOW_SIZE", ("media", "browser_bridge", "window_size")),
                 ("BROWSER_NO_SANDBOX", ("media", "browser_bridge", "no_sandbox")),
+                ("BROWSER_GPU", ("media", "browser_bridge", "gpu")),
+                ("CAST_VIDEO_ENCODER", ("media", "browser_bridge", "cast_encoder")),
             )
             for env_key, yaml_keys in mapping:
                 rendered = _as_env_str(_dig(raw, *yaml_keys))

@@ -362,8 +362,12 @@ time.sleep(30)
 
 
 @unittest.skipUnless(
-    all(shutil.which(b) for b in ("Xvfb", "x11vnc", "xsel")),
-    "Requires Xvfb, x11vnc, and xsel",
+    bool(shutil.which("xsel"))
+    and (
+        bool(shutil.which("Xtigervnc"))
+        or (bool(shutil.which("Xvfb")) and bool(shutil.which("x11vnc")))
+    ),
+    "Requires xsel and either Xtigervnc or (Xvfb + x11vnc)",
 )
 class BrowserClipboardX11IntegrationTests(AioHTTPTestCase):
     async def get_application(self):
@@ -371,7 +375,7 @@ class BrowserClipboardX11IntegrationTests(AioHTTPTestCase):
         self._prev_xsel_bin = os.environ.get("XSEL_BIN")
         self._prev_token = os.environ.get("ENGRAM_ADMIN_TOKEN")
         self._prev_display = os.environ.get("DISPLAY")
-        self._xvfb = None
+        self._x_server = None
         self._x11vnc = None
         self.tmpdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tmpdir.name)
@@ -379,43 +383,78 @@ class BrowserClipboardX11IntegrationTests(AioHTTPTestCase):
         disp_num = _find_free_display()
         self.display = f":{disp_num}"
         self.vnc_port = _find_free_port()
-
-        self._xvfb = subprocess.Popen(
-            ["Xvfb", self.display, "-screen", "0", "800x600x24", "-ac", "-noreset"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
         sock_path = f"/tmp/.X11-unix/X{disp_num}"
-        for _ in range(40):
-            if os.path.exists(sock_path):
-                break
-            await asyncio.sleep(0.05)
-        if not os.path.exists(sock_path):
-            raise RuntimeError(f"Xvfb socket {sock_path} did not appear")
 
-        self._x11vnc = subprocess.Popen(
-            [
-                "x11vnc",
-                "-display",
-                self.display,
-                "-localhost",
-                "-nopw",
-                "-forever",
-                "-shared",
-                "-rfbport",
-                str(self.vnc_port),
-                "-wait",
-                "10",
-                "-defer",
-                "10",
-                "-xdamage",
-                "-nosetclipboard",
-                "-nosetprimary",
-                "-quiet",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        if shutil.which("Xtigervnc"):
+            self._x_server = subprocess.Popen(
+                [
+                    "Xtigervnc",
+                    self.display,
+                    "-geometry",
+                    "800x600",
+                    "-depth",
+                    "24",
+                    "-localhost",
+                    "-rfbport",
+                    str(self.vnc_port),
+                    "-SecurityTypes",
+                    "None",
+                    "-AlwaysShared",
+                    "-AcceptSetDesktopSize=0",
+                    "-AcceptCutText=0",
+                    "-SendCutText=0",
+                    "-SendPrimary=0",
+                    "-SetPrimary=0",
+                    "-ac",
+                    "-noreset",
+                    "-quiet",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for _ in range(40):
+                if os.path.exists(sock_path):
+                    break
+                await asyncio.sleep(0.05)
+            if not os.path.exists(sock_path):
+                raise RuntimeError(f"Xtigervnc socket {sock_path} did not appear")
+        else:
+            self._x_server = subprocess.Popen(
+                ["Xvfb", self.display, "-screen", "0", "800x600x24", "-ac", "-noreset"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for _ in range(40):
+                if os.path.exists(sock_path):
+                    break
+                await asyncio.sleep(0.05)
+            if not os.path.exists(sock_path):
+                raise RuntimeError(f"Xvfb socket {sock_path} did not appear")
+
+            self._x11vnc = subprocess.Popen(
+                [
+                    "x11vnc",
+                    "-display",
+                    self.display,
+                    "-localhost",
+                    "-nopw",
+                    "-forever",
+                    "-shared",
+                    "-rfbport",
+                    str(self.vnc_port),
+                    "-wait",
+                    "10",
+                    "-defer",
+                    "10",
+                    "-xdamage",
+                    "-nosetclipboard",
+                    "-nosetprimary",
+                    "-quiet",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
         vnc_ready = False
         for _ in range(40):
             try:
@@ -425,7 +464,7 @@ class BrowserClipboardX11IntegrationTests(AioHTTPTestCase):
             except OSError:
                 await asyncio.sleep(0.05)
         if not vnc_ready:
-            raise RuntimeError(f"x11vnc did not start listening on port {self.vnc_port}")
+            raise RuntimeError(f"VNC server did not start listening on port {self.vnc_port}")
 
         os.environ["BROWSER_CDP_PROXY_ENABLED"] = "0"
         os.environ["DISPLAY"] = self.display
@@ -443,7 +482,7 @@ class BrowserClipboardX11IntegrationTests(AioHTTPTestCase):
         try:
             await self.mgr._stop_browser_proc_unlocked()
         finally:
-            for proc in (self._x11vnc, self._xvfb):
+            for proc in (self._x11vnc, self._x_server):
                 if proc is not None and proc.poll() is None:
                     proc.terminate()
                     try:

@@ -176,6 +176,86 @@ class TestFfmpegCastCommand(unittest.TestCase):
         with self.assertRaises(ValueError):
             cast_controller.build_ffmpeg_cast_command(audio_output="invalid")
 
+    def test_libx264_threads_cap_and_vaapi_command_generation(self) -> None:
+        for cpu_cnt, expected_threads in ((16, "4"), (4, "4"), (2, "2"), (None, "2")):
+            with patch("cast_controller.os.cpu_count", return_value=cpu_cnt):
+                cmd = cast_controller.build_ffmpeg_cast_command(
+                    capture_size=(1920, 1080),
+                    resolution="1080p",
+                    fps=30,
+                    transport="hls",
+                    encoder="libx264",
+                )
+            idx = cmd.index("-threads")
+            self.assertEqual(cmd[idx + 1], expected_threads)
+
+        # VA-API 1080p (same size -> no scale_vaapi)
+        cmd_vaapi_1080 = cast_controller.build_ffmpeg_cast_command(
+            capture_size=(1920, 1080),
+            resolution="1080p",
+            fps=30,
+            latency_preset="ultra_low",
+            transport="hls",
+            encoder="vaapi",
+            vaapi_device="/dev/dri/renderD128",
+        )
+        joined_1080 = " ".join(cmd_vaapi_1080)
+        self.assertIn("-vaapi_device /dev/dri/renderD128", joined_1080)
+        self.assertIn("-vf format=nv12,hwupload", joined_1080)
+        self.assertNotIn("scale_vaapi", joined_1080)
+        self.assertIn("-c:v h264_vaapi -bf 0 -g 60 -fps_mode cfr -profile:v high -level 4.1", joined_1080)
+        self.assertIn("-b:v 4500k -maxrate 5310k -bufsize 9000k", joined_1080)
+        self.assertNotIn("libx264", cmd_vaapi_1080)
+        self.assertNotIn("-threads", cmd_vaapi_1080)
+        self.assertNotIn("-preset", cmd_vaapi_1080)
+
+        # VA-API 720p scaled from 1080p
+        cmd_vaapi_720 = cast_controller.build_ffmpeg_cast_command(
+            capture_size=(1920, 1080),
+            resolution="720p",
+            fps=30,
+            transport="fmp4",
+            encoder="h264_vaapi",
+            vaapi_device="/dev/dri/renderD129",
+        )
+        joined_720 = " ".join(cmd_vaapi_720)
+        self.assertIn("-vaapi_device /dev/dri/renderD129", joined_720)
+        self.assertIn("-vf format=nv12,hwupload,scale_vaapi=w=1280:h=720:format=nv12", joined_720)
+        self.assertIn("-c:v h264_vaapi", joined_720)
+
+    def test_resolve_video_encoder_policy_and_probe_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_node = Path(tmp) / "renderD128"
+            fake_node.write_text("", encoding="utf-8")
+            fake_node.chmod(0o660)
+            cast_controller._VAAPI_PROBE_CACHE.pop(str(fake_node), None)
+            try:
+                with patch("cast_controller.probe_vaapi_h264", return_value=True) as mock_probe:
+                    # Forced libx264 never probes VA-API
+                    self.assertEqual(
+                        cast_controller.resolve_video_encoder("libx264", render_node=str(fake_node)),
+                        ("libx264", None),
+                    )
+                    self.assertFalse(mock_probe.called)
+
+                    # Auto / vaapi picks h264_vaapi when probe succeeds
+                    self.assertEqual(
+                        cast_controller.resolve_video_encoder("auto", render_node=str(fake_node)),
+                        ("h264_vaapi", str(fake_node)),
+                    )
+                    self.assertEqual(
+                        cast_controller.resolve_video_encoder("vaapi", render_node=str(fake_node)),
+                        ("h264_vaapi", str(fake_node)),
+                    )
+
+                with patch("cast_controller.probe_vaapi_h264", return_value=False):
+                    self.assertEqual(
+                        cast_controller.resolve_video_encoder("auto", render_node=str(fake_node)),
+                        ("libx264", None),
+                    )
+            finally:
+                cast_controller._VAAPI_PROBE_CACHE.pop(str(fake_node), None)
+
 
 class TestDiscoveryAndSafety(unittest.TestCase):
     def test_eureka_and_merge_dedup(self) -> None:
@@ -1094,6 +1174,50 @@ class TestCastManagerAndAuth(AioHTTPTestCase):
                 self.assertEqual(pulse_calls[-1][0], False)
             finally:
                 mgr.release_stream()
+
+    async def test_vaapi_early_exit_falls_back_to_libx264_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hls_dir = Path(tmp) / "hls"
+            seen_cmds: list[tuple[str, ...]] = []
+            vaapi_dead = _FakeProc(returncode=1, stderr_lines=[b"h264_vaapi: driver error\n"])
+            x264_ok = _FakeProc()
+
+            async def factory(*cmd, **_kw):
+                seen_cmds.append(cmd)
+                if len(seen_cmds) == 1:
+                    return vaapi_dead
+
+                async def write_seg() -> None:
+                    await asyncio.sleep(0.05)
+                    hls_dir.mkdir(parents=True, exist_ok=True)
+                    (hls_dir / "seg_00000.ts").write_bytes(b"\x47" * 188)
+                    (hls_dir / "index.m3u8").write_text("#EXTM3U\n#EXTINF:2.0,\nseg_00000.ts\n")
+
+                asyncio.create_task(write_seg())
+                return x264_ok
+
+            mgr = cast_controller.CastManager(
+                hls_dir=hls_dir,
+                hls_ready_timeout_sec=1.5,
+                process_factory=factory,
+            )
+            with (
+                patch("cast_controller.resolve_video_encoder", return_value=("h264_vaapi", "/dev/dri/renderD128")),
+                patch.object(mgr, "_launch_cast_playback_sync", return_value=object()),
+                patch.object(mgr, "_stop_cast_device_sync", return_value=None),
+                patch("cast_controller.os.killpg", side_effect=lambda *_a: x264_ok.trigger_exit(0)),
+            ):
+                st = await mgr.start(
+                    host="192.168.1.50",
+                    media_url="http://192.168.1.10:18095/cast/tok/hls/index.m3u8",
+                    transport="hls",
+                )
+                self.assertTrue(st["active"])
+                self.assertEqual(st["video_encoder"], "libx264")
+                self.assertEqual(len(seen_cmds), 2)
+                self.assertIn("h264_vaapi", seen_cmds[0])
+                self.assertIn("libx264", seen_cmds[1])
+                await mgr.stop()
 
 
 if __name__ == "__main__":

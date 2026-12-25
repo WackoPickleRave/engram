@@ -1,0 +1,13 @@
+# Linux GPU override: pass host DRM render/display devices into browser-audio-bridge
+# for hardware-accelerated WebGL/Canvas (DRI3) and VA-API video encode/decode.
+#
+# Automatically appended on Linux when /dev/dri/renderD* is available and
+# media.browser_bridge.gpu is not "disabled".
+
+services:
+  browser-audio-bridge:
+    devices:
+      - "${BROWSER_DRI_PATH:-/dev/dri}:/dev/dri"
+    group_add:
+      - "${BROWSER_DRI_VIDEO_GID:-44}"
+      - "${BROWSER_DRI_RENDER_GID:-105}"

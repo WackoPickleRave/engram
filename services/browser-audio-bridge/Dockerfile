@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
-# Browser Audio Bridge (linux/arm64, Chromium/Brave/Chrome + Xvfb/noVNC + Playwright + PulseAudio + FFmpeg MP3)
-FROM --platform=$TARGETPLATFORM python:3.11-slim-bookworm
+# Browser Audio Bridge (multi-arch Debian Trixie, Chromium/Brave/Chrome + Xtigervnc/DRI3/noVNC + Playwright + PulseAudio + FFmpeg)
+FROM --platform=$TARGETPLATFORM python:3.12-slim-trixie
 
 ARG INSTALL_BROWSERS=chromium,brave,chrome
 
@@ -18,7 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NOVNC_WEB_DIR=/usr/share/novnc \
     DISPLAY=:99
 
-# Base audio, Xvfb, lightweight WM, x11vnc, noVNC, and D-Bus utilities
+# Base audio, Xtigervnc (DRI3), GPU/Mesa + VA-API + llvmpipe fallback, lightweight WM, noVNC, and D-Bus utilities
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -29,14 +29,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-noto-color-emoji \
     gnupg \
     libatomic1 \
+    libegl-mesa0 \
+    libgbm1 \
+    libgl1-mesa-dri \
+    libvulkan1 \
+    mesa-va-drivers \
+    mesa-vulkan-drivers \
     novnc \
     openbox \
     pulseaudio \
     pulseaudio-utils \
+    tigervnc-standalone-server \
+    vainfo \
     x11-xkb-utils \
-    x11vnc \
     xsel \
-    xvfb \
     && rm -rf /var/lib/apt/lists/*
 
 # Install selected browsers (chromium, brave, chrome)

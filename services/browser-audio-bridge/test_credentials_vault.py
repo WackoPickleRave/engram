@@ -269,6 +269,7 @@ class CredentialHttpTests(AioHTTPTestCase):
         self.enterContext(mock.patch.dict(os.environ, {
             "BROWSER_CREDENTIALS_FILE": str(self.path),
             "BROWSER_CDP_PROXY_ENABLED": "0",
+            "BROWSER_CDP_URL": "",
             "ENGRAM_ADMIN_TOKEN": "",
         }))
         self.enterContext(mock.patch.object(vault, "SUBMIT_TIMEOUT_SEC", 0.02))
@@ -447,3 +448,35 @@ class CredentialHttpTests(AioHTTPTestCase):
         self.assertEqual(data, {"ok": False, "error": "fill_failed", "exception": "RuntimeError"})
         self.assertEqual(element.calls, ["fill", "clear"])
         self.assertEqual(element.value, "")
+
+    async def test_shadow_dom_focus_snippets_and_warm_browser_getter_not_closed(self):
+        self.assertIn("shadowRoot.activeElement", vault._FOCUSED_FIELD)
+        self.assertIn("shadowRoot.activeElement", vault._FIELD_STATE)
+        self.assertEqual(vault.CDP_CONNECT_TIMEOUT_MS, 5000)
+        self.assertEqual(vault.ACTION_TIMEOUT_MS, 2000)
+
+        closed_called = False
+
+        class BorrowedBrowser:
+            def __init__(self, page):
+                self.contexts = [SimpleNamespace(pages=[page])]
+
+            async def close(self):
+                nonlocal closed_called
+                closed_called = True
+
+        element = FakeElement("text")
+        borrowed = BorrowedBrowser(FakePage(FakeFrame("https://example.com/login", element)))
+
+        @asynccontextmanager
+        async def forbid_cold_connect():
+            raise AssertionError("Should use warm browser_getter instead of cold _connect_browser")
+            yield  # pragma: no cover
+
+        filler = vault.CredentialFiller(browser_getter=lambda: asyncio.sleep(0, result=borrowed))
+        with mock.patch.object(vault, "_connect_browser", forbid_cold_connect):
+            status, data = await filler.fill(self.entry_id, "login")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["login"], "login@example.com")
+        self.assertEqual(element.value, "login@example.com")
+        self.assertFalse(closed_called, "Borrowed browser from browser_getter must NOT be closed")

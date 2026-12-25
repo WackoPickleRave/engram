@@ -109,6 +109,36 @@ def _dig(data: dict[str, Any], *keys: str) -> Any:
     return cur
 
 
+_GPU_DISABLED_VALUES = frozenset({"disabled", "0", "false", "off"})
+
+
+def _detect_dri_gpu(
+    gpu_mode: str,
+    dri_dir: Path = Path("/dev/dri"),
+) -> tuple[bool, int | None, int | None]:
+    """Return `(detected, video_gid, render_gid)` from host `/dev/dri` when GPU is not disabled."""
+    if (gpu_mode or "auto").strip().lower() in _GPU_DISABLED_VALUES:
+        return (False, None, None)
+    if not dri_dir.is_dir():
+        return (False, None, None)
+    render_nodes = sorted(dri_dir.glob("renderD*"))
+    if not render_nodes:
+        return (False, None, None)
+    card_nodes = sorted(dri_dir.glob("card*"))
+    render_gid: int | None = None
+    video_gid: int | None = None
+    try:
+        render_gid = render_nodes[0].stat().st_gid
+    except OSError:
+        render_gid = None
+    if card_nodes:
+        try:
+            video_gid = card_nodes[0].stat().st_gid
+        except OSError:
+            video_gid = None
+    return (True, video_gid, render_gid)
+
+
 def extract_compose_env(data: dict[str, Any], config_file: str) -> dict[str, str]:
     out: dict[str, str] = {"ENGRAM_CONFIG_FILE": config_file}
 
@@ -132,6 +162,27 @@ def extract_compose_env(data: dict[str, Any], config_file: str) -> dict[str, str
         text = str(val).strip()
         if text:
             out[env_key] = text
+
+    raw_shm = _dig(data, "media", "browser_bridge", "shm_size")
+    shm_size = (
+        str(raw_shm).strip()
+        if raw_shm is not None and not isinstance(raw_shm, (dict, list, bool)) and str(raw_shm).strip()
+        else "2g"
+    )
+    out["BROWSER_SHM_SIZE"] = shm_size
+
+    raw_gpu = _dig(data, "media", "browser_bridge", "gpu")
+    if raw_gpu is False:
+        gpu_mode = "disabled"
+    elif isinstance(raw_gpu, str) and raw_gpu.strip():
+        gpu_mode = raw_gpu.strip().lower()
+    else:
+        gpu_mode = "auto"
+
+    detected, video_gid, render_gid = _detect_dri_gpu(gpu_mode)
+    out["BROWSER_GPU_DETECTED"] = "1" if detected else "0"
+    out["BROWSER_DRI_VIDEO_GID"] = str(video_gid if video_gid is not None else 44)
+    out["BROWSER_DRI_RENDER_GID"] = str(render_gid if render_gid is not None else 105)
 
     return out
 

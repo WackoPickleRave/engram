@@ -746,6 +746,30 @@ class BridgeControlTests(AioHTTPTestCase):
         self.assertIn("channels=2", entrypoint)
         self.assertIn("format=s16le", entrypoint)
 
+    def test_inspect_page_js_fast_path_and_config_yaml_gpu_mappings(self) -> None:
+        import config_yaml
+
+        js = bridge_server._INSPECT_PAGE_JS
+        self.assertIn("document.querySelectorAll('video, audio')", js)
+        self.assertIn("if (!domPlaying && msState !== 'playing')", js)
+        self.assertLess(
+            js.index("document.querySelectorAll('video, audio')"),
+            js.index("document.querySelectorAll('*')"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "engram.yaml"
+            cfg.write_text(
+                "media:\n"
+                "  browser_bridge:\n"
+                "    gpu: disabled\n"
+                "    cast_encoder: libx264\n",
+                encoding="utf-8",
+            )
+            values, _ = config_yaml.resolve_bridge_yaml_values({"ENGRAM_CONFIG": str(cfg)})
+            self.assertEqual(values["BROWSER_GPU"], "disabled")
+            self.assertEqual(values["CAST_VIDEO_ENCODER"], "libx264")
+
 
 if __name__ == "__main__":
     unittest.main()

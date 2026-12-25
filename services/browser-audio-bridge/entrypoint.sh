@@ -66,12 +66,73 @@ if ! pactl list short sources | grep -q "${PULSE_SINK_NAME}\.monitor"; then
   exit 1
 fi
 
-# Start Xvfb virtual framebuffer (:99, default 1920x1080x24) for headed browser + noVNC + Cast
+# Detect usable DRM render node for DRI3 / VA-API GPU acceleration (CPU llvmpipe fallback when absent/disabled)
+GPU_MODE="$(printf '%s' "${BROWSER_GPU:-auto}" | tr '[:upper:]' '[:lower:]')"
+RENDER_NODE=""
+if [ "${GPU_MODE}" != "disabled" ] && [ "${GPU_MODE}" != "0" ] && [ "${GPU_MODE}" != "false" ] && [ "${GPU_MODE}" != "off" ]; then
+  PREFERRED_NODE="${BROWSER_RENDER_NODE:-/dev/dri/renderD128}"
+  if [ -r "${PREFERRED_NODE}" ] && [ -w "${PREFERRED_NODE}" ]; then
+    RENDER_NODE="${PREFERRED_NODE}"
+  else
+    for candidate in /dev/dri/renderD*; do
+      if [ -r "${candidate}" ] && [ -w "${candidate}" ]; then
+        RENDER_NODE="${candidate}"
+        break
+      fi
+    done
+  fi
+fi
+export BROWSER_RENDER_NODE="${RENDER_NODE}"
+
+# Parse XVFB_RESOLUTION (e.g. 1920x1080x24 -> GEOM=1920x1080, DEPTH=24)
 XVFB_RESOLUTION="${XVFB_RESOLUTION:-1920x1080x24}"
+IFS='x' read -r RES_W RES_H RES_D <<< "${XVFB_RESOLUTION}"
+if [[ "${RES_W:-}" =~ ^[0-9]+$ ]] && [[ "${RES_H:-}" =~ ^[0-9]+$ ]]; then
+  GEOM="${RES_W}x${RES_H}"
+else
+  GEOM="1920x1080"
+fi
+if [[ "${RES_D:-}" =~ ^[0-9]+$ ]]; then
+  DEPTH="${RES_D}"
+else
+  DEPTH="24"
+fi
+
+# Start Xtigervnc (:99, DRI3 GPU when render node available, loopback RFB on :5900),
+# falling back to legacy Xvfb + x11vnc only when Xtigervnc is not installed.
 DISPLAY_INDEX="${DISPLAY_NUM#:}"
 DISPLAY_INDEX="${DISPLAY_INDEX%%.*}"
 rm -f "/tmp/.X${DISPLAY_INDEX}-lock" "/tmp/.X11-unix/X${DISPLAY_INDEX}"
-Xvfb "${DISPLAY_NUM}" -screen 0 "${XVFB_RESOLUTION}" -ac +extension GLX +render -noreset >"${XDG_RUNTIME_DIR}/xvfb.log" 2>&1 &
+USE_XTIGERVNC=0
+if command -v Xtigervnc >/dev/null 2>&1; then
+  USE_XTIGERVNC=1
+  XTIGERVNC_ARGS=(
+    "${DISPLAY_NUM}"
+    -geometry "${GEOM}"
+    -depth "${DEPTH}"
+  )
+  if [ -n "${RENDER_NODE}" ]; then
+    XTIGERVNC_ARGS+=(-rendernode "${RENDER_NODE}")
+  fi
+  # Disable RFB cut-text / clipboard sync so Latin-1 ClientCutText cannot overwrite xsel UTF-8.
+  XTIGERVNC_ARGS+=(
+    -localhost
+    -rfbport 5900
+    -SecurityTypes None
+    -AlwaysShared
+    -AcceptSetDesktopSize=0
+    -AcceptCutText=0
+    -SendCutText=0
+    -SendPrimary=0
+    -SetPrimary=0
+    -ac
+    -noreset
+    -quiet
+  )
+  Xtigervnc "${XTIGERVNC_ARGS[@]}" >"${XDG_RUNTIME_DIR}/xtigervnc.log" 2>&1 &
+else
+  Xvfb "${DISPLAY_NUM}" -screen 0 "${XVFB_RESOLUTION}" -ac +extension GLX +render -noreset >"${XDG_RUNTIME_DIR}/xvfb.log" 2>&1 &
+fi
 
 for _ in $(seq 1 30); do
   if [ -S "/tmp/.X11-unix/X${DISPLAY_INDEX}" ]; then
@@ -81,7 +142,7 @@ for _ in $(seq 1 30); do
 done
 
 if [ ! -S "/tmp/.X11-unix/X${DISPLAY_INDEX}" ]; then
-  echo "ERROR: Xvfb socket /tmp/.X11-unix/X${DISPLAY_INDEX} did not appear." >&2
+  echo "ERROR: X11 display socket /tmp/.X11-unix/X${DISPLAY_INDEX} did not appear." >&2
   exit 1
 fi
 
@@ -94,9 +155,11 @@ fi
 # Lightweight window manager so browser windows maximize cleanly
 openbox >"${XDG_RUNTIME_DIR}/openbox.log" 2>&1 &
 
-# Loopback-only x11vnc server (proxied over WebSocket by bridge_server.py -> engram-core)
-# Disable x11vnc clipboard/primary writes so Latin-1 ClientCutText cannot overwrite xsel UTF-8.
-x11vnc -display "${DISPLAY_NUM}" -localhost -nopw -forever -shared -rfbport 5900 -wait 10 -defer 10 -xdamage -nosetclipboard -nosetprimary -quiet >"${XDG_RUNTIME_DIR}/x11vnc.log" 2>&1 &
+if [ "${USE_XTIGERVNC}" -eq 0 ]; then
+  # Legacy host-mode fallback: loopback-only x11vnc server (proxied over WebSocket by bridge_server.py)
+  # Disable x11vnc clipboard/primary writes so Latin-1 ClientCutText cannot overwrite xsel UTF-8.
+  x11vnc -display "${DISPLAY_NUM}" -localhost -nopw -forever -shared -rfbport 5900 -wait 10 -defer 10 -xdamage -nosetclipboard -nosetprimary -quiet >"${XDG_RUNTIME_DIR}/x11vnc.log" 2>&1 &
+fi
 
 export BROWSER_CDP_URL="http://127.0.0.1:${INTERNAL_CDP_PORT}"
 export BROWSER_AUTO_START="${BROWSER_AUTO_START:-1}"

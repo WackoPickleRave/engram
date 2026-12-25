@@ -3,6 +3,7 @@
 COMPOSE_ENV := .engram.compose.env
 COMPOSE := docker compose --env-file $(COMPOSE_ENV)
 COMPOSE_LINUX := docker compose --env-file $(COMPOSE_ENV) -f docker-compose.yml -f docker-compose.linux.yml
+COMPOSE_LINUX_GPU_FLAG = $$(if grep -qx 'BROWSER_GPU_DETECTED=1' "$(COMPOSE_ENV)" 2>/dev/null && ls /dev/dri/renderD* >/dev/null 2>&1; then echo "-f docker-compose.gpu.yml"; fi)
 COMPOSE_HYBRID := docker compose --env-file $(COMPOSE_ENV) -f docker-compose.yml -f docker-compose.hybrid.yml
 PYTHON ?= python3
 ENGRAM_CONFIG ?= engram.yaml
@@ -57,7 +58,8 @@ config:
 
 config-linux:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
-	$(COMPOSE_LINUX) config -q && echo "docker-compose.yml + docker-compose.linux.yml: OK"
+	@gpu_flag="$(COMPOSE_LINUX_GPU_FLAG)"; \
+	$(COMPOSE_LINUX) $$gpu_flag config -q && echo "docker-compose.yml + docker-compose.linux.yml$${gpu_flag:+ + docker-compose.gpu.yml}: OK"
 
 config-hybrid:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
@@ -68,7 +70,8 @@ up: sync-compose-env
 	$(COMPOSE) up -d --build
 
 up-linux: sync-compose-env
-	$(COMPOSE_LINUX) up -d --build
+	@gpu_flag="$(COMPOSE_LINUX_GPU_FLAG)"; \
+	$(COMPOSE_LINUX) $$gpu_flag up -d --build
 
 down:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
@@ -76,7 +79,8 @@ down:
 
 down-linux:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
-	$(COMPOSE_LINUX) down
+	@gpu_flag="$(COMPOSE_LINUX_GPU_FLAG)"; \
+	$(COMPOSE_LINUX) $$gpu_flag down
 
 logs:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
@@ -84,7 +88,8 @@ logs:
 
 logs-linux:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
-	$(COMPOSE_LINUX) logs -f
+	@gpu_flag="$(COMPOSE_LINUX_GPU_FLAG)"; \
+	$(COMPOSE_LINUX) $$gpu_flag logs -f
 
 ps:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
@@ -92,7 +97,8 @@ ps:
 
 ps-linux:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
-	$(COMPOSE_LINUX) ps
+	@gpu_flag="$(COMPOSE_LINUX_GPU_FLAG)"; \
+	$(COMPOSE_LINUX) $$gpu_flag ps
 
 opencode-status:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example

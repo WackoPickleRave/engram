@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import subprocess
 import time
 import uuid as uuid_mod
 import xml.etree.ElementTree as ET
@@ -173,6 +174,94 @@ def resolve_cast_audio_output(audio_output: str | None) -> str:
     raise ValueError(f"Invalid audio_output {audio_output!r}: expected 'station' or 'cast'")
 
 
+_GPU_DISABLED_VALUES = frozenset({"disabled", "0", "false", "off"})
+_VAAPI_PROBE_CACHE: dict[str, bool] = {}
+
+
+def detect_vaapi_render_node() -> str | None:
+    """Return a readable+writable DRM render node path when GPU is not disabled, else None."""
+    if os.environ.get("BROWSER_GPU", "auto").strip().lower() in _GPU_DISABLED_VALUES:
+        return None
+    preferred = os.environ.get("BROWSER_RENDER_NODE", "").strip()
+    if preferred and os.access(preferred, os.R_OK | os.W_OK):
+        return preferred
+    default_node = "/dev/dri/renderD128"
+    if os.access(default_node, os.R_OK | os.W_OK):
+        return default_node
+    dri_dir = Path("/dev/dri")
+    if dri_dir.is_dir():
+        for candidate in sorted(dri_dir.glob("renderD*")):
+            cand_str = str(candidate)
+            if os.access(cand_str, os.R_OK | os.W_OK):
+                return cand_str
+    return None
+
+
+def probe_vaapi_h264(render_node: str) -> bool:
+    """Run a cached one-time 1-frame FFmpeg VA-API H.264 encode probe on `render_node`."""
+    cached = _VAAPI_PROBE_CACHE.get(render_node)
+    if cached is not None:
+        return cached
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin or not os.access(render_node, os.R_OK | os.W_OK):
+        _VAAPI_PROBE_CACHE[render_node] = False
+        return False
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-init_hw_device",
+                f"vaapi=va:{render_node}",
+                "-filter_hw_device",
+                "va",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.1",
+                "-vf",
+                "format=nv12,hwupload",
+                "-c:v",
+                "h264_vaapi",
+                "-frames:v",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            check=False,
+        )
+        ok = res.returncode == 0
+    except Exception:
+        ok = False
+    _VAAPI_PROBE_CACHE[render_node] = ok
+    return ok
+
+
+def resolve_video_encoder(
+    requested: str | None = None,
+    *,
+    render_node: str | None = None,
+) -> tuple[str, str | None]:
+    """Return `(encoder_name, vaapi_device)` where encoder_name is `'h264_vaapi'` or `'libx264'`."""
+    mode = (
+        requested if requested is not None else os.environ.get("CAST_VIDEO_ENCODER", "auto")
+    ).strip().lower()
+    if mode in {"libx264", "x264", "cpu", "software"}:
+        return ("libx264", None)
+    if mode in {"", "auto", "vaapi", "h264_vaapi"}:
+        node = render_node if render_node is not None else detect_vaapi_render_node()
+        if node and os.access(node, os.R_OK | os.W_OK) and probe_vaapi_h264(node):
+            return ("h264_vaapi", node)
+    return ("libx264", None)
+
+
 def build_ffmpeg_cast_command(
     *,
     display: str = ":99",
@@ -184,6 +273,8 @@ def build_ffmpeg_cast_command(
     audio_output: str = "station",
     silent_audio_fallback: bool = False,
     hls_dir: Path = CAST_HLS_DIR,
+    encoder: str = "libx264",
+    vaapi_device: str | None = None,
 ) -> list[str]:
     """Build ffmpeg x11grab command for Cast streaming (video-only on 'station', or with PulseAudio on 'cast')."""
     cap_w, cap_h = capture_size or parse_xvfb_dimensions()
@@ -193,6 +284,7 @@ def build_ffmpeg_cast_command(
     resolved_audio_output = resolve_cast_audio_output(audio_output)
     bitrate_k, maxrate_k, bufsize_k = compute_video_bitrate_kbps(resolution, clamped_fps)
     disp = display if "+" in display else f"{display}+0,0"
+    use_vaapi = (encoder or "libx264").strip().lower() in {"vaapi", "h264_vaapi"}
 
     lp_norm = (latency_preset or "ultra_low").strip().lower()
     hls_time_val = _HLS_TIME_BY_PRESET.get(lp_norm, 2.0)
@@ -208,29 +300,36 @@ def build_ffmpeg_cast_command(
         "2",
         "-progress",
         "pipe:2",
-        "-fflags",
-        "nobuffer",
-        "-flags",
-        "low_delay",
-        "-use_wallclock_as_timestamps",
-        "1",
-        "-probesize",
-        "32M",
-        "-analyzeduration",
-        "0",
-        "-thread_queue_size",
-        "256",
-        "-f",
-        "x11grab",
-        "-draw_mouse",
-        "1",
-        "-framerate",
-        str(clamped_fps),
-        "-video_size",
-        f"{cap_w}x{cap_h}",
-        "-i",
-        disp,
     ]
+    if use_vaapi:
+        device = vaapi_device or detect_vaapi_render_node() or "/dev/dri/renderD128"
+        cmd.extend(["-vaapi_device", device])
+    cmd.extend(
+        [
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-use_wallclock_as_timestamps",
+            "1",
+            "-probesize",
+            "32M",
+            "-analyzeduration",
+            "0",
+            "-thread_queue_size",
+            "256",
+            "-f",
+            "x11grab",
+            "-draw_mouse",
+            "1",
+            "-framerate",
+            str(clamped_fps),
+            "-video_size",
+            f"{cap_w}x{cap_h}",
+            "-i",
+            disp,
+        ]
+    )
 
     if resolved_audio_output == "cast":
         pulse_sink = os.environ.get("PULSE_SINK", "engram_browser").strip() or "engram_browser"
@@ -239,45 +338,79 @@ def build_ffmpeg_cast_command(
     elif silent_audio_fallback:
         cmd.extend(["-re", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"])
 
-    if (cap_w, cap_h) != (out_w, out_h):
-        cmd.extend(["-vf", f"scale={out_w}:{out_h}"])
+    if use_vaapi:
+        vf = (
+            f"format=nv12,hwupload,scale_vaapi=w={out_w}:h={out_h}:format=nv12"
+            if (cap_w, cap_h) != (out_w, out_h)
+            else "format=nv12,hwupload"
+        )
+        cmd.extend(
+            [
+                "-vf",
+                vf,
+                "-c:v",
+                "h264_vaapi",
+                "-bf",
+                "0",
+                "-g",
+                str(gop),
+                "-fps_mode",
+                "cfr",
+                "-profile:v",
+                "high",
+                "-level",
+                "4.1",
+                "-b:v",
+                f"{bitrate_k}k",
+                "-maxrate",
+                f"{maxrate_k}k",
+                "-bufsize",
+                f"{bufsize_k}k",
+            ]
+        )
+    else:
+        if (cap_w, cap_h) != (out_w, out_h):
+            cmd.extend(["-vf", f"scale={out_w}:{out_h}"])
 
-    cmd.extend(
-        [
-            "-c:v",
-            "libx264",
-            "-preset",
-            "superfast",
-        ]
-    )
-    if resolved_transport != "hls":
-        cmd.extend(["-tune", "zerolatency"])
-    cmd.extend(
-        [
-            "-bf",
-            "0",
-            "-g",
-            str(gop),
-            "-keyint_min",
-            str(gop),
-            "-sc_threshold",
-            "0",
-            "-fps_mode",
-            "cfr",
-            "-pix_fmt",
-            "yuv420p",
-            "-profile:v",
-            "high",
-            "-level",
-            "4.1",
-            "-b:v",
-            f"{bitrate_k}k",
-            "-maxrate",
-            f"{maxrate_k}k",
-            "-bufsize",
-            f"{bufsize_k}k",
-        ]
-    )
+        x264_threads = str(min(4, os.cpu_count() or 2))
+        cmd.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-threads",
+                x264_threads,
+                "-preset",
+                "superfast",
+            ]
+        )
+        if resolved_transport != "hls":
+            cmd.extend(["-tune", "zerolatency"])
+        cmd.extend(
+            [
+                "-bf",
+                "0",
+                "-g",
+                str(gop),
+                "-keyint_min",
+                str(gop),
+                "-sc_threshold",
+                "0",
+                "-fps_mode",
+                "cfr",
+                "-pix_fmt",
+                "yuv420p",
+                "-profile:v",
+                "high",
+                "-level",
+                "4.1",
+                "-b:v",
+                f"{bitrate_k}k",
+                "-maxrate",
+                f"{maxrate_k}k",
+                "-bufsize",
+                f"{bufsize_k}k",
+            ]
+        )
 
     if resolved_audio_output == "cast":
         cmd.extend(
@@ -619,6 +752,7 @@ class CastSessionState:
     latency_preset: str = "ultra_low"
     audio_output: str = "station"
     silent_audio_fallback: bool = False
+    video_encoder: str = "libx264"
     started_at: float | None = None
     last_error: str | None = None
 
@@ -886,6 +1020,7 @@ class CastManager:
             "latency_preset": self._state.latency_preset,
             "audio_output": self._state.audio_output,
             "silent_audio_fallback": self._state.silent_audio_fallback,
+            "video_encoder": self._state.video_encoder,
             "uptime_sec": int(max(0.0, time.monotonic() - self._state.started_at))
             if self._state.active and self._state.started_at
             else 0,
@@ -929,76 +1064,104 @@ class CastManager:
             switching_tv = prev_target is not None and prev_target != (valid_host, target_port)
             await self._stop_unlocked(stop_cast_app=switching_tv)
 
-            self._session_gen += 1
+            encoder_name, vaapi_device = await asyncio.to_thread(resolve_video_encoder)
+            attempts: list[tuple[str, str | None]] = [(encoder_name, vaapi_device)]
+            if encoder_name == "h264_vaapi":
+                attempts.append(("libx264", None))
+
             current_gen = self._session_gen
-            self._init_segment = None
-            self._init_ready = asyncio.Event()
-            self._stderr_lines.clear()
-            self._encoder_stats = _empty_encoder_stats()
-            self._last_http_read_ts = time.monotonic()
-
-            if resolved_transport == "hls":
-                shutil.rmtree(self.hls_dir, ignore_errors=True)
-                self.hls_dir.mkdir(parents=True, exist_ok=True)
-
-            cmd = build_ffmpeg_cast_command(
-                display=os.environ.get("DISPLAY", ":99"),
-                resolution=resolution,
-                fps=fps,
-                latency_preset=latency_preset,
-                transport=resolved_transport,
-                audio_output=resolved_audio_output,
-                silent_audio_fallback=silent_audio_fallback,
-                hls_dir=self.hls_dir,
-            )
-
-            stdout_mode = asyncio.subprocess.PIPE if resolved_transport == "fmp4" else asyncio.subprocess.DEVNULL
-            if self._process_factory is not None:
-                self._proc = await self._process_factory(
-                    *cmd,
-                    stdout=stdout_mode,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
-                )
-            else:
-                self._proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=stdout_mode,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
-                )
-
-            self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc))
-            if resolved_transport == "fmp4" and self._proc.stdout is not None:
-                self._stdout_task = asyncio.create_task(self._fanout_fmp4(self._proc.stdout))
-            self._proc_watch_task = asyncio.create_task(
-                self._watch_ffmpeg_exit(self._proc, current_gen)
-            )
-
-            self._state = CastSessionState(
-                active=True,
-                host=valid_host,
-                port=target_port,
-                name=name or f"Chromecast ({valid_host})",
-                uuid=uuid,
-                model=model,
-                media_url=media_url,
-                transport=resolved_transport,
-                resolution=resolution,
-                fps=fps,
-                latency_preset=latency_preset,
-                audio_output=resolved_audio_output,
-                silent_audio_fallback=silent_audio_fallback,
-                started_at=time.monotonic(),
-                last_error=None,
-            )
-            self._watchdog_task = asyncio.create_task(self._idle_watchdog())
-
             try:
-                if resolved_transport == "hls":
-                    await self._wait_for_hls_ready()
-                else:
-                    await self._wait_for_fmp4_ready()
+                for attempt_idx, (attempt_encoder, attempt_vaapi_device) in enumerate(attempts):
+                    self._session_gen += 1
+                    current_gen = self._session_gen
+                    self._init_segment = None
+                    self._init_ready = asyncio.Event()
+                    self._stderr_lines.clear()
+                    self._encoder_stats = _empty_encoder_stats()
+                    self._last_http_read_ts = time.monotonic()
+
+                    if resolved_transport == "hls":
+                        shutil.rmtree(self.hls_dir, ignore_errors=True)
+                        self.hls_dir.mkdir(parents=True, exist_ok=True)
+
+                    cmd = build_ffmpeg_cast_command(
+                        display=os.environ.get("DISPLAY", ":99"),
+                        resolution=resolution,
+                        fps=fps,
+                        latency_preset=latency_preset,
+                        transport=resolved_transport,
+                        audio_output=resolved_audio_output,
+                        silent_audio_fallback=silent_audio_fallback,
+                        hls_dir=self.hls_dir,
+                        encoder=attempt_encoder,
+                        vaapi_device=attempt_vaapi_device,
+                    )
+
+                    stdout_mode = asyncio.subprocess.PIPE if resolved_transport == "fmp4" else asyncio.subprocess.DEVNULL
+                    if self._process_factory is not None:
+                        self._proc = await self._process_factory(
+                            *cmd,
+                            stdout=stdout_mode,
+                            stderr=asyncio.subprocess.PIPE,
+                            start_new_session=True,
+                        )
+                    else:
+                        self._proc = await asyncio.create_subprocess_exec(
+                            *cmd,
+                            stdout=stdout_mode,
+                            stderr=asyncio.subprocess.PIPE,
+                            start_new_session=True,
+                        )
+
+                    self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc))
+                    if resolved_transport == "fmp4" and self._proc.stdout is not None:
+                        self._stdout_task = asyncio.create_task(self._fanout_fmp4(self._proc.stdout))
+                    self._proc_watch_task = asyncio.create_task(
+                        self._watch_ffmpeg_exit(self._proc, current_gen)
+                    )
+
+                    self._state = CastSessionState(
+                        active=True,
+                        host=valid_host,
+                        port=target_port,
+                        name=name or f"Chromecast ({valid_host})",
+                        uuid=uuid,
+                        model=model,
+                        media_url=media_url,
+                        transport=resolved_transport,
+                        resolution=resolution,
+                        fps=fps,
+                        latency_preset=latency_preset,
+                        audio_output=resolved_audio_output,
+                        silent_audio_fallback=silent_audio_fallback,
+                        video_encoder=attempt_encoder,
+                        started_at=time.monotonic(),
+                        last_error=None,
+                    )
+                    self._watchdog_task = asyncio.create_task(self._idle_watchdog())
+
+                    try:
+                        if resolved_transport == "hls":
+                            await self._wait_for_hls_ready()
+                        else:
+                            await self._wait_for_fmp4_ready()
+                        break
+                    except Exception as exc:
+                        exited_early = (
+                            self._proc is not None and self._proc.returncode is not None
+                        )
+                        if (
+                            attempt_encoder == "h264_vaapi"
+                            and attempt_idx + 1 < len(attempts)
+                            and exited_early
+                        ):
+                            logger.warning(
+                                "Cast h264_vaapi exited early before first segment; retrying once with libx264: %s",
+                                exc,
+                            )
+                            await self._stop_unlocked(stop_cast_app=False)
+                            continue
+                        raise
 
                 cast_dev = await asyncio.to_thread(
                     self._launch_cast_playback_sync,
