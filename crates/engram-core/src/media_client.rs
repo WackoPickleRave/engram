@@ -460,6 +460,9 @@ impl MediaClient {
                 *self.auth_cache.write().await = Some(saved);
                 *self.auth_backoff.lock().unwrap() = MaAuthBackoff::None;
                 *self.cached_player_id.lock().unwrap() = None;
+                // Release auth_mutex before locking ensured flags to avoid AB-BA deadlock
+                // with ensure_station_and_default_providers -> ma_command -> ensure_authenticated.
+                drop(_guard);
                 *self.providers_ensured.lock().await = false;
                 *self.sendspin_format_ensured.lock().await = false;
                 info!("Connected Music Assistant using provided credentials");
@@ -718,12 +721,13 @@ impl MediaClient {
             crate::config::sanitize_media_radio_fixed_gain_db(self.radio_fixed_gain_db);
 
         match current_mode.as_deref() {
-            Some("fixed_gain")
-                if current_gain.is_some_and(|g| (g - target_gain).abs() < 1e-3) =>
+            Some(val)
+                if val.eq_ignore_ascii_case("fixed_gain")
+                    && current_gain.is_some_and(|g| (g - target_gain).abs() < 1e-3) =>
             {
                 return Ok(());
             }
-            Some("fixed_gain") => {}
+            Some(val) if val.eq_ignore_ascii_case("fixed_gain") => {}
             Some(val)
                 if !val.is_empty()
                     && !val.eq_ignore_ascii_case("disabled")
