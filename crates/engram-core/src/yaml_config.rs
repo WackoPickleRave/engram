@@ -388,6 +388,8 @@ pub struct MediaYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duck_volume: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub radio_fixed_gain_db: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub playback_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_music_service: Option<String>,
@@ -830,6 +832,7 @@ impl YamlConfig {
 
         if let Some(media) = &self.media {
             put_display(&mut map, "MEDIA_DUCK_VOLUME", &media.duck_volume);
+            put_display(&mut map, "MEDIA_RADIO_FIXED_GAIN_DB", &media.radio_fixed_gain_db);
             put_str(&mut map, "MEDIA_PLAYBACK_MODE", &media.playback_mode);
             put_str(&mut map, "BROWSER_MUSIC_SERVICE", &media.browser_music_service);
             put_str(&mut map, "MEDIA_SETTINGS_FILE", &media.settings_file);

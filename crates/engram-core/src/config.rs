@@ -1119,6 +1119,18 @@ pub fn save_dialogue_settings(
     save_json_settings(path, settings, "dialogue_settings")
 }
 
+pub const DEFAULT_MEDIA_RADIO_FIXED_GAIN_DB: f64 = -7.0;
+pub const MIN_MEDIA_RADIO_FIXED_GAIN_DB: f64 = -20.0;
+pub const MAX_MEDIA_RADIO_FIXED_GAIN_DB: f64 = 10.0;
+
+pub fn sanitize_media_radio_fixed_gain_db(raw: f64) -> f64 {
+    if raw.is_finite() {
+        raw.clamp(MIN_MEDIA_RADIO_FIXED_GAIN_DB, MAX_MEDIA_RADIO_FIXED_GAIN_DB)
+    } else {
+        DEFAULT_MEDIA_RADIO_FIXED_GAIN_DB
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MediaConfig {
     pub music_assistant_url: String,
@@ -1128,6 +1140,7 @@ pub struct MediaConfig {
     pub browser_bridge_url: String,
     pub browser_bridge_stream_url: String,
     pub duck_volume_level: u8,
+    pub radio_fixed_gain_db: f64,
     pub media_cache_dir: PathBuf,
     pub media_cache_max_bytes: u64,
     pub media_cache_base_url: String,
@@ -1149,6 +1162,7 @@ impl Default for MediaConfig {
             browser_bridge_url: "http://browser-audio-bridge:8098".to_string(),
             browser_bridge_stream_url: String::new(),
             duck_volume_level: 20,
+            radio_fixed_gain_db: DEFAULT_MEDIA_RADIO_FIXED_GAIN_DB,
             media_cache_dir: PathBuf::from("/var/lib/engram/data/media_cache"),
             media_cache_max_bytes: 1_073_741_824,
             media_cache_base_url: "http://engram-core:8095".to_string(),
@@ -1661,6 +1675,10 @@ impl AppConfig {
                 ),
                 browser_bridge_stream_url: get_str("BROWSER_AUDIO_STREAM_URL", ""),
                 duck_volume_level: get_u8("MEDIA_DUCK_VOLUME", 20),
+                radio_fixed_gain_db: sanitize_media_radio_fixed_gain_db(get_f64(
+                    "MEDIA_RADIO_FIXED_GAIN_DB",
+                    DEFAULT_MEDIA_RADIO_FIXED_GAIN_DB,
+                )),
                 media_cache_dir: PathBuf::from(get_str(
                     "MEDIA_CACHE_DIR",
                     "/var/lib/engram/data/media_cache",

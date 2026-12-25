@@ -18,9 +18,9 @@ use crate::opencode::client::{
     OpenCodeUserInputRequest, PromptOptions, ThreadTokenUsage,
 };
 use crate::opencode::realtime_ws::{
-    apply_pcm16_soft_gain_in_place, apply_soft_gain, local_tts_gain_from_output_gain,
-    RealtimeEvent, RealtimeWsConfig, RealtimeWsSession, DEFAULT_WS_CONNECT_TIMEOUT,
-    NON_SILENCE_PEAK_THRESHOLD, REALTIME_STREAM_SAMPLE_RATE,
+    apply_soft_gain, normalize_local_tts_pcm16_in_place, RealtimeEvent, RealtimeWsConfig,
+    RealtimeWsSession, DEFAULT_WS_CONNECT_TIMEOUT, NON_SILENCE_PEAK_THRESHOLD,
+    REALTIME_STREAM_SAMPLE_RATE,
 };
 use crate::config::{
     sanitize_realtime_noise_gate_peak, BrowserMusicService, DialogueConfig,
@@ -5035,8 +5035,7 @@ impl DialogueFsm {
 
     async fn apply_local_tts_output_gain(&self, tts_audio: &mut crate::ml_client::TtsAudio) {
         let output_gain = self.realtime_output_gain().await;
-        let local_gain = local_tts_gain_from_output_gain(output_gain);
-        apply_pcm16_soft_gain_in_place(&mut tts_audio.pcm16, local_gain);
+        normalize_local_tts_pcm16_in_place(&mut tts_audio.pcm16, output_gain);
     }
 
     async fn synthesize_with_metrics(&self, phrase: &str) -> anyhow::Result<crate::ml_client::TtsAudio> {
@@ -8750,8 +8749,12 @@ mod tests {
                 unreachable!()
             }
             async fn tts_synthesize(&self, _text: &str) -> anyhow::Result<TtsAudio> {
-                // Representative Supertonic 3 amplitude (~0.30 FS peak, 10000 / 32768).
-                let samples: Vec<i16> = vec![10_000, -10_000, 5_000, -5_000];
+                // Representative raw Supertonic:F2 level (~-25.8 dBFS active RMS) with silence padding.
+                let mut samples = vec![0_i16; 120];
+                for i in 0..960 {
+                    samples.push(((i as f64 * 0.17).sin() * 2376.0).round() as i16);
+                }
+                samples.extend(std::iter::repeat_n(0_i16, 120));
                 let mut pcm16 = Vec::with_capacity(samples.len() * 2);
                 for s in samples {
                     pcm16.extend_from_slice(&s.to_le_bytes());
@@ -8818,25 +8821,33 @@ mod tests {
                 .unwrap_or(0)
         };
 
-        // Default 3.5 -> unity (1.0x), leaves waveform untouched
+        // Default 3.5 -> active-speech RMS normalized to ~-18 dBFS (~5800 peak for sine)
         fsm.set_realtime_output_gain(3.5).await;
         let web_unity = fsm.synthesize_web_tts("Тест").await.unwrap();
         let stream_unity = fsm.synthesize_with_metrics("Тест").await.unwrap();
-        assert_eq!(peak_of(&web_unity.pcm16), 10_000);
-        assert_eq!(peak_of(&stream_unity.pcm16), 10_000);
+        let unity_rms_db =
+            20.0 * crate::opencode::realtime_ws::active_speech_rms(&web_unity.pcm16)
+                .unwrap()
+                .log10();
+        assert!(
+            (-18.5..=-17.5).contains(&unity_rms_db),
+            "expected ~-18 dBFS active RMS at unity, got {unity_rms_db:.2} dBFS"
+        );
+        assert_eq!(peak_of(&web_unity.pcm16), peak_of(&stream_unity.pcm16));
 
-        // Minimum 0.5 -> ~0.143x attenuation (~1429 peak)
+        // Minimum 0.5 -> ~0.143x attenuation relative to normalized unity
         fsm.set_realtime_output_gain(0.5).await;
         let web_quiet = fsm.synthesize_web_tts("Тест").await.unwrap();
         let stream_quiet = fsm.synthesize_with_metrics("Тест").await.unwrap();
-        assert!((1_350..=1_500).contains(&peak_of(&web_quiet.pcm16)));
+        assert!(peak_of(&web_quiet.pcm16) > 0 && peak_of(&web_quiet.pcm16) < peak_of(&web_unity.pcm16) / 4);
         assert_eq!(peak_of(&web_quiet.pcm16), peak_of(&stream_quiet.pcm16));
 
-        // Maximum 10.0 -> ~2.857x boost with soft tanh ceiling (no harsh overflow)
+        // Maximum 10.0 -> ~2.857x boost above normalized unity with soft tanh ceiling (< full-scale)
         fsm.set_realtime_output_gain(10.0).await;
         let web_loud = fsm.synthesize_web_tts("Тест").await.unwrap();
         let stream_loud = fsm.synthesize_with_metrics("Тест").await.unwrap();
-        assert!(peak_of(&web_loud.pcm16) > 27_000 && peak_of(&web_loud.pcm16) <= 32_767);
+        assert!(peak_of(&web_loud.pcm16) > peak_of(&web_unity.pcm16) * 2);
+        assert!(peak_of(&web_loud.pcm16) < 32_767);
         assert_eq!(peak_of(&web_loud.pcm16), peak_of(&stream_loud.pcm16));
     }
 }

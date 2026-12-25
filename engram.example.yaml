@@ -151,6 +151,7 @@ dialogue:
 
 media:
   duck_volume: 20
+  radio_fixed_gain_db: -7.0 # Static MA radio/live stream gain in dB (-20..10)
   playback_mode: "link"     # link | browser
   browser_music_service: "youtube_music"
   music_assistant:

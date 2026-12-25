@@ -106,6 +106,7 @@ pub struct MediaClient {
     media_settings_file: PathBuf,
     default_playback_mode: crate::config::MediaPlaybackMode,
     duck_volume: i32,
+    radio_fixed_gain_db: f64,
     client: Client,
     cached_player_id: Mutex<Option<String>>,
     ducking_target: Mutex<DuckingMode>,
@@ -148,6 +149,9 @@ impl MediaClient {
             media_settings_file: cfg.media_settings_file.clone(),
             default_playback_mode: cfg.default_playback_mode,
             duck_volume: i32::from(cfg.duck_volume_level.clamp(5, 80)),
+            radio_fixed_gain_db: crate::config::sanitize_media_radio_fixed_gain_db(
+                cfg.radio_fixed_gain_db,
+            ),
             client,
             cached_player_id: Mutex::new(None),
             ducking_target: Mutex::new(DuckingMode::None),
@@ -456,6 +460,8 @@ impl MediaClient {
                 *self.auth_cache.write().await = Some(saved);
                 *self.auth_backoff.lock().unwrap() = MaAuthBackoff::None;
                 *self.cached_player_id.lock().unwrap() = None;
+                *self.providers_ensured.lock().await = false;
+                *self.sendspin_format_ensured.lock().await = false;
                 info!("Connected Music Assistant using provided credentials");
                 Ok(())
             }
@@ -644,8 +650,8 @@ impl MediaClient {
 
     /// Idempotently register Station 2's IP in MA's `sendspin` provider
     /// (`manual_discovery_ip_addresses`), enable the free `radiobrowser`
-    /// provider, disable dynamic `loudnorm` on live/radio streams, and
-    /// configure Station 2's Sendspin preferred audio format.
+    /// provider, configure static `fixed_gain` normalization on live/radio streams,
+    /// and configure Station 2's Sendspin preferred audio format.
     /// Failures are logged at WARN and never fail the caller.
     pub async fn ensure_station_and_default_providers(&self, station_ip: &str) {
         {
@@ -667,9 +673,9 @@ impl MediaClient {
                     all_ok = false;
                 }
 
-                if let Err(err) = self.ensure_streams_radio_normalization_disabled().await {
+                if let Err(err) = self.ensure_streams_radio_normalization_fixed_gain().await {
                     warn!(
-                        "Failed to disable dynamic radio volume normalization in Music Assistant streams config: {err}"
+                        "Failed to configure fixed-gain radio normalization in Music Assistant streams config: {err}"
                     );
                     all_ok = false;
                 }
@@ -698,18 +704,29 @@ impl MediaClient {
         }
     }
 
-    async fn ensure_streams_radio_normalization_disabled(&self) -> Result<()> {
+    async fn ensure_streams_radio_normalization_fixed_gain(&self) -> Result<()> {
         let cfg = self
             .ma_command("config/core/get", json!({ "domain": "streams" }))
             .await?;
-        let current = extract_config_entry_str(
-            cfg.get("values")
-                .and_then(|v| v.get("volume_normalization_radio")),
+        let values = cfg.get("values");
+        let current_mode =
+            extract_config_entry_str(values.and_then(|v| v.get("volume_normalization_radio")));
+        let current_gain = extract_config_entry_f64(
+            values.and_then(|v| v.get("volume_normalization_fixed_gain_radio")),
         );
-        match current.as_deref() {
-            Some("disabled") => return Ok(()),
+        let target_gain =
+            crate::config::sanitize_media_radio_fixed_gain_db(self.radio_fixed_gain_db);
+
+        match current_mode.as_deref() {
+            Some("fixed_gain")
+                if current_gain.is_some_and(|g| (g - target_gain).abs() < 1e-3) =>
+            {
+                return Ok(());
+            }
+            Some("fixed_gain") => {}
             Some(val)
                 if !val.is_empty()
+                    && !val.eq_ignore_ascii_case("disabled")
                     && !val.eq_ignore_ascii_case("fallback_dynamic")
                     && !val.eq_ignore_ascii_case("dynamic") =>
             {
@@ -719,18 +736,10 @@ impl MediaClient {
             _ => {}
         }
 
-        self.ma_command(
-            "config/core/save",
-            json!({
-                "domain": "streams",
-                "values": {
-                    "volume_normalization_radio": "disabled",
-                },
-            }),
-        )
-        .await?;
+        let payload = build_streams_radio_normalization_payload(target_gain);
+        self.ma_command("config/core/save", payload).await?;
         info!(
-            "Disabled Music Assistant dynamic volume normalization for radio/live streams (volume_normalization_radio=disabled)"
+            "Configured Music Assistant static radio normalization (volume_normalization_radio=fixed_gain, volume_normalization_fixed_gain_radio={target_gain:.1} dB)"
         );
         Ok(())
     }
@@ -1728,6 +1737,17 @@ fn extract_ip_list(val: Option<&Value>) -> Vec<String> {
     }
 }
 
+fn build_streams_radio_normalization_payload(gain_db: f64) -> Value {
+    let clamped = crate::config::sanitize_media_radio_fixed_gain_db(gain_db);
+    json!({
+        "domain": "streams",
+        "values": {
+            "volume_normalization_radio": "fixed_gain",
+            "volume_normalization_fixed_gain_radio": clamped,
+        },
+    })
+}
+
 fn extract_config_entry_str(val: Option<&Value>) -> Option<String> {
     match val {
         Some(Value::Object(map)) => map
@@ -1736,6 +1756,17 @@ fn extract_config_entry_str(val: Option<&Value>) -> Option<String> {
             .or_else(|| map.get("default_value").and_then(|v| v.as_str()))
             .map(|s| s.trim().to_string()),
         Some(Value::String(s)) => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
+fn extract_config_entry_f64(val: Option<&Value>) -> Option<f64> {
+    match val {
+        Some(Value::Object(map)) => map
+            .get("value")
+            .and_then(|v| v.as_f64())
+            .or_else(|| map.get("default_value").and_then(|v| v.as_f64())),
+        Some(Value::Number(n)) => n.as_f64(),
         _ => None,
     }
 }
@@ -2464,18 +2495,52 @@ mod tests {
             .any(|(c, _)| c == "players/cmd/pause"));
     }
 
+    #[test]
+    fn test_build_streams_radio_normalization_payload() {
+        let default_payload =
+            build_streams_radio_normalization_payload(crate::config::DEFAULT_MEDIA_RADIO_FIXED_GAIN_DB);
+        assert_eq!(default_payload["domain"], "streams");
+        assert_eq!(
+            default_payload["values"],
+            json!({
+                "volume_normalization_radio": "fixed_gain",
+                "volume_normalization_fixed_gain_radio": -7.0,
+            })
+        );
+
+        let clamped_low = build_streams_radio_normalization_payload(-99.0);
+        assert_eq!(
+            clamped_low["values"]["volume_normalization_fixed_gain_radio"],
+            json!(-20.0)
+        );
+
+        let clamped_high = build_streams_radio_normalization_payload(42.0);
+        assert_eq!(
+            clamped_high["values"]["volume_normalization_fixed_gain_radio"],
+            json!(10.0)
+        );
+
+        let non_finite = build_streams_radio_normalization_payload(f64::NAN);
+        assert_eq!(
+            non_finite["values"]["volume_normalization_fixed_gain_radio"],
+            json!(-7.0)
+        );
+    }
+
     #[tokio::test]
     async fn test_ma_autoconfig_radio_normalization_and_sendspin_format() {
         #[derive(Default)]
         struct ConfigMockState {
             ma_commands: tokio::sync::Mutex<Vec<(String, Value)>>,
             radio_norm: tokio::sync::Mutex<String>,
+            radio_fixed_gain_db: tokio::sync::Mutex<f64>,
             sendspin_format: tokio::sync::Mutex<String>,
             sendspin_options: tokio::sync::Mutex<Vec<Value>>,
         }
 
         let st = Arc::new(ConfigMockState {
             radio_norm: tokio::sync::Mutex::new("fallback_dynamic".to_string()),
+            radio_fixed_gain_db: tokio::sync::Mutex::new(-6.0),
             sendspin_format: tokio::sync::Mutex::new("automatic".to_string()),
             sendspin_options: tokio::sync::Mutex::new(vec![
                 json!({ "value": "automatic", "title": "Automatic" }),
@@ -2507,6 +2572,7 @@ mod tests {
                         })),
                         "config/core/get" => {
                             let val = s.radio_norm.lock().await.clone();
+                            let gain = *s.radio_fixed_gain_db.lock().await;
                             Json(json!({
                                 "result": {
                                     "domain": "streams",
@@ -2515,6 +2581,11 @@ mod tests {
                                             "key": "volume_normalization_radio",
                                             "default_value": "fallback_dynamic",
                                             "value": val
+                                        },
+                                        "volume_normalization_fixed_gain_radio": {
+                                            "key": "volume_normalization_fixed_gain_radio",
+                                            "default_value": -6.0,
+                                            "value": gain
                                         },
                                         "volume_normalization_tracks": {
                                             "key": "volume_normalization_tracks",
@@ -2527,6 +2598,11 @@ mod tests {
                         "config/core/save" => {
                             if let Some(v) = args["values"]["volume_normalization_radio"].as_str() {
                                 *s.radio_norm.lock().await = v.to_string();
+                            }
+                            if let Some(g) =
+                                args["values"]["volume_normalization_fixed_gain_radio"].as_f64()
+                            {
+                                *s.radio_fixed_gain_db.lock().await = g;
                             }
                             Json(json!({ "result": {} }))
                         }
@@ -2593,9 +2669,10 @@ mod tests {
         };
         let mc = MediaClient::new(&base_cfg).unwrap();
 
-        // 1. First run sets volume_normalization_radio=disabled and preferred_sendspin_format=opus:48000:16:2
+        // 1. First run sets volume_normalization_radio=fixed_gain (-7.0 dB) and preferred_sendspin_format=opus:48000:16:2
         mc.ensure_station_and_default_providers("192.0.2.240").await;
-        assert_eq!(*st.radio_norm.lock().await, "disabled");
+        assert_eq!(*st.radio_norm.lock().await, "fixed_gain");
+        assert!((*st.radio_fixed_gain_db.lock().await - -7.0).abs() < 1e-6);
         assert_eq!(*st.sendspin_format.lock().await, "opus:48000:16:2");
         {
             let cmds = st.ma_commands.lock().await;
@@ -2604,7 +2681,13 @@ mod tests {
                 .find(|(c, _)| c == "config/core/save")
                 .expect("expected config/core/save");
             assert_eq!(core_save.1["domain"], "streams");
-            assert_eq!(core_save.1["values"], json!({ "volume_normalization_radio": "disabled" }));
+            assert_eq!(
+                core_save.1["values"],
+                json!({
+                    "volume_normalization_radio": "fixed_gain",
+                    "volume_normalization_fixed_gain_radio": -7.0,
+                })
+            );
 
             let player_save = cmds
                 .iter()
@@ -2627,13 +2710,22 @@ mod tests {
             assert!(!cmds.iter().any(|(c, _)| c == "config/players/save"));
         }
 
-        // 3. Manual user choices (fixed_gain / flac:48000:16:2) are NOT overwritten
+        // 3. Previously auto-configured "disabled" migrates cleanly to fixed_gain (-7.0 dB)
         st.ma_commands.lock().await.clear();
-        *st.radio_norm.lock().await = "fixed_gain".to_string();
+        *st.radio_norm.lock().await = "disabled".to_string();
+        *st.radio_fixed_gain_db.lock().await = -6.0;
+        let mc_migrate = MediaClient::new(&base_cfg).unwrap();
+        mc_migrate.ensure_station_and_default_providers("192.0.2.240").await;
+        assert_eq!(*st.radio_norm.lock().await, "fixed_gain");
+        assert!((*st.radio_fixed_gain_db.lock().await - -7.0).abs() < 1e-6);
+
+        // 4. Manual user choices (measurement_only / flac:48000:16:2) are NOT overwritten
+        st.ma_commands.lock().await.clear();
+        *st.radio_norm.lock().await = "measurement_only".to_string();
         *st.sendspin_format.lock().await = "flac:48000:16:2".to_string();
         let mc3 = MediaClient::new(&base_cfg).unwrap();
         mc3.ensure_station_and_default_providers("192.0.2.240").await;
-        assert_eq!(*st.radio_norm.lock().await, "fixed_gain");
+        assert_eq!(*st.radio_norm.lock().await, "measurement_only");
         assert_eq!(*st.sendspin_format.lock().await, "flac:48000:16:2");
         {
             let cmds = st.ma_commands.lock().await;
@@ -2641,9 +2733,10 @@ mod tests {
             assert!(!cmds.iter().any(|(c, _)| c == "config/players/save"));
         }
 
-        // 4. Empty SENDSPIN_PREFERRED_FORMAT leaves Sendspin player untouched
+        // 5. Empty SENDSPIN_PREFERRED_FORMAT leaves Sendspin player untouched
         st.ma_commands.lock().await.clear();
-        *st.radio_norm.lock().await = "disabled".to_string();
+        *st.radio_norm.lock().await = "fixed_gain".to_string();
+        *st.radio_fixed_gain_db.lock().await = -7.0;
         *st.sendspin_format.lock().await = "automatic".to_string();
         let disabled_cfg = MediaConfig {
             sendspin_preferred_format: String::new(),

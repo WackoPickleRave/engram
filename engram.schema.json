@@ -258,6 +258,7 @@
       "additionalProperties": false,
       "properties": {
         "duck_volume": { "type": "integer", "minimum": 0, "maximum": 100, "default": 20 },
+        "radio_fixed_gain_db": { "type": "number", "minimum": -20, "maximum": 10, "default": -7.0 },
         "playback_mode": { "type": "string", "enum": ["link", "browser"], "default": "link" },
         "browser_music_service": { "type": "string", "default": "youtube_music" },
         "settings_file": { "type": "string" },

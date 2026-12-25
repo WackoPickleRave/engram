@@ -80,16 +80,22 @@ pub fn i16_to_pcm16_le_bytes(samples: &[i16]) -> Vec<u8> {
     out
 }
 
-/// Apply soft-limited gain to a PCM16 sample: linear up to 0.85 full-scale,
-/// then smooth `tanh` compression towards ±32767 without harsh clipping.
+/// Apply soft-limited gain to a PCM16 sample: linear up to 0.90 full-scale,
+/// then smooth `tanh` compression towards a 0.99 full-scale ceiling without harsh clipping.
 pub fn apply_soft_gain(sample: i16, gain: f32) -> i16 {
+    const KNEE: f32 = 0.90;
+    const CEILING: f32 = 0.99;
+    const HEADROOM: f32 = CEILING - KNEE;
     let x = (sample as f32 / 32768.0) * gain;
+    if !x.is_finite() {
+        return 0;
+    }
     let abs_x = x.abs();
-    let y = if abs_x <= 0.85 {
+    let y = if abs_x <= KNEE {
         x
     } else {
-        let excess = abs_x - 0.85;
-        let compressed = 0.85 + 0.15 * (excess / 0.15).tanh();
+        let excess = abs_x - KNEE;
+        let compressed = KNEE + HEADROOM * (excess / HEADROOM).tanh();
         x.signum() * compressed
     };
     (y * 32767.0).round().clamp(-32768.0, 32767.0) as i16
@@ -120,6 +126,61 @@ pub fn apply_output_gain_24k(pcm16_24k: &[u8], output_gain: f32) -> (Vec<u8>, u1
 pub fn local_tts_gain_from_output_gain(output_gain: f32) -> f32 {
     let sanitized = crate::config::sanitize_realtime_output_gain(f64::from(output_gain));
     sanitized / crate::config::DEFAULT_REALTIME_OUTPUT_GAIN
+}
+
+/// Target active-speech RMS for local TTS (`-18.0 dBFS` ≈ `0.12589` full-scale).
+pub const LOCAL_TTS_TARGET_RMS: f64 = 0.125_892_54;
+/// Active-speech sample gate (`-40.0 dBFS` = `0.01` full-scale) so silence/quiet edges
+/// do not skew the RMS estimate or get boosted.
+pub const LOCAL_TTS_ACTIVE_GATE: f64 = 0.01;
+/// Maximum automatic boost (`+9.0 dB` ≈ `2.818×`) so short quiet phrases never pump noise.
+pub const LOCAL_TTS_MAX_AUTO_GAIN: f64 = 2.818_382_9;
+/// Maximum automatic attenuation (`-6.0 dB` ≈ `0.501×`) for unusually loud TTS engines.
+pub const LOCAL_TTS_MIN_AUTO_GAIN: f64 = 0.501_187_2;
+
+/// Compute active-speech RMS over samples with `|sample| >= LOCAL_TTS_ACTIVE_GATE`,
+/// returning `None` for empty, all-silent, or sub-gate chunks.
+pub fn active_speech_rms(pcm16: &[u8]) -> Option<f64> {
+    if pcm16.len() < 2 {
+        return None;
+    }
+    let mut sum_sq = 0.0_f64;
+    let mut active_count = 0_usize;
+    for &chunk in pcm16.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(chunk) as f64 / 32768.0;
+        if s.abs() >= LOCAL_TTS_ACTIVE_GATE {
+            sum_sq += s * s;
+            active_count += 1;
+        }
+    }
+    if active_count == 0 {
+        return None;
+    }
+    let rms = (sum_sq / active_count as f64).sqrt();
+    (rms.is_finite() && rms > 0.0).then_some(rms)
+}
+
+/// Normalize local TTS active-speech RMS toward `-18.0 dBFS` (capped at `+9.0 dB` boost /
+/// `-6.0 dB` attenuation), then apply the user's `output_gain` trim (`3.5` = `0 dB` unity)
+/// through the `0.90` soft-knee limiter.
+///
+/// shortcut: per-chunk active-speech RMS normalization without cross-chunk envelope smoothing; add leaky-integrator cross-chunk AGC if multi-sentence local TTS shows audible level jumps
+pub fn normalize_local_tts_pcm16_in_place(pcm16: &mut [u8], output_gain: f32) {
+    if pcm16.len() < 2 {
+        return;
+    }
+    let auto_gain = match active_speech_rms(pcm16) {
+        Some(rms) => {
+            (LOCAL_TTS_TARGET_RMS / rms).clamp(LOCAL_TTS_MIN_AUTO_GAIN, LOCAL_TTS_MAX_AUTO_GAIN)
+                as f32
+        }
+        None => 1.0,
+    };
+    let user_trim = local_tts_gain_from_output_gain(output_gain);
+    let total_gain = auto_gain * user_trim;
+    if total_gain.is_finite() {
+        apply_pcm16_soft_gain_in_place(pcm16, total_gain);
+    }
 }
 
 /// Apply soft-limited gain in-place to little-endian mono PCM16 bytes at any sample rate.
@@ -1543,7 +1604,90 @@ mod tests {
         apply_pcm16_soft_gain_in_place(&mut loud, local_tts_gain_from_output_gain(10.0));
         let loud_i16 = pcm16_le_bytes_to_i16(&loud);
         assert!(loud_i16[1] > 27_000 && loud_i16[1] < 32_767);
-        assert!(loud_i16[3] > loud_i16[1] && loud_i16[3] <= 32_767);
+        assert!(loud_i16[3] > loud_i16[1] && loud_i16[3] < 32_767);
         assert_eq!(loud_i16[4], -loud_i16[3]);
+    }
+
+    #[test]
+    fn test_local_tts_rms_normalization_and_trim_edge_cases() {
+        let rms_dbfs = |pcm: &[u8]| -> f64 {
+            let rms = active_speech_rms(pcm).expect("expected active speech");
+            20.0 * rms.log10()
+        };
+        let peak_of = |pcm: &[u8]| -> u16 {
+            pcm16_le_bytes_to_i16(pcm)
+                .into_iter()
+                .map(|s| s.unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        };
+
+        // 1. Raw quiet speech (~-25.8 dBFS active RMS) surrounded by silence boosts to ~-18.0 dBFS at unity (3.5)
+        let mut speech_samples = vec![0_i16; 480]; // 20 ms leading silence
+        for i in 0..2400 {
+            let s = ((i as f64 * 0.17).sin() * 2376.0).round() as i16; // sine peak 2376 -> RMS ≈ -25.8 dBFS
+            speech_samples.push(s);
+        }
+        speech_samples.extend(std::iter::repeat_n(0_i16, 480)); // 20 ms trailing silence
+        let raw_speech = i16_to_pcm16_le_bytes(&speech_samples);
+        assert!((rms_dbfs(&raw_speech) - (-25.8)).abs() < 0.6);
+
+        let mut unity = raw_speech.clone();
+        normalize_local_tts_pcm16_in_place(&mut unity, 3.5);
+        let unity_db = rms_dbfs(&unity);
+        assert!(
+            (-18.5..=-17.5).contains(&unity_db),
+            "expected ~-18 dBFS active RMS at unity, got {unity_db:.2} dBFS"
+        );
+        assert!(peak_of(&unity) < 32_767);
+
+        // 2. User output_gain trim: 0.5 quieter, 10.0 louder with peak < full-scale (soft-limited)
+        let mut quiet = raw_speech.clone();
+        normalize_local_tts_pcm16_in_place(&mut quiet, 0.5);
+        let quiet_peak = peak_of(&quiet);
+        assert!(quiet_peak > 0 && quiet_peak < peak_of(&unity) / 4);
+
+        let mut loud = raw_speech.clone();
+        normalize_local_tts_pcm16_in_place(&mut loud, 10.0);
+        let loud_db = rms_dbfs(&loud);
+        let loud_peak = peak_of(&loud);
+        assert!(
+            loud_db > unity_db + 5.0,
+            "expected 10.0 output_gain to be clearly louder ({loud_db:.2} vs {unity_db:.2})"
+        );
+        assert!(
+            loud_peak < i16::MAX as u16,
+            "expected soft-limited peak < full-scale, got {loud_peak}"
+        );
+
+        // 3. All-silent, sub-gate noise, and empty chunks pass through safely without NaN/Inf/pumping
+        let mut empty: Vec<u8> = Vec::new();
+        normalize_local_tts_pcm16_in_place(&mut empty, 3.5);
+        assert!(empty.is_empty());
+
+        let mut silent = vec![0_u8; 480];
+        normalize_local_tts_pcm16_in_place(&mut silent, 10.0);
+        assert!(silent.iter().all(|&b| b == 0));
+
+        let sub_gate_raw = i16_to_pcm16_le_bytes(&[80, -80, 120, -120, 0, 50]);
+        let mut sub_gate = sub_gate_raw.clone();
+        normalize_local_tts_pcm16_in_place(&mut sub_gate, 3.5);
+        assert_eq!(sub_gate, sub_gate_raw, "sub-gate floor must not be auto-boosted");
+
+        // 4. Short quiet chunk caps auto-boost at +9.0 dB so noise is never over-pumped
+        let short_quiet_samples: Vec<i16> = (0..120)
+            .map(|i| ((i as f64 * 0.25).sin() * 600.0).round() as i16) // ~-37.7 dBFS overall, active samples >= 328
+            .collect();
+        let short_raw = i16_to_pcm16_le_bytes(&short_quiet_samples);
+        let raw_short_rms = active_speech_rms(&short_raw).unwrap();
+        let mut short_norm = short_raw.clone();
+        normalize_local_tts_pcm16_in_place(&mut short_norm, 3.5);
+        let norm_short_rms = active_speech_rms(&short_norm).unwrap();
+        let boost_db = 20.0 * (norm_short_rms / raw_short_rms).log10();
+        assert!(
+            boost_db <= 9.2 && boost_db >= 7.5,
+            "expected capped ~+9 dB boost on very quiet short chunk, got {boost_db:.2} dB"
+        );
+        assert!(peak_of(&short_norm) < i16::MAX as u16);
     }
 }
