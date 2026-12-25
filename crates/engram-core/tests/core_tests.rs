@@ -556,6 +556,7 @@ impl OpenCodeBackend for TestOpenCodeBackend {
         title: Option<&str>,
         cwd: Option<&str>,
         system: Option<&str>,
+        agent: Option<&str>,
     ) -> anyhow::Result<String> {
         self.sent.lock().await.push(json!({
             "method": "session/create",
@@ -563,6 +564,7 @@ impl OpenCodeBackend for TestOpenCodeBackend {
                 "title": title,
                 "cwd": cwd,
                 "system": system,
+                "agent": agent,
             }
         }));
         let n = self.thread_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -11444,6 +11446,707 @@ async fn test_http_threads_history_search_and_dialogue_reset_e2e() {
     assert_eq!(reset_res["ok"], true);
     assert_ne!(reset_res["thread_id"], thr.id);
 
+    server.stop().await;
+    opencode.stop().await;
+}
+
+// =========================================================================
+// Acceptance tests: OpenCode v2.6.7 config invariants, /api/dialogue/interrupt,
+// [ACTIVE_TASKS] prompt injection, and BackgroundTaskManager enrichment
+// =========================================================================
+
+fn eval_opencode_permission_effect<'a>(rules: &'a [Value], action: &str) -> &'a str {
+    let mut effect = "deny";
+    for rule in rules {
+        let Some(pat) = rule.get("action").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let matched = if pat == "*" {
+            true
+        } else if let Some(prefix) = pat.strip_suffix('*') {
+            action.starts_with(prefix)
+        } else {
+            pat == action
+        };
+        if matched {
+            if let Some(eff) = rule.get("effect").and_then(|v| v.as_str()) {
+                effect = eff;
+            }
+        }
+    }
+    effect
+}
+
+#[test]
+fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = tmp.path().join("opencode.json");
+
+    // 1. Default config (interactive_effort=low, background_effort=low, permission_mode=allow)
+    let env = HashMap::from([("OPENCODE_WORKSPACE_ID".to_string(), "ws-acc".to_string())]);
+    let cfg = AppConfig::load_from_map(&env);
+    assert_eq!(cfg.opencode.interactive_effort, "low");
+    assert_eq!(cfg.opencode.background_effort, "low");
+
+    assert!(render_opencode_config_json(&cfg.opencode, &out, &env).unwrap());
+    let raw = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        !raw.contains("thinking_budget"),
+        "rendered opencode.json must never include thinking_budget"
+    );
+    let doc: Value = serde_json::from_str(&raw).unwrap();
+
+    assert_eq!(doc["default_agent"], "engram_voice");
+    assert_eq!(doc["experimental"]["location_idle_timeout"], false);
+
+    // Main working model + all 4 effort variants
+    let main_model = &doc["providers"]["qwen"]["models"]["qwen3.8-omni-flash"];
+    assert_eq!(main_model["modelID"], "qwen3.8-omni-flash");
+    assert_eq!(main_model["settings"]["reasoningEffort"], "low");
+    assert_eq!(main_model["body"]["reasoning_effort"], "low");
+    assert_eq!(main_model["body"]["enable_thinking"], true);
+    assert_eq!(main_model["body"]["tool_choice"], "auto");
+
+    let variants = main_model["variants"].as_array().expect("variants array");
+    assert_eq!(variants.len(), 4);
+    for (idx, (eff, expected_thinking)) in [
+        ("none", false),
+        ("low", true),
+        ("medium", true),
+        ("high", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(variants[idx]["id"], eff);
+        assert_eq!(variants[idx]["settings"]["reasoningEffort"], eff);
+        assert_eq!(variants[idx]["body"]["reasoning_effort"], eff);
+        assert_eq!(variants[idx]["body"]["enable_thinking"], expected_thinking);
+        assert!(variants[idx]["body"].get("thinking_budget").is_none());
+    }
+
+    // -notools alias uses camelCase modelID, no id, no tool_choice, thinking disabled
+    let notools = &doc["providers"]["qwen"]["models"]["qwen3.8-omni-flash-notools"];
+    assert_eq!(notools["modelID"], "qwen3.8-omni-flash");
+    assert!(notools.get("id").is_none());
+    assert!(notools["body"].get("tool_choice").is_none());
+    assert_eq!(notools["body"]["enable_thinking"], false);
+
+    // All MCP servers expose direct tools with codemode: false
+    for srv in ["engram-media", "engram-tasks", "engram-memory"] {
+        assert_eq!(doc["mcp"]["servers"][srv]["codemode"], false);
+        assert_eq!(doc["mcp"]["servers"][srv]["disabled"], false);
+    }
+
+    // engram_voice permissions: denies slow/shell/browser tools, allows fast router tools
+    assert_eq!(
+        doc["agents"]["engram_voice"]["model"],
+        "qwen/qwen3.8-omni-flash#low"
+    );
+    let voice_rules = doc["agents"]["engram_voice"]["permissions"]
+        .as_array()
+        .expect("voice permissions array");
+    for denied in [
+        "shell",
+        "bash",
+        "edit",
+        "websearch",
+        "engram-media_media_play_browser_audio",
+        "engram-media_music_explore_style",
+        "engram-media_music_find_similar",
+        "engram-media_messengers_list",
+        "engram-media_cast_browser_start",
+    ] {
+        assert_eq!(
+            eval_opencode_permission_effect(voice_rules, denied),
+            "deny",
+            "engram_voice must deny {denied}"
+        );
+    }
+    for allowed in [
+        "engram-tasks_task_spawn",
+        "engram-tasks_task_list",
+        "engram-tasks_task_status",
+        "engram-tasks_task_steer",
+        "engram-tasks_task_cancel",
+        "engram-tasks_phone_notify",
+        "engram-memory_memory_search",
+        "engram-memory_memory_upsert",
+        "engram-media_media_control",
+        "engram-media_media_now_playing",
+        "engram-media_media_search_and_play",
+        "engram-media_media_play_url",
+        "engram-media_cast_list_devices",
+        "engram-media_cast_browser_stop",
+    ] {
+        assert_eq!(
+            eval_opencode_permission_effect(voice_rules, allowed),
+            "allow",
+            "engram_voice must allow {allowed}"
+        );
+    }
+
+    // engram_worker permissions: allows * (shell, browser audio, etc.) and denies websearch
+    assert_eq!(
+        doc["agents"]["engram_worker"]["model"],
+        "qwen/qwen3.8-omni-flash#low"
+    );
+    let worker_system = doc["agents"]["engram_worker"]["system"]
+        .as_str()
+        .expect("engram_worker system prompt");
+    assert!(
+        !worker_system.is_empty(),
+        "engram_worker must define a lean system prompt to override OpenCode's default build prompt"
+    );
+    assert!(worker_system.contains("media_play_browser_audio"));
+    assert!(
+        !worker_system.to_ascii_lowercase().contains("software engineer"),
+        "engram_worker system prompt must not contain coding-harness bloat"
+    );
+    let worker_rules = doc["agents"]["engram_worker"]["permissions"]
+        .as_array()
+        .expect("worker permissions array");
+    assert_eq!(eval_opencode_permission_effect(worker_rules, "shell"), "allow");
+    assert_eq!(
+        eval_opencode_permission_effect(worker_rules, "engram-media_media_play_browser_audio"),
+        "allow"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(worker_rules, "websearch"),
+        "deny"
+    );
+
+    // engram_consolidator: hidden tool-free agent on -notools model without voice system prompt
+    let consolidator = &doc["agents"]["engram_consolidator"];
+    assert_eq!(consolidator["hidden"], true);
+    assert_eq!(consolidator["model"], "qwen/qwen3.8-omni-flash-notools");
+    assert!(consolidator.get("system").is_none());
+    let consolidator_rules = consolidator["permissions"]
+        .as_array()
+        .expect("consolidator permissions array");
+    assert_eq!(eval_opencode_permission_effect(consolidator_rules, "shell"), "deny");
+    assert_eq!(
+        eval_opencode_permission_effect(consolidator_rules, "engram-memory_memory_search"),
+        "deny"
+    );
+
+    // 2. Custom efforts + read-only permission mode
+    let custom_env = HashMap::from([
+        ("OPENCODE_WORKSPACE_ID".to_string(), "ws-acc".to_string()),
+        ("OPENCODE_INTERACTIVE_EFFORT".to_string(), "low".to_string()),
+        ("OPENCODE_BACKGROUND_EFFORT".to_string(), "medium".to_string()),
+        ("OPENCODE_PERMISSION_MODE".to_string(), "read-only".to_string()),
+    ]);
+    let custom_cfg = AppConfig::load_from_map(&custom_env);
+    assert!(render_opencode_config_json(&custom_cfg.opencode, &out, &custom_env).unwrap());
+    let custom_raw = std::fs::read_to_string(&out).unwrap();
+    assert!(!custom_raw.contains("mcp.use"), "read-only config must not use legacy mcp.use");
+    let custom_doc: Value = serde_json::from_str(&custom_raw).unwrap();
+    assert_eq!(
+        custom_doc["providers"]["qwen"]["models"]["qwen3.8-omni-flash"]["body"]["enable_thinking"],
+        true
+    );
+    assert_eq!(
+        custom_doc["agents"]["engram_voice"]["model"],
+        "qwen/qwen3.8-omni-flash#low"
+    );
+    assert_eq!(
+        custom_doc["agents"]["engram_worker"]["model"],
+        "qwen/qwen3.8-omni-flash#medium"
+    );
+    let ro_voice_rules = custom_doc["agents"]["engram_voice"]["permissions"]
+        .as_array()
+        .expect("read-only voice permissions");
+    assert_eq!(
+        eval_opencode_permission_effect(ro_voice_rules, "engram-tasks_task_spawn"),
+        "deny"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_voice_rules, "engram-media_media_control"),
+        "deny"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_voice_rules, "engram-memory_memory_upsert"),
+        "deny"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_voice_rules, "engram-memory_memory_link"),
+        "deny"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_voice_rules, "engram-memory_memory_search"),
+        "allow"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_voice_rules, "engram-memory_memory_get_node"),
+        "allow"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_voice_rules, "engram-tasks_task_status"),
+        "allow"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_voice_rules, "engram-media_media_now_playing"),
+        "allow"
+    );
+    let ro_worker_rules = custom_doc["agents"]["engram_worker"]["permissions"]
+        .as_array()
+        .expect("read-only worker permissions");
+    assert_eq!(
+        eval_opencode_permission_effect(ro_worker_rules, "engram-memory_memory_search"),
+        "allow"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_worker_rules, "engram-memory_memory_get_node"),
+        "allow"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_worker_rules, "engram-memory_memory_upsert"),
+        "deny"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_worker_rules, "engram-memory_memory_link"),
+        "deny"
+    );
+
+    // 3. ask permission mode uses <server>_* rules (no legacy mcp.use)
+    let ask_env = HashMap::from([
+        ("OPENCODE_WORKSPACE_ID".to_string(), "ws-acc".to_string()),
+        ("OPENCODE_PERMISSION_MODE".to_string(), "ask".to_string()),
+    ]);
+    let ask_cfg = AppConfig::load_from_map(&ask_env);
+    assert!(render_opencode_config_json(&ask_cfg.opencode, &out, &ask_env).unwrap());
+    let ask_raw = std::fs::read_to_string(&out).unwrap();
+    assert!(!ask_raw.contains("mcp.use"), "ask config must not use legacy mcp.use");
+    let ask_doc: Value = serde_json::from_str(&ask_raw).unwrap();
+    let ask_worker_rules = ask_doc["agents"]["engram_worker"]["permissions"]
+        .as_array()
+        .expect("ask worker permissions");
+    assert_eq!(eval_opencode_permission_effect(ask_worker_rules, "shell"), "ask");
+    assert_eq!(
+        eval_opencode_permission_effect(ask_worker_rules, "engram-media_media_play_browser_audio"),
+        "allow"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ask_worker_rules, "engram-tasks_task_spawn"),
+        "allow"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ask_worker_rules, "engram-memory_memory_upsert"),
+        "allow"
+    );
+    assert_eq!(eval_opencode_permission_effect(ask_worker_rules, "websearch"), "deny");
+}
+
+#[tokio::test]
+async fn test_acceptance_http_dialogue_interrupt_preserves_workers_and_thread() {
+    use engram_core::db::{ConversationDb, NewThread};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+    let initial_thread = db
+        .create_thread(NewThread::new(chrono::Utc::now().timestamp_millis()))
+        .await
+        .unwrap();
+
+    let env = HashMap::from([
+        ("ENGRAM_HOST".to_string(), "127.0.0.1".to_string()),
+        ("ENGRAM_TTS_HTTP_PORT".to_string(), "0".to_string()),
+        ("ENGRAM_ADMIN_HOST".to_string(), "127.0.0.1".to_string()),
+        ("ENGRAM_ADMIN_HTTP_PORT".to_string(), "0".to_string()),
+        ("ENGRAM_ADMIN_TOKEN".to_string(), "tok-interrupt-secret".to_string()),
+    ]);
+    let cfg = AppConfig::load_from_map(&env);
+
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+    let server = EngramHttpServer::new(cfg.clone(), store.clone());
+    let fsm = DialogueFsm::new(
+        cfg.dialogue.clone(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        SpyStation::new(Duration::ZERO),
+        server.clips(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+    fsm.set_task_manager(Arc::clone(&task_mgr));
+    server.set_dialogue_fsm(Arc::clone(&fsm)).await;
+    server.set_task_manager(Arc::clone(&task_mgr)).await;
+    server.start().await.unwrap();
+
+    let base = format!("http://127.0.0.1:{}", server.admin_bound_port());
+    let client = reqwest::Client::new();
+
+    // 1. Auth and demo-mode guards
+    let unauth = client
+        .post(format!("{base}/api/dialogue/interrupt"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let demo_resp = client
+        .post(format!("{base}/api/dialogue/interrupt?demo=degraded"))
+        .bearer_auth("tok-interrupt-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(demo_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // 2. Start an active voice_main turn (Thinking) AND a running BackgroundTaskManager worker
+    fsm.handle_text_message("Объясни квантовую запутанность", false)
+        .await
+        .unwrap();
+    assert_eq!(fsm.state(), FsmState::Thinking);
+    let voice_sid = fsm
+        .voice_thread_id()
+        .await
+        .expect("voice_main session must exist");
+    assert!(store.active_turn_snapshot().is_some());
+
+    let spawned = task_mgr
+        .spawn("Долгая задача", "Собери сводку в фоне", None)
+        .await;
+    assert_eq!(spawned["ok"], true);
+    let worker_task_id = spawned["task_id"].as_str().unwrap().to_string();
+
+    // Wait until the worker's OpenCode session is created (using agent=engram_worker)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let created_worker = transport.sent.lock().await.iter().any(|m| {
+            m.get("method").and_then(|v| v.as_str()) == Some("session/create")
+                && m.pointer("/params/agent").and_then(|v| v.as_str()) == Some("engram_worker")
+        });
+        if created_worker {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for engram_worker session/create"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 3. POST /api/dialogue/interrupt aborts ONLY voice_main, preserves workers and voice_main thread
+    let resp = client
+        .post(format!("{base}/api/dialogue/interrupt"))
+        .bearer_auth("tok-interrupt-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["interrupted"], true);
+
+    assert_eq!(fsm.state(), FsmState::Idle);
+    assert!(store.active_turn_snapshot().is_none());
+    // voice_main session and SQLite thread must NOT be rotated
+    assert_eq!(fsm.voice_thread_id().await.as_deref(), Some(voice_sid.as_str()));
+    assert_eq!(
+        db.get_active_thread().await.unwrap().unwrap().id,
+        initial_thread.id
+    );
+    // Worker must still be running and must NOT have received session/interrupt
+    let worker_status = task_mgr.get_status(&worker_task_id).await;
+    assert_eq!(worker_status["status"], "running");
+    {
+        let sent = transport.sent.lock().await;
+        let interrupts: Vec<&str> = sent
+            .iter()
+            .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/interrupt"))
+            .filter_map(|m| m.pointer("/params/sessionId").and_then(|v| v.as_str()))
+            .collect();
+        assert_eq!(interrupts, vec![voice_sid.as_str()]);
+    }
+
+    // 4. Calling /api/dialogue/interrupt again when already Idle returns interrupted=false
+    let resp2: Value = client
+        .post(format!("{base}/api/dialogue/interrupt"))
+        .bearer_auth("tok-interrupt-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resp2["ok"], true);
+    assert_eq!(resp2["interrupted"], false);
+
+    task_mgr.stop_all().await;
+    server.stop().await;
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_acceptance_active_tasks_prompt_injection_status_enrichment_and_silent_media() {
+    use engram_core::db::{ConversationDb, NewThread};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+    let active_thr = db
+        .create_thread(NewThread::new(chrono::Utc::now().timestamp_millis()))
+        .await
+        .unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.server.host = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.admin_host = "127.0.0.1".into();
+    cfg.server.admin_port = 0;
+
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+
+    let notified: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notified_cb = Arc::clone(&notified);
+    let task_mgr = BackgroundTaskManager::new(
+        Arc::clone(&opencode),
+        store.clone(),
+        Some(Arc::new(move |tid, _title, status, _summary| {
+            notified_cb
+                .lock()
+                .unwrap()
+                .push((tid.to_string(), status.to_string()));
+        })),
+    )
+    .await;
+
+    let server = EngramHttpServer::new(cfg.clone(), store.clone());
+    let fsm = DialogueFsm::new(
+        cfg.dialogue.clone(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        SpyStation::new(Duration::ZERO),
+        server.clips(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+    fsm.set_task_manager(Arc::clone(&task_mgr));
+    server.set_dialogue_fsm(Arc::clone(&fsm)).await;
+    server.set_task_manager(Arc::clone(&task_mgr)).await;
+    server.start().await.unwrap();
+
+    let base = format!("http://127.0.0.1:{}", server.admin_bound_port());
+    let client = reqwest::Client::new();
+
+    // 1. With 0 active tasks, no [ACTIVE_TASKS] header is injected into voice_main prompt
+    fsm.handle_text_message("Привет, как дела?", false)
+        .await
+        .unwrap();
+    let voice_sid = fsm.voice_thread_id().await.unwrap();
+    {
+        let sent = transport.sent.lock().await;
+        let voice_create = sent
+            .iter()
+            .find(|m| {
+                m.get("method").and_then(|v| v.as_str()) == Some("session/create")
+                    && m.pointer("/params/title").and_then(|v| v.as_str()) == Some("voice_main")
+            })
+            .expect("voice_main session/create");
+        assert_eq!(voice_create["params"]["agent"], "engram_voice");
+
+        let prompt1 = sent
+            .iter()
+            .find(|m| {
+                m.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
+                    && m.pointer("/params/sessionId").and_then(|v| v.as_str())
+                        == Some(voice_sid.as_str())
+            })
+            .expect("first voice prompt");
+        assert_eq!(prompt1["params"]["text"], "Привет, как дела?");
+    }
+    transport.emit_completed(&voice_sid, "trn_1", None).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // 2. Spawn a media worker and feed >8 steps and >600 bytes of output -> verify HTTP GET /api/tasks/{id}
+    let media_spawn = task_mgr
+        .spawn(
+            "Включить YouTube Music",
+            "Открой YouTube Music и вызови media_play_browser_audio(action=\"start\")",
+            None,
+        )
+        .await;
+    let media_tid = media_spawn["task_id"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let media_sid = loop {
+        let maybe_sid = {
+            let sent = transport.sent.lock().await;
+            sent.iter()
+                .find(|m| {
+                    m.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
+                        && m.pointer("/params/sessionId").and_then(|v| v.as_str())
+                            != Some(voice_sid.as_str())
+                })
+                .and_then(|m| m.pointer("/params/sessionId").and_then(|v| v.as_str()))
+                .map(ToString::to_string)
+        };
+        if let Some(sid) = maybe_sid {
+            break sid;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for worker prompt");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    for i in 0..10 {
+        transport
+            .emit_sse(
+                "session.tool.called",
+                json!({
+                    "type": "session.tool.called",
+                    "properties": {
+                        "sessionID": media_sid,
+                        "id": format!("call-{i}"),
+                        "name": if i == 9 { "engram-media_media_play_browser_audio" } else { "shell" },
+                        "input": { "command": format!("step-{i}") }
+                    }
+                }),
+            )
+            .await;
+    }
+    let long_output = "A".repeat(750);
+    transport.emit_delta(&media_sid, "trn_2", &long_output).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let status_resp: Value = client
+        .get(format!("{base}/api/tasks/{media_tid}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_resp["ok"], true);
+    assert!(status_resp["current_step"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        status_resp["steps"].as_array().unwrap().len(),
+        8,
+        "get_status must cap steps to latest 8"
+    );
+    assert!(
+        status_resp["output_tail"].as_str().unwrap().len() <= 600,
+        "get_status must cap output_tail to 600 bytes"
+    );
+    assert!(status_resp["elapsed_sec"].as_u64().is_some());
+
+    // 3. Turn 2 while worker is active: [ACTIVE_TASKS] injected into LLM prompt, NOT into SQLite/transcript
+    fsm.handle_text_message("Что с музыкой?", false)
+        .await
+        .unwrap();
+    {
+        let sent = transport.sent.lock().await;
+        let last_voice_prompt = sent
+            .iter()
+            .rev()
+            .find(|m| {
+                m.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
+                    && m.pointer("/params/sessionId").and_then(|v| v.as_str())
+                        == Some(voice_sid.as_str())
+            })
+            .expect("second voice prompt");
+        let sent_text = last_voice_prompt["params"]["text"].as_str().unwrap();
+        assert!(sent_text.starts_with("[ACTIVE_TASKS]\n"));
+        assert!(sent_text.contains(&media_tid));
+        assert!(sent_text.contains("status=running"));
+        assert!(sent_text.ends_with("[/ACTIVE_TASKS]\n\nЧто с музыкой?"));
+    }
+
+    // Verify clean user message in both SQLite and live transcript
+    let db_msgs = db
+        .list_thread_messages(&active_thr.id, None, 20)
+        .await
+        .unwrap()
+        .messages;
+    let stored_user = db_msgs
+        .iter()
+        .rev()
+        .find(|m| m.message.role == "user")
+        .expect("persisted user message");
+    assert_eq!(stored_user.message.content, "Что с музыкой?");
+    assert!(!stored_user.message.content.contains("[ACTIVE_TASKS]"));
+
+    let snap = store.snapshot(None, None, false);
+    let transcript = snap["dialogue"]["transcript"].as_array().unwrap();
+    assert!(transcript
+        .iter()
+        .any(|e| e["role"] == "user" && e["text"] == "Что с музыкой?"));
+    assert!(!transcript
+        .iter()
+        .any(|e| e["text"].as_str().unwrap_or("").contains("[ACTIVE_TASKS]")));
+
+    // 4. Complete media worker while playback is audible -> silent; non-media worker -> spoken
+    store.update_media(|m| {
+        m.browser_streaming = true;
+        m.playback_state = "playing".to_string();
+    });
+    transport.emit_completed(&media_sid, "trn_w1", None).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        notified.lock().unwrap().is_empty(),
+        "successful media worker must be silenced when Station 2 audio is audible"
+    );
+
+    let non_media_spawn = task_mgr
+        .spawn("Проверка погоды", "Узнай прогноз на завтра", None)
+        .await;
+    let non_media_tid = non_media_spawn["task_id"].as_str().unwrap().to_string();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    let non_media_sid = loop {
+        let maybe_sid = {
+            let sent = transport.sent.lock().await;
+            sent.iter()
+                .rev()
+                .find(|m| {
+                    m.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
+                        && m.pointer("/params/sessionId").and_then(|v| v.as_str())
+                            != Some(voice_sid.as_str())
+                        && m.pointer("/params/sessionId").and_then(|v| v.as_str())
+                            != Some(media_sid.as_str())
+                })
+                .and_then(|m| m.pointer("/params/sessionId").and_then(|v| v.as_str()))
+                .map(ToString::to_string)
+        };
+        if let Some(sid) = maybe_sid {
+            break sid;
+        }
+        assert!(tokio::time::Instant::now() < deadline2);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    transport.emit_completed(&non_media_sid, "trn_w2", None).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        notified.lock().unwrap().as_slice(),
+        &[(non_media_tid, "completed".to_string())]
+    );
+
+    task_mgr.stop_all().await;
     server.stop().await;
     opencode.stop().await;
 }

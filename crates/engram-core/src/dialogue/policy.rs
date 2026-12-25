@@ -533,18 +533,12 @@ impl DialogueContinuationPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FilterState {
-    Init,
-    Buffering,
-    TrimTrailingWs,
-    Passthrough,
-}
-
 #[derive(Debug, Clone)]
 pub struct DialogueDirectiveFilter {
-    state: FilterState,
+    at_start: bool,
     buf: String,
+    trim_next_ws: bool,
+    last_was_ws: bool,
     directive: Option<LlmDirective>,
 }
 
@@ -564,8 +558,10 @@ impl DialogueDirectiveFilter {
 
     pub fn new() -> Self {
         Self {
-            state: FilterState::Init,
+            at_start: true,
             buf: String::new(),
+            trim_next_ws: false,
+            last_was_ws: true,
             directive: None,
         }
     }
@@ -574,89 +570,119 @@ impl DialogueDirectiveFilter {
         self.directive
     }
 
+    fn match_tag_prefix(text: &str) -> Option<(LlmDirective, &str)> {
+        for &(tag, dir) in &Self::TAGS {
+            if let Some(rest) = text.strip_prefix(tag) {
+                return Some((dir, rest));
+            }
+        }
+        None
+    }
+
+    fn could_be_tag_prefix(text: &str) -> bool {
+        Self::TAGS.iter().any(|(tag, _)| tag.starts_with(text))
+    }
+
+    fn emit(&mut self, out: &mut String, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        out.push_str(text);
+        if let Some(last) = text.chars().last() {
+            self.last_was_ws = last.is_whitespace();
+        }
+    }
+
     pub fn push(&mut self, chunk: &str) -> String {
         if chunk.is_empty() {
             return String::new();
         }
-        match self.state {
-            FilterState::Passthrough => chunk.to_string(),
-            FilterState::TrimTrailingWs => {
-                let trimmed = chunk.trim_start_matches([' ', '\t', '\r', '\n']);
+        let mut work = std::mem::take(&mut self.buf);
+        work.push_str(chunk);
+        let mut out = String::new();
+        let mut slice = work.as_str();
+
+        while !slice.is_empty() {
+            if self.trim_next_ws {
+                let trimmed = slice.trim_start_matches([' ', '\t', '\r', '\n']);
                 if trimmed.is_empty() {
-                    String::new()
-                } else {
-                    self.state = FilterState::Passthrough;
-                    trimmed.to_string()
+                    break;
+                }
+                self.trim_next_ws = false;
+                slice = trimmed;
+            }
+
+            if self.at_start {
+                let trimmed = slice.trim_start_matches([' ', '\t', '\r', '\n']);
+                if trimmed.is_empty() {
+                    if slice.len() < Self::MAX_PREFIX_BUF {
+                        self.buf.push_str(slice);
+                        break;
+                    }
+                    self.at_start = false;
+                    self.emit(&mut out, slice);
+                    break;
+                }
+                if trimmed.starts_with('[') {
+                    if let Some((dir, rest)) = Self::match_tag_prefix(trimmed) {
+                        self.directive = Some(dir);
+                        self.trim_next_ws = true;
+                        slice = rest;
+                        continue;
+                    }
+                    if Self::could_be_tag_prefix(trimmed) && slice.len() < Self::MAX_PREFIX_BUF {
+                        self.buf.push_str(slice);
+                        break;
+                    }
+                }
+                let ws_len = slice.len() - trimmed.len();
+                self.at_start = false;
+                if ws_len > 0 {
+                    self.emit(&mut out, &slice[..ws_len]);
+                    slice = trimmed;
+                    continue;
                 }
             }
-            FilterState::Init => {
-                let starts_ws_or_bracket = chunk.starts_with(['[', ' ', '\t', '\r', '\n']);
-                if !starts_ws_or_bracket {
-                    self.state = FilterState::Passthrough;
-                    return chunk.to_string();
+
+            let Some(pos) = slice.find('[') else {
+                self.emit(&mut out, slice);
+                break;
+            };
+            if pos > 0 {
+                self.emit(&mut out, &slice[..pos]);
+                slice = &slice[pos..];
+            }
+            if let Some((dir, rest)) = Self::match_tag_prefix(slice) {
+                self.directive = Some(dir);
+                if self.last_was_ws {
+                    self.trim_next_ws = true;
                 }
-                self.state = FilterState::Buffering;
-                self.buf.push_str(chunk);
-                self.resolve_buffer()
+                slice = rest;
+                continue;
             }
-            FilterState::Buffering => {
-                self.buf.push_str(chunk);
-                self.resolve_buffer()
+            if Self::could_be_tag_prefix(slice) {
+                self.buf.push_str(slice);
+                break;
             }
+            self.emit(&mut out, "[");
+            slice = &slice[1..];
         }
+
+        out
     }
 
-    fn resolve_buffer(&mut self) -> String {
-        let trimmed_leading = self.buf.trim_start_matches([' ', '\t', '\r', '\n']);
-        if trimmed_leading.is_empty() {
-            if self.buf.len() < Self::MAX_PREFIX_BUF {
-                return String::new();
-            }
-            self.state = FilterState::Passthrough;
-            return std::mem::take(&mut self.buf);
-        }
-
-        if !trimmed_leading.starts_with('[') {
-            self.state = FilterState::Passthrough;
-            return std::mem::take(&mut self.buf);
-        }
-
-        for &(tag, dir) in &Self::TAGS {
-            if let Some(rest) = trimmed_leading.strip_prefix(tag) {
-                self.directive = Some(dir);
-                let rest = rest.to_string();
-                self.buf.clear();
-                let trimmed = rest.trim_start_matches([' ', '\t', '\r', '\n']);
-                if trimmed.is_empty() {
-                    self.state = FilterState::TrimTrailingWs;
-                    return String::new();
-                } else {
-                    self.state = FilterState::Passthrough;
-                    return trimmed.to_string();
-                }
-            }
-        }
-
-        let could_be_prefix = Self::TAGS
-            .iter()
-            .any(|(tag, _)| tag.starts_with(trimmed_leading));
-        if could_be_prefix && self.buf.len() < Self::MAX_PREFIX_BUF {
+    /// Flushes any buffered prefix bytes at end-of-item/turn so short non-directive text
+    /// starting with `[` is never lost, while keeping mid-turn tag scanning active for later parts.
+    pub fn finish(&mut self) -> String {
+        if self.buf.is_empty() {
             return String::new();
         }
-
-        self.state = FilterState::Passthrough;
-        std::mem::take(&mut self.buf)
-    }
-
-    /// Flushes any buffered prefix bytes at end-of-turn so short non-directive text
-    /// starting with `[` is never lost.
-    pub fn finish(&mut self) -> String {
-        if self.state == FilterState::Buffering {
-            self.state = FilterState::Passthrough;
-            std::mem::take(&mut self.buf)
-        } else {
-            String::new()
+        let rem = std::mem::take(&mut self.buf);
+        self.at_start = false;
+        if let Some(last) = rem.chars().last() {
+            self.last_was_ws = last.is_whitespace();
         }
+        rem
     }
 
     pub fn flush(&mut self) -> String {
@@ -1173,6 +1199,35 @@ mod tests {
         out7.push_str(&f7.finish());
         assert_eq!(f7.directive(), None);
         assert_eq!(out7, "  [1] Пункт");
+    }
+
+    #[test]
+    fn test_directive_filter_strips_mid_string_and_multipart_tags() {
+        // Multi-part assistant reply with [[D:CONT]] in part 1 and [[D:END]] in part 2
+        // (including finish() between parts and mid-tag chunk split).
+        let mut f = DialogueDirectiveFilter::new();
+        let mut out = String::new();
+        out.push_str(&f.push("[[D:CONT]] Запускаю фоновый поиск и запущу его."));
+        out.push_str(&f.finish());
+        assert_eq!(f.directive(), Some(LlmDirective::Continue));
+
+        out.push_str(&f.push("\n\n[[D:"));
+        out.push_str(&f.push("END]] Взялся за поиск."));
+        out.push_str(&f.finish());
+        assert_eq!(f.directive(), Some(LlmDirective::End));
+        assert_eq!(out, "Запускаю фоновый поиск и запущу его.\n\nВзялся за поиск.");
+        assert!(!out.contains("[[D:"));
+
+        // Char-by-char streaming of mid-string [[D:ASK]] and non-directive brackets
+        let mut f2 = DialogueDirectiveFilter::new();
+        let mut out2 = String::new();
+        for ch in "[[D:CONT]] Пункт [1].\n\n[[D:ASK]] Продолжаем?".chars() {
+            let mut buf = [0u8; 4];
+            out2.push_str(&f2.push(ch.encode_utf8(&mut buf)));
+        }
+        out2.push_str(&f2.finish());
+        assert_eq!(f2.directive(), Some(LlmDirective::Ask));
+        assert_eq!(out2, "Пункт [1].\n\nПродолжаем?");
     }
 
     #[test]

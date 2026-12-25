@@ -607,6 +607,7 @@ impl EngramHttpServer {
                 get(handle_dialogue_settings_get).post(handle_dialogue_settings_post),
             )
             .route("/api/dialogue/send", post(handle_dialogue_send))
+            .route("/api/dialogue/interrupt", post(handle_dialogue_interrupt))
             .route("/api/dialogue/reset", post(handle_dialogue_reset))
             .route("/api/threads", get(handle_threads_list))
             .route("/api/threads/search", get(handle_threads_search))
@@ -2608,6 +2609,37 @@ async fn handle_dialogue_send(
         }
     });
     Json(json!({ "ok": true })).into_response()
+}
+
+async fn handle_dialogue_interrupt(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    let fsm_opt = state.dialogue_fsm.read().await.clone();
+    let Some(fsm) = fsm_opt else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "dialogue_fsm_unavailable" })),
+        )
+            .into_response();
+    };
+    let interrupted = fsm.interrupt_active_turn().await;
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "ok": true,
+            "interrupted": interrupted,
+        })),
+    )
+        .into_response()
 }
 
 fn serialize_thread_summary(row: &ThreadRow) -> Value {
@@ -9164,6 +9196,7 @@ voice:
                 _title: Option<&str>,
                 _cwd: Option<&str>,
                 _system: Option<&str>,
+                _agent: Option<&str>,
             ) -> anyhow::Result<String> {
                 Ok("ses_fail_skills".to_string())
             }

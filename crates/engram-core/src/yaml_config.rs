@@ -329,6 +329,8 @@ pub struct OpenCodeYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interactive_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub background_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_summary: Option<String>,
@@ -781,6 +783,7 @@ impl YamlConfig {
             put_str(&mut map, "OPENCODE_BASE_URL", &oc.base_url);
             put_str(&mut map, "OPENCODE_WORKING_MODEL", &oc.working_model);
             put_str(&mut map, "OPENCODE_INTERACTIVE_EFFORT", &oc.interactive_effort);
+            put_str(&mut map, "OPENCODE_BACKGROUND_EFFORT", &oc.background_effort);
             put_str(&mut map, "OPENCODE_TOOL_CHOICE", &oc.tool_choice);
             put_str(&mut map, "OPENCODE_REASONING_SUMMARY", &oc.reasoning_summary);
             put_str(&mut map, "OPENCODE_PERMISSION_MODE", &oc.permission_mode);

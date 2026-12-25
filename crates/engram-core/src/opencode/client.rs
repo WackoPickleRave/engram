@@ -174,6 +174,9 @@ pub struct OpenCodeSseEvent {
 }
 
 const INTERNAL_RECONNECTED_EVENT: &str = "_engram_sse_reconnected";
+pub const AGENT_VOICE: &str = "engram_voice";
+pub const AGENT_WORKER: &str = "engram_worker";
+pub const AGENT_CONSOLIDATOR: &str = "engram_consolidator";
 
 #[async_trait]
 pub trait OpenCodeBackend: Send + Sync + 'static {
@@ -185,7 +188,17 @@ pub trait OpenCodeBackend: Send + Sync + 'static {
         title: Option<&str>,
         cwd: Option<&str>,
         system: Option<&str>,
+        agent: Option<&str>,
     ) -> Result<String>;
+    async fn switch_agent(&self, _session_id: &str, _agent: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn set_instructions(&self, _session_id: &str, _instructions: &str) -> Result<()> {
+        Ok(())
+    }
+    async fn set_model(&self, _session_id: &str, _model_spec: &str) -> Result<()> {
+        Ok(())
+    }
     async fn get_session(&self, session_id: &str) -> Result<Value>;
     async fn delete_session(&self, session_id: &str) -> Result<()>;
     async fn list_messages(&self, session_id: &str) -> Result<Vec<Value>>;
@@ -591,6 +604,7 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
         title: Option<&str>,
         cwd: Option<&str>,
         system: Option<&str>,
+        agent: Option<&str>,
     ) -> Result<String> {
         let url = format!("{}/api/session", self.base_url());
         let mut body = serde_json::Map::new();
@@ -599,6 +613,9 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
         }
         if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
             body.insert("location".to_string(), json!({ "directory": dir }));
+        }
+        if let Some(ag) = agent.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("agent".to_string(), Value::String(ag.to_string()));
         }
         let resp = self
             .apply_auth(self.http.post(&url))
@@ -610,29 +627,110 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
             .ok_or_else(|| anyhow!("Unexpected /api/session response: {raw}"))?;
 
         if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
-            let inst_url = format!(
-                "{}/api/experimental/session/{session_id}/instructions/entries/engram_system",
-                self.base_url()
-            );
-            match self
-                .apply_auth(self.http.put(&inst_url))
-                .json(&json!({ "value": sys }))
-                .send()
-                .await
-            {
-                Ok(r) if r.status().is_success() => {}
-                Ok(r) => debug!(
+            let _ = self.set_instructions(&session_id, sys).await;
+        }
+        Ok(session_id)
+    }
+
+    async fn switch_agent(&self, session_id: &str, agent: &str) -> Result<()> {
+        let ag = agent.trim();
+        if ag.is_empty() {
+            return Ok(());
+        }
+        let url = format!("{}/api/session/{session_id}/agent", self.base_url());
+        let resp = self
+            .apply_auth(self.http.post(&url))
+            .json(&json!({ "agent": ag }))
+            .send()
+            .await?;
+        let _ = Self::parse_json_response(resp).await?;
+        Ok(())
+    }
+
+    async fn set_instructions(&self, session_id: &str, instructions: &str) -> Result<()> {
+        let sys = instructions.trim();
+        if sys.is_empty() {
+            return Ok(());
+        }
+        let inst_url = format!(
+            "{}/api/experimental/session/{session_id}/instructions/entries/engram_system",
+            self.base_url()
+        );
+        match self
+            .apply_auth(self.http.put(&inst_url))
+            .json(&json!({ "value": sys }))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => Ok(()),
+            Ok(r) => {
+                debug!(
                     session_id = %session_id,
                     status = r.status().as_u16(),
                     "OpenCode session instructions entry endpoint returned non-2xx"
-                ),
-                Err(err) => debug!(
+                );
+                Err(anyhow!("HTTP {}", r.status().as_u16()))
+            }
+            Err(err) => {
+                debug!(
                     session_id = %session_id,
                     "Failed to set OpenCode session instructions entry: {err}"
-                ),
+                );
+                Err(err.into())
             }
         }
-        Ok(session_id)
+    }
+
+    async fn set_model(&self, session_id: &str, model_spec: &str) -> Result<()> {
+        let spec = model_spec.trim();
+        let Some((provider_id, model_rest)) = spec.split_once('/') else {
+            return Ok(());
+        };
+        let (model_id, variant) = match model_rest.split_once('#') {
+            Some((id, var)) if !var.trim().is_empty() => (id, Some(var.trim())),
+            _ => (model_rest, None),
+        };
+        let mut model_obj = serde_json::Map::new();
+        model_obj.insert(
+            "providerID".to_string(),
+            Value::String(provider_id.to_string()),
+        );
+        model_obj.insert("id".to_string(), Value::String(model_id.to_string()));
+        if let Some(v) = variant {
+            model_obj.insert("variant".to_string(), Value::String(v.to_string()));
+        }
+        let model_url = format!("{}/api/session/{session_id}/model", self.base_url());
+        match self
+            .apply_auth(self.http.post(&model_url))
+            .json(&json!({ "model": Value::Object(model_obj) }))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                self.session_models
+                    .lock()
+                    .await
+                    .insert(session_id.to_string(), spec.to_string());
+                Ok(())
+            }
+            Ok(r) => {
+                debug!(
+                    session_id = %session_id,
+                    model = %spec,
+                    status = r.status().as_u16(),
+                    "OpenCode session model switch returned non-2xx"
+                );
+                Err(anyhow!("HTTP {}", r.status().as_u16()))
+            }
+            Err(err) => {
+                debug!(
+                    session_id = %session_id,
+                    model = %spec,
+                    "Failed to switch OpenCode session model: {err}"
+                );
+                Err(err.into())
+            }
+        }
     }
 
     async fn get_session(&self, session_id: &str) -> Result<Value> {
@@ -677,47 +775,22 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
             let needs_switch = {
                 let models = self.session_models.lock().await;
                 match models.get(session_id) {
-                    Some(prev) => prev != model_spec,
+                    Some(prev) => {
+                        prev != model_spec
+                            && !(model_spec == default_model
+                                && prev.split_once('#').map(|(base, _)| base)
+                                    == Some(default_model.as_str()))
+                    }
                     None => model_spec != default_model,
                 }
             };
             if needs_switch {
-                if let Some((provider_id, model_id)) = model_spec.split_once('/') {
-                    let model_url =
-                        format!("{}/api/session/{session_id}/model", self.base_url());
-                    match self
-                        .apply_auth(self.http.post(&model_url))
-                        .json(&json!({
-                            "model": {
-                                "providerID": provider_id,
-                                "id": model_id,
-                            }
-                        }))
-                        .send()
-                        .await
-                    {
-                        Ok(r) if r.status().is_success() => {
-                            self.session_models
-                                .lock()
-                                .await
-                                .insert(session_id.to_string(), model_spec.to_string());
-                        }
-                        Ok(r) => debug!(
-                            session_id = %session_id,
-                            model = %model_spec,
-                            status = r.status().as_u16(),
-                            "OpenCode session model switch returned non-2xx"
-                        ),
-                        Err(err) => debug!(
-                            session_id = %session_id,
-                            model = %model_spec,
-                            "Failed to switch OpenCode session model: {err}"
-                        ),
-                    }
-                }
+                let _ = self.set_model(session_id, model_spec).await;
             }
         }
 
+        // OpenCode v2.6.7 PromptInput accepts `{ text, delivery, files?, agents?, skills?, metadata?, resume? }`.
+        // Model/effort/system are configured on the agent/session, not per-prompt.
         let url = format!("{}/api/session/{session_id}/prompt", self.base_url());
         let mut body = serde_json::Map::new();
         body.insert("text".to_string(), Value::String(text.to_string()));
@@ -725,31 +798,6 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
             "delivery".to_string(),
             Value::String(opts.delivery.as_str().to_string()),
         );
-        if let Some(model) = opts.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            body.insert("model".to_string(), Value::String(model.to_string()));
-        }
-        if let Some(sys) = opts.system.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            body.insert("system".to_string(), Value::String(sys.to_string()));
-        }
-        if let Some(eff) = opts
-            .reasoning_effort
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            body.insert("reasoningEffort".to_string(), Value::String(eff.to_string()));
-        }
-        if let Some(sum) = opts
-            .reasoning_summary
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            body.insert(
-                "reasoningSummary".to_string(),
-                Value::String(sum.to_string()),
-            );
-        }
 
         let resp = self
             .apply_auth(self.http.post(&url))
@@ -1088,6 +1136,7 @@ impl OpenCodeBackend for InMemoryMockOpenCodeBackend {
         title: Option<&str>,
         cwd: Option<&str>,
         system: Option<&str>,
+        agent: Option<&str>,
     ) -> Result<String> {
         let id = format!("ses_mock_{}", self.seq.fetch_add(1, Ordering::SeqCst));
         self.state.lock().await.sessions.insert(
@@ -1097,9 +1146,37 @@ impl OpenCodeBackend for InMemoryMockOpenCodeBackend {
                 "title": title.unwrap_or(""),
                 "directory": cwd.unwrap_or("/workspace"),
                 "system": system.unwrap_or(""),
+                "agent": agent.unwrap_or(""),
             }),
         );
         Ok(id)
+    }
+
+    async fn switch_agent(&self, session_id: &str, agent: &str) -> Result<()> {
+        if let Some(sess) = self.state.lock().await.sessions.get_mut(session_id) {
+            if let Some(obj) = sess.as_object_mut() {
+                obj.insert("agent".to_string(), Value::String(agent.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_instructions(&self, session_id: &str, instructions: &str) -> Result<()> {
+        if let Some(sess) = self.state.lock().await.sessions.get_mut(session_id) {
+            if let Some(obj) = sess.as_object_mut() {
+                obj.insert("system".to_string(), Value::String(instructions.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_model(&self, session_id: &str, model_spec: &str) -> Result<()> {
+        if let Some(sess) = self.state.lock().await.sessions.get_mut(session_id) {
+            if let Some(obj) = sess.as_object_mut() {
+                obj.insert("model".to_string(), Value::String(model_spec.to_string()));
+            }
+        }
+        Ok(())
     }
 
     async fn get_session(&self, session_id: &str) -> Result<Value> {
@@ -1664,13 +1741,24 @@ impl OpenCodeClient {
         cwd: Option<&str>,
         title: Option<&str>,
     ) -> Result<String> {
+        self.create_session_with_agent(instructions, cwd, title, None)
+            .await
+    }
+
+    pub async fn create_session_with_agent(
+        &self,
+        instructions: &str,
+        cwd: Option<&str>,
+        title: Option<&str>,
+        agent: Option<&str>,
+    ) -> Result<String> {
         let backend = self.active_backend().await?;
         let cwd_owned = cwd
             .map(ToString::to_string)
             .unwrap_or_else(|| self.config.workdir.to_string_lossy().to_string());
         let sys = (!instructions.trim().is_empty()).then_some(instructions);
         let session_id = backend
-            .create_session(title, Some(&cwd_owned), sys)
+            .create_session(title, Some(&cwd_owned), sys, agent)
             .await?;
         if let Some(s) = sys {
             self.session_instructions
@@ -1681,11 +1769,76 @@ impl OpenCodeClient {
         Ok(session_id)
     }
 
+    fn expected_model_for_agent(&self, agent: &str) -> Option<String> {
+        match agent {
+            AGENT_VOICE => {
+                let eff = self.config.interactive_effort.trim();
+                if eff.is_empty() {
+                    Some(self.config.full_working_model_id())
+                } else {
+                    Some(format!("{}#{eff}", self.config.full_working_model_id()))
+                }
+            }
+            AGENT_WORKER => {
+                let eff = self.config.background_effort.trim();
+                if eff.is_empty() {
+                    Some(self.config.full_working_model_id())
+                } else {
+                    Some(format!("{}#{eff}", self.config.full_working_model_id()))
+                }
+            }
+            AGENT_CONSOLIDATOR => Some(self.config.full_notools_model_id()),
+            _ => None,
+        }
+    }
+
     pub async fn resume_session(&self, session_id: &str, instructions: &str) -> Result<String> {
+        self.resume_session_with_agent(session_id, instructions, None)
+            .await
+    }
+
+    pub async fn resume_session_with_agent(
+        &self,
+        session_id: &str,
+        instructions: &str,
+        agent: Option<&str>,
+    ) -> Result<String> {
         let backend = self.active_backend().await?;
         let raw = backend.get_session(session_id).await?;
         let resolved_id = extract_session_id(&raw).unwrap_or_else(|| session_id.to_string());
-        if !instructions.trim().is_empty() {
+        if let Some(target_agent) = agent.map(str::trim).filter(|s| !s.is_empty()) {
+            let current_agent = raw.get("agent").and_then(|v| v.as_str()).map(str::trim);
+            if current_agent != Some(target_agent) {
+                if let Err(err) = backend.switch_agent(&resolved_id, target_agent).await {
+                    warn!(
+                        session_id = %resolved_id,
+                        agent = %target_agent,
+                        "Failed to switch resumed OpenCode session agent: {err}"
+                    );
+                }
+            }
+            if let (Some(current_model), Some(expected_model)) = (
+                extract_session_model_spec(&raw),
+                self.expected_model_for_agent(target_agent),
+            ) {
+                if current_model != expected_model {
+                    if let Err(err) = backend.set_model(&resolved_id, &expected_model).await {
+                        warn!(
+                            session_id = %resolved_id,
+                            agent = %target_agent,
+                            current_model = %current_model,
+                            expected_model = %expected_model,
+                            "Failed to sync resumed OpenCode session model override: {err}"
+                        );
+                    }
+                }
+            }
+        }
+        let trimmed_instructions = instructions.trim();
+        if !trimmed_instructions.is_empty() {
+            let _ = backend
+                .set_instructions(&resolved_id, trimmed_instructions)
+                .await;
             self.session_instructions
                 .lock()
                 .await
@@ -3162,6 +3315,38 @@ fn extract_session_id(val: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn extract_session_model_spec(val: &Value) -> Option<String> {
+    let val = unwrap_data(val);
+    let model = val.get("model")?;
+    if let Some(s) = model.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let obj = model.as_object()?;
+    let provider = obj
+        .get("providerID")
+        .or_else(|| obj.get("providerId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let id = obj
+        .get("id")
+        .or_else(|| obj.get("modelID"))
+        .or_else(|| obj.get("modelId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let variant = obj
+        .get("variant")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    Some(match variant {
+        Some(v) => format!("{provider}/{id}#{v}"),
+        None => format!("{provider}/{id}"),
+    })
+}
+
 fn extract_event_session_id(val: &Value) -> Option<String> {
     val.get("sessionID")
         .or_else(|| val.get("sessionId"))
@@ -4507,11 +4692,13 @@ mod tests {
                     let s = Arc::clone(&s1);
                     async move {
                         assert_eq!(body.pointer("/location/directory").and_then(|v| v.as_str()), Some("/ws"));
+                        assert_eq!(body.get("agent").and_then(|v| v.as_str()), Some(AGENT_VOICE));
                         s.lock().await.push("create_session".to_string());
                         Json(json!({
                             "data": {
                                 "id": "ses_v2_wrapped_1",
                                 "title": body.get("title").cloned().unwrap_or(Value::Null),
+                                "agent": body.get("agent").cloned().unwrap_or(Value::Null),
                                 "location": { "directory": "/ws" }
                             }
                         }))
@@ -4561,9 +4748,14 @@ mod tests {
             )
             .route(
                 "/api/session/ses_v2_wrapped_1/prompt",
-                post(move || {
+                post(move |Json(body): Json<Value>| {
                     let s = Arc::clone(&s5);
                     async move {
+                        assert_eq!(body.get("text").and_then(|v| v.as_str()), Some("Hello"));
+                        assert!(body.get("reasoningEffort").is_none());
+                        assert!(body.get("reasoningSummary").is_none());
+                        assert!(body.get("model").is_none());
+                        assert!(body.get("system").is_none());
                         s.lock().await.push("prompt".to_string());
                         Json(json!({
                             "data": { "id": "msg_prompt_42", "sessionID": "ses_v2_wrapped_1", "type": "user" }
@@ -4616,7 +4808,7 @@ mod tests {
         assert_eq!(info.version.as_deref(), Some("2.6.7"));
 
         let sid = backend
-            .create_session(Some("voice_main"), Some("/ws"), Some("SysPrompt"))
+            .create_session(Some("voice_main"), Some("/ws"), Some("SysPrompt"), Some(AGENT_VOICE))
             .await
             .unwrap();
         assert_eq!(sid, "ses_v2_wrapped_1");
@@ -4757,5 +4949,138 @@ mod tests {
         assert!(events[1].duration_ms.is_some());
 
         client.stop().await;
+    }
+
+    #[tokio::test]
+    async fn resume_session_with_agent_pushes_instructions_and_syncs_stale_model_override() {
+        use axum::{
+            http::StatusCode,
+            routing::{get, post, put},
+            Json, Router,
+        };
+
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let c1 = Arc::clone(&calls);
+        let c2 = Arc::clone(&calls);
+        let c3 = Arc::clone(&calls);
+        let c4 = Arc::clone(&calls);
+
+        let app = Router::new()
+            .route(
+                "/api/info",
+                get(|| async { Json(json!({ "version": "2.6.7", "pid": 1 })) }),
+            )
+            .route(
+                "/api/session/ses_stale_1",
+                get(|| async {
+                    Json(json!({
+                        "data": {
+                            "id": "ses_stale_1",
+                            "agent": "engram_worker",
+                            "model": {
+                                "providerID": "qwen",
+                                "id": "qwen3.8-omni-flash",
+                                "variant": "high"
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/session/ses_stale_1/agent",
+                post(move |Json(body): Json<Value>| {
+                    let c = Arc::clone(&c1);
+                    async move {
+                        c.lock().await.push(("agent".to_string(), body));
+                        Json(json!({ "ok": true }))
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_stale_1/model",
+                post(move |Json(body): Json<Value>| {
+                    let c = Arc::clone(&c2);
+                    async move {
+                        c.lock().await.push(("model".to_string(), body));
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/experimental/session/ses_stale_1/instructions/entries/engram_system",
+                put(move |Json(body): Json<Value>| {
+                    let c = Arc::clone(&c3);
+                    async move {
+                        c.lock().await.push(("instructions".to_string(), body));
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/session/ses_stale_1/message",
+                get(|| async { Json(json!({ "data": [] })) }),
+            )
+            .route(
+                "/api/session/ses_stale_1/prompt",
+                post(move |Json(body): Json<Value>| {
+                    let c = Arc::clone(&c4);
+                    async move {
+                        c.lock().await.push(("prompt".to_string(), body));
+                        Json(json!({ "data": { "id": "msg_1" } }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = OpenCodeConfig {
+            transport: "http".to_string(),
+            server_url: format!("http://{addr}"),
+            interactive_effort: "none".to_string(),
+            ..OpenCodeConfig::default()
+        };
+        let backend = Arc::new(ManagedHttpOpenCodeBackend::new(cfg.clone(), HashMap::new()));
+        let client = OpenCodeClient::new(cfg, None, Some(backend as Arc<dyn OpenCodeBackend>));
+        client.start().await.unwrap();
+
+        let resumed = client
+            .resume_session_with_agent("ses_stale_1", "Updated voice prompt", Some(AGENT_VOICE))
+            .await
+            .unwrap();
+        assert_eq!(resumed, "ses_stale_1");
+
+        // Follow-up default prompt must NOT strip the `#none` variant synced above.
+        client
+            .send_prompt("ses_stale_1", "Привет", PromptOptions::default())
+            .await
+            .unwrap();
+
+        let recorded = calls.lock().await.clone();
+        assert_eq!(
+            recorded.iter().filter(|(k, _)| k == "agent").count(),
+            1
+        );
+        assert_eq!(
+            recorded.iter().find(|(k, _)| k == "agent").unwrap().1["agent"],
+            AGENT_VOICE
+        );
+        let model_calls: Vec<_> = recorded.iter().filter(|(k, _)| k == "model").collect();
+        assert_eq!(
+            model_calls.len(),
+            1,
+            "model must be synced once on resume and not overwritten by default send_prompt"
+        );
+        assert_eq!(model_calls[0].1.pointer("/model/variant"), Some(&json!("none")));
+        assert_eq!(
+            recorded.iter().find(|(k, _)| k == "instructions").unwrap().1["value"],
+            "Updated voice prompt"
+        );
+
+        client.stop().await;
+        server_handle.abort();
     }
 }

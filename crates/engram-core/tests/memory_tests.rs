@@ -88,13 +88,14 @@ impl OpenCodeBackend for MockMemoryOpenCodeBackend {
         title: Option<&str>,
         cwd: Option<&str>,
         system: Option<&str>,
+        agent: Option<&str>,
     ) -> anyhow::Result<String> {
         let seq = self
             .next_session_seq
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.sent_requests.lock().await.push((
             "session/create".to_string(),
-            json!({ "title": title, "cwd": cwd, "system": system }),
+            json!({ "title": title, "cwd": cwd, "system": system, "agent": agent }),
         ));
         Ok(format!("ses-new-{seq}"))
     }

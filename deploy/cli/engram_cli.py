@@ -304,8 +304,10 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
     cur_working_model = str(
         _dig_yaml(data, "opencode", "working_model", default="qwen3.8-omni-flash") or "qwen3.8-omni-flash"
     )
-    raw_interactive_effort = str(_dig_yaml(data, "opencode", "interactive_effort", default="low") or "low")
-    cur_interactive_effort = raw_interactive_effort if raw_interactive_effort in {"low", "medium", "high"} else "low"
+    raw_interactive_effort = str(_dig_yaml(data, "opencode", "interactive_effort", default="low") or "low").strip().lower()
+    cur_interactive_effort = raw_interactive_effort if raw_interactive_effort in {"none", "low", "medium", "high"} else "low"
+    raw_background_effort = str(_dig_yaml(data, "opencode", "background_effort", default="low") or "low").strip().lower()
+    cur_background_effort = raw_background_effort if raw_background_effort in {"none", "low", "medium", "high"} else "low"
     cur_tool_choice = str(_dig_yaml(data, "opencode", "tool_choice", default="auto") or "auto")
     raw_permission_mode = str(_dig_yaml(data, "opencode", "permission_mode", default="allow") or "allow")
     cur_permission_mode = raw_permission_mode if raw_permission_mode in {"allow", "ask", "read-only"} else "allow"
@@ -450,9 +452,16 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
     interactive_effort = _prompt_field(
         "Interactive reasoning effort (opencode.interactive_effort)",
         "Reasoning effort level for interactive voice and chat turns.",
-        "low",
+        "none",
         cur_interactive_effort,
-        choices=("low", "medium", "high"),
+        choices=("none", "low", "medium", "high"),
+    )
+    background_effort = _prompt_field(
+        "Background worker reasoning effort (opencode.background_effort)",
+        "Reasoning effort level for autonomous background tasks.",
+        "low",
+        cur_background_effort,
+        choices=("none", "low", "medium", "high"),
     )
     tool_choice = _prompt_field(
         "Tool choice mode (opencode.tool_choice)",
@@ -517,6 +526,7 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
         ("opencode", "base_url"): base_url,
         ("opencode", "working_model"): working_model,
         ("opencode", "interactive_effort"): interactive_effort,
+        ("opencode", "background_effort"): background_effort,
         ("opencode", "tool_choice"): tool_choice,
         ("opencode", "permission_mode"): permission_mode,
         ("media", "music_assistant", "player_name"): player_name,

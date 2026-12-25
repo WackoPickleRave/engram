@@ -39,6 +39,7 @@ export function BackgroundTasksPanel({
   onOpenHistory: () => void;
 }) {
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [expandedReasoningIds, setExpandedReasoningIds] = useState<Record<string, boolean>>({});
   const [open, setOpen] = useState(false);
   const [hoveredOrFocused, setHoveredOrFocused] = useState(false);
   const [graceItems, setGraceItems] = useState<PanelItem[]>([]);
@@ -342,6 +343,35 @@ export function BackgroundTasksPanel({
                         ))}
                       </ul>
                     )}
+                    {item.task?.reasoning_preview?.trim() && (() => {
+                      const reasoningOpen = Boolean(expandedReasoningIds[item.id]);
+                      return (
+                        <div className="space-y-1">
+                          <button
+                            type="button"
+                            aria-expanded={reasoningOpen}
+                            onClick={() =>
+                              setExpandedReasoningIds((p) => ({
+                                ...p,
+                                [item.id]: !p[item.id],
+                              }))
+                            }
+                            className="inline-flex cursor-pointer items-center gap-1 text-[11px] font-medium text-[var(--text-2)] transition-colors hover:text-[var(--text-1)]"
+                          >
+                            <Icon
+                              name={reasoningOpen ? "chevron-down" : "chevron-right"}
+                              size={12}
+                            />
+                            <span>Обдумывание</span>
+                          </button>
+                          {reasoningOpen && (
+                            <div className="max-h-48 overflow-auto rounded-[4px] border border-[var(--border-hair)] bg-[var(--screen-bg)] px-2.5 py-2 text-[11px] leading-relaxed whitespace-pre-wrap break-words text-[var(--screen-dim)]">
+                              {item.task.reasoning_preview}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                     {item.t3?.reply_preview && (
                       <p className="text-[11px] text-[var(--text-2)]">
                         {item.t3.reply_preview}

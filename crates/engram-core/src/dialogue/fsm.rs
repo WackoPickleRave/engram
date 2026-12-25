@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,8 +20,9 @@ use crate::db::{
 use crate::memory_consolidator::{MemoryConsolidator, MAX_CONSOLIDATION_ATTEMPTS};
 use crate::opencode::client::{
     describe_started_item, ApprovalDecision, OpenCodeApprovalRequest, OpenCodeClient,
-    OpenCodeUserInputRequest, PromptOptions, ThreadTokenUsage, ToolCallEvent,
+    OpenCodeUserInputRequest, PromptOptions, ThreadTokenUsage, ToolCallEvent, AGENT_VOICE,
 };
+use crate::opencode::task_manager::BackgroundTaskManager;
 use crate::opencode::realtime_ws::{
     apply_soft_gain, normalize_local_tts_pcm16_in_place, RealtimeEvent, RealtimeWsConfig,
     RealtimeWsSession, DEFAULT_WS_CONNECT_TIMEOUT, NON_SILENCE_PEAK_THRESHOLD,
@@ -90,16 +91,19 @@ pub fn build_media_routing_instructions(settings: MediaPlaybackSettings) -> Stri
             match service.service_url() {
                 Some(url) => format!(
                     "Режим воспроизведения музыки — browser (напрямую в общем видимом браузере). \
-                     Для музыки НЕ используй yt-dlp и провайдеры Music Assistant; открывай и запускай воспроизведение напрямую в общем видимом браузере через playwright-cli \
-                     (начиная с выбранного сервиса {} по адресу {}, если пользователь явно не назвал другой сервис в запросе), \
-                     и обязательно вызывай media_play_browser_audio(action=\"start\") для вывода звука на Станцию 2.",
+                     Для запуска музыки НЕ используй yt-dlp, провайдеры Music Assistant и НЕ запускай браузер в основном голосовом ходе: \
+                     немедленно вызови task_spawn с полной целью для фонового воркера (открыть {} по адресу {} через playwright-cli, \
+                     если пользователь явно не назвал другой сервис, запустить воспроизведение и обязательно вызвать media_play_browser_audio(action=\"start\") для вывода звука на Станцию 2) \
+                     и кратко ответь одним предложением.",
                     browser_music_service_label(service),
                     url
                 ),
                 None => "Режим воспроизведения музыки — browser (напрямую в общем видимом браузере). \
-                     Для музыки НЕ используй yt-dlp и провайдеры Music Assistant; выбирай подходящий музыкальный веб-сервис по контексту запроса, \
-                     открывай и запускай воспроизведение напрямую в общем видимом браузере через playwright-cli \
-                     и обязательно вызывай media_play_browser_audio(action=\"start\") для вывода звука на Станцию 2."
+                     Для запуска музыки НЕ используй yt-dlp, провайдеры Music Assistant и НЕ запускай браузер в основном голосовом ходе: \
+                     немедленно вызови task_spawn с полной целью для фонового воркера (выбрать подходящий музыкальный веб-сервис по контексту, \
+                     открыть и запустить воспроизведение в общем видимом браузере через playwright-cli \
+                     и обязательно вызвать media_play_browser_audio(action=\"start\") для вывода звука на Станцию 2) \
+                     и кратко ответь одним предложением."
                     .to_string(),
             }
         }
@@ -616,6 +620,14 @@ pub enum ResponseAudioTarget {
     None,
 }
 
+/// Delay before speaking a short Russian hold cue while `engram_voice` is still in `THINKING`.
+const THINKING_HOLD_FEEDBACK_DELAY: Duration = Duration::from_secs(4);
+/// Hard cap for a single interactive `engram_voice` turn before aborting `voice_main`.
+const INTERACTIVE_TURN_TIMEOUT: Duration = Duration::from_secs(25);
+const THINKING_HOLD_PHRASE_RU: &str = "Секунду…";
+const INTERACTIVE_TURN_TIMEOUT_PHRASE_RU: &str =
+    "Извини, ответ занял слишком много времени. Попробуй ещё раз.";
+
 const VOICE_THREAD_COMPACT_TIMEOUT_SEC: u64 = 90;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -720,6 +732,7 @@ struct FsmInner {
     current_item_has_deltas: bool,
     tts_worker_task: Option<JoinHandle<()>>,
     announce_task: Option<JoinHandle<()>>,
+    turn_guard_task: Option<JoinHandle<()>>,
     followup_task: Option<JoinHandle<()>>,
     process_audio_task: Option<JoinHandle<()>>,
     ducked: bool,
@@ -799,6 +812,7 @@ pub struct DialogueFsm {
     history_archiver: Arc<std::sync::RwLock<HistoryArchiver>>,
     phone_notifier: Arc<std::sync::RwLock<Option<Arc<dyn crate::notify::PhoneNotifier>>>>,
     admin_ui_url: Arc<std::sync::RwLock<Option<String>>>,
+    task_manager: Arc<std::sync::RwLock<Option<Arc<BackgroundTaskManager>>>>,
     state_store: StateStore,
     ml: Arc<dyn MlBackend>,
     opencode: Arc<OpenCodeClient>,
@@ -811,6 +825,9 @@ pub struct DialogueFsm {
     inner: Arc<Mutex<FsmInner>>,
     state_mirror: Arc<std::sync::RwLock<(FsmState, Instant)>>,
     turn_seq_mirror: Arc<AtomicU64>,
+    hold_cue_active: Arc<AtomicBool>,
+    hold_cue_notify: Arc<tokio::sync::Notify>,
+    turn_guard_notify: Arc<tokio::sync::Notify>,
     wake_lock: Mutex<()>,
     thread_init_lock: Mutex<()>,
     db_thread_lock: Mutex<()>,
@@ -846,6 +863,7 @@ impl DialogueFsm {
             history_archiver: Arc::new(std::sync::RwLock::new(HistoryArchiver::noop())),
             phone_notifier: Arc::new(std::sync::RwLock::new(None)),
             admin_ui_url: Arc::new(std::sync::RwLock::new(None)),
+            task_manager: Arc::new(std::sync::RwLock::new(None)),
             state_store,
             ml,
             opencode: Arc::clone(&opencode),
@@ -899,6 +917,7 @@ impl DialogueFsm {
                 current_item_has_deltas: false,
                 tts_worker_task: None,
                 announce_task: None,
+                turn_guard_task: None,
                 followup_task: None,
                 process_audio_task: None,
                 ducked: false,
@@ -967,6 +986,9 @@ impl DialogueFsm {
             })),
             state_mirror: Arc::new(std::sync::RwLock::new((FsmState::Idle, now))),
             turn_seq_mirror: Arc::new(AtomicU64::new(0)),
+            hold_cue_active: Arc::new(AtomicBool::new(false)),
+            hold_cue_notify: Arc::new(tokio::sync::Notify::new()),
+            turn_guard_notify: Arc::new(tokio::sync::Notify::new()),
             wake_lock: Mutex::new(()),
             thread_init_lock: Mutex::new(()),
             db_thread_lock: Mutex::new(()),
@@ -1430,6 +1452,10 @@ impl DialogueFsm {
 
     pub fn configure_skills_dir(&self, skills_dir: PathBuf) {
         *self.skills_dir.write().unwrap() = skills_dir;
+    }
+
+    pub fn set_task_manager(&self, mgr: Arc<BackgroundTaskManager>) {
+        *self.task_manager.write().unwrap() = Some(mgr);
     }
 
     pub fn configure_phone_notifier(
@@ -2145,6 +2171,70 @@ impl DialogueFsm {
         Ok(created)
     }
 
+    /// Abort only the currently active `engram_voice` turn and TTS playback,
+    /// returning the FSM cleanly to `IDLE` without rotating the `voice_main`
+    /// thread or cancelling any `BackgroundTaskManager` workers.
+    pub async fn interrupt_active_turn(&self) -> bool {
+        let (had_active, pending_approval_id, voice_tid, rt_session_to_cancel) = {
+            let mut g = self.inner.lock().await;
+            let active = matches!(
+                g.state,
+                FsmState::Listening
+                    | FsmState::Thinking
+                    | FsmState::Speaking
+                    | FsmState::FollowUp
+                    | FsmState::AwaitingApproval
+            ) || g.active_turn_id.is_some()
+                || g.active_clip_id.is_some()
+                || g.tts_worker_task.is_some()
+                || g.announce_task.is_some()
+                || g.turn_guard_task.is_some()
+                || g.process_audio_task.is_some()
+                || g.realtime_turn_active
+                || g.realtime_response_started;
+            let aid = g.active_approval_id.take();
+            let vtid = g.voice_thread_id.clone();
+            let rt_sess = if g.realtime_turn_active || g.realtime_response_started {
+                g.realtime_session.clone()
+            } else {
+                None
+            };
+            if active {
+                g.audio_buffer.clear();
+                g.utterance_finalized = true;
+                g.realtime_turn_active = false;
+                g.realtime_response_started = false;
+            }
+            (active, aid, vtid, rt_sess)
+        };
+
+        if let Some(aid) = pending_approval_id {
+            self.state_store
+                .resolve_approval(&aid, false, "dialogue_interrupt", true);
+        }
+        let cancelled_user_inputs = voice_tid
+            .as_deref()
+            .map(|tid| self.state_store.cancel_pending_user_inputs_for_thread(tid))
+            .unwrap_or(0);
+        if cancelled_user_inputs > 0 {
+            self.turn_guard_notify.notify_waiters();
+        }
+        if let Some(sess) = rt_session_to_cancel {
+            let _ = sess.send_response_cancel();
+        }
+
+        if had_active {
+            self.abort_active_response(true, true).await;
+            self.return_to_idle().await;
+            return true;
+        }
+        if cancelled_user_inputs > 0 || self.state_store.active_turn_snapshot().is_some() {
+            self.state_store.clear_active_turn();
+            return true;
+        }
+        false
+    }
+
     pub async fn reset_voice_thread(&self) {
         let _ = self
             .rotate_dialogue_thread_inner("manual_reset", false, false, false)
@@ -2375,7 +2465,11 @@ impl DialogueFsm {
                             .filter(|s| !s.is_empty())
                         {
                             let resume_started = Instant::now();
-                            match self.opencode.resume_session(saved_id, &instructions).await {
+                            match self
+                                .opencode
+                                .resume_session_with_agent(saved_id, &instructions, Some(AGENT_VOICE))
+                                .await
+                            {
                                 Ok(resumed_id) => {
                                     let resume_ms = resume_started.elapsed().as_millis() as u64;
                                     let _db_guard = self.db_thread_lock.lock().await;
@@ -2458,7 +2552,11 @@ impl DialogueFsm {
                             let resume_started = Instant::now();
                             match self
                                 .opencode
-                                .resume_session(&saved_id, &instructions)
+                                .resume_session_with_agent(
+                                    &saved_id,
+                                    &instructions,
+                                    Some(AGENT_VOICE),
+                                )
                                 .await
                             {
                                 Ok(resumed_id) => {
@@ -2499,7 +2597,12 @@ impl DialogueFsm {
 
             let tid = self
                 .opencode
-                .create_session(&instructions, None, Some("voice_main"))
+                .create_session_with_agent(
+                    &instructions,
+                    None,
+                    Some("voice_main"),
+                    Some(AGENT_VOICE),
+                )
                 .await?;
 
             if let (Some(ref db), Some(ref row)) = (&db_opt, &active_db_thread) {
@@ -3576,6 +3679,7 @@ impl DialogueFsm {
             if g.tts_worker_task.as_ref().is_some_and(|h| h.is_finished()) {
                 g.tts_worker_task = None;
             }
+            abort_join_handle_if_not_current(g.turn_guard_task.take());
             let was_local_fallback = g.realtime_local_fallback_active;
             g.realtime_turn_active = false;
             g.realtime_local_fallback_active = false;
@@ -4004,6 +4108,11 @@ impl DialogueFsm {
                 tts_task,
                 ann_task,
             } => {
+                for h in [&tts_task, &ann_task].into_iter().flatten() {
+                    if !is_current_task(h) {
+                        h.abort();
+                    }
+                }
                 if let Some(cid) = clip_id {
                     self.publish_stream_abort(&cid).await;
                 }
@@ -5454,9 +5563,24 @@ impl DialogueFsm {
             self.inner.lock().await.tts_worker_task = Some(handle);
         }
 
+        self.spawn_interactive_turn_guard(epoch).await;
+
+        let prompt_for_llm = {
+            let mgr_opt = self.task_manager.read().unwrap().clone();
+            if let Some(mgr) = mgr_opt {
+                if let Some(active_header) = mgr.format_active_tasks_context().await {
+                    format!("{active_header}\n\n{user_text}")
+                } else {
+                    user_text.to_string()
+                }
+            } else {
+                user_text.to_string()
+            }
+        };
+
         match self
             .opencode
-            .send_prompt(&thread_id, user_text, PromptOptions::default())
+            .send_prompt(&thread_id, &prompt_for_llm, PromptOptions::default())
             .await
         {
             Ok(turn_id) => {
@@ -6286,6 +6410,7 @@ impl DialogueFsm {
             let turn_epoch = g.turn_seq;
             g.turn_completed = true;
             g.active_turn_id = None;
+            abort_join_handle_if_not_current(g.turn_guard_task.take());
             self.state_store.set_fsm_state(g.state.as_str(), Some(None));
             let meta = g
                 .voice_thread_meta
@@ -6579,6 +6704,10 @@ impl DialogueFsm {
                     break;
                 }
                 if clip_id_opt.is_none() {
+                    self.wait_for_hold_cue_clear(epoch).await;
+                    if self.inner.lock().await.turn_seq != epoch {
+                        break;
+                    }
                     let Some((cid, url, web_done_rx)) = self
                         .publish_stream_start_for_target(tts_audio.sample_rate, target)
                         .await
@@ -6671,6 +6800,13 @@ impl DialogueFsm {
                 };
                 let next_phrase = phrase_rx.recv().await.flatten();
                 let is_last = next_phrase.is_none();
+
+                if current_clip_id.is_none() {
+                    self.wait_for_hold_cue_clear(epoch).await;
+                    if self.inner.lock().await.turn_seq != epoch {
+                        break;
+                    }
+                }
 
                 let (seq_id, url) = self
                     .audio_publisher
@@ -6947,12 +7083,13 @@ impl DialogueFsm {
     }
 
     async fn abort_active_response(&self, interrupt_opencode: bool, abort_audio_task: bool) {
-        let (clip_id, tts_task, ann_task, audio_task, thread_id, turn_id) = {
+        let (clip_id, tts_task, ann_task, guard_task, audio_task, thread_id, turn_id) = {
             let mut g = self.inner.lock().await;
             self.bump_turn_seq_locked(&mut g);
             let clip_id = g.active_clip_id.take();
             let tts_task = g.tts_worker_task.take();
             let ann_task = g.announce_task.take();
+            let guard_task = g.turn_guard_task.take();
             let audio_task = if abort_audio_task {
                 g.process_audio_task.take()
             } else {
@@ -6960,6 +7097,16 @@ impl DialogueFsm {
             };
             let thread_id = g.voice_thread_id.clone();
             let turn_id = g.active_turn_id.take();
+            // Abort all task handles synchronously before closing phrase_tx or awaiting
+            // so run_tts_pipeline cannot wake and issue a duplicate publish_stream_abort.
+            for handle in [&guard_task, &audio_task, &tts_task, &ann_task]
+                .into_iter()
+                .flatten()
+            {
+                if !is_current_task(handle) {
+                    handle.abort();
+                }
+            }
             if let Some(tx) = g.phrase_tx.take() {
                 let _ = tx.send(None);
             }
@@ -6969,13 +7116,14 @@ impl DialogueFsm {
             if let Some(done_tx) = g.web_playback_done_tx.take() {
                 let _ = done_tx.send(false);
             }
-            (clip_id, tts_task, ann_task, audio_task, thread_id, turn_id)
+            (clip_id, tts_task, ann_task, guard_task, audio_task, thread_id, turn_id)
         };
 
         if let Some(cid) = clip_id {
             self.publish_stream_abort(&cid).await;
         }
         self.state_store.clear_active_turn();
+        abort_and_await_if_not_current(guard_task).await;
         abort_and_await_if_not_current(audio_task).await;
         abort_and_await_if_not_current(tts_task).await;
         abort_and_await_if_not_current(ann_task).await;
@@ -6983,6 +7131,324 @@ impl DialogueFsm {
             if let (Some(tid), Some(_turn_id)) = (thread_id, turn_id) {
                 if let Err(err) = self.opencode.interrupt_session(&tid).await {
                     warn!("Failed to interrupt OpenCode session during barge-in: {err}");
+                }
+            }
+        }
+    }
+
+    async fn spawn_interactive_turn_guard(self: &Arc<Self>, epoch: u64) {
+        let prev = {
+            let mut g = self.inner.lock().await;
+            if g.turn_seq != epoch {
+                return;
+            }
+            let this = Arc::clone(self);
+            let handle = tokio::spawn(async move {
+                this.run_interactive_turn_guard(
+                    epoch,
+                    THINKING_HOLD_FEEDBACK_DELAY,
+                    INTERACTIVE_TURN_TIMEOUT,
+                )
+                .await;
+            });
+            g.turn_guard_task.replace(handle)
+        };
+        abort_join_handle_if_not_current(prev);
+    }
+
+    async fn wait_for_hold_cue_clear(&self, epoch: u64) {
+        while self.hold_cue_active.load(Ordering::SeqCst) {
+            if self.turn_seq_mirror.load(Ordering::SeqCst) != epoch {
+                break;
+            }
+            let notified = self.hold_cue_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.hold_cue_active.load(Ordering::SeqCst)
+                || self.turn_seq_mirror.load(Ordering::SeqCst) != epoch
+            {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    /// Guard a single interactive `engram_voice` turn:
+    /// 1) After `hold_delay` still in `THINKING` before any token/audio starts (and not waiting on
+    ///    approval/user input), play a short spoken Russian hold cue without disturbing the LLM turn.
+    /// 2) After `turn_timeout` still stalled in `THINKING` before streaming starts (exempting
+    ///    pending approvals / user-input forms and resetting the deadline when they finish),
+    ///    abort only `voice_main`, speak a brief apology, and return cleanly to `IDLE`.
+    async fn run_interactive_turn_guard(
+        self: Arc<Self>,
+        epoch: u64,
+        hold_delay: Duration,
+        turn_timeout: Duration,
+    ) {
+        enum GuardOutcome {
+            Done,
+            WaitForInput,
+            TimedOut(
+                bool,
+                ResponseAudioTarget,
+                Option<tokio::sync::oneshot::Sender<Result<String, String>>>,
+            ),
+        }
+
+        let started = tokio::time::Instant::now();
+        let mut deadline = started + turn_timeout;
+
+        if hold_delay < turn_timeout {
+            tokio::time::sleep_until(started + hold_delay).await;
+            let (early_exit, hold_target) = {
+                let g = self.inner.lock().await;
+                if g.turn_seq != epoch
+                    || g.turn_completed
+                    || g.first_audio_seen
+                    || g.first_token_seen
+                {
+                    (true, None)
+                } else if g.state == FsmState::Thinking
+                    && g.current_turn_speak
+                    && g.turn_audio_target != ResponseAudioTarget::None
+                    && !self.state_store.has_pending_approval_or_user_input()
+                {
+                    (false, Some(g.turn_audio_target))
+                } else {
+                    (false, None)
+                }
+            };
+            if early_exit {
+                return;
+            }
+            if let Some(target) = hold_target {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !remaining.is_zero() {
+                    self.play_thinking_hold_cue(epoch, target, remaining).await;
+                }
+            }
+        }
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now < deadline {
+                let notified = self.turn_guard_notify.notified();
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => {}
+                    _ = notified => {
+                        let still_waiting_first_token = {
+                            let g = self.inner.lock().await;
+                            g.turn_seq == epoch
+                                && !g.turn_completed
+                                && !g.first_token_seen
+                                && !g.first_audio_seen
+                        };
+                        if !still_waiting_first_token {
+                            return;
+                        }
+                        deadline = tokio::time::Instant::now() + turn_timeout;
+                        continue;
+                    }
+                }
+            }
+
+            let outcome = {
+                let mut g = self.inner.lock().await;
+                if g.turn_seq != epoch
+                    || g.turn_completed
+                    || g.first_token_seen
+                    || g.first_audio_seen
+                {
+                    GuardOutcome::Done
+                } else if g.state == FsmState::AwaitingApproval
+                    || self.state_store.has_pending_approval_or_user_input()
+                {
+                    GuardOutcome::WaitForInput
+                } else if g.state == FsmState::Thinking {
+                    let silent = !g.current_turn_speak;
+                    let target = g.turn_audio_target;
+                    let waiter = g.web_reply_waiter.take();
+                    GuardOutcome::TimedOut(silent, target, waiter)
+                } else {
+                    GuardOutcome::Done
+                }
+            };
+
+            match outcome {
+                GuardOutcome::Done => return,
+                GuardOutcome::WaitForInput => {
+                    let notified = self.turn_guard_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let still_waiting = self.state_store.has_pending_approval_or_user_input()
+                        || self.inner.lock().await.state == FsmState::AwaitingApproval;
+                    if !still_waiting {
+                        deadline = tokio::time::Instant::now() + turn_timeout;
+                        continue;
+                    }
+                    notified.await;
+                    deadline = tokio::time::Instant::now() + turn_timeout;
+                }
+                GuardOutcome::TimedOut(was_silent_turn, turn_target, web_waiter) => {
+                    warn!(
+                        epoch,
+                        timeout_sec = turn_timeout.as_secs(),
+                        "Interactive engram_voice turn timed out; aborting voice_main and returning to IDLE"
+                    );
+                    if let Some(tx) = web_waiter {
+                        let _ = tx.send(Err("timeout".to_string()));
+                    }
+                    self.abort_active_response(true, true).await;
+                    if !was_silent_turn && turn_target != ResponseAudioTarget::None {
+                        let _ = self
+                            .speak_one_shot_for_target(
+                                INTERACTIVE_TURN_TIMEOUT_PHRASE_RU,
+                                false,
+                                turn_target,
+                            )
+                            .await;
+                    }
+                    self.return_to_idle().await;
+                    self.after_return_to_idle_realtime().await;
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn play_thinking_hold_cue(
+        &self,
+        epoch: u64,
+        target: ResponseAudioTarget,
+        max_wait: Duration,
+    ) {
+        struct HoldCueGuard {
+            active: Arc<AtomicBool>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+        impl Drop for HoldCueGuard {
+            fn drop(&mut self) {
+                self.active.store(false, Ordering::SeqCst);
+                self.notify.notify_waiters();
+            }
+        }
+
+        let mut tts_audio = match self.ml.tts_synthesize(THINKING_HOLD_PHRASE_RU).await {
+            Ok(a) => a,
+            Err(err) => {
+                debug!("Thinking hold cue TTS skipped: {err}");
+                return;
+            }
+        };
+        self.apply_local_tts_output_gain(&mut tts_audio).await;
+
+        let play_timeout = max_wait.min(Duration::from_secs(6));
+        if play_timeout.is_zero() {
+            return;
+        }
+
+        enum PreparedHoldCue {
+            Station {
+                clip_id: String,
+                url: String,
+            },
+            WebLive {
+                clip_id: String,
+                done_rx: tokio::sync::oneshot::Receiver<bool>,
+            },
+        }
+
+        // Atomically verify no real tokens/audio/clips started and arm the hold-cue gate under
+        // self.inner so real TTS cannot overlap Station 2 announce_waiter or WebLive playback_done.
+        let (prepared, _hold_guard) = {
+            let mut g = self.inner.lock().await;
+            if g.turn_seq != epoch
+                || g.state != FsmState::Thinking
+                || g.turn_completed
+                || g.first_audio_seen
+                || g.first_token_seen
+                || g.active_clip_id.is_some()
+                || self.state_store.has_pending_approval_or_user_input()
+            {
+                return;
+            }
+            let prep = match target {
+                ResponseAudioTarget::Station => {
+                    if Self::current_web_live_target_locked(&g).is_some() {
+                        return;
+                    }
+                    let (clip_id, url) = self
+                        .audio_publisher
+                        .create_static_wav_clip(&tts_audio.pcm16, tts_audio.sample_rate);
+                    g.active_clip_id = Some(clip_id.clone());
+                    PreparedHoldCue::Station { clip_id, url }
+                }
+                ResponseAudioTarget::WebLive(sid) if g.web_live_session_id == Some(sid) => {
+                    let Some(tx) = g.web_live_tx.clone() else {
+                        return;
+                    };
+                    let clip_id = format!("web:{}", Uuid::new_v4().simple());
+                    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                    if let Some(prev) = g.web_playback_done_tx.take() {
+                        let _ = prev.send(false);
+                    }
+                    g.web_playback_done_tx = Some(done_tx);
+                    g.active_clip_id = Some(clip_id.clone());
+                    let _ = tx.send(WebVoiceOutEvent::AudioStart {
+                        sample_rate: tts_audio.sample_rate,
+                    });
+                    let _ = tx.send(WebVoiceOutEvent::AudioChunk(tts_audio.pcm16));
+                    let _ = tx.send(WebVoiceOutEvent::AudioEnd);
+                    PreparedHoldCue::WebLive { clip_id, done_rx }
+                }
+                _ => return,
+            };
+            self.hold_cue_active.store(true, Ordering::SeqCst);
+            let guard = HoldCueGuard {
+                active: Arc::clone(&self.hold_cue_active),
+                notify: Arc::clone(&self.hold_cue_notify),
+            };
+            (prep, guard)
+        };
+
+        match prepared {
+            PreparedHoldCue::Station { clip_id, url } => {
+                let completed = self
+                    .station
+                    .announce(&url, THINKING_HOLD_PHRASE_RU, false, play_timeout)
+                    .await;
+                let (still_thinking, should_abort_clip) = {
+                    let mut g = self.inner.lock().await;
+                    let owns_clip = g.active_clip_id.as_deref() == Some(clip_id.as_str());
+                    if owns_clip {
+                        g.active_clip_id = None;
+                    }
+                    (
+                        g.turn_seq == epoch && g.state == FsmState::Thinking,
+                        !completed && owns_clip && g.turn_seq == epoch,
+                    )
+                };
+                if should_abort_clip {
+                    self.audio_publisher.abort_clip(&clip_id).await;
+                }
+                if still_thinking {
+                    self.state_store.update_station(|st| {
+                        st.led_state = "thinking".to_string();
+                    });
+                }
+            }
+            PreparedHoldCue::WebLive { clip_id, done_rx } => {
+                let res = tokio::time::timeout(play_timeout, done_rx).await;
+                let should_abort = {
+                    let mut g = self.inner.lock().await;
+                    let owns_clip = g.active_clip_id.as_deref() == Some(clip_id.as_str());
+                    if owns_clip {
+                        g.active_clip_id = None;
+                    }
+                    matches!(res, Err(_)) && owns_clip && g.turn_seq == epoch
+                };
+                if should_abort {
+                    self.publish_stream_abort(&clip_id).await;
                 }
             }
         }
@@ -7069,6 +7535,10 @@ impl DialogueFsm {
                 return false;
             }
         };
+
+        if !entered_speaking {
+            self.wait_for_hold_cue_clear(epoch).await;
+        }
 
         let result = if !is_station {
             let Some((clip_id, _, web_rx_opt)) = self
@@ -7224,6 +7694,7 @@ impl DialogueFsm {
             });
         }
 
+        self.turn_guard_notify.notify_waiters();
         answers
     }
 
@@ -7280,6 +7751,7 @@ impl DialogueFsm {
                     if let Some(res_cb) = bg_res_cb {
                         res_cb(req.session_id.clone(), approved).await;
                     }
+                    self.turn_guard_notify.notify_waiters();
                     return ApprovalDecision { approved, reason };
                 }
             }
@@ -7406,6 +7878,7 @@ impl DialogueFsm {
         if !keep_thinking {
             self.return_to_idle().await;
         }
+        self.turn_guard_notify.notify_waiters();
 
         ApprovalDecision { approved, reason }
     }
@@ -10746,5 +11219,238 @@ mod tests {
         }
 
         opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn turn_guard_exempts_waiting_input_and_speaking_and_interrupt_cancels_user_input() {
+        struct NoopStation;
+        #[async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(&self, _: &str, _: &str, _: bool, _: Duration) -> bool {
+                true
+            }
+        }
+
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        let srv = crate::http_server::EngramHttpServer::new(
+            crate::config::AppConfig::default(),
+            store.clone(),
+        );
+        let fsm = DialogueFsm::new(
+            DialogueConfig::default(),
+            store.clone(),
+            Arc::new(crate::ml_client::MockMlClient::from_voice_config(
+                &crate::config::VoiceConfig::default(),
+            )),
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+
+        let epoch = {
+            let mut g = fsm.inner.lock().await;
+            let ep = fsm.bump_turn_seq_locked(&mut g);
+            g.voice_thread_id = Some("ses-guard".to_string());
+            g.active_turn_id = Some("trn-guard".to_string());
+            g.turn_completed = false;
+            g.first_token_seen = false;
+            g.first_audio_seen = false;
+            g.current_turn_speak = false;
+            g.turn_audio_target = ResponseAudioTarget::None;
+            fsm.transition_locked(&mut g, FsmState::Thinking, Some("trn-guard".to_string()));
+            ep
+        };
+
+        // 1. Pending user_input_request exempts the turn past the stall timeout.
+        let (req1, _rx1) = store.create_user_input_request("ses-guard", Some("trn-guard".into()), vec![], 60.0);
+        let guard = tokio::spawn(Arc::clone(&fsm).run_interactive_turn_guard(
+            epoch,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+        ));
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(fsm.state(), FsmState::Thinking);
+
+        // 2. Resolving user input resets the deadline; streaming Speaking is never cut off.
+        store.resolve_user_input_request(&req1.request_id, HashMap::new(), false);
+        fsm.turn_guard_notify.notify_waiters();
+        {
+            let mut g = fsm.inner.lock().await;
+            g.first_token_seen = true;
+            fsm.transition_locked(&mut g, FsmState::Speaking, None);
+        }
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(fsm.state(), FsmState::Speaking);
+        let _ = guard.await;
+
+        // 3. interrupt_active_turn resolves pending user_input_requests for voice_thread_id.
+        let (_req2, mut rx2) = store.create_user_input_request("ses-guard", Some("trn-guard".into()), vec![], 60.0);
+        assert!(store.has_pending_approval_or_user_input());
+        assert!(fsm.interrupt_active_turn().await);
+        assert!(!store.has_pending_approval_or_user_input());
+        assert_eq!(rx2.try_recv().ok(), Some(HashMap::new()));
+    }
+
+    #[tokio::test]
+    async fn hold_cue_serializes_with_real_tts_on_station_and_weblive() {
+        struct GatedStation {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl StationBridge for GatedStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(&self, _: &str, _: &str, _: bool, _: Duration) -> bool {
+                self.entered.notify_waiters();
+                self.release.notified().await;
+                true
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        let srv = crate::http_server::EngramHttpServer::new(
+            crate::config::AppConfig::default(),
+            store.clone(),
+        );
+        let fsm = DialogueFsm::new(
+            DialogueConfig::default(),
+            store.clone(),
+            Arc::new(crate::ml_client::MockMlClient::from_voice_config(
+                &crate::config::VoiceConfig::default(),
+            )),
+            Arc::clone(&opencode),
+            Arc::new(GatedStation {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            }),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+
+        // 1. Station 2 hold cue registers active_clip_id and gates real TTS until done.
+        let epoch1 = {
+            let mut g = fsm.inner.lock().await;
+            let ep = fsm.bump_turn_seq_locked(&mut g);
+            g.turn_completed = false;
+            g.first_token_seen = false;
+            g.first_audio_seen = false;
+            g.active_clip_id = None;
+            fsm.transition_locked(&mut g, FsmState::Thinking, Some("trn-hold-1".to_string()));
+            ep
+        };
+        let entered_fut = entered.notified();
+        let hold_task = tokio::spawn({
+            let f = Arc::clone(&fsm);
+            async move {
+                f.play_thinking_hold_cue(epoch1, ResponseAudioTarget::Station, Duration::from_secs(2))
+                    .await;
+            }
+        });
+        entered_fut.await;
+        assert!(
+            fsm.inner.lock().await.active_clip_id.is_some(),
+            "Station hold cue must register active_clip_id so barge-in can abort it"
+        );
+        let waiter_done = Arc::new(AtomicBool::new(false));
+        let waiter_task = tokio::spawn({
+            let f = Arc::clone(&fsm);
+            let done = Arc::clone(&waiter_done);
+            async move {
+                f.wait_for_hold_cue_clear(epoch1).await;
+                done.store(true, Ordering::SeqCst);
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiter_done.load(Ordering::SeqCst));
+        release.notify_waiters();
+        hold_task.await.unwrap();
+        waiter_task.await.unwrap();
+        assert!(waiter_done.load(Ordering::SeqCst));
+        assert!(fsm.inner.lock().await.active_clip_id.is_none());
+
+        // 2. WebLive hold cue tracks web_playback_done_tx and unblocks real TTS on playback_done.
+        let (web_tx, mut web_rx) = mpsc::unbounded_channel();
+        let epoch2 = {
+            let mut g = fsm.inner.lock().await;
+            let ep = fsm.bump_turn_seq_locked(&mut g);
+            g.web_live_session_id = Some(42);
+            g.web_live_tx = Some(web_tx);
+            g.turn_completed = false;
+            g.first_token_seen = false;
+            g.first_audio_seen = false;
+            g.active_clip_id = None;
+            fsm.transition_locked(&mut g, FsmState::Thinking, Some("trn-hold-2".to_string()));
+            ep
+        };
+        let hold_web = tokio::spawn({
+            let f = Arc::clone(&fsm);
+            async move {
+                f.play_thinking_hold_cue(
+                    epoch2,
+                    ResponseAudioTarget::WebLive(42),
+                    Duration::from_secs(2),
+                )
+                .await;
+            }
+        });
+        // Wait for AudioStart, AudioChunk, AudioEnd
+        assert!(matches!(web_rx.recv().await, Some(WebVoiceOutEvent::AudioStart { .. })));
+        assert!(matches!(web_rx.recv().await, Some(WebVoiceOutEvent::AudioChunk(_))));
+        assert!(matches!(web_rx.recv().await, Some(WebVoiceOutEvent::AudioEnd)));
+        assert!(fsm.hold_cue_active.load(Ordering::SeqCst));
+
+        let web_waiter_done = Arc::new(AtomicBool::new(false));
+        let web_waiter = tokio::spawn({
+            let f = Arc::clone(&fsm);
+            let done = Arc::clone(&web_waiter_done);
+            async move {
+                f.wait_for_hold_cue_clear(epoch2).await;
+                done.store(true, Ordering::SeqCst);
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!web_waiter_done.load(Ordering::SeqCst));
+
+        fsm.notify_web_playback_done(42).await;
+        hold_web.await.unwrap();
+        web_waiter.await.unwrap();
+        assert!(web_waiter_done.load(Ordering::SeqCst));
+        assert!(fsm.inner.lock().await.active_clip_id.is_none());
+        assert!(
+            web_rx.try_recv().is_err(),
+            "normal WebLive hold cue completion must not emit spurious AudioAbort"
+        );
     }
 }

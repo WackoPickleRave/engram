@@ -3,6 +3,7 @@ import {
   apiFetch,
   buildApiUrl,
   getStoredToken,
+  interruptDialogueTurn,
   isInitialDemoFromUrl,
   resetDialogueThread,
   setStoredToken,
@@ -119,6 +120,9 @@ function mergeTranscriptPair(prev: TranscriptEntry, incoming: TranscriptEntry): 
     ...incoming,
     seq: incoming.seq ?? prev.seq,
     channel: incoming.channel ?? prev.channel,
+    reasoning_summary: incoming.reasoning_summary?.trim()
+      ? incoming.reasoning_summary
+      : prev.reasoning_summary,
     thinking: mergeThinkingSteps(prev.thinking, incoming.thinking),
   };
 }
@@ -1066,6 +1070,30 @@ export function useEngramCore(options: {
     [isDemoActive, handleUnauthorized, fetchStatus]
   );
 
+  const interruptDialogue = useCallback(async (): Promise<{
+    ok: boolean;
+    interrupted?: boolean;
+    error?: string;
+  }> => {
+    if (isDemoActive) {
+      setActiveTurn(null);
+      return { ok: true, interrupted: false };
+    }
+    const res = await interruptDialogueTurn({
+      demoMode: demoModeRef.current,
+      onUnauthorized: handleUnauthorized,
+    });
+    if (!res.ok || res.data?.ok === false) {
+      const err = res.error || res.data?.error || "Не удалось остановить ответ";
+      setChatError(err);
+      return { ok: false, error: err };
+    }
+    setActiveTurn(null);
+    setChatError("");
+    void fetchStatus({ forceActivity: true });
+    return { ok: true, interrupted: Boolean(res.data?.interrupted) };
+  }, [isDemoActive, handleUnauthorized, fetchStatus]);
+
   const registerRenderer = useCallback((instance: EngramLedRendererInstance | null) => {
     rendererRef.current = instance;
     if (instance && ledPanelRef.current) {
@@ -1110,6 +1138,7 @@ export function useEngramCore(options: {
     prependOlderTranscript,
     enrichLiveTranscript,
     resetDialogue,
+    interruptDialogue,
     registerRenderer,
     rendererRef,
   };

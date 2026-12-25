@@ -482,10 +482,11 @@ impl MemoryConsolidator {
     async fn run_gpt_extraction(&self, prompt: &str) -> anyhow::Result<String> {
         let session_id = self
             .opencode
-            .create_session(
+            .create_session_with_agent(
                 MEMORY_CONSOLIDATOR_INSTRUCTIONS,
                 None,
                 Some("memory-consolidation"),
+                Some(crate::opencode::client::AGENT_CONSOLIDATOR),
             )
             .await?;
 
@@ -638,6 +639,9 @@ pub fn is_noise_only_batch(msgs: &[MessageRow]) -> bool {
                 }
             }
             _ => {
+                if m.kind.as_deref() == Some("task_event") && !trimmed.is_empty() {
+                    return false;
+                }
                 if !trimmed.is_empty() && trimmed.chars().count() > 80 {
                     return false;
                 }
@@ -663,10 +667,14 @@ fn format_messages_for_gpt(msgs: &[MessageRow]) -> String {
         if text.is_empty() {
             continue;
         }
-        let speaker = match m.role.as_str() {
-            "user" => "Пользователь",
-            "assistant" => "ENGRAM",
-            other => other,
+        let speaker = if m.kind.as_deref() == Some("task_event") {
+            "Фоновая задача"
+        } else {
+            match m.role.as_str() {
+                "user" => "Пользователь",
+                "assistant" => "ENGRAM",
+                other => other,
+            }
         };
         blocks.push(format!("**[{ts}] {speaker}:** {text}"));
     }
@@ -1232,6 +1240,76 @@ mod tests {
         let idle_skipped = consolidator.flush_idle().await.unwrap();
         assert!(!idle_skipped.skipped);
         assert_eq!(mock.recorded_prompts().await.len(), 3);
+
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn consolidator_includes_task_event_result_summary_and_excludes_reasoning_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ConversationDb::open(dir.path().join("engram.db")).unwrap());
+        let mem_cfg = MemoryConfig {
+            obsidian_vault_path: dir.path().join("vault"),
+            semantic_cache_file: dir.path().join("cache.json"),
+            qdrant_mock: true,
+            ..MemoryConfig::default()
+        };
+        let store = QdrantMemoryStore::new(mem_cfg, None);
+        store.initialize().await;
+
+        let mock = InMemoryMockOpenCodeBackend::new(true);
+        mock.set_next_reply(r#"{"skip": true}"#).await;
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig::default(),
+            None,
+            Some(Arc::clone(&mock) as Arc<dyn OpenCodeBackend>),
+        );
+        opencode.start().await.unwrap();
+
+        let consolidator =
+            MemoryConsolidator::new(Arc::clone(&store), Arc::clone(&opencode), Arc::clone(&db), 8)
+                .await;
+
+        let thr = db.create_thread(NewThread::new(1_700_000_000_000)).await.unwrap();
+        // Pair a trivial user ack with a substantive completed task_event that also has reasoning_summary.
+        db.insert_message(make_msg("u-ack", &thr.id, "user", "Спасибо", 5000), None)
+            .await
+            .unwrap();
+        db.insert_message(
+            NewMessage {
+                id: "te-1".to_string(),
+                thread_id: thr.id.clone(),
+                turn_id: None,
+                role: "system".to_string(),
+                kind: Some("task_event".to_string()),
+                channel: Some("background_task".to_string()),
+                content: "Фоновая задача завершена: Аудит — Нашли утечку в воркере.".to_string(),
+                reasoning_summary: Some(
+                    "SECRET_CHAIN_OF_THOUGHT_MUST_NOT_ENTER_MEMORY_PROMPT".to_string(),
+                ),
+                choices_json: None,
+                task_ref_json: None,
+                interrupted: false,
+                latency_json: None,
+                created_at_ms: 5001,
+                consolidate_eligible: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let _ = consolidator.flush_now().await.unwrap();
+        let prompts = mock.recorded_prompts().await;
+        assert_eq!(prompts.len(), 1, "task_event must not be skipped as noise");
+        assert!(prompts[0].text.contains("Фоновая задача"));
+        assert!(prompts[0].text.contains("Нашли утечку в воркере."));
+        assert!(
+            !prompts[0]
+                .text
+                .contains("SECRET_CHAIN_OF_THOUGHT_MUST_NOT_ENTER_MEMORY_PROMPT"),
+            "reasoning_summary must never be passed to consolidation prompt"
+        );
 
         opencode.stop().await;
     }

@@ -339,17 +339,26 @@ async fn main() -> anyhow::Result<()> {
             browser_music_service: config.media.default_browser_music_service,
         },
     );
+    let yaml_pipeline_mode = config.voice.pipeline_mode;
     let initial_voice_settings = load_voice_settings(
         &config.voice.voice_settings_file,
         VoiceSettings {
-            pipeline_mode: config.voice.pipeline_mode,
+            pipeline_mode: yaml_pipeline_mode,
         },
     );
+    if yaml_pipeline_mode == VoicePipelineMode::Realtime
+        && initial_voice_settings.pipeline_mode == VoicePipelineMode::Local
+    {
+        warn!(
+            settings_file = %config.voice.voice_settings_file.display(),
+            "engram.yaml configures voice.pipeline_mode=realtime, but persisted voice_settings.json overrides it to local; keeping local mode"
+        );
+    }
     config.voice.pipeline_mode = initial_voice_settings.pipeline_mode;
     if config.voice.pipeline_mode == VoicePipelineMode::Realtime
         && !config.voice.is_realtime_configured()
     {
-        warn!("Realtime voice mode disabled at startup because voice.realtime.api_key is empty; falling back to local mode");
+        warn!("engram.yaml configures voice.pipeline_mode=realtime, but DashScope Realtime credentials (voice.realtime.api_key) are missing; overriding to local mode");
         config.voice.pipeline_mode = VoicePipelineMode::Local;
     }
     let initial_dialogue_settings = load_dialogue_settings(
@@ -558,6 +567,7 @@ async fn main() -> anyhow::Result<()> {
     http_server
         .set_task_manager(Arc::clone(&task_manager))
         .await;
+    fsm.set_task_manager(Arc::clone(&task_manager));
     http_server.set_opencode_client(Arc::clone(&opencode)).await;
     fsm.configure_skills_dir(config.opencode.skills_dir.clone());
 

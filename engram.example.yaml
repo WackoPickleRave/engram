@@ -126,7 +126,8 @@ opencode:
   workspace_id: ""          # Model Studio workspace ID (derives base_url and voice.realtime.ws_url)
   base_url: ""              # empty = https://<workspace_id>.<region>.maas.aliyuncs.com/compatible-mode/v1
   working_model: "qwen3.8-omni-flash"  # HTTP Chat Completions model (threads, tools, local voice & realtime delegation)
-  interactive_effort: "low"            # low | medium | high
+  interactive_effort: "low"            # none | low | medium | high (engram_voice primary router)
+  background_effort: "low"             # none | low | medium | high (engram_worker background tasks)
   tool_choice: "auto"
   reasoning_summary: "concise"         # none | concise | auto | detailed
   permission_mode: "allow"             # allow | ask | read-only

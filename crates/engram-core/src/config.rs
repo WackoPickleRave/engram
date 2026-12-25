@@ -248,6 +248,9 @@ impl ServerConfig {
 pub const DEFAULT_OPENCODE_PROVIDER: &str = "qwen";
 pub const DEFAULT_OPENCODE_REGION: &str = "ap-southeast-1";
 pub const DEFAULT_OPENCODE_WORKING_MODEL: &str = "qwen3.8-omni-flash";
+pub const DEFAULT_OPENCODE_INTERACTIVE_EFFORT: &str = "low";
+pub const DEFAULT_OPENCODE_BACKGROUND_EFFORT: &str = "low";
+pub const VALID_OPENCODE_EFFORTS: &[&str] = &["none", "low", "medium", "high"];
 pub const DEFAULT_REALTIME_MODEL: &str = "qwen3.8-omni-flash-realtime";
 pub const DEFAULT_REALTIME_VOICE: &str = "Tina";
 pub const DEFAULT_REALTIME_TURN_DETECTION: &str = "semantic_vad";
@@ -308,6 +311,26 @@ pub fn normalize_opencode_working_model(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Normalize `opencode.interactive_effort` / `opencode.background_effort`.
+/// Accepts `"none" | "low" | "medium" | "high"`; invalid or empty values fall back to `default`.
+pub fn normalize_effort(raw: &str, default: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return default.to_string();
+    }
+    if VALID_OPENCODE_EFFORTS.contains(&trimmed.as_str()) {
+        trimmed
+    } else {
+        tracing::warn!(
+            "Invalid OpenCode effort {:?}; expected one of: {}; falling back to {:?}",
+            raw,
+            VALID_OPENCODE_EFFORTS.join(", "),
+            default
+        );
+        default.to_string()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OpenCodeConfig {
     pub transport: String, // "managed" | "http"
@@ -327,6 +350,7 @@ pub struct OpenCodeConfig {
     /// and background tasks. Defaults to `"qwen3.8-omni-flash"`.
     pub working_model: String,
     pub interactive_effort: String,
+    pub background_effort: String,
     pub tool_choice: String,
     pub reasoning_summary: String,
     pub permission_mode: String, // "allow" | "ask" | "read-only"
@@ -372,7 +396,8 @@ impl Default for OpenCodeConfig {
             workspace_id: String::new(),
             base_url: String::new(),
             working_model: DEFAULT_OPENCODE_WORKING_MODEL.to_string(),
-            interactive_effort: "low".to_string(),
+            interactive_effort: DEFAULT_OPENCODE_INTERACTIVE_EFFORT.to_string(),
+            background_effort: DEFAULT_OPENCODE_BACKGROUND_EFFORT.to_string(),
             tool_choice: "auto".to_string(),
             reasoning_summary: DEFAULT_OPENCODE_REASONING_SUMMARY.to_string(),
             permission_mode: "allow".to_string(),
@@ -1535,7 +1560,20 @@ impl AppConfig {
                     "OPENCODE_WORKING_MODEL",
                     DEFAULT_OPENCODE_WORKING_MODEL,
                 )),
-                interactive_effort: get_str("OPENCODE_INTERACTIVE_EFFORT", "low"),
+                interactive_effort: normalize_effort(
+                    &get_str(
+                        "OPENCODE_INTERACTIVE_EFFORT",
+                        DEFAULT_OPENCODE_INTERACTIVE_EFFORT,
+                    ),
+                    DEFAULT_OPENCODE_INTERACTIVE_EFFORT,
+                ),
+                background_effort: normalize_effort(
+                    &get_str(
+                        "OPENCODE_BACKGROUND_EFFORT",
+                        DEFAULT_OPENCODE_BACKGROUND_EFFORT,
+                    ),
+                    DEFAULT_OPENCODE_BACKGROUND_EFFORT,
+                ),
                 tool_choice: get_str("OPENCODE_TOOL_CHOICE", "auto"),
                 reasoning_summary: get_str(
                     "OPENCODE_REASONING_SUMMARY",
@@ -1912,11 +1950,14 @@ pub fn render_opencode_config_json(
     };
     let working_model = normalize_opencode_working_model(&cfg.working_model);
     let notools_model = format!("{working_model}-notools");
-    let effort = if cfg.interactive_effort.trim().is_empty() {
-        "low".to_string()
-    } else {
-        cfg.interactive_effort.trim().to_string()
-    };
+    let interactive_effort = normalize_effort(
+        &cfg.interactive_effort,
+        DEFAULT_OPENCODE_INTERACTIVE_EFFORT,
+    );
+    let background_effort = normalize_effort(
+        &cfg.background_effort,
+        DEFAULT_OPENCODE_BACKGROUND_EFFORT,
+    );
     let tool_choice = if cfg.tool_choice.trim().is_empty() {
         "auto".to_string()
     } else {
@@ -1933,32 +1974,55 @@ pub fn render_opencode_config_json(
         serde_json::Value::String("{env:OPENCODE_PROVIDER_API_KEY}".to_string()),
     );
 
+    let effort_variant = |eff: &str| {
+        let thinking = eff != "none";
+        serde_json::json!({
+            "id": eff,
+            "settings": {
+                "reasoningEffort": eff,
+            },
+            "body": {
+                "reasoning_effort": eff,
+                "enable_thinking": thinking,
+            }
+        })
+    };
+    let variants: Vec<serde_json::Value> = VALID_OPENCODE_EFFORTS
+        .iter()
+        .map(|eff| effort_variant(eff))
+        .collect();
+
     let mut models = serde_json::Map::new();
-    // Model 1: default working model with `tool_choice` and `reasoning_effort` (never `thinking_budget`).
+    // Model 1: default working model with per-effort variants (never pass `thinking_budget` with `reasoning_effort`).
     models.insert(
         working_model.clone(),
         serde_json::json!({
             "name": working_model,
+            "modelID": working_model,
             "settings": {
-                "reasoningEffort": effort,
+                "reasoningEffort": interactive_effort,
             },
             "body": {
-                "reasoning_effort": effort,
+                "reasoning_effort": interactive_effort,
+                "enable_thinking": interactive_effort != "none",
                 "tool_choice": tool_choice,
-            }
+            },
+            "variants": variants,
         }),
     );
     // Model 2: tool-free alias (`-notools`) without `tool_choice` to avoid HTTP 400 on tool-free calls.
+    // Uses OpenCode v2 `modelID` (camelCase) so upstream receives the real DashScope model name.
     models.insert(
         notools_model,
         serde_json::json!({
             "name": format!("{working_model} (no tools)"),
-            "id": working_model,
+            "modelID": working_model,
             "settings": {
-                "reasoningEffort": effort,
+                "reasoningEffort": "none",
             },
             "body": {
-                "reasoning_effort": effort,
+                "reasoning_effort": "none",
+                "enable_thinking": false,
             }
         }),
     );
@@ -1984,19 +2048,88 @@ pub fn render_opencode_config_json(
         "ask" => serde_json::json!([
             { "action": "*", "resource": "*", "effect": "ask" },
             { "action": "read", "resource": "*", "effect": "allow" },
-            { "action": "mcp.use", "resource": "engram-media:*", "effect": "allow" },
-            { "action": "mcp.use", "resource": "engram-tasks:*", "effect": "allow" },
-            { "action": "mcp.use", "resource": "engram-memory:*", "effect": "allow" },
+            { "action": "engram-media_*", "resource": "*", "effect": "allow" },
+            { "action": "engram-tasks_*", "resource": "*", "effect": "allow" },
+            { "action": "engram-memory_*", "resource": "*", "effect": "allow" },
             { "action": "websearch", "resource": "*", "effect": "deny" }
         ]),
         "read-only" => serde_json::json!([
             { "action": "*", "resource": "*", "effect": "deny" },
             { "action": "read", "resource": "*", "effect": "allow" },
-            { "action": "mcp.use", "resource": "engram-memory:*", "effect": "allow" },
+            { "action": "engram-memory_memory_search", "resource": "*", "effect": "allow" },
+            { "action": "engram-memory_memory_get_node", "resource": "*", "effect": "allow" },
             { "action": "websearch", "resource": "*", "effect": "deny" }
         ]),
         _ => unreachable!("validated above"),
     };
+
+    // OpenCode v2.6.7 exposes direct (`codemode: false`) MCP tool permission actions as
+    // `<server>_<tool>` and filters out any action that evaluates solely to `deny` before
+    // sending the tool list to the LLM.
+    let voice_permissions = match cfg.permission_mode.as_str() {
+        "read-only" => serde_json::json!([
+            { "action": "*", "resource": "*", "effect": "deny" },
+            { "action": "engram-memory_memory_search", "resource": "*", "effect": "allow" },
+            { "action": "engram-memory_memory_get_node", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_media_now_playing", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_cast_list_devices", "resource": "*", "effect": "allow" },
+            { "action": "engram-tasks_task_list", "resource": "*", "effect": "allow" },
+            { "action": "engram-tasks_task_status", "resource": "*", "effect": "allow" }
+        ]),
+        _ => serde_json::json!([
+            { "action": "*", "resource": "*", "effect": "deny" },
+            { "action": "engram-tasks_*", "resource": "*", "effect": "allow" },
+            { "action": "engram-memory_*", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_media_control", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_media_now_playing", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_media_search_and_play", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_media_play_url", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_cast_list_devices", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_cast_browser_stop", "resource": "*", "effect": "allow" }
+        ]),
+    };
+
+    let voice_base_system = "\
+Ты ENGRAM — быстрый персональный голосовой ассистент и маршрутизатор. \
+Отвечай кратко, естественно и по-русски для озвучки вслух без Markdown-таблиц, ссылок и сырых URL. \
+Прямой диалог, поиск/запись в память, мгновенное управление воспроизведением и проверку статуса задач выполняй сразу. \
+Любые задачи с браузером, воспроизведением музыки в режиме browser, проверкой мессенджеров, исследованием, T3 Code, shell или несколькими шагами немедленно делегируй фоновому воркеру через task_spawn с полной целью и кратко подтверди в одном предложении.";
+
+    let worker_base_system = "\
+Ты автономный фоновый воркер ENGRAM, а не интерактивная сессия программиста. \
+Ты выполняешь делегированные задачи без ожидания ответов пользователя: браузер через playwright-cli, \
+воспроизведение медиа, проверка мессенджеров, поиск и исследование, задачи T3 Code, файлы и shell. \
+Действуй прагматично и без перфекционизма: в бытовых задачах (музыка, плейлисты, поиск в браузере) \
+выбирай первый достойный подходящий результат и сразу запускай — не перебирай по 3–5 плейлистов и не пиши \
+кастомные JS-скрипты для прокрутки и аудита всех треков, если пользователь явно не просил строгую проверку. \
+Если запускаешь звук в общем браузере, обязательно вызывай media_play_browser_audio(action=\"start\"). \
+В завершение верни краткий result_summary на русском (1–3 предложения с конкретным итогом, без воды).";
+
+    let agents = serde_json::json!({
+        "engram_voice": {
+            "description": "Fast primary conversational voice router for ENGRAM",
+            "mode": "primary",
+            "model": format!("{provider}/{working_model}#{interactive_effort}"),
+            "system": voice_base_system,
+            "permissions": voice_permissions,
+        },
+        "engram_worker": {
+            "description": "Autonomous background worker agent for ENGRAM",
+            "mode": "primary",
+            "model": format!("{provider}/{working_model}#{background_effort}"),
+            "system": worker_base_system,
+            "permissions": permissions.clone(),
+        },
+        "engram_consolidator": {
+            "description": "Hidden tool-free memory consolidation agent for ENGRAM",
+            "mode": "primary",
+            "hidden": true,
+            "model": format!("{provider}/{working_model}-notools"),
+            "permissions": [
+                { "action": "*", "resource": "*", "effect": "deny" }
+            ],
+        }
+    });
 
     let admin_port = env_or("ENGRAM_ADMIN_HTTP_PORT", "8099");
     let core_url = env_or(
@@ -2029,15 +2162,21 @@ pub fn render_opencode_config_json(
     let doc = serde_json::json!({
         "$schema": "https://opencode.ai/config.json",
         "model": format!("{provider}/{working_model}"),
+        "default_agent": "engram_voice",
         "providers": serde_json::Value::Object(providers),
+        "agents": agents,
         "websearch": false,
         "permissions": permissions,
+        "experimental": {
+            "location_idle_timeout": false
+        },
         "mcp": {
             "servers": {
                 "engram-media": {
                     "type": "local",
                     "command": ["engram-media-mcp", "--transport", "stdio"],
                     "disabled": false,
+                    "codemode": false,
                     "environment": {
                         "ENGRAM_CORE_INTERNAL_URL": core_url,
                         "MUSIC_ASSISTANT_URL": ma_url,
@@ -2059,6 +2198,7 @@ pub fn render_opencode_config_json(
                     "type": "local",
                     "command": ["engram-tasks-mcp", "--transport", "stdio"],
                     "disabled": false,
+                    "codemode": false,
                     "environment": {
                         "ENGRAM_CORE_INTERNAL_URL": core_url,
                     }
@@ -2067,6 +2207,7 @@ pub fn render_opencode_config_json(
                     "type": "local",
                     "command": ["engram-memory-mcp", "--transport", "stdio"],
                     "disabled": false,
+                    "codemode": false,
                     "environment": {
                         "ENGRAM_CORE_INTERNAL_URL": core_url,
                     }
@@ -2409,6 +2550,10 @@ mod tests {
         );
         let cfg = AppConfig::load_from_map(&env);
         assert_eq!(cfg.opencode.working_model, "qwen3.8-omni-flash");
+        assert_eq!(cfg.opencode.interactive_effort, "low");
+        assert_eq!(cfg.opencode.background_effort, "low");
+        assert_eq!(normalize_effort("NONE", "low"), "none");
+        assert_eq!(normalize_effort("bogus", "none"), "none");
         assert_eq!(
             cfg.opencode.full_working_model_id(),
             "qwen/qwen3.8-omni-flash"
@@ -2433,6 +2578,8 @@ mod tests {
         }
 
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["default_agent"], "engram_voice");
+        assert_eq!(parsed["experimental"]["location_idle_timeout"], false);
         assert_eq!(
             parsed["providers"]["qwen"]["package"],
             "@opencode/ai/providers/openai-compatible"
@@ -2445,21 +2592,54 @@ mod tests {
             parsed["providers"]["qwen"]["settings"]["apiKey"],
             "{env:OPENCODE_PROVIDER_API_KEY}"
         );
+        let main_model = &parsed["providers"]["qwen"]["models"]["qwen3.8-omni-flash"];
+        assert_eq!(main_model["modelID"], "qwen3.8-omni-flash");
+        assert_eq!(main_model["settings"]["reasoningEffort"], "low");
+        assert_eq!(main_model["body"]["reasoning_effort"], "low");
+        assert_eq!(main_model["body"]["enable_thinking"], true);
+        assert_eq!(main_model["body"]["tool_choice"], "auto");
+        let variants = main_model["variants"].as_array().expect("variants array");
+        assert_eq!(variants.len(), 4);
+        assert_eq!(variants[0]["id"], "none");
+        assert_eq!(variants[0]["body"]["enable_thinking"], false);
+        assert_eq!(variants[1]["id"], "low");
+        assert_eq!(variants[1]["body"]["enable_thinking"], true);
+
+        let notools = &parsed["providers"]["qwen"]["models"]["qwen3.8-omni-flash-notools"];
+        assert!(notools["body"].get("tool_choice").is_none());
+        assert_eq!(notools["modelID"], "qwen3.8-omni-flash");
+        assert!(notools.get("id").is_none());
+        assert_eq!(notools["settings"]["reasoningEffort"], "none");
+        assert_eq!(notools["body"]["reasoning_effort"], "none");
+        assert_eq!(notools["body"]["enable_thinking"], false);
+
         assert_eq!(
-            parsed["providers"]["qwen"]["models"]["qwen3.8-omni-flash"]["body"]["tool_choice"],
-            "auto"
+            parsed["agents"]["engram_voice"]["model"],
+            "qwen/qwen3.8-omni-flash#low"
         );
-        assert!(parsed["providers"]["qwen"]["models"]["qwen3.8-omni-flash-notools"]["body"]
-            .get("tool_choice")
-            .is_none());
+        assert!(parsed["agents"]["engram_voice"]["system"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
         assert_eq!(
-            parsed["providers"]["qwen"]["models"]["qwen3.8-omni-flash-notools"]["id"],
-            "qwen3.8-omni-flash"
+            parsed["agents"]["engram_voice"]["permissions"][0],
+            serde_json::json!({ "action": "*", "resource": "*", "effect": "deny" })
         );
+        assert_eq!(
+            parsed["agents"]["engram_worker"]["model"],
+            "qwen/qwen3.8-omni-flash#low"
+        );
+        let worker_sys = parsed["agents"]["engram_worker"]["system"]
+            .as_str()
+            .expect("engram_worker system prompt");
+        assert!(!worker_sys.is_empty());
+        assert!(worker_sys.contains("media_play_browser_audio"));
         assert_eq!(parsed["mcp"]["servers"]["engram-media"]["type"], "local");
         assert_eq!(parsed["mcp"]["servers"]["engram-media"]["disabled"], false);
+        assert_eq!(parsed["mcp"]["servers"]["engram-media"]["codemode"], false);
         assert_eq!(parsed["mcp"]["servers"]["engram-tasks"]["type"], "local");
+        assert_eq!(parsed["mcp"]["servers"]["engram-tasks"]["codemode"], false);
         assert_eq!(parsed["mcp"]["servers"]["engram-memory"]["type"], "local");
+        assert_eq!(parsed["mcp"]["servers"]["engram-memory"]["codemode"], false);
         assert_eq!(parsed["websearch"], false);
         assert_eq!(
             parsed["permissions"],

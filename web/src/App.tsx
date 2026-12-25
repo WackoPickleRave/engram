@@ -408,6 +408,7 @@ export function App() {
               onPrependOlderTranscript={core.prependOlderTranscript}
               onEnrichLiveTranscript={core.enrichLiveTranscript}
               onResetDialogue={core.resetDialogue}
+              onInterruptDialogue={core.interruptDialogue}
               mobileTab={consoleMobileTab}
               onMobileTabChange={(tab) => {
                 setConsoleMobileTab(tab);

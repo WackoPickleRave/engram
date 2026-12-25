@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -300,6 +301,7 @@ class DeploymentTopologyTests(unittest.TestCase):
             self.assertEqual(oc["region"], "ap-southeast-1")
             self.assertEqual(oc["working_model"], "qwen3.8-omni-flash")
             self.assertEqual(oc["interactive_effort"], "medium")
+            self.assertEqual(oc["background_effort"], "low")
             self.assertEqual(oc["tool_choice"], "auto")
             self.assertEqual(oc["reasoning_summary"], "detailed")
             self.assertIn("# allow | ask | read-only", text)
@@ -326,13 +328,29 @@ class DeploymentTopologyTests(unittest.TestCase):
                 "  realtime:\n"
                 '    turn_detection: "none"\n'
                 "codex:\n"
-                '  interactive_effort: "none"\n',
+                '  interactive_effort: "none"\n'
+                '  background_effort: "invalid"\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(migrate_legacy_config(cfg))
+            parsed = load_yaml_file(cfg)
+            self.assertEqual(parsed["opencode"]["interactive_effort"], "none")
+            self.assertEqual(parsed["opencode"]["background_effort"], "low")
+            self.assertEqual(parsed["voice"]["realtime"]["turn_detection"], "semantic_vad")
+
+    def test_migrate_legacy_maps_invalid_interactive_effort_to_low(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "engram.yaml"
+            cfg.write_text(
+                "codex:\n"
+                '  interactive_effort: "ultra"\n'
+                '  background_effort: "medium"\n',
                 encoding="utf-8",
             )
             self.assertTrue(migrate_legacy_config(cfg))
             parsed = load_yaml_file(cfg)
             self.assertEqual(parsed["opencode"]["interactive_effort"], "low")
-            self.assertEqual(parsed["voice"]["realtime"]["turn_detection"], "semantic_vad")
+            self.assertEqual(parsed["opencode"]["background_effort"], "medium")
 
     def test_hybrid_host_core_env_linux_and_macos(self) -> None:
         linux_x64 = HostInfo(os_name="linux", arch="x86_64", docker_arch="amd64", is_ubuntu_debian=True)
@@ -522,6 +540,24 @@ class DeploymentTopologyTests(unittest.TestCase):
                         rc = engram_cli.cmd_status(argparse.Namespace(config=str(cfg)))
                     self.assertEqual(rc, 0, msg=f"mode={mode} os={host_info.os_name}")
                     self.assertIn(expected_url, buf.getvalue(), msg=f"mode={mode} os={host_info.os_name}")
+
+    def test_example_yaml_and_schema_effort_and_mode_defaults(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        example = load_yaml_file(repo_root / "engram.example.yaml")
+        schema = json.loads((repo_root / "engram.schema.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(example["opencode"]["interactive_effort"], "low")
+        self.assertEqual(example["opencode"]["background_effort"], "low")
+        self.assertEqual(example["media"]["playback_mode"], "link")
+        self.assertEqual(example["voice"]["pipeline_mode"], "realtime")
+
+        oc_props = schema["properties"]["opencode"]["properties"]
+        self.assertEqual(oc_props["interactive_effort"]["default"], "low")
+        self.assertEqual(oc_props["interactive_effort"]["enum"], ["none", "low", "medium", "high"])
+        self.assertEqual(oc_props["background_effort"]["default"], "low")
+        self.assertEqual(oc_props["background_effort"]["enum"], ["none", "low", "medium", "high"])
+        self.assertEqual(schema["properties"]["media"]["properties"]["playback_mode"]["default"], "link")
+        self.assertEqual(schema["properties"]["voice"]["properties"]["pipeline_mode"]["default"], "realtime")
 
 
 if __name__ == "__main__":

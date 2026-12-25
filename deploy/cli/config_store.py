@@ -369,7 +369,9 @@ def _render_migrated_opencode_block(legacy: dict[str, Any]) -> str:
     working_model = raw_model if raw_model.lower().startswith("qwen") else "qwen3.8-omni-flash"
 
     raw_effort = str(legacy.get("interactive_effort") or "low").strip().lower()
-    interactive_effort = raw_effort if raw_effort in {"low", "medium", "high"} else "low"
+    interactive_effort = raw_effort if raw_effort in {"none", "low", "medium", "high"} else "low"
+    raw_bg_effort = str(legacy.get("background_effort") or "low").strip().lower()
+    background_effort = raw_bg_effort if raw_bg_effort in {"none", "low", "medium", "high"} else "low"
 
     raw_reasoning = str(legacy.get("reasoning_summary") or "concise").strip().lower()
     reasoning_summary = raw_reasoning if raw_reasoning in {"none", "concise", "auto", "detailed"} else "concise"
@@ -422,6 +424,7 @@ def _render_migrated_opencode_block(legacy: dict[str, Any]) -> str:
         '  base_url: ""\n',
         f"  working_model: {_format_yaml_scalar(working_model)}\n",
         f"  interactive_effort: {_format_yaml_scalar(interactive_effort)}\n",
+        f"  background_effort: {_format_yaml_scalar(background_effort)}\n",
         '  tool_choice: "auto"\n',
         f"  reasoning_summary: {_format_yaml_scalar(reasoning_summary)} # none | concise | auto | detailed\n",
         f"  permission_mode: {_format_yaml_scalar(permission_mode)} # allow | ask | read-only\n",

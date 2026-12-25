@@ -451,6 +451,8 @@ pub struct BackgroundTaskRecord {
     pub output_tail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_sec: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -718,7 +720,8 @@ impl StateStore {
             opencode_provider: crate::config::DEFAULT_OPENCODE_PROVIDER.to_string(),
             opencode_working_model: crate::config::DEFAULT_OPENCODE_WORKING_MODEL.to_string(),
             opencode_realtime_model: crate::config::DEFAULT_REALTIME_MODEL.to_string(),
-            opencode_reasoning_effort: "low".to_string(),
+            opencode_reasoning_effort: crate::config::DEFAULT_OPENCODE_INTERACTIVE_EFFORT
+                .to_string(),
             opencode_tool_choice: "auto".to_string(),
             tasks: HashMap::new(),
             task_seq: HashMap::new(),
@@ -838,6 +841,16 @@ impl StateStore {
 
     pub fn media_playback_settings(&self) -> MediaPlaybackSettings {
         self.inner.read().unwrap().playback_settings
+    }
+
+    /// Returns `true` when media audio is currently playing or streaming on Station 2
+    /// according to the live `MediaSubsystemState` or real-time ESPHome `MediaPlayerState::PLAYING`
+    /// (no polling or external I/O).
+    pub fn is_station_media_audible(&self) -> bool {
+        let g = self.inner.read().unwrap();
+        g.media.browser_streaming
+            || g.media.playback_state.eq_ignore_ascii_case("playing")
+            || g.station.led_panel.media_playing
     }
 
     pub fn is_announce_or_ducking_active(&self) -> bool {
@@ -1466,7 +1479,7 @@ impl StateStore {
         text: impl Into<String>,
         task_ref: TaskEventRef,
     ) -> TranscriptEntry {
-        self.add_event_transcript_with_meta(None, None, kind, text, task_ref)
+        self.add_event_transcript_with_meta(None, None, kind, text, task_ref, None)
     }
 
     pub fn add_event_transcript_with_meta(
@@ -1476,7 +1489,11 @@ impl StateStore {
         kind: TranscriptKind,
         text: impl Into<String>,
         task_ref: TaskEventRef,
+        reasoning_summary: Option<String>,
     ) -> TranscriptEntry {
+        let capped_reasoning = reasoning_summary
+            .map(|s| truncate_utf8_bytes(s.trim(), 8192))
+            .filter(|s| !s.is_empty());
         let entry = TranscriptEntry {
             id: id.unwrap_or_else(new_message_id),
             role: "system".to_string(),
@@ -1485,7 +1502,7 @@ impl StateStore {
             latency_ms: None,
             turn_id: None,
             kind,
-            reasoning_summary: None,
+            reasoning_summary: capped_reasoning,
             thinking: Vec::new(),
             task_ref: Some(task_ref),
             choices: None,
@@ -1741,6 +1758,35 @@ impl StateStore {
         (ok, cloned_opt, reason)
     }
 
+    /// Cancel all pending user-input requests belonging to `thread_id` (empty answers, marked expired).
+    pub fn cancel_pending_user_inputs_for_thread(&self, thread_id: &str) -> usize {
+        let (cancelled, snapshot) = {
+            let mut g = self.inner.write().unwrap();
+            let ids: Vec<String> = g
+                .user_inputs
+                .values()
+                .filter(|r| r.status == "pending" && r.thread_id == thread_id)
+                .map(|r| r.request_id.clone())
+                .collect();
+            if ids.is_empty() {
+                return 0;
+            }
+            let now = iso_utc(None);
+            for id in &ids {
+                if let Some(rec) = g.user_inputs.get_mut(id) {
+                    rec.status = "expired".to_string();
+                    rec.resolved_at = Some(now.clone());
+                }
+                if let Some(tx) = g.user_input_waiters.remove(id) {
+                    let _ = tx.send(HashMap::new());
+                }
+            }
+            (ids.len(), Self::sorted_user_inputs_inner(&g))
+        };
+        let _ = self.activity_tx.send(ActivityEvent::UserInputs(snapshot));
+        cancelled
+    }
+
     pub fn create_approval(
         &self,
         action: impl Into<String>,
@@ -1852,7 +1898,7 @@ impl StateStore {
         record.updated_at = iso_utc(None);
         record.reasoning_preview = record
             .reasoning_preview
-            .map(|s| truncate_utf8_bytes(&s, 600))
+            .map(|s| truncate_utf8_bytes(&s, 8192))
             .filter(|s| !s.is_empty());
         record.output_tail = record
             .output_tail
@@ -1935,6 +1981,7 @@ impl StateStore {
                 steps,
                 output_tail: row.output_tail,
                 approval_id: None,
+                elapsed_sec: None,
             };
             let seq = g.next_task_seq;
             g.next_task_seq = g.next_task_seq.wrapping_add(1);
@@ -2384,6 +2431,7 @@ impl StateStore {
                 steps: Vec::new(),
                 output_tail: None,
                 approval_id: None,
+                elapsed_sec: Some(180),
             },
             BackgroundTaskRecord {
                 task_id: "worker_d4e5f6".into(),
@@ -2399,6 +2447,7 @@ impl StateStore {
                 steps: Vec::new(),
                 output_tail: None,
                 approval_id: Some("demo-appr-1".into()),
+                elapsed_sec: Some(60),
             },
             BackgroundTaskRecord {
                 task_id: "worker_g7h8i9".into(),
@@ -2414,6 +2463,7 @@ impl StateStore {
                 steps: Vec::new(),
                 output_tail: None,
                 approval_id: None,
+                elapsed_sec: Some(120),
             },
             BackgroundTaskRecord {
                 task_id: "worker_j0k1l2".into(),
@@ -2429,6 +2479,7 @@ impl StateStore {
                 steps: Vec::new(),
                 output_tail: None,
                 approval_id: None,
+                elapsed_sec: Some(60),
             },
             BackgroundTaskRecord {
                 task_id: "worker_m3n4o5".into(),
@@ -2444,6 +2495,7 @@ impl StateStore {
                 steps: Vec::new(),
                 output_tail: None,
                 approval_id: None,
+                elapsed_sec: Some(60),
             },
         ];
 
@@ -2742,6 +2794,7 @@ mod tests {
             steps: Vec::new(),
             output_tail: None,
             approval_id: None,
+            elapsed_sec: None,
         };
 
         store.upsert_task(make_task("active-run", "running"));

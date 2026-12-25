@@ -234,6 +234,20 @@ export function resetDialogueThread(options: {
   });
 }
 
+export function interruptDialogueTurn(options: {
+  demoMode?: boolean;
+  onUnauthorized?: () => void;
+} = {}): Promise<ApiResult<{ ok?: boolean; interrupted?: boolean; error?: string }>> {
+  return apiFetch<{ ok?: boolean; interrupted?: boolean; error?: string }>(
+    "/api/dialogue/interrupt",
+    {
+      method: "POST",
+      demoMode: options.demoMode,
+      onUnauthorized: options.onUnauthorized,
+    }
+  );
+}
+
 export function consolidateMemoryNow(options: {
   demoMode?: boolean;
   onUnauthorized?: () => void;

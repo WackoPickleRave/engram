@@ -132,6 +132,7 @@ export function ConsoleView({
   onPrependOlderTranscript,
   onEnrichLiveTranscript,
   onResetDialogue,
+  onInterruptDialogue,
   mobileTab: controlledMobileTab,
   onMobileTabChange,
 }: {
@@ -175,6 +176,7 @@ export function ConsoleView({
   onResetDialogue?: (
     clearHandoff?: boolean
   ) => Promise<{ ok: boolean; threadId?: string; error?: string }>;
+  onInterruptDialogue?: () => Promise<{ ok: boolean; interrupted?: boolean; error?: string }>;
   mobileTab?: "chat" | "media";
   onMobileTabChange?: (tab: "chat" | "media") => void;
 }) {
@@ -187,6 +189,7 @@ export function ConsoleView({
   const [lightDialogOpen, setLightDialogOpen] = useState(false);
   const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
   const [resettingDialogue, setResettingDialogue] = useState(false);
+  const [interruptingDialogue, setInterruptingDialogue] = useState(false);
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [expandedToolSteps, setExpandedToolSteps] = useState<Record<string, boolean>>({});
   const [showActiveReasoning, setShowActiveReasoning] = useState(false);
@@ -392,6 +395,18 @@ export function ConsoleView({
       setResettingDialogue(false);
     }
   };
+
+  const handleInterruptDialogue = async () => {
+    if (!onInterruptDialogue || interruptingDialogue) return;
+    setInterruptingDialogue(true);
+    try {
+      await onInterruptDialogue();
+    } finally {
+      setInterruptingDialogue(false);
+    }
+  };
+
+  const isTurnActive = Boolean(activeTurn) || chatSending;
 
   const voiceState = useMemo(() => {
     if (ledPanel) {
@@ -1302,33 +1317,64 @@ export function ConsoleView({
                   {displayedTranscript.map((entry, entryIdx) => {
                     if (entry.kind === "task_event" || entry.kind === "t3_watch") {
                       const st = entry.task_ref?.status || "";
+                      const hasReasoning = Boolean(entry.reasoning_summary?.trim());
+                      const reasoningOpen = Boolean(expandedThinking[entry.id]);
                       return (
                         <div
                           key={entry.id}
-                          className="flex items-center justify-between gap-3 rounded-[4px] border border-[var(--screen-grid)] bg-white/[0.03] px-3 py-2 text-xs text-[var(--screen-ink)]"
+                          data-msg-seq={entry.seq}
+                          className="flex flex-col gap-1.5 rounded-[4px] border border-[var(--screen-grid)] bg-white/[0.03] px-3 py-2 text-xs text-[var(--screen-ink)]"
                         >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span
-                              className="h-2 w-2 shrink-0 rounded-full"
-                              style={{
-                                background:
-                                  st === "completed" || st === "replied"
-                                    ? "var(--screen-green)"
-                                    : st === "failed" || st === "error"
-                                      ? "var(--screen-red)"
-                                      : "var(--screen-orange)",
-                              }}
-                            />
-                            <span className="truncate">{entry.text}</span>
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex min-w-0 items-start gap-2">
+                              <span
+                                className="mt-1 h-2 w-2 shrink-0 rounded-full"
+                                style={{
+                                  background:
+                                    st === "completed" || st === "replied"
+                                      ? "var(--screen-green)"
+                                      : st === "failed" || st === "error"
+                                        ? "var(--screen-red)"
+                                        : "var(--screen-orange)",
+                                }}
+                              />
+                              <span className="break-words">{entry.text}</span>
+                            </div>
+                            {entry.task_ref?.task_id && (
+                              <button
+                                type="button"
+                                onClick={() => jumpToTaskOrHistory(entry.task_ref!.task_id)}
+                                className="shrink-0 cursor-pointer font-semibold text-[var(--screen-orange)] hover:underline"
+                              >
+                                Подробнее →
+                              </button>
+                            )}
                           </div>
-                          {entry.task_ref?.task_id && (
-                            <button
-                              type="button"
-                              onClick={() => jumpToTaskOrHistory(entry.task_ref!.task_id)}
-                              className="shrink-0 cursor-pointer font-semibold text-[var(--screen-orange)] hover:underline"
-                            >
-                              Подробнее →
-                            </button>
+                          {hasReasoning && (
+                            <div className="border-t border-white/10 pt-1.5">
+                              <button
+                                type="button"
+                                aria-expanded={reasoningOpen}
+                                onClick={() =>
+                                  setExpandedThinking((p) => ({
+                                    ...p,
+                                    [entry.id]: !p[entry.id],
+                                  }))
+                                }
+                                className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--screen-dim)] transition-colors hover:text-[var(--screen-ink)]"
+                              >
+                                <Icon
+                                  name={reasoningOpen ? "chevron-down" : "chevron-right"}
+                                  size={12}
+                                />
+                                <span>Обдумывание</span>
+                              </button>
+                              {reasoningOpen && (
+                                <div className="mt-1.5 max-h-56 overflow-auto rounded-[4px] bg-white/[0.03] px-2.5 py-2 text-[11px] leading-relaxed whitespace-pre-wrap break-words italic text-[var(--screen-dim)]">
+                                  {entry.reasoning_summary}
+                                </div>
+                              )}
+                            </div>
                           )}
                         </div>
                       );
@@ -2063,11 +2109,27 @@ export function ConsoleView({
                     value={chatDraft}
                     onChange={(e) => setChatDraft(e.target.value)}
                     placeholder="Написать ENGRAM…"
-                    disabled={chatSending}
                     enterKeyHint="send"
                     aria-label="Сообщение в чат"
                     className="andeus-field h-[38px] flex-1 !py-0 !text-[16px] sm:h-[40px] sm:!text-[14px]"
                   />
+                  {isTurnActive && onInterruptDialogue && (
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="m"
+                      disabled={interruptingDialogue}
+                      onClick={() => void handleInterruptDialogue()}
+                      aria-label="Остановить ответ"
+                      style={{ height: "auto" }}
+                      className="shrink-0 min-h-[38px] sm:min-h-[40px]"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <StopSvg size={12} />
+                        <span>Стоп</span>
+                      </span>
+                    </Button>
+                  )}
                   <Button
                     type="submit"
                     variant="primary"
