@@ -2,6 +2,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Input } from "@/andeus";
 import { SystemView } from "@/components/SystemView";
 import type { StatusSnapshot, VoiceLocalSettings } from "@/types/engram";
 
@@ -421,6 +422,180 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
       });
       expect(container.textContent).toContain("перезапустите engram-ml-worker");
       expect(container.textContent).toContain("ml-worker unreachable");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("allows clearing local voice numeric inputs, shows required-field error, blocks Save, and submits once valid", async () => {
+    const { container, cleanup } = renderNode(
+      <SystemView
+        initialSubTab="voice_audio"
+        statusSnap={makeStatus("local")}
+        demoMode={false}
+        isDemoActive={false}
+        token=""
+        authFeedback=""
+        onSaveToken={vi.fn()}
+        onToggleDemo={vi.fn()}
+        onUnauthorized={vi.fn()}
+        onRefreshStatus={vi.fn()}
+      />
+    );
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const findNumberInput = (labelText: string) =>
+        Array.from(container.querySelectorAll<HTMLLabelElement>("label"))
+          .find((l) => l.textContent?.includes(labelText))
+          ?.querySelector<HTMLInputElement>("input");
+
+      const firstCharsInput = findNumberInput("1-й кусок (симв.)")!;
+      const thresholdInput = findNumberInput("Порог тишины")!;
+      const minSpeechInput = findNumberInput("Мин. длительность речи (мс)")!;
+      const fadeInput = findNumberInput("Fade (мс)")!;
+      const saveBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
+        (b) => b.textContent?.trim() === "Сохранить"
+      )!;
+      const form = firstCharsInput.closest("form")!;
+
+      expect(firstCharsInput.value).toBe("28");
+      expect(thresholdInput.value).toBe("0.008");
+      expect(minSpeechInput.value).toBe("150");
+      expect(saveBtn.disabled).toBe(false);
+
+      // Clear three numeric fields across chunker, silence trim, and VAD
+      setInputValue(firstCharsInput, "");
+      setInputValue(thresholdInput, "");
+      setInputValue(minSpeechInput, "");
+
+      for (const input of [firstCharsInput, thresholdInput, minSpeechInput]) {
+        expect(input.value).toBe("");
+        expect(input.getAttribute("aria-invalid")).toBe("true");
+        const errId = input.getAttribute("aria-describedby");
+        expect(errId).toBeTruthy();
+        const errEl = document.getElementById(errId!);
+        expect(errEl?.getAttribute("role")).toBe("alert");
+        expect(errEl?.textContent).toBe("Обязательное поле");
+      }
+
+      expect(saveBtn.disabled).toBe(true);
+
+      // Clicking Save or submitting the form directly must NOT fire a POST
+      await act(async () => {
+        saveBtn.click();
+        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      });
+      expect(
+        fetchMock.mock.calls.some(
+          ([url, init]) => url === "/api/voice/local-settings" && init?.method === "POST"
+        )
+      ).toBe(false);
+
+      // Refilling only one field clears its error, but Save stays disabled while others are empty
+      setInputValue(firstCharsInput, "24");
+      expect(firstCharsInput.getAttribute("aria-invalid")).toBeNull();
+      expect(firstCharsInput.getAttribute("aria-describedby")).toBeNull();
+      expect(saveBtn.disabled).toBe(true);
+
+      // Refill remaining fields (including decimal and 0)
+      setInputValue(thresholdInput, "0.012");
+      setInputValue(minSpeechInput, "180");
+      setInputValue(fadeInput, "0");
+
+      expect(thresholdInput.getAttribute("aria-invalid")).toBeNull();
+      expect(minSpeechInput.getAttribute("aria-invalid")).toBeNull();
+      expect(fadeInput.getAttribute("aria-invalid")).toBeNull();
+      expect(saveBtn.disabled).toBe(false);
+
+      await act(async () => {
+        saveBtn.click();
+      });
+
+      const postCall = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/voice/local-settings" && init?.method === "POST"
+      );
+      expect(postCall).toBeTruthy();
+      const body = JSON.parse(String(postCall![1].body));
+      expect(body.vad.min_speech_ms).toBe(180);
+      expect(body.tts.chunker.min_first_chars).toBe(24);
+      expect(body.tts.silence_trim.threshold).toBe(0.012);
+      expect(body.tts.silence_trim.fade_ms).toBe(0);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("allows clearing dialogue base window input, blocks auto-save while empty, and saves when valid", async () => {
+    const { container, cleanup } = renderNode(
+      <SystemView
+        initialSubTab="voice_audio"
+        statusSnap={makeStatus("local")}
+        demoMode={false}
+        isDemoActive={false}
+        token=""
+        authFeedback=""
+        onSaveToken={vi.fn()}
+        onToggleDemo={vi.fn()}
+        onUnauthorized={vi.fn()}
+        onRefreshStatus={vi.fn()}
+      />
+    );
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const label = Array.from(container.querySelectorAll<HTMLLabelElement>("label")).find((l) =>
+        l.textContent?.includes("Базовое окно (сек)")
+      )!;
+      const baseSecInput = document.getElementById(label.htmlFor) as HTMLInputElement;
+      expect(baseSecInput).toBeTruthy();
+      expect(baseSecInput.value).toBe("4");
+
+      setInputValue(baseSecInput, "");
+      expect(baseSecInput.value).toBe("");
+      expect(baseSecInput.getAttribute("aria-invalid")).toBe("true");
+      const errId = baseSecInput.getAttribute("aria-describedby");
+      expect(errId).toBeTruthy();
+      const errEl = document.getElementById(errId!);
+      expect(errEl?.getAttribute("role")).toBe("alert");
+      expect(errEl?.textContent).toBe("Обязательное поле");
+
+      expect(
+        fetchMock.mock.calls.some(
+          ([url, init]) => url === "/api/dialogue/settings" && init?.method === "POST"
+        )
+      ).toBe(false);
+
+      setInputValue(baseSecInput, "5.5");
+      expect(baseSecInput.getAttribute("aria-invalid")).toBeNull();
+      expect(baseSecInput.getAttribute("aria-describedby")).toBeNull();
+
+      const postCall = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/dialogue/settings" && init?.method === "POST"
+      );
+      expect(postCall).toBeTruthy();
+      expect(JSON.parse(String(postCall![1].body)).follow_up_base_sec).toBe(5.5);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("exposes accessible error state on Andeus Input even without label or hint", () => {
+    const { container, cleanup } = renderNode(
+      <Input value="" onChange={vi.fn()} error="Обязательное поле" />
+    );
+    try {
+      const input = container.querySelector<HTMLInputElement>("input")!;
+      expect(input.getAttribute("aria-invalid")).toBe("true");
+      const errId = input.getAttribute("aria-describedby");
+      expect(errId).toBeTruthy();
+      const errEl = document.getElementById(errId!);
+      expect(errEl?.getAttribute("role")).toBe("alert");
+      expect(errEl?.textContent).toBe("Обязательное поле");
     } finally {
       cleanup();
     }

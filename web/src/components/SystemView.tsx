@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   AudioLines,
   BookOpen,
@@ -96,6 +96,151 @@ const SUPERTONIC_VOICE_OPTIONS = [
 const SILERO_SPEAKER_OPTIONS = ["baya", "kseniya", "xenia", "aidar", "eugene"] as const;
 
 const TTS_SAMPLE_RATE_OPTIONS = [16000, 22050, 24000, 44100] as const;
+
+type NumericKind = "int" | "float";
+
+type LocalVoiceNumericField =
+  | "vad.min_speech_ms"
+  | "vad.silence_end_ms"
+  | "vad.no_speech_timeout_sec"
+  | "vad.max_utterance_sec"
+  | "tts.chunker.min_first_chars"
+  | "tts.chunker.min_first_words"
+  | "tts.chunker.min_next_chars"
+  | "tts.chunker.clause_split_chars"
+  | "tts.chunker.short_message_max_chars"
+  | "tts.silence_trim.lead_pad_ms"
+  | "tts.silence_trim.trail_pad_ms"
+  | "tts.silence_trim.fade_ms"
+  | "tts.silence_trim.threshold";
+
+const LOCAL_VOICE_NUMERIC_KINDS: Record<LocalVoiceNumericField, NumericKind> = {
+  "vad.min_speech_ms": "int",
+  "vad.silence_end_ms": "int",
+  "vad.no_speech_timeout_sec": "float",
+  "vad.max_utterance_sec": "float",
+  "tts.chunker.min_first_chars": "int",
+  "tts.chunker.min_first_words": "int",
+  "tts.chunker.min_next_chars": "int",
+  "tts.chunker.clause_split_chars": "int",
+  "tts.chunker.short_message_max_chars": "int",
+  "tts.silence_trim.lead_pad_ms": "int",
+  "tts.silence_trim.trail_pad_ms": "int",
+  "tts.silence_trim.fade_ms": "int",
+  "tts.silence_trim.threshold": "float",
+};
+
+function parseNumericDraft(
+  raw: string,
+  kind: NumericKind
+): { ok: true; value: number } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Обязательное поле" };
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value)) {
+    return { ok: false, error: "Введите число" };
+  }
+  if (kind === "int" && !Number.isInteger(value)) {
+    return { ok: false, error: "Введите целое число" };
+  }
+  return { ok: true, value };
+}
+
+function mergeVoiceLocalSettings(s: VoiceLocalSettings): VoiceLocalSettings {
+  const mergedChunker = {
+    ...DEFAULT_VOICE_LOCAL.tts.chunker,
+    ...s.tts?.chunker,
+  };
+  const mergedSilenceTrim = {
+    ...DEFAULT_VOICE_LOCAL.tts.silence_trim,
+    ...s.tts?.silence_trim,
+  };
+  return {
+    vad: { ...DEFAULT_VOICE_LOCAL.vad, ...s.vad },
+    stt: { ...DEFAULT_VOICE_LOCAL.stt, ...s.stt },
+    tts: {
+      ...DEFAULT_VOICE_LOCAL.tts,
+      ...s.tts,
+      chunker: mergedChunker,
+      silence_trim: mergedSilenceTrim,
+    },
+  };
+}
+
+function localVoiceNumericDraftsFrom(
+  s: VoiceLocalSettings
+): Record<LocalVoiceNumericField, string> {
+  return {
+    "vad.min_speech_ms": String(s.vad.min_speech_ms),
+    "vad.silence_end_ms": String(s.vad.silence_end_ms),
+    "vad.no_speech_timeout_sec": String(s.vad.no_speech_timeout_sec),
+    "vad.max_utterance_sec": String(s.vad.max_utterance_sec),
+    "tts.chunker.min_first_chars": String(s.tts.chunker.min_first_chars),
+    "tts.chunker.min_first_words": String(s.tts.chunker.min_first_words),
+    "tts.chunker.min_next_chars": String(s.tts.chunker.min_next_chars),
+    "tts.chunker.clause_split_chars": String(s.tts.chunker.clause_split_chars),
+    "tts.chunker.short_message_max_chars": String(s.tts.chunker.short_message_max_chars),
+    "tts.silence_trim.lead_pad_ms": String(s.tts.silence_trim.lead_pad_ms),
+    "tts.silence_trim.trail_pad_ms": String(s.tts.silence_trim.trail_pad_ms),
+    "tts.silence_trim.fade_ms": String(s.tts.silence_trim.fade_ms),
+    "tts.silence_trim.threshold": String(s.tts.silence_trim.threshold),
+  };
+}
+
+function NumericField({
+  id,
+  label,
+  value,
+  error,
+  min,
+  max,
+  step,
+  disabled,
+  className,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  error?: string;
+  min: number;
+  max: number;
+  step: number;
+  disabled?: boolean;
+  className: string;
+  onChange: (raw: string) => void;
+}) {
+  const errId = `${id}-err`;
+  return (
+    <label
+      className={`flex flex-col gap-1 text-xs ${className} ${
+        error ? "text-[var(--negative)]" : "text-[var(--text-2)]"
+      }`}
+    >
+      <span>{label}</span>
+      <input
+        id={id}
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        disabled={disabled}
+        value={value}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errId : undefined}
+        onChange={(e) => onChange(e.target.value)}
+        className="andeus-field tabular w-full"
+      />
+      {error && (
+        <span id={errId} role="alert" className="andeus-field-error">
+          {error}
+        </span>
+      )}
+    </label>
+  );
+}
 
 export type SystemSubTab =
   | "voice_audio"
@@ -199,10 +344,17 @@ export function SystemView({
   const [barkFeedback, setBarkFeedback] = useState("");
   const [barkFeedbackError, setBarkFeedbackError] = useState(false);
 
+  const fieldIdPrefix = useId();
   const [dialogue, setDialogue] = useState<DialogueSettings>(DEFAULT_DIALOGUE);
+  const [dialogueBaseSecDraft, setDialogueBaseSecDraft] = useState(
+    String(DEFAULT_DIALOGUE.follow_up_base_sec)
+  );
   const [dialogueFeedback, setDialogueFeedback] = useState("");
 
   const [localVoice, setLocalVoice] = useState<VoiceLocalSettings>(DEFAULT_VOICE_LOCAL);
+  const [localVoiceDrafts, setLocalVoiceDrafts] = useState<
+    Record<LocalVoiceNumericField, string>
+  >(() => localVoiceNumericDraftsFrom(DEFAULT_VOICE_LOCAL));
   const [localVoiceBusy, setLocalVoiceBusy] = useState(false);
   const [localVoiceFeedback, setLocalVoiceFeedback] = useState("");
   const [localVoiceFeedbackError, setLocalVoiceFeedbackError] = useState(false);
@@ -307,7 +459,9 @@ export function SystemView({
       onUnauthorized,
     });
     if (res.ok && res.data?.settings) {
-      setDialogue({ ...DEFAULT_DIALOGUE, ...res.data.settings });
+      const merged = { ...DEFAULT_DIALOGUE, ...res.data.settings };
+      setDialogue(merged);
+      setDialogueBaseSecDraft(String(merged.follow_up_base_sec));
     }
   }, [onUnauthorized]);
 
@@ -318,26 +472,10 @@ export function SystemView({
       { demoMode, onUnauthorized }
     );
     if (res.ok && res.data?.settings) {
-      const s = res.data.settings;
-      const mergedChunker = {
-        ...DEFAULT_VOICE_LOCAL.tts.chunker,
-        ...s.tts?.chunker,
-      };
-      const mergedSilenceTrim = {
-        ...DEFAULT_VOICE_LOCAL.tts.silence_trim,
-        ...s.tts?.silence_trim,
-      };
-      setCachedTtsChunkerSettings(mergedChunker);
-      setLocalVoice({
-        vad: { ...DEFAULT_VOICE_LOCAL.vad, ...s.vad },
-        stt: { ...DEFAULT_VOICE_LOCAL.stt, ...s.stt },
-        tts: {
-          ...DEFAULT_VOICE_LOCAL.tts,
-          ...s.tts,
-          chunker: mergedChunker,
-          silence_trim: mergedSilenceTrim,
-        },
-      });
+      const merged = mergeVoiceLocalSettings(res.data.settings);
+      setCachedTtsChunkerSettings(merged.tts.chunker);
+      setLocalVoice(merged);
+      setLocalVoiceDrafts(localVoiceNumericDraftsFrom(merged));
     }
   }, [demoMode, isDemoActive, onUnauthorized]);
 
@@ -395,9 +533,35 @@ export function SystemView({
     }
   };
 
+  const dialogueBaseSecParsed = parseNumericDraft(dialogueBaseSecDraft, "float");
+  const dialogueBaseSecError = dialogueBaseSecParsed.ok
+    ? undefined
+    : dialogueBaseSecParsed.error;
+
+  const localVoiceErrors: Partial<Record<LocalVoiceNumericField, string>> = {};
+  for (const field of Object.keys(LOCAL_VOICE_NUMERIC_KINDS) as LocalVoiceNumericField[]) {
+    const parsed = parseNumericDraft(localVoiceDrafts[field], LOCAL_VOICE_NUMERIC_KINDS[field]);
+    if (!parsed.ok) {
+      localVoiceErrors[field] = parsed.error;
+    }
+  }
+  const hasLocalVoiceErrors = Object.keys(localVoiceErrors).length > 0;
+
+  const updateLocalVoiceNumber = (
+    field: LocalVoiceNumericField,
+    raw: string,
+    apply: (prev: VoiceLocalSettings, value: number) => VoiceLocalSettings
+  ) => {
+    setLocalVoiceDrafts((prev) => ({ ...prev, [field]: raw }));
+    const parsed = parseNumericDraft(raw, LOCAL_VOICE_NUMERIC_KINDS[field]);
+    if (parsed.ok) {
+      setLocalVoice((prev) => apply(prev, parsed.value));
+    }
+  };
+
   const saveLocalVoice = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (localVoiceBusy || isDemoActive) return;
+    if (localVoiceBusy || isDemoActive || hasLocalVoiceErrors) return;
     setLocalVoiceBusy(true);
     setLocalVoiceFeedback("");
     setLocalVoiceFeedbackError(false);
@@ -417,26 +581,10 @@ export function SystemView({
     setLocalVoiceBusy(false);
     if (res.ok && res.data?.ok) {
       if (res.data.settings) {
-        const s = res.data.settings;
-        const mergedChunker = {
-          ...DEFAULT_VOICE_LOCAL.tts.chunker,
-          ...s.tts?.chunker,
-        };
-        const mergedSilenceTrim = {
-          ...DEFAULT_VOICE_LOCAL.tts.silence_trim,
-          ...s.tts?.silence_trim,
-        };
-        setCachedTtsChunkerSettings(mergedChunker);
-        setLocalVoice({
-          vad: { ...DEFAULT_VOICE_LOCAL.vad, ...s.vad },
-          stt: { ...DEFAULT_VOICE_LOCAL.stt, ...s.stt },
-          tts: {
-            ...DEFAULT_VOICE_LOCAL.tts,
-            ...s.tts,
-            chunker: mergedChunker,
-            silence_trim: mergedSilenceTrim,
-          },
-        });
+        const merged = mergeVoiceLocalSettings(res.data.settings);
+        setCachedTtsChunkerSettings(merged.tts.chunker);
+        setLocalVoice(merged);
+        setLocalVoiceDrafts(localVoiceNumericDraftsFrom(merged));
       } else {
         setCachedTtsChunkerSettings(localVoice.tts.chunker);
       }
@@ -1000,27 +1148,59 @@ export function SystemView({
                 ]}
               />
 
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <label className="text-xs text-[var(--text-2)]">Базовое окно (сек)</label>
-                <input
-                  type="number"
-                  min={dialogue.follow_up_min_sec}
-                  max={dialogue.follow_up_max_sec}
-                  step={0.5}
-                  disabled={isDemoActive}
-                  value={dialogue.follow_up_base_sec}
-                  onChange={(e) => {
-                    const v = parseFloat(e.target.value);
-                    if (Number.isFinite(v)) {
-                      const clamped = Math.max(
-                        dialogue.follow_up_min_sec,
-                        Math.min(dialogue.follow_up_max_sec, v)
-                      );
-                      void saveDialogue({ ...dialogue, follow_up_base_sec: clamped });
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <label
+                    htmlFor={`${fieldIdPrefix}-dialogue-base-sec`}
+                    className={`text-xs ${
+                      dialogueBaseSecError ? "text-[var(--negative)]" : "text-[var(--text-2)]"
+                    }`}
+                  >
+                    Базовое окно (сек)
+                  </label>
+                  <input
+                    id={`${fieldIdPrefix}-dialogue-base-sec`}
+                    type="number"
+                    min={dialogue.follow_up_min_sec}
+                    max={dialogue.follow_up_max_sec}
+                    step={0.5}
+                    disabled={isDemoActive}
+                    value={dialogueBaseSecDraft}
+                    aria-invalid={dialogueBaseSecError ? true : undefined}
+                    aria-describedby={
+                      dialogueBaseSecError
+                        ? `${fieldIdPrefix}-dialogue-base-sec-err`
+                        : undefined
                     }
-                  }}
-                  className="andeus-field tabular max-w-[96px]"
-                />
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setDialogueBaseSecDraft(raw);
+                      const parsed = parseNumericDraft(raw, "float");
+                      if (parsed.ok) {
+                        const clamped = Math.max(
+                          dialogue.follow_up_min_sec,
+                          Math.min(dialogue.follow_up_max_sec, parsed.value)
+                        );
+                        void saveDialogue({ ...dialogue, follow_up_base_sec: clamped });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (dialogueBaseSecParsed.ok) {
+                        setDialogueBaseSecDraft(String(dialogue.follow_up_base_sec));
+                      }
+                    }}
+                    className="andeus-field tabular max-w-[96px]"
+                  />
+                </div>
+                {dialogueBaseSecError && (
+                  <span
+                    id={`${fieldIdPrefix}-dialogue-base-sec-err`}
+                    role="alert"
+                    className="andeus-field-error text-right"
+                  >
+                    {dialogueBaseSecError}
+                  </span>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1143,8 +1323,8 @@ export function SystemView({
                       VAD (обнаружение речи)
                     </div>
 
-                    <div className="flex flex-wrap items-end gap-3">
-                      <div className="min-w-[220px] flex-[2_1_220px]">
+                    <div className="flex flex-wrap items-start gap-3">
+                      <div className="min-w-[220px] flex-[2_1_220px] pt-2">
                         <Slider
                           width="100%"
                           min={0.05}
@@ -1166,93 +1346,81 @@ export function SystemView({
                         />
                       </div>
 
-                      <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                        <span>Мин. длительность речи (мс)</span>
-                        <input
-                          type="number"
-                          min={50}
-                          max={1000}
-                          step={10}
-                          disabled={isDemoActive || localVoiceBusy}
-                          value={localVoice.vad.min_speech_ms}
-                          onChange={(e) => {
-                            const v = parseInt(e.target.value, 10);
-                            if (Number.isFinite(v)) {
-                              setLocalVoice((prev) => ({
-                                ...prev,
-                                vad: { ...prev.vad, min_speech_ms: v },
-                              }));
-                            }
-                          }}
-                          className="andeus-field tabular w-full"
-                        />
-                      </label>
+                      <NumericField
+                        id={`${fieldIdPrefix}-vad-min-speech`}
+                        label="Мин. длительность речи (мс)"
+                        min={50}
+                        max={1000}
+                        step={10}
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoiceDrafts["vad.min_speech_ms"]}
+                        error={localVoiceErrors["vad.min_speech_ms"]}
+                        className="min-w-[115px] flex-[1_1_115px]"
+                        onChange={(raw) =>
+                          updateLocalVoiceNumber("vad.min_speech_ms", raw, (prev, v) => ({
+                            ...prev,
+                            vad: { ...prev.vad, min_speech_ms: v },
+                          }))
+                        }
+                      />
 
-                      <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                        <span>Пауза конца фразы (мс)</span>
-                        <input
-                          type="number"
-                          min={200}
-                          max={2500}
-                          step={50}
-                          disabled={isDemoActive || localVoiceBusy}
-                          value={localVoice.vad.silence_end_ms}
-                          onChange={(e) => {
-                            const v = parseInt(e.target.value, 10);
-                            if (Number.isFinite(v)) {
-                              setLocalVoice((prev) => ({
-                                ...prev,
-                                vad: { ...prev.vad, silence_end_ms: v },
-                              }));
-                            }
-                          }}
-                          className="andeus-field tabular w-full"
-                        />
-                      </label>
+                      <NumericField
+                        id={`${fieldIdPrefix}-vad-silence-end`}
+                        label="Пауза конца фразы (мс)"
+                        min={200}
+                        max={2500}
+                        step={50}
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoiceDrafts["vad.silence_end_ms"]}
+                        error={localVoiceErrors["vad.silence_end_ms"]}
+                        className="min-w-[115px] flex-[1_1_115px]"
+                        onChange={(raw) =>
+                          updateLocalVoiceNumber("vad.silence_end_ms", raw, (prev, v) => ({
+                            ...prev,
+                            vad: { ...prev.vad, silence_end_ms: v },
+                          }))
+                        }
+                      />
 
-                      <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                        <span>Таймаут тишины (с)</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={20}
-                          step={0.5}
-                          disabled={isDemoActive || localVoiceBusy}
-                          value={localVoice.vad.no_speech_timeout_sec}
-                          onChange={(e) => {
-                            const v = parseFloat(e.target.value);
-                            if (Number.isFinite(v)) {
-                              setLocalVoice((prev) => ({
-                                ...prev,
-                                vad: { ...prev.vad, no_speech_timeout_sec: v },
-                              }));
-                            }
-                          }}
-                          className="andeus-field tabular w-full"
-                        />
-                      </label>
+                      <NumericField
+                        id={`${fieldIdPrefix}-vad-no-speech`}
+                        label="Таймаут тишины (с)"
+                        min={1}
+                        max={20}
+                        step={0.5}
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoiceDrafts["vad.no_speech_timeout_sec"]}
+                        error={localVoiceErrors["vad.no_speech_timeout_sec"]}
+                        className="min-w-[115px] flex-[1_1_115px]"
+                        onChange={(raw) =>
+                          updateLocalVoiceNumber(
+                            "vad.no_speech_timeout_sec",
+                            raw,
+                            (prev, v) => ({
+                              ...prev,
+                              vad: { ...prev.vad, no_speech_timeout_sec: v },
+                            })
+                          )
+                        }
+                      />
 
-                      <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                        <span>Макс. длина фразы (с)</span>
-                        <input
-                          type="number"
-                          min={5}
-                          max={120}
-                          step={1}
-                          disabled={isDemoActive || localVoiceBusy}
-                          value={localVoice.vad.max_utterance_sec}
-                          onChange={(e) => {
-                            const v = parseFloat(e.target.value);
-                            if (Number.isFinite(v)) {
-                              setLocalVoice((prev) => ({
-                                ...prev,
-                                vad: { ...prev.vad, max_utterance_sec: v },
-                              }));
-                            }
-                          }}
-                          className="andeus-field tabular w-full"
-                        />
-                      </label>
+                      <NumericField
+                        id={`${fieldIdPrefix}-vad-max-utterance`}
+                        label="Макс. длина фразы (с)"
+                        min={5}
+                        max={120}
+                        step={1}
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoiceDrafts["vad.max_utterance_sec"]}
+                        error={localVoiceErrors["vad.max_utterance_sec"]}
+                        className="min-w-[115px] flex-[1_1_115px]"
+                        onChange={(raw) =>
+                          updateLocalVoiceNumber("vad.max_utterance_sec", raw, (prev, v) => ({
+                            ...prev,
+                            vad: { ...prev.vad, max_utterance_sec: v },
+                          }))
+                        }
+                      />
                     </div>
 
                     <div className="text-xs text-[var(--text-3)]">
@@ -1499,231 +1667,231 @@ export function SystemView({
                         Буфер, нарезка и обрезка тишины TTS
                       </div>
 
-                      <div className="flex flex-wrap items-end gap-3">
-                        <label className="flex min-w-[120px] flex-[1_1_120px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                          <span>1-й кусок (симв.)</span>
-                          <input
-                            type="number"
-                            min={10}
-                            max={150}
-                            step={1}
-                            disabled={isDemoActive || localVoiceBusy}
-                            value={localVoice.tts.chunker.min_first_chars}
-                            onChange={(e) => {
-                              const v = parseInt(e.target.value, 10);
-                              if (Number.isFinite(v)) {
-                                setLocalVoice((prev) => ({
-                                  ...prev,
-                                  tts: {
-                                    ...prev.tts,
-                                    chunker: { ...prev.tts.chunker, min_first_chars: v },
-                                  },
-                                }));
-                              }
-                            }}
-                            className="andeus-field tabular w-full"
-                          />
-                        </label>
+                      <div className="flex flex-wrap items-start gap-3">
+                        <NumericField
+                          id={`${fieldIdPrefix}-chunk-first-chars`}
+                          label="1-й кусок (симв.)"
+                          min={10}
+                          max={150}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.chunker.min_first_chars"]}
+                          error={localVoiceErrors["tts.chunker.min_first_chars"]}
+                          className="min-w-[120px] flex-[1_1_120px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.chunker.min_first_chars",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  chunker: { ...prev.tts.chunker, min_first_chars: v },
+                                },
+                              })
+                            )
+                          }
+                        />
 
-                        <label className="flex min-w-[120px] flex-[1_1_120px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                          <span>1-й кусок (слов)</span>
-                          <input
-                            type="number"
-                            min={1}
-                            max={12}
-                            step={1}
-                            disabled={isDemoActive || localVoiceBusy}
-                            value={localVoice.tts.chunker.min_first_words}
-                            onChange={(e) => {
-                              const v = parseInt(e.target.value, 10);
-                              if (Number.isFinite(v)) {
-                                setLocalVoice((prev) => ({
-                                  ...prev,
-                                  tts: {
-                                    ...prev.tts,
-                                    chunker: { ...prev.tts.chunker, min_first_words: v },
-                                  },
-                                }));
-                              }
-                            }}
-                            className="andeus-field tabular w-full"
-                          />
-                        </label>
+                        <NumericField
+                          id={`${fieldIdPrefix}-chunk-first-words`}
+                          label="1-й кусок (слов)"
+                          min={1}
+                          max={12}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.chunker.min_first_words"]}
+                          error={localVoiceErrors["tts.chunker.min_first_words"]}
+                          className="min-w-[120px] flex-[1_1_120px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.chunker.min_first_words",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  chunker: { ...prev.tts.chunker, min_first_words: v },
+                                },
+                              })
+                            )
+                          }
+                        />
 
-                        <label className="flex min-w-[120px] flex-[1_1_120px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                          <span>След. куски (симв.)</span>
-                          <input
-                            type="number"
-                            min={10}
-                            max={250}
-                            step={1}
-                            disabled={isDemoActive || localVoiceBusy}
-                            value={localVoice.tts.chunker.min_next_chars}
-                            onChange={(e) => {
-                              const v = parseInt(e.target.value, 10);
-                              if (Number.isFinite(v)) {
-                                setLocalVoice((prev) => ({
-                                  ...prev,
-                                  tts: {
-                                    ...prev.tts,
-                                    chunker: { ...prev.tts.chunker, min_next_chars: v },
-                                  },
-                                }));
-                              }
-                            }}
-                            className="andeus-field tabular w-full"
-                          />
-                        </label>
+                        <NumericField
+                          id={`${fieldIdPrefix}-chunk-next-chars`}
+                          label="След. куски (симв.)"
+                          min={10}
+                          max={250}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.chunker.min_next_chars"]}
+                          error={localVoiceErrors["tts.chunker.min_next_chars"]}
+                          className="min-w-[120px] flex-[1_1_120px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.chunker.min_next_chars",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  chunker: { ...prev.tts.chunker, min_next_chars: v },
+                                },
+                              })
+                            )
+                          }
+                        />
 
-                        <label className="flex min-w-[120px] flex-[1_1_120px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                          <span>Разрыв фразы (симв.)</span>
-                          <input
-                            type="number"
-                            min={30}
-                            max={350}
-                            step={1}
-                            disabled={isDemoActive || localVoiceBusy}
-                            value={localVoice.tts.chunker.clause_split_chars}
-                            onChange={(e) => {
-                              const v = parseInt(e.target.value, 10);
-                              if (Number.isFinite(v)) {
-                                setLocalVoice((prev) => ({
-                                  ...prev,
-                                  tts: {
-                                    ...prev.tts,
-                                    chunker: { ...prev.tts.chunker, clause_split_chars: v },
-                                  },
-                                }));
-                              }
-                            }}
-                            className="andeus-field tabular w-full"
-                          />
-                        </label>
+                        <NumericField
+                          id={`${fieldIdPrefix}-chunk-clause-split`}
+                          label="Разрыв фразы (симв.)"
+                          min={30}
+                          max={350}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.chunker.clause_split_chars"]}
+                          error={localVoiceErrors["tts.chunker.clause_split_chars"]}
+                          className="min-w-[120px] flex-[1_1_120px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.chunker.clause_split_chars",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  chunker: { ...prev.tts.chunker, clause_split_chars: v },
+                                },
+                              })
+                            )
+                          }
+                        />
 
-                        <label className="flex min-w-[120px] flex-[1_1_120px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                          <span>Без нарезки до (симв.)</span>
-                          <input
-                            type="number"
-                            min={20}
-                            max={300}
-                            step={1}
-                            disabled={isDemoActive || localVoiceBusy}
-                            value={localVoice.tts.chunker.short_message_max_chars}
-                            onChange={(e) => {
-                              const v = parseInt(e.target.value, 10);
-                              if (Number.isFinite(v)) {
-                                setLocalVoice((prev) => ({
-                                  ...prev,
-                                  tts: {
-                                    ...prev.tts,
-                                    chunker: { ...prev.tts.chunker, short_message_max_chars: v },
-                                  },
-                                }));
-                              }
-                            }}
-                            className="andeus-field tabular w-full"
-                          />
-                        </label>
+                        <NumericField
+                          id={`${fieldIdPrefix}-chunk-short-msg`}
+                          label="Без нарезки до (симв.)"
+                          min={20}
+                          max={300}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.chunker.short_message_max_chars"]}
+                          error={localVoiceErrors["tts.chunker.short_message_max_chars"]}
+                          className="min-w-[120px] flex-[1_1_120px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.chunker.short_message_max_chars",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  chunker: { ...prev.tts.chunker, short_message_max_chars: v },
+                                },
+                              })
+                            )
+                          }
+                        />
 
-                        <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                          <span>Тишина нач. (мс)</span>
-                          <input
-                            type="number"
-                            min={0}
-                            max={200}
-                            step={1}
-                            disabled={isDemoActive || localVoiceBusy}
-                            value={localVoice.tts.silence_trim.lead_pad_ms}
-                            onChange={(e) => {
-                              const v = parseInt(e.target.value, 10);
-                              if (Number.isFinite(v)) {
-                                setLocalVoice((prev) => ({
-                                  ...prev,
-                                  tts: {
-                                    ...prev.tts,
-                                    silence_trim: { ...prev.tts.silence_trim, lead_pad_ms: v },
-                                  },
-                                }));
-                              }
-                            }}
-                            className="andeus-field tabular w-full"
-                          />
-                        </label>
+                        <NumericField
+                          id={`${fieldIdPrefix}-trim-lead`}
+                          label="Тишина нач. (мс)"
+                          min={0}
+                          max={200}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.silence_trim.lead_pad_ms"]}
+                          error={localVoiceErrors["tts.silence_trim.lead_pad_ms"]}
+                          className="min-w-[115px] flex-[1_1_115px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.silence_trim.lead_pad_ms",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  silence_trim: { ...prev.tts.silence_trim, lead_pad_ms: v },
+                                },
+                              })
+                            )
+                          }
+                        />
 
-                        <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                          <span>Тишина кон. (мс)</span>
-                          <input
-                            type="number"
-                            min={0}
-                            max={300}
-                            step={1}
-                            disabled={isDemoActive || localVoiceBusy}
-                            value={localVoice.tts.silence_trim.trail_pad_ms}
-                            onChange={(e) => {
-                              const v = parseInt(e.target.value, 10);
-                              if (Number.isFinite(v)) {
-                                setLocalVoice((prev) => ({
-                                  ...prev,
-                                  tts: {
-                                    ...prev.tts,
-                                    silence_trim: { ...prev.tts.silence_trim, trail_pad_ms: v },
-                                  },
-                                }));
-                              }
-                            }}
-                            className="andeus-field tabular w-full"
-                          />
-                        </label>
+                        <NumericField
+                          id={`${fieldIdPrefix}-trim-trail`}
+                          label="Тишина кон. (мс)"
+                          min={0}
+                          max={300}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.silence_trim.trail_pad_ms"]}
+                          error={localVoiceErrors["tts.silence_trim.trail_pad_ms"]}
+                          className="min-w-[115px] flex-[1_1_115px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.silence_trim.trail_pad_ms",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  silence_trim: { ...prev.tts.silence_trim, trail_pad_ms: v },
+                                },
+                              })
+                            )
+                          }
+                        />
 
-                        <label className="flex min-w-[100px] flex-[1_1_100px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                          <span>Fade (мс)</span>
-                          <input
-                            type="number"
-                            min={0}
-                            max={50}
-                            step={1}
-                            disabled={isDemoActive || localVoiceBusy}
-                            value={localVoice.tts.silence_trim.fade_ms}
-                            onChange={(e) => {
-                              const v = parseInt(e.target.value, 10);
-                              if (Number.isFinite(v)) {
-                                setLocalVoice((prev) => ({
-                                  ...prev,
-                                  tts: {
-                                    ...prev.tts,
-                                    silence_trim: { ...prev.tts.silence_trim, fade_ms: v },
-                                  },
-                                }));
-                              }
-                            }}
-                            className="andeus-field tabular w-full"
-                          />
-                        </label>
+                        <NumericField
+                          id={`${fieldIdPrefix}-trim-fade`}
+                          label="Fade (мс)"
+                          min={0}
+                          max={50}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.silence_trim.fade_ms"]}
+                          error={localVoiceErrors["tts.silence_trim.fade_ms"]}
+                          className="min-w-[100px] flex-[1_1_100px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.silence_trim.fade_ms",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  silence_trim: { ...prev.tts.silence_trim, fade_ms: v },
+                                },
+                              })
+                            )
+                          }
+                        />
 
-                        <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
-                          <span>Порог тишины</span>
-                          <input
-                            type="number"
-                            min={0.001}
-                            max={0.1}
-                            step={0.001}
-                            disabled={isDemoActive || localVoiceBusy}
-                            value={localVoice.tts.silence_trim.threshold}
-                            onChange={(e) => {
-                              const v = parseFloat(e.target.value);
-                              if (Number.isFinite(v)) {
-                                setLocalVoice((prev) => ({
-                                  ...prev,
-                                  tts: {
-                                    ...prev.tts,
-                                    silence_trim: { ...prev.tts.silence_trim, threshold: v },
-                                  },
-                                }));
-                              }
-                            }}
-                            className="andeus-field tabular w-full"
-                          />
-                        </label>
+                        <NumericField
+                          id={`${fieldIdPrefix}-trim-threshold`}
+                          label="Порог тишины"
+                          min={0.001}
+                          max={0.1}
+                          step={0.001}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.silence_trim.threshold"]}
+                          error={localVoiceErrors["tts.silence_trim.threshold"]}
+                          className="min-w-[115px] flex-[1_1_115px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.silence_trim.threshold",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  silence_trim: { ...prev.tts.silence_trim, threshold: v },
+                                },
+                              })
+                            )
+                          }
+                        />
                       </div>
 
                       <div className="text-xs text-[var(--text-3)]">
@@ -1738,7 +1906,7 @@ export function SystemView({
                       type="submit"
                       variant="primary"
                       size="s"
-                      disabled={isDemoActive || localVoiceBusy}
+                      disabled={isDemoActive || localVoiceBusy || hasLocalVoiceErrors}
                     >
                       {localVoiceBusy ? "Сохранение…" : "Сохранить"}
                     </Button>

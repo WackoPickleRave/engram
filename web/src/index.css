@@ -54,6 +54,22 @@ body {
   box-shadow: var(--shadow-inset), 0 0 0 2px var(--signal-orange-tint);
 }
 
+.andeus-field[aria-invalid="true"] {
+  border-color: var(--negative);
+}
+
+.andeus-field[aria-invalid="true"]:focus {
+  border-color: var(--negative);
+  box-shadow: var(--shadow-inset), 0 0 0 2px var(--negative-tint);
+}
+
+.andeus-field-error {
+  display: block;
+  font: var(--type-label);
+  color: var(--negative);
+  line-height: 1.25;
+}
+
 .andeus-field:disabled {
   opacity: 0.5;
   cursor: not-allowed;
