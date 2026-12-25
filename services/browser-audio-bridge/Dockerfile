@@ -26,12 +26,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     fonts-dejavu-core \
     fonts-liberation \
+    fonts-noto-color-emoji \
     gnupg \
     libatomic1 \
     novnc \
     openbox \
     pulseaudio \
     pulseaudio-utils \
+    x11-xkb-utils \
     x11vnc \
     xsel \
     xvfb \

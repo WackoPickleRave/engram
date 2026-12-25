@@ -85,11 +85,18 @@ if [ ! -S "/tmp/.X11-unix/X${DISPLAY_INDEX}" ]; then
   exit 1
 fi
 
+# Configure US/RU XKB layouts so Latin and Cyrillic keysyms work consistently
+if command -v setxkbmap >/dev/null 2>&1; then
+  setxkbmap -display "${DISPLAY_NUM}" -layout us,ru >/dev/null 2>&1 || \
+    echo "WARNING: setxkbmap failed on ${DISPLAY_NUM}; continuing with default keymap." >&2
+fi
+
 # Lightweight window manager so browser windows maximize cleanly
 openbox >"${XDG_RUNTIME_DIR}/openbox.log" 2>&1 &
 
 # Loopback-only x11vnc server (proxied over WebSocket by bridge_server.py -> engram-core)
-x11vnc -display "${DISPLAY_NUM}" -localhost -nopw -forever -shared -rfbport 5900 -wait 10 -defer 10 -noxdamage -quiet >"${XDG_RUNTIME_DIR}/x11vnc.log" 2>&1 &
+# Disable x11vnc clipboard/primary writes so Latin-1 ClientCutText cannot overwrite xsel UTF-8.
+x11vnc -display "${DISPLAY_NUM}" -localhost -nopw -forever -shared -rfbport 5900 -wait 10 -defer 10 -xdamage -nosetclipboard -nosetprimary -quiet >"${XDG_RUNTIME_DIR}/x11vnc.log" 2>&1 &
 
 export BROWSER_CDP_URL="http://127.0.0.1:${INTERNAL_CDP_PORT}"
 export BROWSER_AUTO_START="${BROWSER_AUTO_START:-1}"

@@ -1975,44 +1975,47 @@ def create_app(
         with suppress(ProcessLookupError):
             proc.kill()
         with suppress(Exception):
-            await proc.wait()
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
 
     async def handle_browser_clipboard_get(_req: web.Request) -> web.Response:
         xsel_bin = os.environ.get("XSEL_BIN", "xsel")
-        async with clipboard_lock:
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    xsel_bin,
-                    "-b",
-                    "-o",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=_clipboard_env(),
-                )
-            except FileNotFoundError:
-                return _clipboard_json({"ok": False, "error": "xsel_not_found"}, status=503)
-            except OSError as exc:
-                logger.warning("Failed to spawn xsel for clipboard read: %s", exc)
+        # Reads stay outside clipboard_lock so a hanging selection owner cannot block POST writes.
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                xsel_bin,
+                "-b",
+                "-o",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=_clipboard_env(),
+            )
+        except FileNotFoundError:
+            return _clipboard_json({"ok": False, "error": "xsel_not_found"}, status=503)
+        except OSError as exc:
+            logger.warning("Failed to spawn xsel for clipboard read: %s", exc)
+            return _clipboard_json({"ok": False, "error": "clipboard_unavailable"}, status=503)
+
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=CLIPBOARD_TIMEOUT_SEC
+            )
+        except asyncio.TimeoutError:
+            await _kill_and_wait(proc)
+            return _clipboard_json({"ok": False, "error": "clipboard_timeout"}, status=504)
+        except asyncio.CancelledError:
+            await _kill_and_wait(proc)
+            raise
+
+        if proc.returncode != 0:
+            err_low = (stderr or b"").lower()
+            if b"display" in err_low:
                 return _clipboard_json({"ok": False, "error": "clipboard_unavailable"}, status=503)
+            if not stdout and not stderr:
+                return _clipboard_json({"ok": True, "text": "", "truncated": False})
+            return _clipboard_json({"ok": False, "error": "clipboard_read_failed"}, status=503)
 
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=CLIPBOARD_TIMEOUT_SEC
-                )
-            except asyncio.TimeoutError:
-                await _kill_and_wait(proc)
-                return _clipboard_json({"ok": False, "error": "clipboard_timeout"}, status=504)
-
-            if proc.returncode != 0:
-                err_low = (stderr or b"").lower()
-                if b"display" in err_low:
-                    return _clipboard_json({"ok": False, "error": "clipboard_unavailable"}, status=503)
-                if not stdout and not stderr:
-                    return _clipboard_json({"ok": True, "text": "", "truncated": False})
-                return _clipboard_json({"ok": False, "error": "clipboard_read_failed"}, status=503)
-
-            text, truncated = _truncate_utf8_bytes(stdout or b"", MAX_CLIPBOARD_BYTES)
-            return _clipboard_json({"ok": True, "text": text, "truncated": truncated})
+        text, truncated = _truncate_utf8_bytes(stdout or b"", MAX_CLIPBOARD_BYTES)
+        return _clipboard_json({"ok": True, "text": text, "truncated": truncated})
 
     async def handle_browser_clipboard_post(req: web.Request) -> web.Response:
         try:
@@ -2052,6 +2055,9 @@ def create_app(
                 except asyncio.TimeoutError:
                     await _kill_and_wait(proc)
                     return _clipboard_json({"ok": False, "error": "clipboard_timeout"}, status=504)
+                except asyncio.CancelledError:
+                    await _kill_and_wait(proc)
+                    raise
             else:
                 try:
                     proc = await asyncio.create_subprocess_exec(
@@ -2077,6 +2083,9 @@ def create_app(
                 except asyncio.TimeoutError:
                     await _kill_and_wait(proc)
                     return _clipboard_json({"ok": False, "error": "clipboard_timeout"}, status=504)
+                except asyncio.CancelledError:
+                    await _kill_and_wait(proc)
+                    raise
 
             if rc != 0:
                 return _clipboard_json({"ok": False, "error": "clipboard_write_failed"}, status=503)

@@ -54,6 +54,8 @@ UBUNTU_BROWSER_APT_PKGS = (
     "pulseaudio-utils",
     "dbus-x11",
     "xsel",
+    "x11-xkb-utils",
+    "fonts-noto-color-emoji",
     "ffmpeg",
     "python3-venv",
     "python3-pip",

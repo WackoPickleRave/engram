@@ -1,6 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Button, Card, IconButton, Input, Segmented, Select, Switch } from "@/andeus";
 import { apiFetch, getStoredToken } from "@/lib/api";
+import {
+  SHORTCUT_KEYSYMS,
+  canUseClipboardReadText,
+  classifyBrowserShortcut,
+  copyTextWithFallback,
+  isMacPlatform,
+  sendRemoteCtrlChord,
+  type CtrlKeyCode,
+} from "@/lib/browserClipboard";
 import type {
   BrowserStatus,
   CastDevice,
@@ -17,19 +26,15 @@ const RFB_PRESETS: Record<
   compatible: { qualityLevel: 5, compressionLevel: 6 },
 };
 
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000];
+const MAX_RECONNECT_ATTEMPTS = 8;
+
 const DEFAULT_CAST_SETTINGS: CastStreamSettings = {
   resolution: "1080p",
   fps: 30,
   latency_preset: "ultra_low",
   transport: "auto",
   audio_output: "station",
-};
-
-const RU_TO_LATIN_KEY: Record<string, string> = {
-  м: "v",
-  с: "c",
-  ч: "x",
-  ф: "a",
 };
 
 interface RfbInstance {
@@ -39,9 +44,9 @@ interface RfbInstance {
   qualityLevel: number;
   compressionLevel: number;
   disconnect: () => void;
+  focus?: (options?: FocusOptions) => void;
   addEventListener: (ev: string, fn: (e: CustomEvent) => void) => void;
   sendKey: (keysym: number, code?: string | null, down?: boolean) => void;
-  clipboardPasteFrom?: (text: string) => void;
 }
 
 export function BrowserView({
@@ -78,28 +83,93 @@ export function BrowserView({
   const pasteSinkRef = useRef<HTMLTextAreaElement | null>(null);
   const rfbRef = useRef<RfbInstance | null>(null);
   const rfbRetryRef = useRef(0);
+  const connectSeqRef = useRef(0);
+  const manualDisconnectRef = useRef(false);
+  const unmountedRef = useRef(false);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectAttemptRef = useRef(0);
+  const pasteFocusTimerRef = useRef<number | null>(null);
+  const pullTimersRef = useRef<Set<number>>(new Set());
+  const heldCtrlRef = useRef<Set<CtrlKeyCode>>(new Set());
   const lastSentClipRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
   const castSettingsRef = useRef(castSettings);
   castSettingsRef.current = castSettings;
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const isDemoActiveRef = useRef(isDemoActive);
+  isDemoActiveRef.current = isDemoActive;
+  const connectVncRef = useRef<() => Promise<void>>(async () => {});
 
-  const disconnectVnc = useCallback(() => {
-    if (rfbRef.current) {
-      try {
-        rfbRef.current.disconnect();
-      } catch {
-        // ignore
-      }
-      rfbRef.current = null;
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
     }
   }, []);
 
+  const clearPullTimers = useCallback(() => {
+    for (const id of pullTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    pullTimersRef.current.clear();
+  }, []);
+
+  const releaseRemoteModifiers = useCallback((rfb: RfbInstance) => {
+    // noVNC maps macOS Left Cmd (MetaLeft) to XK_Alt_L (0xffe9) and Right Cmd to XK_Super_L (0xffeb).
+    rfb.sendKey(0xffeb, null, false);
+    rfb.sendKey(0xffec, null, false);
+    rfb.sendKey(0xffe7, null, false);
+    rfb.sendKey(0xffe8, null, false);
+    rfb.sendKey(0xffe9, null, false);
+  }, []);
+
+  const releaseRemoteControl = useCallback((rfb: RfbInstance | null) => {
+    heldCtrlRef.current.clear();
+    if (!rfb) return;
+    rfb.sendKey(0xffe3, "ControlLeft", false);
+    rfb.sendKey(0xffe4, "ControlRight", false);
+  }, []);
+
+  const focusVnc = useCallback(() => {
+    if (rfbRef.current?.focus) {
+      rfbRef.current.focus({ preventScroll: true });
+    } else {
+      screenRef.current?.focus({ preventScroll: true });
+    }
+  }, []);
+
+  const disconnectVnc = useCallback(() => {
+    connectSeqRef.current += 1;
+    manualDisconnectRef.current = true;
+    heldCtrlRef.current.clear();
+    clearReconnectTimer();
+    const prev = rfbRef.current;
+    if (prev) {
+      rfbRef.current = null;
+      try {
+        prev.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+  }, [clearReconnectTimer]);
+
   const pullRemoteClipboard = useCallback(
     async (opts?: { fromRfbEvent?: boolean }) => {
-      if (isDemoActive) return;
-      const res = await apiFetch<{ ok?: boolean; text?: string; error?: string }>(
-        "/api/browser/clipboard",
-        { demoMode, onUnauthorized }
-      );
+      if (isDemoActive || unmountedRef.current) return;
+      let res: Awaited<ReturnType<typeof apiFetch<{ ok?: boolean; text?: string; error?: string }>>>;
+      try {
+        res = await apiFetch<{ ok?: boolean; text?: string; error?: string }>(
+          "/api/browser/clipboard",
+          { demoMode, onUnauthorized }
+        );
+      } catch {
+        if (!opts?.fromRfbEvent && !unmountedRef.current) {
+          setClipboardStatus("Не удалось прочитать буфер браузера");
+        }
+        return;
+      }
+      if (unmountedRef.current) return;
       if (!res.ok || !res.data || typeof res.data.text !== "string") {
         if (!opts?.fromRfbEvent) {
           setClipboardStatus(res.error || "Не удалось прочитать буфер браузера");
@@ -115,11 +185,12 @@ export function BrowserView({
         return;
       }
       setClipboardText(txt);
-      try {
-        await navigator.clipboard.writeText(txt);
+      const copied = await copyTextWithFallback(txt);
+      if (unmountedRef.current) return;
+      if (copied) {
         setClipboardHasPending(false);
         if (!opts?.fromRfbEvent) setClipboardStatus("Скопировано в локальный буфер");
-      } catch {
+      } else {
         setClipboardHasPending(true);
         if (!opts?.fromRfbEvent) setClipboardStatus("Текст загружен — нажмите «Копировать здесь»");
       }
@@ -127,42 +198,62 @@ export function BrowserView({
     [demoMode, isDemoActive, onUnauthorized]
   );
 
+  const schedulePullRemoteClipboard = useCallback(
+    (delayMs: number, opts?: { fromRfbEvent?: boolean }) => {
+      const id = window.setTimeout(() => {
+        pullTimersRef.current.delete(id);
+        if (unmountedRef.current) return;
+        void pullRemoteClipboard(opts);
+      }, delayMs);
+      pullTimersRef.current.add(id);
+    },
+    [pullRemoteClipboard]
+  );
+
   const sendRemoteClipboard = useCallback(
     async (text: string, alsoPaste: boolean) => {
-      if (isDemoActive) return;
+      if (isDemoActive || unmountedRef.current) return;
       lastSentClipRef.current = { text, at: Date.now() };
-      const res = await apiFetch<{ ok?: boolean; error?: string }>(
-        "/api/browser/clipboard",
-        {
-          method: "POST",
-          body: { text },
-          demoMode,
-          onUnauthorized,
+      // Wait for xsel UTF-8 write to finish before synthesizing Ctrl+V (never use RFB Latin-1 ClientCutText).
+      let res: Awaited<ReturnType<typeof apiFetch<{ ok?: boolean; error?: string }>>>;
+      try {
+        res = await apiFetch<{ ok?: boolean; error?: string }>(
+          "/api/browser/clipboard",
+          {
+            method: "POST",
+            body: { text },
+            demoMode,
+            onUnauthorized,
+          }
+        );
+      } catch {
+        if (!unmountedRef.current) {
+          setClipboardStatus("Ошибка отправки буфера");
         }
-      );
+        return;
+      }
+      if (unmountedRef.current) return;
       if (!res.ok || res.data?.ok === false) {
         setClipboardStatus(res.error || "Ошибка отправки буфера");
         return;
       }
-      rfbRef.current?.clipboardPasteFrom?.(text);
       if (alsoPaste && rfbRef.current) {
-        rfbRef.current.sendKey(0xffeb, null, false);
-        rfbRef.current.sendKey(0xffec, null, false);
-        rfbRef.current.sendKey(0xffe7, null, false);
-        rfbRef.current.sendKey(0xffe3, "ControlLeft", true);
-        rfbRef.current.sendKey(0x0076, "KeyV", true);
-        rfbRef.current.sendKey(0x0076, "KeyV", false);
-        rfbRef.current.sendKey(0xffe3, "ControlLeft", false);
+        releaseRemoteModifiers(rfbRef.current);
+        sendRemoteCtrlChord(rfbRef.current, 0x0076, "KeyV", heldCtrlRef.current);
         setClipboardOpen(false);
+        focusVnc();
       }
       setClipboardStatus(alsoPaste ? "Отправлено и вставлено" : "Отправлено в буфер браузера");
     },
-    [demoMode, isDemoActive, onUnauthorized]
+    [demoMode, focusVnc, isDemoActive, onUnauthorized, releaseRemoteModifiers]
   );
 
   const connectVnc = useCallback(async () => {
     if (isDemoActive || !screenRef.current) return;
+    clearReconnectTimer();
     disconnectVnc();
+    const seq = ++connectSeqRef.current;
+    manualDisconnectRef.current = false;
     setVncStateText("Подключение к экрану…");
 
     try {
@@ -171,6 +262,15 @@ export function BrowserView({
           ? `/assets/novnc/core/rfb.js?retry=${rfbRetryRef.current}`
           : "/assets/novnc/core/rfb.js";
       const mod = await import(/* @vite-ignore */ importUrl);
+      if (
+        unmountedRef.current ||
+        isDemoActiveRef.current ||
+        !screenRef.current ||
+        connectSeqRef.current !== seq ||
+        manualDisconnectRef.current
+      ) {
+        return;
+      }
       const RFB = mod.default || mod;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const tok = getStoredToken();
@@ -186,21 +286,67 @@ export function BrowserView({
       rfb.qualityLevel = preset.qualityLevel;
       rfb.compressionLevel = preset.compressionLevel;
 
-      rfb.addEventListener("connect", () => setVncStateText("Подключено"));
-      rfb.addEventListener("disconnect", (ev) => {
-        setVncStateText(ev?.detail?.clean ? "Отключено" : "Связь потеряна — нажмите ↻");
+      rfb.addEventListener("connect", () => {
+        if (rfbRef.current !== rfb) return;
+        reconnectAttemptRef.current = 0;
+        clearReconnectTimer();
+        setVncStateText("Подключено");
       });
-      rfb.addEventListener("securityfailure", () => setVncStateText("Ошибка авторизации VNC"));
+      rfb.addEventListener("disconnect", () => {
+        if (rfbRef.current !== rfb) return;
+        rfbRef.current = null;
+        heldCtrlRef.current.clear();
+        if (unmountedRef.current || isDemoActiveRef.current) return;
+        if (manualDisconnectRef.current) {
+          setVncStateText("Отключено");
+          return;
+        }
+        if (reconnectAttemptRef.current >= MAX_RECONNECT_ATTEMPTS) {
+          setVncStateText("Связь потеряна — нажмите ↻");
+          return;
+        }
+        const delay =
+          RECONNECT_DELAYS_MS[
+            Math.min(reconnectAttemptRef.current, RECONNECT_DELAYS_MS.length - 1)
+          ];
+        reconnectAttemptRef.current += 1;
+        setVncStateText(`Переподключение через ${Math.round(delay / 1000)} с…`);
+        clearReconnectTimer();
+        reconnectTimerRef.current = window.setTimeout(() => {
+          reconnectTimerRef.current = null;
+          if (unmountedRef.current || isDemoActiveRef.current || rfbRef.current) return;
+          if (statusRef.current?.vnc_ready !== false) {
+            void connectVncRef.current();
+          }
+        }, delay);
+      });
+      rfb.addEventListener("securityfailure", () => {
+        if (rfbRef.current !== rfb) return;
+        setVncStateText("Ошибка авторизации VNC");
+      });
       rfb.addEventListener("clipboard", () => {
-        window.setTimeout(() => void pullRemoteClipboard({ fromRfbEvent: true }), 100);
+        if (rfbRef.current !== rfb) return;
+        schedulePullRemoteClipboard(100, { fromRfbEvent: true });
       });
 
       rfbRef.current = rfb;
     } catch {
+      if (connectSeqRef.current !== seq || unmountedRef.current) return;
       rfbRetryRef.current += 1;
+      reconnectAttemptRef.current += 1;
       setVncStateText("Не удалось загрузить noVNC клиент");
     }
-  }, [disconnectVnc, isDemoActive, pullRemoteClipboard]);
+  }, [clearReconnectTimer, disconnectVnc, isDemoActive, schedulePullRemoteClipboard]);
+
+  connectVncRef.current = connectVnc;
+
+  useEffect(() => {
+    const rfb = rfbRef.current;
+    if (!rfb) return;
+    const preset = RFB_PRESETS[castSettings.latency_preset] || RFB_PRESETS.ultra_low;
+    rfb.qualityLevel = preset.qualityLevel;
+    rfb.compressionLevel = preset.compressionLevel;
+  }, [castSettings.latency_preset]);
 
   const refreshCastState = useCallback(async () => {
     const res = await apiFetch<CastState>("/api/cast/state", { onUnauthorized });
@@ -220,7 +366,16 @@ export function BrowserView({
       });
       if (res.ok && res.data) {
         setStatus(res.data);
-        if (opts?.connectIfReady && res.data.vnc_ready && !rfbRef.current && !isDemoActive) {
+        const canAutoRecover =
+          !manualDisconnectRef.current &&
+          reconnectTimerRef.current === null &&
+          reconnectAttemptRef.current < MAX_RECONNECT_ATTEMPTS;
+        if (
+          res.data.vnc_ready &&
+          !rfbRef.current &&
+          !isDemoActive &&
+          (opts?.connectIfReady || canAutoRecover)
+        ) {
           void connectVnc();
         }
       }
@@ -230,59 +385,118 @@ export function BrowserView({
   );
 
   useEffect(() => {
+    unmountedRef.current = false;
     void refreshBrowserStatus({ connectIfReady: true });
     const id = window.setInterval(() => void refreshBrowserStatus(), 4000);
     return () => {
+      unmountedRef.current = true;
       window.clearInterval(id);
+      if (pasteFocusTimerRef.current !== null) {
+        window.clearTimeout(pasteFocusTimerRef.current);
+        pasteFocusTimerRef.current = null;
+      }
+      clearPullTimers();
+      clearReconnectTimer();
       disconnectVnc();
     };
-  }, [refreshBrowserStatus, disconnectVnc]);
+  }, [clearPullTimers, clearReconnectTimer, refreshBrowserStatus, disconnectVnc]);
 
   useEffect(() => {
+    const isCtrlCode = (code: string): code is CtrlKeyCode =>
+      code === "ControlLeft" || code === "ControlRight";
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (isCtrlCode(e.code)) {
+        heldCtrlRef.current.delete(e.code);
+      }
+    };
+
+    const onBlur = () => {
+      heldCtrlRef.current.clear();
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       const screen = screenRef.current;
       if (!screen || !rfbRef.current) return;
       if (!screen.contains(document.activeElement) && document.activeElement !== screen) return;
 
-      const isMac = navigator.platform.toLowerCase().includes("mac");
-      if (!isMac || !e.metaKey) return;
+      if (isCtrlCode(e.code)) {
+        heldCtrlRef.current.add(e.code);
+        return;
+      }
 
-      const lower = e.key.toLowerCase();
-      const mapped = RU_TO_LATIN_KEY[lower] || lower;
-      if (!["v", "c", "x", "a"].includes(mapped)) return;
+      const shortcut = classifyBrowserShortcut(e, {
+        isMac: isMacPlatform(),
+        canReadClipboard: canUseClipboardReadText(),
+        activeElement: document.activeElement,
+      });
+      if (!shortcut) return;
+
+      if (shortcut.action === "v") {
+        if (shortcut.pasteMode === "sink") {
+          // LAN HTTP (!isSecureContext): focus hidden sink synchronously without preventDefault
+          // so the browser dispatches native onPaste during this exact user gesture.
+          e.stopPropagation();
+          releaseRemoteControl(rfbRef.current);
+          pasteSinkRef.current?.focus({ preventScroll: true });
+          if (pasteFocusTimerRef.current !== null) {
+            window.clearTimeout(pasteFocusTimerRef.current);
+          }
+          pasteFocusTimerRef.current = window.setTimeout(() => {
+            pasteFocusTimerRef.current = null;
+            if (document.activeElement === pasteSinkRef.current) {
+              releaseRemoteControl(rfbRef.current);
+              focusVnc();
+            }
+          }, 150);
+          return;
+        }
+
+        e.preventDefault();
+        e.stopPropagation();
+        navigator.clipboard
+          .readText()
+          .then((txt) => {
+            if (txt) {
+              void sendRemoteClipboard(txt, true);
+            } else {
+              releaseRemoteControl(rfbRef.current);
+            }
+          })
+          .catch(() => {
+            releaseRemoteControl(rfbRef.current);
+            setClipboardStatus("Браузер запретил чтение буфера — вставьте текст сюда");
+            setClipboardOpen(true);
+          });
+        return;
+      }
 
       e.preventDefault();
       e.stopPropagation();
 
-      if (mapped === "v") {
-        navigator.clipboard
-          ?.readText()
-          .then((txt) => {
-            if (txt) void sendRemoteClipboard(txt, true);
-          })
-          .catch(() => pasteSinkRef.current?.focus());
-        return;
-      }
-
-      const keysymMap: Record<string, [number, string]> = {
-        c: [0x0063, "KeyC"],
-        x: [0x0078, "KeyX"],
-        a: [0x0061, "KeyA"],
-      };
-      const [sym, code] = keysymMap[mapped];
-      rfbRef.current.sendKey(0xffeb, null, false);
-      rfbRef.current.sendKey(0xffe3, "ControlLeft", true);
-      rfbRef.current.sendKey(sym, code, true);
-      rfbRef.current.sendKey(sym, code, false);
-      rfbRef.current.sendKey(0xffe3, "ControlLeft", false);
-      if (mapped === "c" || mapped === "x") {
-        window.setTimeout(() => void pullRemoteClipboard(), 160);
+      const [sym, code] = SHORTCUT_KEYSYMS[shortcut.action];
+      releaseRemoteModifiers(rfbRef.current);
+      sendRemoteCtrlChord(rfbRef.current, sym, code, heldCtrlRef.current);
+      if (shortcut.action === "c" || shortcut.action === "x") {
+        schedulePullRemoteClipboard(160);
       }
     };
 
     window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [sendRemoteClipboard, pullRemoteClipboard]);
+    window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [
+    focusVnc,
+    releaseRemoteControl,
+    releaseRemoteModifiers,
+    schedulePullRemoteClipboard,
+    sendRemoteClipboard,
+  ]);
 
   const toggleFullscreen = async () => {
     const el = shellRef.current;
@@ -325,6 +539,8 @@ export function BrowserView({
       body: { engine },
       onUnauthorized,
     });
+    reconnectAttemptRef.current = 0;
+    manualDisconnectRef.current = false;
     if (res.ok && res.data) {
       setStatus(res.data);
       if (res.data.vnc_ready) void connectVnc();
@@ -338,6 +554,8 @@ export function BrowserView({
       method: "POST",
       onUnauthorized,
     });
+    reconnectAttemptRef.current = 0;
+    manualDisconnectRef.current = false;
     if (res.ok && res.data) {
       setStatus(res.data);
       if (res.data.vnc_ready) void connectVnc();
@@ -489,7 +707,10 @@ export function BrowserView({
                 round
                 size="s"
                 disabled={isDemoActive}
-                onClick={() => void connectVnc()}
+                onClick={() => {
+                  reconnectAttemptRef.current = 0;
+                  void connectVnc();
+                }}
               />
               {(!isFullscreen || !status?.vnc_ready) && (
                 <Badge
@@ -571,11 +792,11 @@ export function BrowserView({
                   variant="secondary"
                   size="s"
                   onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(clipboardText);
+                    const copied = await copyTextWithFallback(clipboardText);
+                    if (copied) {
                       setClipboardHasPending(false);
                       setClipboardStatus("Скопировано здесь");
-                    } catch {
+                    } else {
                       setClipboardStatus("Не удалось скопировать");
                     }
                   }}
@@ -594,9 +815,20 @@ export function BrowserView({
             tabIndex={-1}
             aria-hidden="true"
             onPaste={(e) => {
+              if (pasteFocusTimerRef.current !== null) {
+                window.clearTimeout(pasteFocusTimerRef.current);
+                pasteFocusTimerRef.current = null;
+              }
+              e.preventDefault();
               const txt = e.clipboardData?.getData("text");
-              if (txt) void sendRemoteClipboard(txt, true);
-              screenRef.current?.focus();
+              e.currentTarget.value = "";
+              if (txt) {
+                focusVnc();
+                void sendRemoteClipboard(txt, true);
+              } else {
+                releaseRemoteControl(rfbRef.current);
+                focusVnc();
+              }
             }}
             className="sr-only"
           />
@@ -642,7 +874,8 @@ export function BrowserView({
                   УДАЛЁННЫЙ БРАУЗЕР (noVNC)
                 </span>
                 <span className="tabular">
-                  {castSettings.resolution} · {castSettings.fps} fps · {castSettings.latency_preset}
+                  Cast: {castSettings.resolution} · {castSettings.fps} fps · VNC/Cast:{" "}
+                  {castSettings.latency_preset}
                 </span>
               </div>
             )}
@@ -689,7 +922,10 @@ export function BrowserView({
               size="s"
               icon="reload"
               disabled={isDemoActive}
-              onClick={() => void connectVnc()}
+              onClick={() => {
+                reconnectAttemptRef.current = 0;
+                void connectVnc();
+              }}
             >
               Переподключить экран
             </Button>
@@ -697,7 +933,7 @@ export function BrowserView({
 
           <div className="grid grid-cols-2 gap-3 pt-1">
             <Select
-              label="Разрешение"
+              label="Разрешение Cast"
               disabled={isDemoActive}
               value={castSettings.resolution}
               options={[
@@ -709,7 +945,7 @@ export function BrowserView({
               }
             />
             <Select
-              label="FPS"
+              label="FPS Cast"
               disabled={isDemoActive}
               value={String(castSettings.fps)}
               options={[
@@ -722,7 +958,7 @@ export function BrowserView({
               }
             />
             <Select
-              label="Задержка"
+              label="Задержка (VNC / Cast)"
               disabled={isDemoActive}
               value={castSettings.latency_preset}
               options={[
