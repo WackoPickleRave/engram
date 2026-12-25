@@ -85,41 +85,53 @@ function renderConsole(overrides?: {
     },
   };
 
-  act(() => {
-    root.render(
-      <ConsoleView
-        statusSnap={statusSnap}
-        ledPanel={null}
-        ledCmdStatus=""
-        transcript={transcript}
-        activeTurn={null}
-        approvals={[]}
-        approvalsInFlight={{}}
-        approvalFeedback={{}}
-        userInputs={[]}
-        userInputsInFlight={{}}
-        chatSending={false}
-        chatError=""
-        tasks={[]}
-        t3Watches={[]}
-        media={null}
-        isDemoActive={false}
-        rendererRef={{ current: null }}
-        onSendLedPatch={vi.fn()}
-        onOpenTasks={vi.fn()}
-        onOpenAccount={vi.fn()}
-        onSendMedia={vi.fn()}
-        onResolveApproval={vi.fn()}
-        onSendChatMessage={vi.fn(async () => true)}
-        onRespondUserInput={vi.fn(async () => true)}
-        onCancelTask={vi.fn()}
-        onVoiceCompleted={overrides?.onVoiceCompleted}
-      />
-    );
-  });
+  const renderWithGain = (gain?: number) => {
+    const snap: StatusSnapshot = {
+      ...statusSnap,
+      voice: {
+        ...statusSnap.voice,
+        ...(gain !== undefined ? { realtime_output_gain: gain } : {}),
+      },
+    };
+    act(() => {
+      root.render(
+        <ConsoleView
+          statusSnap={snap}
+          ledPanel={null}
+          ledCmdStatus=""
+          transcript={transcript}
+          activeTurn={null}
+          approvals={[]}
+          approvalsInFlight={{}}
+          approvalFeedback={{}}
+          userInputs={[]}
+          userInputsInFlight={{}}
+          chatSending={false}
+          chatError=""
+          tasks={[]}
+          t3Watches={[]}
+          media={null}
+          isDemoActive={false}
+          rendererRef={{ current: null }}
+          onSendLedPatch={vi.fn()}
+          onOpenTasks={vi.fn()}
+          onOpenAccount={vi.fn()}
+          onSendMedia={vi.fn()}
+          onResolveApproval={vi.fn()}
+          onSendChatMessage={vi.fn(async () => true)}
+          onRespondUserInput={vi.fn(async () => true)}
+          onCancelTask={vi.fn()}
+          onVoiceCompleted={overrides?.onVoiceCompleted}
+        />
+      );
+    });
+  };
+
+  renderWithGain();
 
   return {
     container,
+    rerenderWithOutputGain: renderWithGain,
     cleanup() {
       act(() => {
         root.unmount();
@@ -624,6 +636,87 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
       expect(postCount).toBe(2);
       expect(getMsgTtsBtn().textContent?.trim()).toBe("Озвучить");
       expect(container.textContent).not.toContain("Ошибка воспроизведения");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("re-synthesizes TTS clip instead of replaying cached WAV after realtime_output_gain changes", async () => {
+    let postCount = 0;
+    const fetchMock = vi.fn((url: string) => {
+      if (String(url).includes("/api/voice/local-settings")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      if (String(url).includes("/api/dialogue/tts")) {
+        postCount += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, audio_url: `/api/tts/gain-${postCount}.wav` }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      return Promise.resolve(
+        new Response(new Uint8Array([82, 73, 70, 70]), {
+          status: 200,
+          headers: { "Content-Type": "audio/wav" },
+        })
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container, rerenderWithOutputGain, cleanup } = renderConsole({
+      transcript: [
+        {
+          id: "msg-gain",
+          role: "assistant",
+          text: "Проверка громкости.",
+          timestamp: "2026-12-25T10:00:00Z",
+        },
+      ],
+    });
+
+    try {
+      rerenderWithOutputGain(3.5);
+      const getMsgTtsBtn = () =>
+        Array.from(container.querySelectorAll('[role="log"] button')).find((b) =>
+          /Озвучить|Подготовка…|Стоп/.test(b.textContent || "")
+        ) as HTMLButtonElement;
+
+      // 1st click at 3.5x -> synthesizes clip #1
+      act(() => {
+        getMsgTtsBtn().click();
+      });
+      await flushMicrotasks(12);
+      expect(postCount).toBe(1);
+      act(() => {
+        MockAudioElement.instances[0].onended?.();
+      });
+      await flushMicrotasks(8);
+
+      // 2nd click at same 3.5x -> reuses cached clip #1
+      act(() => {
+        getMsgTtsBtn().click();
+      });
+      await flushMicrotasks(12);
+      expect(postCount).toBe(1);
+      act(() => {
+        MockAudioElement.instances[0].onended?.();
+      });
+      await flushMicrotasks(8);
+
+      // Output gain changes to 7.0x -> must re-synthesize clip #2 at new volume
+      rerenderWithOutputGain(7.0);
+      act(() => {
+        getMsgTtsBtn().click();
+      });
+      await flushMicrotasks(12);
+      expect(postCount).toBe(2);
     } finally {
       cleanup();
     }

@@ -337,11 +337,12 @@ export function SystemView({
   const [opencodeErr, setOpencodeErr] = useState("");
   const [voiceFeedback, setVoiceFeedback] = useState("");
   const [outputGain, setOutputGain] = useState(3.5);
-  const [outputGainBusy, setOutputGainBusy] = useState(false);
   const [outputGainFeedback, setOutputGainFeedback] = useState("");
   const [outputGainFeedbackError, setOutputGainFeedbackError] = useState(false);
   const outputGainDraggingRef = useRef(false);
   const lastSavedOutputGainRef = useRef(3.5);
+  const outputGainInFlightRef = useRef(false);
+  const pendingOutputGainRef = useRef<number | null>(null);
 
   const [barkConfigured, setBarkConfigured] = useState(false);
   const [barkServerUrl, setBarkServerUrl] = useState("");
@@ -630,33 +631,53 @@ export function SystemView({
     const clamped = Math.max(0.5, Math.min(10.0, Math.round(next * 10) / 10));
     setOutputGain(clamped);
     outputGainDraggingRef.current = false;
-    if (isDemoActive || outputGainBusy) return;
-    setOutputGainBusy(true);
-    setOutputGainFeedback("Сохранение…");
-    setOutputGainFeedbackError(false);
-    const res = await apiFetch<{ ok?: boolean; output_gain?: number; error?: string }>(
-      "/api/voice/output-gain",
-      {
-        method: "POST",
-        body: { output_gain: clamped },
-        demoMode,
-        onUnauthorized,
+    if (isDemoActive) return;
+    if (outputGainInFlightRef.current) {
+      pendingOutputGainRef.current = clamped;
+      return;
+    }
+    outputGainInFlightRef.current = true;
+    try {
+      let target: number | null = clamped;
+      while (target !== null) {
+        const valueToSave = target;
+        pendingOutputGainRef.current = null;
+        setOutputGainFeedback("Сохранение…");
+        setOutputGainFeedbackError(false);
+        const res = await apiFetch<{ ok?: boolean; output_gain?: number; error?: string }>(
+          "/api/voice/output-gain",
+          {
+            method: "POST",
+            body: { output_gain: valueToSave },
+            demoMode,
+            onUnauthorized,
+          }
+        );
+        const queued = pendingOutputGainRef.current;
+        if (res.ok && res.data?.ok !== false) {
+          const saved =
+            typeof res.data?.output_gain === "number" && Number.isFinite(res.data.output_gain)
+              ? Math.round(res.data.output_gain * 10) / 10
+              : valueToSave;
+          lastSavedOutputGainRef.current = saved;
+          if (queued === null && !outputGainDraggingRef.current) {
+            setOutputGain(saved);
+          }
+          setOutputGainFeedback("Сохранено в engram.yaml");
+          onRefreshStatus();
+        } else if (!res.unauthorized) {
+          if (queued === null && !outputGainDraggingRef.current) {
+            setOutputGain(lastSavedOutputGainRef.current);
+          }
+          setOutputGainFeedbackError(true);
+          setOutputGainFeedback(
+            res.data?.error || res.error || "Не удалось сохранить громкость голоса"
+          );
+        }
+        target = pendingOutputGainRef.current;
       }
-    );
-    setOutputGainBusy(false);
-    if (res.ok && res.data?.ok !== false) {
-      const saved =
-        typeof res.data?.output_gain === "number" && Number.isFinite(res.data.output_gain)
-          ? Math.round(res.data.output_gain * 10) / 10
-          : clamped;
-      lastSavedOutputGainRef.current = saved;
-      setOutputGain(saved);
-      setOutputGainFeedback("Сохранено в engram.yaml");
-      onRefreshStatus();
-    } else if (!res.unauthorized) {
-      setOutputGain(lastSavedOutputGainRef.current);
-      setOutputGainFeedbackError(true);
-      setOutputGainFeedback(res.data?.error || res.error || "Не удалось сохранить громкость голоса");
+    } finally {
+      outputGainInFlightRef.current = false;
     }
   };
 
@@ -1188,7 +1209,7 @@ export function SystemView({
                 max={10.0}
                 step={0.1}
                 value={outputGain}
-                disabled={isDemoActive || outputGainBusy}
+                disabled={isDemoActive}
                 label="Громкость голоса"
                 format={(v) => `${v.toFixed(1)}×`}
                 onChange={(v) => {
@@ -1198,7 +1219,10 @@ export function SystemView({
                 onCommit={(v) => void saveOutputGain(v)}
               />
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-3)]">
-                <span>Усиление ответа Realtime (voice.realtime.output_gain) · мягкий лимитер</span>
+                <span>
+                  Усиление голоса (Realtime ×{outputGain.toFixed(1)}, локальный TTS ×
+                  {(outputGain / 3.5).toFixed(2)}) · мягкий лимитер
+                </span>
                 {outputGainFeedback && (
                   <span
                     className={`font-medium ${

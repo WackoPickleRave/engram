@@ -18,8 +18,9 @@ use crate::opencode::client::{
     OpenCodeUserInputRequest, PromptOptions, ThreadTokenUsage,
 };
 use crate::opencode::realtime_ws::{
-    apply_soft_gain, RealtimeEvent, RealtimeWsConfig, RealtimeWsSession,
-    DEFAULT_WS_CONNECT_TIMEOUT, NON_SILENCE_PEAK_THRESHOLD, REALTIME_STREAM_SAMPLE_RATE,
+    apply_pcm16_soft_gain_in_place, apply_soft_gain, local_tts_gain_from_output_gain,
+    RealtimeEvent, RealtimeWsConfig, RealtimeWsSession, DEFAULT_WS_CONNECT_TIMEOUT,
+    NON_SILENCE_PEAK_THRESHOLD, REALTIME_STREAM_SAMPLE_RATE,
 };
 use crate::config::{
     sanitize_realtime_noise_gate_peak, BrowserMusicService, DialogueConfig,
@@ -4083,7 +4084,8 @@ impl DialogueFsm {
         }
         // Cap single-clip synthesis length so very long code-heavy replies stay snappy.
         let capped: String = spoken.chars().take(1800).collect();
-        let tts_audio = self.ml.tts_synthesize(&capped).await?;
+        let mut tts_audio = self.ml.tts_synthesize(&capped).await?;
+        self.apply_local_tts_output_gain(&mut tts_audio).await;
         self.state_store
             .record_tts_chunk_latency(tts_audio.latency_ms);
         info!(
@@ -5031,8 +5033,15 @@ impl DialogueFsm {
 
     // --- Streaming TTS pipeline ---
 
+    async fn apply_local_tts_output_gain(&self, tts_audio: &mut crate::ml_client::TtsAudio) {
+        let output_gain = self.realtime_output_gain().await;
+        let local_gain = local_tts_gain_from_output_gain(output_gain);
+        apply_pcm16_soft_gain_in_place(&mut tts_audio.pcm16, local_gain);
+    }
+
     async fn synthesize_with_metrics(&self, phrase: &str) -> anyhow::Result<crate::ml_client::TtsAudio> {
-        let tts_audio = self.ml.tts_synthesize(phrase).await?;
+        let mut tts_audio = self.ml.tts_synthesize(phrase).await?;
+        self.apply_local_tts_output_gain(&mut tts_audio).await;
         info!(
             chunk_ms = format_args!("{:.1}", tts_audio.latency_ms),
             bytes = tts_audio.pcm16.len(),
@@ -5575,7 +5584,8 @@ impl DialogueFsm {
         }
 
         let tts_audio = match self.ml.tts_synthesize(&tts_text).await {
-            Ok(a) => {
+            Ok(mut a) => {
+                self.apply_local_tts_output_gain(&mut a).await;
                 self.state_store.record_tts_chunk_latency(a.latency_ms);
                 info!(
                     chunk_ms = format_args!("{:.1}", a.latency_ms),
@@ -8707,5 +8717,126 @@ mod tests {
         assert_eq!(spoken[0], expected_norm);
         assert_eq!(spoken[1], sample);
         assert_eq!(spoken[2], expected_norm);
+    }
+
+    #[tokio::test]
+    async fn local_tts_paths_apply_live_output_gain_relative_to_default_unity() {
+        use crate::ml_client::{MlReadyzResponse, SttResult, TtsAudio, VadDecision};
+
+        struct ToneTtsMl;
+
+        #[async_trait]
+        impl MlBackend for ToneTtsMl {
+            fn tts_sample_rate(&self) -> u32 {
+                24_000
+            }
+            async fn healthz(&self) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            async fn readyz(&self) -> anyhow::Result<MlReadyzResponse> {
+                unreachable!()
+            }
+            async fn vad_reset(&self, _session_id: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn vad_frame(
+                &self,
+                _session_id: &str,
+                _pcm16: &[u8],
+            ) -> anyhow::Result<VadDecision> {
+                unreachable!()
+            }
+            async fn stt_transcribe(&self, _pcm16: &[u8], _sr: u32) -> anyhow::Result<SttResult> {
+                unreachable!()
+            }
+            async fn tts_synthesize(&self, _text: &str) -> anyhow::Result<TtsAudio> {
+                // Representative Supertonic 3 amplitude (~0.30 FS peak, 10000 / 32768).
+                let samples: Vec<i16> = vec![10_000, -10_000, 5_000, -5_000];
+                let mut pcm16 = Vec::with_capacity(samples.len() * 2);
+                for s in samples {
+                    pcm16.extend_from_slice(&s.to_le_bytes());
+                }
+                Ok(TtsAudio {
+                    pcm16,
+                    sample_rate: 24_000,
+                    latency_ms: 5.0,
+                    engine: "supertonic:F2".to_string(),
+                })
+            }
+        }
+
+        struct NoopStation;
+        #[async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(
+                &self,
+                _media_url: &str,
+                _text: &str,
+                _start_conversation: bool,
+                _timeout: Duration,
+            ) -> bool {
+                true
+            }
+        }
+
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        let srv = crate::http_server::EngramHttpServer::new(
+            crate::config::AppConfig::default(),
+            store.clone(),
+        );
+        let fsm = DialogueFsm::new(
+            DialogueConfig::default(),
+            store,
+            Arc::new(ToneTtsMl),
+            opencode,
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+
+        let peak_of = |pcm: &[u8]| -> u16 {
+            pcm.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| i16::from_le_bytes(c).unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        };
+
+        // Default 3.5 -> unity (1.0x), leaves waveform untouched
+        fsm.set_realtime_output_gain(3.5).await;
+        let web_unity = fsm.synthesize_web_tts("Тест").await.unwrap();
+        let stream_unity = fsm.synthesize_with_metrics("Тест").await.unwrap();
+        assert_eq!(peak_of(&web_unity.pcm16), 10_000);
+        assert_eq!(peak_of(&stream_unity.pcm16), 10_000);
+
+        // Minimum 0.5 -> ~0.143x attenuation (~1429 peak)
+        fsm.set_realtime_output_gain(0.5).await;
+        let web_quiet = fsm.synthesize_web_tts("Тест").await.unwrap();
+        let stream_quiet = fsm.synthesize_with_metrics("Тест").await.unwrap();
+        assert!((1_350..=1_500).contains(&peak_of(&web_quiet.pcm16)));
+        assert_eq!(peak_of(&web_quiet.pcm16), peak_of(&stream_quiet.pcm16));
+
+        // Maximum 10.0 -> ~2.857x boost with soft tanh ceiling (no harsh overflow)
+        fsm.set_realtime_output_gain(10.0).await;
+        let web_loud = fsm.synthesize_web_tts("Тест").await.unwrap();
+        let stream_loud = fsm.synthesize_with_metrics("Тест").await.unwrap();
+        assert!(peak_of(&web_loud.pcm16) > 27_000 && peak_of(&web_loud.pcm16) <= 32_767);
+        assert_eq!(peak_of(&web_loud.pcm16), peak_of(&stream_loud.pcm16));
     }
 }

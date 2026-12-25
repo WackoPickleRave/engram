@@ -269,4 +269,131 @@ describe("SystemView voice volume (voice.realtime.output_gain)", () => {
       cleanup();
     }
   });
+
+  it("commits dragged pointermove value, shows local TTS multiplier, and coalesces rapid commits while a save is in flight", async () => {
+    const resolvers: Array<() => void> = [];
+    const postedValues: number[] = [];
+
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/api/voice/output-gain" && (!init?.method || init.method === "GET")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({ ok: true, output_gain: 3.5, min: 0.5, max: 10.0 }),
+        };
+      }
+      if (url === "/api/voice/output-gain" && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body));
+        postedValues.push(parsed.output_gain);
+        await new Promise<void>((resolve) => {
+          resolvers.push(resolve);
+        });
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            ok: true,
+            output_gain: parsed.output_gain,
+            applied_live: true,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ ok: true }),
+      };
+    });
+
+    const { container, cleanup } = renderNode(
+      <SystemView
+        initialSubTab="voice_audio"
+        statusSnap={makeStatus("local")}
+        demoMode={false}
+        isDemoActive={false}
+        token=""
+        authFeedback=""
+        onSaveToken={vi.fn()}
+        onToggleDemo={vi.fn()}
+        onUnauthorized={vi.fn()}
+        onRefreshStatus={vi.fn()}
+      />
+    );
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const volumeSlider = container.querySelector<HTMLElement>(
+        '[role="slider"][aria-label="Громкость голоса"]'
+      )!;
+      expect(container.textContent).toContain("локальный TTS ×1.00");
+
+      volumeSlider.getBoundingClientRect = () =>
+        ({
+          left: 0,
+          top: 0,
+          width: 200,
+          height: 24,
+          right: 200,
+          bottom: 24,
+          x: 0,
+          y: 0,
+          toJSON: () => {},
+        }) as DOMRect;
+
+      // Drag from 3.5 -> 7.0 via pointerdown + pointermove + pointerup
+      await act(async () => {
+        volumeSlider.dispatchEvent(
+          new MouseEvent("pointerdown", { bubbles: true, clientX: 60 })
+        );
+        window.dispatchEvent(
+          new MouseEvent("pointermove", {
+            bubbles: true,
+            clientX: Math.round((200 * (7.0 - 0.5)) / 9.5),
+          })
+        );
+        window.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+        await Promise.resolve();
+      });
+
+      expect(postedValues).toEqual([7.0]);
+      expect(volumeSlider.getAttribute("aria-valuenow")).toBe("7");
+      expect(container.textContent).toContain("локальный TTS ×2.00");
+
+      // While first POST (7.0) is still in flight, rapidly step to 7.1 then 7.2 via keyboard
+      await act(async () => {
+        volumeSlider.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })
+        );
+      });
+      await act(async () => {
+        volumeSlider.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })
+        );
+      });
+      expect(volumeSlider.getAttribute("aria-valuenow")).toBe("7.2");
+      expect(postedValues).toEqual([7.0]);
+
+      // Resolve first POST -> coalesced final value (7.2) must be sent automatically
+      await act(async () => {
+        resolvers.shift()?.();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(postedValues).toEqual([7.0, 7.2]);
+
+      await act(async () => {
+        resolvers.shift()?.();
+        await Promise.resolve();
+      });
+      expect(volumeSlider.getAttribute("aria-valuenow")).toBe("7.2");
+      expect(container.textContent).toContain("Сохранено в engram.yaml");
+    } finally {
+      cleanup();
+    }
+  });
 });

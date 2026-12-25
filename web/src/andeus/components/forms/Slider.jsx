@@ -21,7 +21,9 @@ function Slider({
   const ref = useRef(null);
   const pct = (v - min) / (max - min);
   const compute = (clientX) => {
+    if (!ref.current) return v;
     const r = ref.current.getBoundingClientRect();
+    if (r.width <= 0) return v;
     let n = min + Math.min(1, Math.max(0, (clientX - r.left) / r.width)) * (max - min);
     if (step) n = Math.round(n / step) * step;
     return Math.min(max, Math.max(min, n));
@@ -34,11 +36,31 @@ function Slider({
   };
   const down = (e) => {
     if (disabled) return;
+    e.preventDefault?.();
+    const target = e.currentTarget;
+    const pointerId = e.pointerId;
+    if (pointerId !== undefined) {
+      try {
+        target?.setPointerCapture?.(pointerId);
+      } catch {
+        // Synthetic events or detached nodes may reject pointer capture.
+      }
+    }
     let last = set(e.clientX);
+    let committed = false;
     const mv = (ev) => {
       last = set(ev.clientX);
     };
     const up = () => {
+      if (committed) return;
+      committed = true;
+      if (pointerId !== undefined) {
+        try {
+          target?.releasePointerCapture?.(pointerId);
+        } catch {
+          // ignore
+        }
+      }
       window.removeEventListener('pointermove', mv);
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);

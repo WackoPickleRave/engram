@@ -147,10 +147,12 @@ function downsampleFloat32ToPcm16(
 
 export function useWebVoiceChat({
   disabled,
+  outputGain,
   onUnauthorized,
   onCompleted,
 }: {
   disabled: boolean;
+  outputGain?: number;
   onUnauthorized?: () => void;
   onCompleted?: () => void;
 }) {
@@ -201,6 +203,8 @@ export function useWebVoiceChat({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activeOneShotSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const clipUrlCacheRef = useRef<Map<string, string[]>>(new Map());
+  const outputGainRef = useRef<number | undefined>(outputGain);
+  outputGainRef.current = outputGain;
 
   useEffect(() => {
     if (disabled) return;
@@ -1162,7 +1166,11 @@ export function useWebVoiceChat({
       }
       const chunks = splitTextForTts(text, getCachedTtsChunkerSettings() ?? undefined);
       if (chunks.length === 0) return;
-      const cacheKey = `${entryId}\0${chunks.join("\0")}`;
+      const gainKey =
+        typeof outputGainRef.current === "number" && Number.isFinite(outputGainRef.current)
+          ? outputGainRef.current.toFixed(1)
+          : "";
+      const cacheKey = `${entryId}\0${gainKey}\0${chunks.join("\0")}`;
 
       unlockAudio("playback");
       stopOneShotPlayback();

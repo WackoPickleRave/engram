@@ -162,6 +162,7 @@ export function ConsoleView({
 
   const webVoice = useWebVoiceChat({
     disabled: isDemoActive,
+    outputGain: statusSnap?.voice?.realtime_output_gain,
     onUnauthorized,
     onCompleted: onVoiceCompleted,
   });

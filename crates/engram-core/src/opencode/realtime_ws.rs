@@ -113,6 +113,26 @@ pub fn apply_output_gain_24k(pcm16_24k: &[u8], output_gain: f32) -> (Vec<u8>, u1
     (i16_to_pcm16_le_bytes(&samples), raw_peak)
 }
 
+/// Map `voice.realtime.output_gain` (`0.5..=10.0`, default `3.5`) onto a soft-limited local TTS
+/// gain multiplier where `3.5` equals `1.0×` unity (`0.5` -> `~0.14×`, `10.0` -> `~2.86×`).
+///
+/// shortcut: reuses `voice.realtime.output_gain` scaled around 3.5x unity for local TTS; split into a separate `voice.tts.output_gain` key if users need independent Realtime vs local TTS gain
+pub fn local_tts_gain_from_output_gain(output_gain: f32) -> f32 {
+    let sanitized = crate::config::sanitize_realtime_output_gain(f64::from(output_gain));
+    sanitized / crate::config::DEFAULT_REALTIME_OUTPUT_GAIN
+}
+
+/// Apply soft-limited gain in-place to little-endian mono PCM16 bytes at any sample rate.
+pub fn apply_pcm16_soft_gain_in_place(pcm16: &mut [u8], gain: f32) {
+    if pcm16.len() < 2 || !gain.is_finite() || (gain - 1.0).abs() <= 1e-4 {
+        return;
+    }
+    for chunk in pcm16.as_chunks_mut::<2>().0 {
+        let sample = i16::from_le_bytes(*chunk);
+        *chunk = apply_soft_gain(sample, gain).to_le_bytes();
+    }
+}
+
 /// Conditions 16 kHz mono PCM16 input with base gain, Station-2 AGC with 450 ms hold,
 /// noise gate, soft `tanh` limiter, `bypass_agc` toggle, and pre-connect rolling buffer.
 pub struct Pcm16InputConditioner {
@@ -1491,5 +1511,39 @@ mod tests {
 
         rt.shutdown().await;
         opencode.stop().await;
+    }
+
+    #[test]
+    fn test_local_tts_gain_mapping_and_soft_limiter_prevent_harsh_clipping() {
+        assert!((local_tts_gain_from_output_gain(3.5) - 1.0).abs() < 1e-6);
+        assert!((local_tts_gain_from_output_gain(0.5) - (0.5 / 3.5)).abs() < 1e-6);
+        assert!((local_tts_gain_from_output_gain(10.0) - (10.0 / 3.5)).abs() < 1e-6);
+        // Non-finite falls back to default 3.5 -> unity 1.0x
+        assert!((local_tts_gain_from_output_gain(f32::NAN) - 1.0).abs() < 1e-6);
+
+        let raw_samples = [0_i16, 10_000, -10_000, 20_000, -20_000];
+        let raw_bytes = i16_to_pcm16_le_bytes(&raw_samples);
+
+        // Unity leaves PCM bytes bit-exact
+        let mut unity = raw_bytes.clone();
+        apply_pcm16_soft_gain_in_place(&mut unity, local_tts_gain_from_output_gain(3.5));
+        assert_eq!(unity, raw_bytes);
+
+        // Attenuation at 0.5x scales down linearly
+        let mut quiet = raw_bytes.clone();
+        apply_pcm16_soft_gain_in_place(&mut quiet, local_tts_gain_from_output_gain(0.5));
+        let quiet_i16 = pcm16_le_bytes_to_i16(&quiet);
+        assert_eq!(quiet_i16[0], 0);
+        assert!((1_380..=1_480).contains(&quiet_i16[1]));
+        assert_eq!(quiet_i16[2], -quiet_i16[1]);
+
+        // Boost at 10.0x (~2.86x) raises mid-level signal cleanly and preserves ordering
+        // without hard-clipping 20k into flat 32767 alongside 10k.
+        let mut loud = raw_bytes.clone();
+        apply_pcm16_soft_gain_in_place(&mut loud, local_tts_gain_from_output_gain(10.0));
+        let loud_i16 = pcm16_le_bytes_to_i16(&loud);
+        assert!(loud_i16[1] > 27_000 && loud_i16[1] < 32_767);
+        assert!(loud_i16[3] > loud_i16[1] && loud_i16[3] <= 32_767);
+        assert_eq!(loud_i16[4], -loud_i16[3]);
     }
 }
