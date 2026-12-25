@@ -3,6 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConsoleView } from "@/components/ConsoleView";
+import { splitTextForTts } from "@/lib/ttsChunker";
 import type { StatusSnapshot, TranscriptEntry } from "@/types/engram";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -260,6 +261,241 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
       await flushMicrotasks();
 
       expect(capturedSignal?.aborted).toBe(true);
+      expect(getMsgTtsBtn().textContent?.trim()).toBe("Озвучить");
+      expect(container.textContent).not.toContain("Ошибка воспроизведения");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("splits long messages smartly while keeping short messages and decimals intact", () => {
+    expect(splitTextForTts("Привет! Чем помочь?")).toEqual(["Привет! Чем помочь?"]);
+
+    const withDecimals =
+      "Да, хорошо, температура сегодня составляет 3,5 градуса и 2.5 м/с, поэтому лучше надеть тёплую куртку перед выходом.";
+    expect(splitTextForTts(withDecimals)).toEqual([
+      "Да, хорошо, температура сегодня составляет 3,5 градуса и 2.5 м/с,",
+      "поэтому лучше надеть тёплую куртку перед выходом.",
+    ]);
+
+    const multiSentence =
+      "Сегодня отличная погода в Москве, и можно пойти погулять в парке рядом с домом. " +
+      "После прогулки мы зайдём в небольшое кафе за свежим кофе и обсудим планы на выходные. " +
+      "А вечером спокойно посмотрим новый фильм и отдохнём.";
+    const parts = splitTextForTts(multiSentence);
+    expect(parts).toEqual([
+      "Сегодня отличная погода в Москве,",
+      "и можно пойти погулять в парке рядом с домом.",
+      "После прогулки мы зайдём в небольшое кафе за свежим кофе и обсудим планы на выходные.",
+      "А вечером спокойно посмотрим новый фильм и отдохнём.",
+    ]);
+  });
+
+  it("starts playing chunk 1 while prefetching chunk 2 and advances cleanly through chunks", async () => {
+    const longText =
+      "Сегодня отличная погода в Москве, и можно пойти погулять в парке рядом с домом. " +
+      "После прогулки мы зайдём в небольшое кафе за свежим кофе и обсудим планы на выходные. " +
+      "А вечером спокойно посмотрим новый фильм и отдохнём.";
+    const expectedChunks = splitTextForTts(longText);
+    expect(expectedChunks.length).toBeGreaterThanOrEqual(3);
+
+    const ttsPosts: Array<{ text: string; resolve: (res: Response) => void }> = [];
+    const wavGets: Array<{ url: string; resolve: (res: Response) => void }> = [];
+
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (String(url).includes("/api/dialogue/tts")) {
+        const body = JSON.parse(String(init?.body || "{}")) as { text: string };
+        return new Promise<Response>((resolve) => {
+          ttsPosts.push({ text: body.text, resolve });
+        });
+      }
+      return new Promise<Response>((resolve) => {
+        wavGets.push({ url: String(url), resolve });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container, cleanup } = renderConsole({
+      transcript: [
+        {
+          id: "msg-long",
+          role: "assistant",
+          text: longText,
+          timestamp: "2026-12-24T12:00:00Z",
+        },
+      ],
+    });
+
+    try {
+      const getMsgTtsBtn = () =>
+        Array.from(container.querySelectorAll('[role="log"] button')).find((b) =>
+          /Озвучить|Подготовка…|Стоп/.test(b.textContent || "")
+        ) as HTMLButtonElement;
+
+      act(() => {
+        getMsgTtsBtn().click();
+      });
+      await flushMicrotasks();
+
+      // Only chunk 1 requested so far while loading
+      expect(getMsgTtsBtn().textContent?.trim()).toBe("Подготовка…");
+      expect(ttsPosts).toHaveLength(1);
+      expect(ttsPosts[0].text).toBe(expectedChunks[0]);
+
+      // Resolve chunk 1 TTS + WAV -> switches to Стоп & immediately prefetches chunk 2
+      ttsPosts[0].resolve(
+        new Response(JSON.stringify({ ok: true, audio_url: "/api/tts/c0.wav" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+      await flushMicrotasks();
+      expect(wavGets).toHaveLength(1);
+      wavGets[0].resolve(
+        new Response(new Uint8Array([82, 73, 70, 70]), {
+          status: 200,
+          headers: { "Content-Type": "audio/wav" },
+        })
+      );
+      await flushMicrotasks();
+
+      expect(getMsgTtsBtn().textContent?.trim()).toBe("Стоп");
+      expect(ttsPosts).toHaveLength(2);
+      expect(ttsPosts[1].text).toBe(expectedChunks[1]);
+
+      // Resolve prefetched chunk 2 while chunk 1 is still playing
+      ttsPosts[1].resolve(
+        new Response(JSON.stringify({ ok: true, audio_url: "/api/tts/c1.wav" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      );
+      await flushMicrotasks();
+      expect(wavGets).toHaveLength(2);
+      wavGets[1].resolve(
+        new Response(new Uint8Array([82, 73, 70, 71]), {
+          status: 200,
+          headers: { "Content-Type": "audio/wav" },
+        })
+      );
+      await flushMicrotasks();
+      // Chunk 3 must not prefetch until chunk 2 starts playing
+      expect(ttsPosts).toHaveLength(2);
+
+      // Finish chunk 1 -> chunk 2 starts playing and chunk 3 begins prefetching
+      const audioEl = MockAudioElement.instances[0];
+      act(() => {
+        audioEl.onended?.();
+      });
+      await flushMicrotasks();
+
+      expect(getMsgTtsBtn().textContent?.trim()).toBe("Стоп");
+      expect(ttsPosts).toHaveLength(3);
+      expect(ttsPosts[2].text).toBe(expectedChunks[2]);
+
+      // Play remaining chunks to completion
+      for (let idx = 2; idx < expectedChunks.length; idx++) {
+        ttsPosts[idx].resolve(
+          new Response(JSON.stringify({ ok: true, audio_url: `/api/tts/c${idx}.wav` }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+        await flushMicrotasks();
+        wavGets[idx].resolve(
+          new Response(new Uint8Array([82, 73, 70, 70 + idx]), {
+            status: 200,
+            headers: { "Content-Type": "audio/wav" },
+          })
+        );
+        await flushMicrotasks();
+        act(() => {
+          audioEl.onended?.();
+        });
+        await flushMicrotasks();
+      }
+      // Final chunk ends -> back to Озвучить
+      act(() => {
+        audioEl.onended?.();
+      });
+      await flushMicrotasks();
+      expect(getMsgTtsBtn().textContent?.trim()).toBe("Озвучить");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("aborts in-flight chunk 2 prefetch cleanly when clicking Стоп during chunk 1", async () => {
+    const longText =
+      "Сегодня отличная погода в Москве, и можно пойти погулять в парке рядом с домом. " +
+      "После прогулки мы зайдём в небольшое кафе за свежим кофе и обсудим планы на выходные.";
+
+    let prefetchSignal: AbortSignal | undefined;
+    let postCount = 0;
+
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (String(url).includes("/api/dialogue/tts")) {
+        postCount += 1;
+        if (postCount === 1) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ ok: true, audio_url: "/api/tts/c0.wav" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        }
+        prefetchSignal = init?.signal ?? undefined;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      return Promise.resolve(
+        new Response(new Uint8Array([82, 73, 70, 70]), {
+          status: 200,
+          headers: { "Content-Type": "audio/wav" },
+        })
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container, cleanup } = renderConsole({
+      transcript: [
+        {
+          id: "msg-stop",
+          role: "assistant",
+          text: longText,
+          timestamp: "2026-12-24T12:00:00Z",
+        },
+      ],
+    });
+
+    try {
+      const getMsgTtsBtn = () =>
+        Array.from(container.querySelectorAll('[role="log"] button')).find((b) =>
+          /Озвучить|Подготовка…|Стоп/.test(b.textContent || "")
+        ) as HTMLButtonElement;
+
+      act(() => {
+        getMsgTtsBtn().click();
+      });
+      await flushMicrotasks(12);
+
+      // Chunk 1 is playing and chunk 2 is prefetching
+      expect(getMsgTtsBtn().textContent?.trim()).toBe("Стоп");
+      expect(postCount).toBe(2);
+      expect(prefetchSignal?.aborted).toBe(false);
+
+      // Click Стоп -> pauses audio, aborts chunk 2 prefetch, returns to idle without error
+      act(() => {
+        getMsgTtsBtn().click();
+      });
+      await flushMicrotasks(10);
+
+      expect(MockAudioElement.instances[0].pause).toHaveBeenCalled();
+      expect(prefetchSignal?.aborted).toBe(true);
+      expect(postCount).toBe(2);
       expect(getMsgTtsBtn().textContent?.trim()).toBe("Озвучить");
       expect(container.textContent).not.toContain("Ошибка воспроизведения");
     } finally {

@@ -217,10 +217,10 @@ fn test_sentence_chunker_abbreviations_clauses_and_streaming() {
             out.extend(ch.feed(&s));
         }
         out.extend(ch.flush());
-        assert_eq!(out.len(), 1, "unexpected split for step={step}: {out:?}");
-        assert!(out[0].contains("двести пятьдесят целых пять десятых рубля"));
-        assert!(out[0].contains("так далее"));
-        assert!(out[0].ends_with("вовремя!"));
+        assert_eq!(out.len(), 2, "unexpected split for step={step}: {out:?}");
+        assert!(out[0].ends_with("так далее,"));
+        assert!(out[1].contains("двести пятьдесят целых пять десятых рубля"));
+        assert!(out[1].ends_with("вовремя!"));
     }
 
     // Glued sentence boundary (.Сейчас / !Потом / ?Хорошо) splits without false splits on decimals/initials

@@ -18,8 +18,10 @@ fn is_closing_quote(ch: char) -> bool {
     matches!(ch, '"' | '»' | ')' | ']')
 }
 
+const MIN_FIRST_CLAUSE_WORDS: usize = 4;
+
 fn is_clause_break(ch: char) -> bool {
-    matches!(ch, ',' | ';' | ':' | '—' | '–')
+    matches!(ch, ',' | ';' | ':' | '—' | '–' | '|' | '•' | ')')
 }
 
 pub fn clean_for_tts(text: &str) -> String {
@@ -37,7 +39,7 @@ pub struct SentenceChunker {
 
 impl Default for SentenceChunker {
     fn default() -> Self {
-        Self::new(18, 12, 80)
+        Self::new(28, 12, 80)
     }
 }
 
@@ -151,7 +153,7 @@ impl SentenceChunker {
             }
 
             if ch == '.' && end - i == 1 {
-                if Self::is_decimal_dot(buf, i) {
+                if Self::is_decimal_sep(buf, i) {
                     continue;
                 }
                 if Self::is_abbreviation_dot(buf, i) {
@@ -174,18 +176,28 @@ impl SentenceChunker {
             }
         }
 
-        // Clause splitting only shortens a phrase that would otherwise run past
-        // `clause_split_chars`. A sentence that already ends at or before that point
-        // (common when a whole reply is fed at once) needs no clause split.
         let upper = strong_split.unwrap_or(n);
+        // Split the very first chunk early on a natural clause boundary so TTS starts
+        // fast without fragmenting short intros (requires >= min_first_chars and >= 4 words).
+        if self.emitted_count == 0 && upper >= self.min_first_chars {
+            let start = self.min_first_chars.saturating_sub(1);
+            for i in start..upper {
+                let end = i + 1;
+                if end >= self.min_first_chars
+                    && Self::is_valid_clause_break(buf, i, is_final)
+                    && Self::count_words(&buf[..end]) >= MIN_FIRST_CLAUSE_WORDS
+                {
+                    return Some(end);
+                }
+            }
+        }
+
+        // Subsequent chunks only split on clause breaks when a phrase would otherwise
+        // run past `clause_split_chars`, giving TTS headroom to render whole sentences.
         if upper > self.clause_split_chars {
-            for (offset, &ch) in buf[self.clause_split_chars..upper].iter().enumerate() {
-                let i = self.clause_split_chars + offset;
-                if is_clause_break(ch) {
-                    let end = i + 1;
-                    if (end < n && buf[end].is_whitespace()) || (is_final && end == n) {
-                        return Some(end);
-                    }
+            for i in self.clause_split_chars..upper {
+                if Self::is_valid_clause_break(buf, i, is_final) {
+                    return Some(i + 1);
                 }
             }
         }
@@ -193,10 +205,48 @@ impl SentenceChunker {
         strong_split
     }
 
-    fn is_decimal_dot(buf: &[char], dot_idx: usize) -> bool {
-        let prev_digit = dot_idx > 0 && buf[dot_idx - 1].is_ascii_digit();
-        let next_digit = dot_idx + 1 < buf.len() && buf[dot_idx + 1].is_ascii_digit();
+    fn is_decimal_sep(buf: &[char], idx: usize) -> bool {
+        let prev_digit = idx > 0 && buf[idx - 1].is_ascii_digit();
+        let next_digit = idx + 1 < buf.len() && buf[idx + 1].is_ascii_digit();
         prev_digit && next_digit
+    }
+
+    fn is_valid_clause_break(buf: &[char], idx: usize, is_final: bool) -> bool {
+        let ch = buf[idx];
+        if !is_clause_break(ch) {
+            return false;
+        }
+        if ch == ',' && Self::is_decimal_sep(buf, idx) {
+            return false;
+        }
+        let end = idx + 1;
+        matches!(ch, '•' | '|')
+            || (end < buf.len() && buf[end].is_whitespace())
+            || (is_final && end == buf.len())
+    }
+
+    fn count_words(slice: &[char]) -> usize {
+        let mut count = 0;
+        let mut in_token = false;
+        let mut has_alnum = false;
+        for &ch in slice {
+            if ch.is_whitespace() {
+                if in_token && has_alnum {
+                    count += 1;
+                }
+                in_token = false;
+                has_alnum = false;
+            } else {
+                in_token = true;
+                if ch.is_alphanumeric() {
+                    has_alnum = true;
+                }
+            }
+        }
+        if in_token && has_alnum {
+            count += 1;
+        }
+        count
     }
 
     fn is_single_letter_initial(buf: &[char], dot_idx: usize) -> bool {
@@ -262,5 +312,122 @@ impl SentenceChunker {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chunk_stream(chunker: &mut SentenceChunker, text: &str, step: usize) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        for slice in chars.chunks(step) {
+            let s: String = slice.iter().collect();
+            out.extend(chunker.feed(&s));
+        }
+        out.extend(chunker.flush());
+        out
+    }
+
+    #[test]
+    fn first_chunk_splits_early_on_clause_breaks() {
+        let cases = [
+            (
+                "Сегодня отличная погода в Москве, и можно пойти гулять в парк.",
+                "Сегодня отличная погода в Москве,",
+            ),
+            (
+                "Смотри, вот что удалось найти: сервер работает стабильно и быстро.",
+                "Смотри, вот что удалось найти:",
+            ),
+            (
+                "Погода сегодня очень хорошая — можно пойти погулять в парк.",
+                "Погода сегодня очень хорошая —",
+            ),
+            (
+                "Это первый вариант ответа (самый быстрый) и он уже работает.",
+                "Это первый вариант ответа (самый быстрый)",
+            ),
+        ];
+
+        for (input, expected_first) in cases {
+            let mut c = SentenceChunker::default();
+            c.set_normalize(false);
+            let chunks = chunk_stream(&mut c, input, 3);
+            assert_eq!(chunks.len(), 2, "input={input:?}, chunks={chunks:?}");
+            assert_eq!(chunks[0], expected_first, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn skips_decimal_comma_and_non_whitespace_clause_punctuation() {
+        let mut c = SentenceChunker::default();
+        c.set_normalize(false);
+        let text = "Температура сегодня составляет примерно 3,5 градуса, поэтому лучше надеть куртку.";
+        let chunks = chunk_stream(&mut c, text, 2);
+        assert_eq!(
+            chunks,
+            vec![
+                "Температура сегодня составляет примерно 3,5 градуса,",
+                "поэтому лучше надеть куртку."
+            ]
+        );
+
+        // Closing paren immediately followed by period must stay attached to its sentence.
+        let mut paren = SentenceChunker::default();
+        paren.set_normalize(false);
+        let paren_text = "Он сказал эту фразу (довольно тихо). Потом спокойно ушёл домой.";
+        let paren_chunks = chunk_stream(&mut paren, paren_text, 4);
+        assert_eq!(
+            paren_chunks,
+            vec![
+                "Он сказал эту фразу (довольно тихо).",
+                "Потом спокойно ушёл домой."
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_short_intros_with_fewer_than_four_words() {
+        let mut c = SentenceChunker::new(10, 12, 80);
+        c.set_normalize(false);
+        let text = "Да, хорошо, сейчас я проверю статус сервера, а потом расскажу подробнее.";
+        let chunks = chunk_stream(&mut c, text, 2);
+        assert_eq!(
+            chunks,
+            vec![
+                "Да, хорошо, сейчас я проверю статус сервера,",
+                "а потом расскажу подробнее."
+            ]
+        );
+    }
+
+    #[test]
+    fn subsequent_chunks_coalesce_until_terminator_or_clause_limit() {
+        let mut c = SentenceChunker::default();
+        c.set_normalize(false);
+        let text = "Сегодня отличная погода в Москве, и можно пойти гулять, если нет дождя, но лучше взять зонт. А завтра снова на работу.";
+        let chunks = chunk_stream(&mut c, text, 4);
+        assert_eq!(
+            chunks,
+            vec![
+                "Сегодня отличная погода в Москве,",
+                "и можно пойти гулять, если нет дождя, но лучше взять зонт.",
+                "А завтра снова на работу."
+            ]
+        );
+
+        // A long second sentence (> clause_split_chars) still splits at a clause break past 80 chars.
+        let mut c2 = SentenceChunker::default();
+        c2.set_normalize(false);
+        let long_second = "Первое короткое предложение уже готово. \
+            Второе предложение нарочно сделано очень длинным, чтобы проверить накопление, \
+            и разбиение произойдёт только после порога в восемьдесят символов, а хвост пойдёт следом.";
+        let chunks2 = chunk_stream(&mut c2, long_second, 5);
+        assert_eq!(chunks2.len(), 3, "chunks2={chunks2:?}");
+        assert_eq!(chunks2[0], "Первое короткое предложение уже готово.");
+        assert!(chunks2[1].chars().count() > 80 && chunks2[1].ends_with(','));
+        assert_eq!(chunks2[2], "а хвост пойдёт следом.");
     }
 }
