@@ -18,7 +18,7 @@ pub fn tools_spec() -> Value {
     json!([
         {
             "name": "task_spawn",
-            "description": "Spawn an independent background Codex worker thread and immediately return task_id without blocking voice dialogue.",
+            "description": "Spawn an independent background OpenCode worker session and immediately return task_id without blocking voice dialogue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

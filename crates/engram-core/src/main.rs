@@ -3,13 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use engram_core::codex::auth_flow::CodexDeviceAuthManager;
-use engram_core::codex::rpc_client::CodexRpcClient;
-use engram_core::codex::task_manager::BackgroundTaskManager;
 use engram_core::config::{
     load_dialogue_settings, load_media_playback_settings, load_voice_settings,
-    render_codex_config_toml, render_playwright_cli_config, AppConfig, DialogueRuntimeSettings,
-    MediaPlaybackSettings, VoiceSettings,
+    render_opencode_config_json, render_playwright_cli_config, AppConfig, DialogueRuntimeSettings,
+    MediaPlaybackSettings, VoicePipelineMode, VoiceSettings,
 };
 use engram_core::dialogue::fsm::DialogueFsm;
 use engram_core::dialogue::notifications::GentleNotificationQueue;
@@ -18,10 +15,12 @@ use engram_core::log_buffer::{LogBuffer, DEFAULT_LOG_BUFFER_CAPACITY};
 use engram_core::media_client::MediaClient;
 use engram_core::memory::{bootstrap_obsidian_vault, ensure_hf_cache_symlink, HistoryArchiver};
 use engram_core::ml_client::{HttpMlClient, MlBackend, MockMlClient};
+use engram_core::opencode::client::OpenCodeClient;
+use engram_core::opencode::task_manager::BackgroundTaskManager;
 use engram_core::t3_watch::T3WatchManager;
 use engram_core::pulsar_bridge::{LedController, PulsarBridge};
 use engram_core::skills::{
-    ensure_skills_symlink, migrate_legacy_skills_dirs, seed_skills_dir,
+    ensure_skills_symlink, migrate_legacy_skills_dirs, seed_skills_dir, sync_to_opencode_home,
 };
 use engram_core::state::StateStore;
 use tokio::sync::Notify;
@@ -82,7 +81,7 @@ async fn poll_ml_worker_once(ml: &Arc<dyn MlBackend>, state_store: &StateStore) 
 
 fn print_help() {
     println!(
-        "engram-core {} — ENGRAM voice orchestrator, ESPHome Native API client, and Codex bridge\n\
+        "engram-core {} — ENGRAM voice orchestrator, ESPHome Native API client, and OpenCode bridge\n\
          \n\
          USAGE:\n\
              engram-core [OPTIONS]\n\
@@ -139,37 +138,27 @@ async fn main() -> anyhow::Result<()> {
         info!("Loaded structured YAML config from {}", p.display());
     }
 
-    // Atomically render $CODEX_HOME/config.toml from template without touching auth.json
-    let template_candidates = [
-        Path::new("core/config/codex_config.toml.template"),
-        Path::new("/app/core/config/codex_config.toml.template"),
-    ];
-    let codex_config_out = config.codex.codex_home.join("config.toml");
-    for tpl in template_candidates {
-        if tpl.is_file() {
-            match render_codex_config_toml(tpl, &codex_config_out, &env_map) {
-                Ok(true) => {
-                    info!(
-                        "Rendered Codex config from {} to {}",
-                        tpl.display(),
-                        codex_config_out.display()
-                    );
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    warn!("Failed to render {}: {err}", codex_config_out.display());
-                }
-            }
-            break;
+    // Atomically render $OPENCODE_HOME/opencode.json (0600, no raw secrets on disk)
+    let opencode_config_out = config.opencode.config_json_path();
+    match render_opencode_config_json(&config.opencode, &opencode_config_out, &env_map) {
+        Ok(true) => {
+            info!(
+                "Rendered OpenCode config to {}",
+                opencode_config_out.display()
+            );
+        }
+        Ok(false) => {}
+        Err(err) => {
+            warn!("Failed to render {}: {err}", opencode_config_out.display());
         }
     }
 
-    match render_playwright_cli_config(&config.codex.workdir, &env_map) {
+    match render_playwright_cli_config(&config.opencode.workdir, &env_map) {
         Ok(true) => {
             info!(
                 "Rendered Playwright CLI config at {}",
                 config
-                    .codex
+                    .opencode
                     .workdir
                     .join(".playwright/cli.config.json")
                     .display()
@@ -194,7 +183,7 @@ async fn main() -> anyhow::Result<()> {
         Path::new("core/skills"),
         Path::new("/usr/local/share/engram/skills"),
     ];
-    let target_is_source = std::fs::canonicalize(&config.codex.skills_dir)
+    let target_is_source = std::fs::canonicalize(&config.opencode.skills_dir)
         .ok()
         .is_some_and(|canon_dst| {
             seed_sources
@@ -208,11 +197,11 @@ async fn main() -> anyhow::Result<()> {
         _ => !target_is_source,
     };
     if should_seed {
-        match seed_skills_dir(&seed_sources, &config.codex.skills_dir) {
+        match seed_skills_dir(&seed_sources, &config.opencode.skills_dir) {
             Ok(report) => {
                 info!(
                     "Seeded skills dir {} (seeded={}, skipped_existing={})",
-                    config.codex.skills_dir.display(),
+                    config.opencode.skills_dir.display(),
                     report.seeded_files.len(),
                     report.skipped_existing
                 );
@@ -220,31 +209,40 @@ async fn main() -> anyhow::Result<()> {
             Err(err) => {
                 warn!(
                     "Failed to seed skills dir {}: {err}",
-                    config.codex.skills_dir.display()
+                    config.opencode.skills_dir.display()
                 );
             }
         }
     } else {
         info!(
             "Using live mounted skills dir {} as source of truth (skipping startup re-seed)",
-            config.codex.skills_dir.display()
+            config.opencode.skills_dir.display()
         );
     }
-    if let Err(err) = ensure_skills_symlink(home_dir.as_deref(), &config.codex.skills_dir) {
+    if let Err(err) = ensure_skills_symlink(home_dir.as_deref(), &config.opencode.skills_dir) {
         warn!(
             "Failed to configure $HOME/.agents/skills symlink -> {}: {err}",
-            config.codex.skills_dir.display()
+            config.opencode.skills_dir.display()
+        );
+    }
+    if let Err(err) = sync_to_opencode_home(
+        &config.opencode.opencode_home,
+        &config.opencode.skills_dir,
+    ) {
+        warn!(
+            "Failed to sync OpenCode home skills symlink -> {}: {err}",
+            config.opencode.skills_dir.display()
         );
     }
     match migrate_legacy_skills_dirs(
-        &config.codex.codex_home,
+        &config.opencode.opencode_home,
         home_dir.as_deref(),
-        &config.codex.skills_dir,
+        &config.opencode.skills_dir,
     ) {
         Ok(report) if !report.removed_entries.is_empty() || !report.migrated_files.is_empty() => {
             info!(
                 "Migrated legacy skills into {} (migrated={}, skipped_existing={}, removed_legacy={})",
-                config.codex.skills_dir.display(),
+                config.opencode.skills_dir.display(),
                 report.migrated_files.len(),
                 report.skipped_existing,
                 report.removed_entries.len()
@@ -259,7 +257,7 @@ async fn main() -> anyhow::Result<()> {
     ensure_hf_cache_symlink(home_dir.as_deref(), &config.memory.hf_home);
     if let Err(err) = bootstrap_obsidian_vault(
         &config.memory.obsidian_vault_path,
-        Some(&config.codex.workdir),
+        Some(&config.opencode.workdir),
     ) {
         warn!(
             "Failed to bootstrap Obsidian vault at {}: {err}",
@@ -273,6 +271,13 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let state_store = StateStore::new(config.server.demo_mode);
+    state_store.set_opencode_metadata(
+        &config.opencode.provider,
+        &config.opencode.working_model,
+        &config.voice.realtime_model,
+        &config.opencode.interactive_effort,
+        &config.opencode.tool_choice,
+    );
     let initial_media_settings = load_media_playback_settings(
         &config.media.media_settings_file,
         MediaPlaybackSettings {
@@ -287,6 +292,12 @@ async fn main() -> anyhow::Result<()> {
         },
     );
     config.voice.pipeline_mode = initial_voice_settings.pipeline_mode;
+    if config.voice.pipeline_mode == VoicePipelineMode::Realtime
+        && !config.voice.is_realtime_configured()
+    {
+        warn!("Realtime voice mode disabled at startup because voice.realtime.api_key is empty; falling back to local mode");
+        config.voice.pipeline_mode = VoicePipelineMode::Local;
+    }
     let initial_dialogue_settings = load_dialogue_settings(
         &config.dialogue.dialogue_settings_file,
         DialogueRuntimeSettings::from_dialogue_config(&config.dialogue),
@@ -302,6 +313,17 @@ async fn main() -> anyhow::Result<()> {
         state_store.clone(),
         log_buffer,
     ));
+    let active_yaml_path = loaded_yaml_path
+        .or_else(|| {
+            env_map
+                .get("ENGRAM_CONFIG")
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("engram.yaml"));
+    http_server.set_yaml_config_path(Some(active_yaml_path)).await;
+    http_server.set_render_env_map(env_map.clone()).await;
     let media_client = Arc::new(MediaClient::new(&config.media)?);
 
     let ml: Arc<dyn MlBackend> = if config.ml_worker.mock_mode {
@@ -311,8 +333,8 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(HttpMlClient::new(&config.ml_worker, &config.voice)?)
     };
 
-    let codex = CodexRpcClient::new(config.codex.clone(), Some(state_store.clone()), None);
-    codex.set_extra_env(engram_core::yaml_config::collect_codex_child_env(&env_map));
+    let opencode = OpenCodeClient::new(config.opencode.clone(), Some(state_store.clone()), None);
+    opencode.set_extra_env(engram_core::yaml_config::collect_opencode_child_env(&env_map));
     let pulsar = PulsarBridge::new(
         config.station.clone(),
         state_store.clone(),
@@ -325,7 +347,7 @@ async fn main() -> anyhow::Result<()> {
         config.dialogue.clone(),
         state_store.clone(),
         Arc::clone(&ml),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         pulsar.clone(),
         http_server.clips(),
         Some(Arc::new(move |cmd| {
@@ -348,7 +370,7 @@ async fn main() -> anyhow::Result<()> {
     memory_store.initialize().await;
     let memory_consolidator = engram_core::memory_consolidator::MemoryConsolidator::new(
         Arc::clone(&memory_store),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         config.memory.consolidate_idle_sec,
         config.memory.consolidate_max_turns,
     )
@@ -423,7 +445,7 @@ async fn main() -> anyhow::Result<()> {
     let notif_for_tasks = Arc::clone(&notifications);
     let phone_for_tasks = Arc::clone(&phone_notifier);
     let task_manager = BackgroundTaskManager::new(
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         state_store.clone(),
         None,
     )
@@ -464,8 +486,8 @@ async fn main() -> anyhow::Result<()> {
     http_server
         .set_task_manager(Arc::clone(&task_manager))
         .await;
-    http_server.set_codex_client(Arc::clone(&codex)).await;
-    fsm.configure_skills_dir(config.codex.skills_dir.clone());
+    http_server.set_opencode_client(Arc::clone(&opencode)).await;
+    fsm.configure_skills_dir(config.opencode.skills_dir.clone());
 
     let notif_for_t3 = Arc::clone(&notifications);
     let phone_for_t3 = Arc::clone(&phone_notifier);
@@ -495,30 +517,6 @@ async fn main() -> anyhow::Result<()> {
     t3_watch.start().await;
     http_server.set_t3_watch(Arc::clone(&t3_watch)).await;
 
-    let codex_for_auth = Arc::clone(&codex);
-    let fsm_for_auth = Arc::clone(&fsm);
-    let codex_auth = CodexDeviceAuthManager::new(
-        config.codex.clone(),
-        Some(state_store.clone()),
-        Some(Arc::new(move || {
-            let cx = Arc::clone(&codex_for_auth);
-            let f = Arc::clone(&fsm_for_auth);
-            Box::pin(async move {
-                match cx.reconnect().await {
-                    Ok(true) if cx.is_authenticated() => {
-                        f.reset_voice_thread().await;
-                        f.spawn_warmup_voice_thread();
-                        true
-                    }
-                    _ => false,
-                }
-            })
-        })),
-        config.server.demo_mode,
-    );
-    http_server
-        .set_codex_auth_manager(Arc::clone(&codex_auth))
-        .await;
     http_server
         .set_media_client(Arc::clone(&media_client))
         .await;
@@ -528,10 +526,10 @@ async fn main() -> anyhow::Result<()> {
 
     http_server.start().await?;
     pulsar.start().await;
-    if let Err(err) = codex.start().await {
-        warn!("Codex App Server failed to start (running degraded): {err}");
+    if let Err(err) = opencode.start().await {
+        warn!("OpenCode Server failed to start (running degraded): {err}");
         state_store.set_service_health(
-            "codex-app-server",
+            "opencode-server",
             "offline",
             format!("Startup error: {err}"),
         );
@@ -635,9 +633,8 @@ async fn main() -> anyhow::Result<()> {
     let _ = probe_task.await;
     notifications.stop().await;
     task_manager.stop_all().await;
-    codex_auth.shutdown().await;
     pulsar.stop().await;
-    codex.stop().await;
+    opencode.stop().await;
     http_server.stop().await;
     info!("ENGRAM Core shutdown complete.");
     Ok(())

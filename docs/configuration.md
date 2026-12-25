@@ -78,13 +78,13 @@ make check-config
 
 ---
 
-## `voice` — Голосовой контур (Local и Codex Realtime)
+## `voice` — Голосовой контур (`local` и `realtime`)
 
 ### Общие настройки `voice`
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
-| `voice.pipeline_mode` | `VOICE_PIPELINE_MODE` | `"local"` | `local`, `codex_realtime` | `local` — локальный контур VAD → STT → Codex → TTS через `ml-worker`. `codex_realtime` — потоковое голосовое общение напрямую через WebRTC v3 (`codex app-server`). Переключается и в UI (`Система → Голос и Аудио`). |
+| `voice.pipeline_mode` | `VOICE_PIPELINE_MODE` | `"realtime"` (YAML/schema) / `"local"` (code fallback) | `local`, `realtime` | `local` — локальный контур VAD → STT → OpenCode (`qwen3.8-omni-flash`) → TTS через `ml-worker`. `realtime` — потоковое голосовое общение напрямую по WebSocket с `qwen3.8-omni-flash-realtime` (16 kHz PCM16 in / 24 kHz PCM16 out, делегирование действий через `ask_engram_agent` в OpenCode). Переключается и в UI (`Система → Голос и Аудио`). |
 | `voice.models_dir` | `ENGRAM_MODELS_DIR` | `"/var/lib/engram/models"` | string (path) | Каталог с локальными ML-моделями (VAD/STT/TTS/embeddings). |
 | `voice.settings_file` | `VOICE_SETTINGS_FILE` | `"/var/lib/engram/data/voice_settings.json"` | string (path) | Файл сохранения выбранного в UI `pipeline_mode`. |
 
@@ -111,27 +111,35 @@ make check-config
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
-| `voice.tts.engine` | `TTS_ENGINE` | `"silero"` | `silero`, `piper` | Движок локального синтеза речи. |
-| `voice.tts.speaker` | `TTS_SPEAKER` | `"baya"` | string | Имя голоса/спикера (для Silero, например `baya`, `xenia`, `aidar`). |
-| `voice.tts.sample_rate` | `TTS_SAMPLE_RATE` | `24000` | int `>= 8000` | Частота дискретизации синтезированного WAV (Гц). |
+| `voice.tts.engine` | `TTS_ENGINE` | `"supertonic"` | `supertonic`, `silero`, `piper` | Движок локального синтеза речи (по умолчанию `supertonic` — Supertonic 3 ONNX CPU, без PyTorch). |
+| `voice.tts.voice` | `TTS_VOICE` | `"F1"` | `M1–M5`, `F1–F5` | Пресет голоса для Supertonic 3 (приоритетнее `speaker` при `engine: "supertonic"`). |
+| `voice.tts.speaker` | `TTS_SPEAKER` | `"baya"` | string | Имя голоса/спикера (для `silero`/`piper` или fallback, если `voice` не задан). |
+| `voice.tts.sample_rate` | `TTS_SAMPLE_RATE` | `24000` | int `>= 8000` | Частота дискретизации синтезированного WAV (Гц; Supertonic 3 ресэмплируется с 44.1 кГц). |
+| `voice.tts.speed` | `TTS_SPEED` | `1.05` | float `0.7–2.0` | Скорость речи для Supertonic 3. |
+| `voice.tts.steps` | `TTS_SUPERTONIC_STEPS` | `5` | int `1–100` | Число шагов диффузии Supertonic 3 (`5` — быстрый CPU-баланс, `8–12` — выше качество). |
 | `voice.tts.num_threads` | `TTS_NUM_THREADS` | `null` | int `>= 1` или `null` | Число CPU-потоков для TTS (`null` = авто, `min(4, cpu_count)`). |
 | `voice.tts.streaming_single_http` | `TTS_STREAMING_SINGLE_HTTP` | `true` | bool | Стримить ответ по предложениям в рамках одного HTTP-соединения для снижения задержки первого слова. |
 
-### `voice.realtime` — Codex Realtime (WebRTC v3)
+### `voice.realtime` — Qwen 3.8 Omni Realtime (прямой WebSocket, без WebRTC/Opus)
+
+Использует `qwen3.8-omni-flash-realtime` поверх прямого WebSocket (16 kHz mono PCM16 на вход, 24 kHz mono PCM16 на выход, `semantic_vad`, отмена ответа через `response.cancel`) с единственным инструментом `ask_engram_agent`, перенаправляющим сложные запросы и вызовы MCP/скиллов в постоянную сессию OpenCode (`qwen3.8-omni-flash`).
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
-| `voice.realtime.voice` | `CODEX_REALTIME_VOICE` | `"marin"` | string | Имя голоса Realtime-сессии (список доступных возвращает `codex app-server`). |
-| `voice.realtime.fallback_local` | `CODEX_REALTIME_FALLBACK_LOCAL` | `true` | bool | При сбое WebRTC автоматически переключаться на локальный контур STT/TTS. |
-| `voice.realtime.idle_timeout_sec` | `CODEX_REALTIME_IDLE_TIMEOUT_SEC` | `600.0` | float `>= 1` | Время простоя, после которого неактивная WebRTC-сессия закрывается. |
-| `voice.realtime.input_gain` | `CODEX_REALTIME_INPUT_GAIN` | `3.0` | float `0.5–8.0` | Базовое усиление **микрофона** (сигнала со Станции в ChatGPT). На громкость ответа не влияет. Не-конечные значения сбрасываются на `3.0`. |
-| `voice.realtime.agc_max_gain` | `CODEX_REALTIME_AGC_MAX_GAIN` | `48.0` | float `1.0–64.0` | Потолок автоматической регулировки усиления (AGC) микрофона. Помогает слышать тихую речь издалека. |
-| `voice.realtime.noise_gate_peak` | `CODEX_REALTIME_NOISE_GATE_PEAK` | `55` | int `1–4000` | Порог пиковой амплитуды PCM16 для шумоподавления микрофона (значения `0` заменяются на `55`). |
-| `voice.realtime.output_gain` | `CODEX_REALTIME_OUTPUT_GAIN` | `3.5` | float `0.5–10.0` | **Громкость голоса ответа** Codex Realtime. Применяется в `OpusFrameDecoder` после декодирования через мягкий лимитер (`apply_soft_gain`: линейно до `0.85` шкалы, выше — плавное `tanh`-сжатие без жёсткого клиппинга). Сырой пик для детекции тишины считается **до** усиления. |
-| `voice.realtime.prompt` | `CODEX_REALTIME_PROMPT` | встроенный русский промпт | string | Системная инструкция для голосовой Realtime-сессии. Если пусто — используется встроенный шаблон. |
+| `voice.realtime.model` | `REALTIME_MODEL` | `"qwen3.8-omni-flash-realtime"` | string | Идентификатор голосовой Realtime-модели Alibaba Cloud Model Studio / DashScope. |
+| `voice.realtime.ws_url` | `REALTIME_WS_URL` | `""` (выводится как `wss://{workspace_id}.{region}.maas.aliyuncs.com/api-ws/v1/realtime`) | string (URL) | WebSocket endpoint Qwen 3.8 Omni Realtime. Если пусто — выводится автоматически из `opencode.workspace_id` и `opencode.region`. |
+| `voice.realtime.voice` | `REALTIME_VOICE` | `"Tina"` | string | Имя голоса Realtime-сессии (по умолчанию `Tina`). |
+| `voice.realtime.turn_detection` | `REALTIME_TURN_DETECTION` | `"semantic_vad"` | `semantic_vad`, `server_vad` | Режим детекции границ реплики на стороне Realtime WebSocket (по умолчанию `semantic_vad`). |
+| `voice.realtime.fallback_local` | `REALTIME_FALLBACK_LOCAL` | `true` | bool | При сбое WebSocket автоматически переключаться на локальный контур STT/TTS. |
+| `voice.realtime.idle_timeout_sec` | `REALTIME_IDLE_TIMEOUT_SEC` | `600.0` | float `>= 1` | Время простоя, после которого неактивная WebSocket-сессия закрывается. |
+| `voice.realtime.input_gain` | `REALTIME_INPUT_GAIN` | `3.0` | float `0.5–8.0` | Базовое усиление **микрофона** (16 kHz PCM16 со Станции в Realtime WebSocket). На громкость ответа не влияет. Не-конечные значения сбрасываются на `3.0`. |
+| `voice.realtime.agc_max_gain` | `REALTIME_AGC_MAX_GAIN` | `48.0` | float `1.0–64.0` | Потолок автоматической регулировки усиления (AGC) микрофона. Помогает слышать тихую речь издалека. |
+| `voice.realtime.noise_gate_peak` | `REALTIME_NOISE_GATE_PEAK` | `55` | int `1–4000` | Порог пиковой амплитуды PCM16 для шумоподавления микрофона (значения `0` заменяются на `55`). |
+| `voice.realtime.output_gain` | `REALTIME_OUTPUT_GAIN` | `3.5` | float `0.5–10.0` | **Громкость голоса ответа** в режиме `realtime`. Применяется напрямую к 24 kHz PCM16 потоку через мягкий лимитер (`apply_soft_gain`: линейно до `0.85` шкалы, выше — плавное `tanh`-сжатие без жёсткого клиппинга). Сырой пик для детекции тишины считается **до** усиления. |
+| `voice.realtime.prompt` | `REALTIME_PROMPT` | встроенный русский промпт | string | Системная инструкция для голосовой Realtime-сессии. Если пусто — используется встроенный шаблон. |
 
-> **Как сделать голос ChatGPT громче?**
-> Увеличьте именно `voice.realtime.output_gain` (например, до `4.0–6.0`, максимум `10.0`) и перезапустите `engram-core`. Параметр `loudness_leveling` (CamillaDSP) временно обходится только во время нативного дакинга Pulsar (`DuckingMode::PulsarNative`), но не при активном дакинге BrowserBridge/Cast.
+> **Как сделать голос ассистента громче?**
+> Увеличьте `voice.realtime.output_gain` (например, до `4.0–6.0`, максимум `10.0`) и перезапустите `engram-core`. Параметр `loudness_leveling` (CamillaDSP) временно обходится только во время нативного дакинга Pulsar (`DuckingMode::PulsarNative`), но не при активном дакинге BrowserBridge/Cast.
 
 ### `voice.ml_worker` — Python ML-воркер (`:8093`)
 
@@ -145,41 +153,47 @@ make check-config
 
 ---
 
-## `codex` — OpenAI Codex App Server и скиллы
+## `opencode` — OpenCode V2 (`opencode serve`), Qwen 3.8 Omni и скиллы
+
+`engram-core` общается с `opencode serve` по HTTP REST + SSE (`127.0.0.1:4096`). В генерируемый `opencode.json` подставляется ключ через `{env:OPENCODE_PROVIDER_API_KEY}`, регистрируются MCP-серверы `engram-media-mcp`, `engram-tasks-mcp`, `engram-memory-mcp` (`mcp.servers.*`), а для чата, инструментов, делегирования и задач используется `qwen3.8-omni-flash` через `/compatible-mode/v1/chat/completions` (`stream: true`, `reasoning_effort: "low"`, `tool_choice: "auto"`; вариант `-notools` без `tool_choice` используется для фоновой консолидации памяти). Статус и перезагрузка доступны через `/api/opencode/status`, `/api/opencode/reload`, `/api/opencode/reload-status`.
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
-| `codex.transport` | `CODEX_TRANSPORT` | `"stdio"` | `stdio`, `ws` | Транспорт до `codex app-server`: локальный подпроцесс (`stdio`) или WebSocket (`ws`). |
-| `codex.bin` | `CODEX_BIN` | `"codex"` | string | Путь или имя исполняемого файла Codex CLI. |
-| `codex.workdir` | `CODEX_WORKDIR` | `"/workspace"` | string (path) | Рабочая директория агента Codex. |
-| `codex.home` | `CODEX_HOME` | `"/var/lib/engram/codex"` | string (path) | Каталог состояния и авторизации `codex login`. |
-| `codex.skills_host_dir` | — (CLI/Compose) | `"./data/skills"` | string (path) | Хостовый каталог персональных скиллов (сидируется из `./core/skills`, не попадает в git). |
-| `codex.skills_dir` | `ENGRAM_SKILLS_DIR` | `"/var/lib/engram/skills"` | string (path) | Путь к каталогу скиллов, который читает `engram-core` в рантайме. |
-| `codex.ws_url` | `CODEX_WS_URL` | `""` | string (URL) | WebSocket URL при `transport: "ws"`. |
-| `codex.ws_bearer_token` | `CODEX_WS_BEARER_TOKEN` | `""` | string (secret) | Bearer-токен для WebSocket-подключения к `codex app-server`. |
-| `codex.working_model` | `CODEX_WORKING_MODEL` | `"gpt-6.3-astra"` | string | Основная агентская модель Codex (треды, инструменты, локальный голос и делегирование из Realtime). |
-| `codex.voice_model` | `CODEX_VOICE_MODEL` | — | string (deprecated) | Устаревший алиас; используется только как fallback, если не задан `working_model`. |
-| `codex.voice_service_tier` | `CODEX_VOICE_SERVICE_TIER` | `""` | string | Необязательный service tier для голосовых запросов (например, `"fast"`). |
-| `codex.interactive_effort` | `CODEX_INTERACTIVE_EFFORT` | `"low"` | `low`, `medium`, `high` | Уровень reasoning effort для интерактивных голосовых ответов (ниже = быстрее первый ответ). |
-| `codex.reasoning_summary` | `CODEX_REASONING_SUMMARY` | `"concise"` | `none`, `concise`, `auto`, `detailed` | Формат сводки рассуждений, отображаемой в веб-консоли. |
-| `codex.approval_policy` | `CODEX_APPROVAL_POLICY` | `"never"` | `never`, `on-request`, `untrusted` | Политика подтверждения действий/команд со стороны Codex. |
-| `codex.sandbox_mode` | `CODEX_SANDBOX_MODE` | `"danger-full-access"` | `danger-full-access`, `workspace-write`, `read-only` | Режим песочницы инструментов Codex. |
-| `codex.tool_progress_feedback_sec` | `CODEX_TOOL_PROGRESS_SEC` | `3.0` | float `>= 0` | Задержка (с) перед голосовой/UI-индикацией прогресса, если инструмент выполняется долго. |
-| `codex.approval_timeout_sec` | `CODEX_APPROVAL_TIMEOUT_SEC` | `30.0` | float `>= 1` | Таймаут ожидания подтверждения tool-call внутри клиента Codex. |
-| `codex.mock_mode` | `ENGRAM_CODEX_MOCK` | `false` | bool | Включает mock-режим Codex без реального вызова `codex app-server`. |
-| `codex.playwright_cli_enabled` | `PLAYWRIGHT_CLI_ENABLED` | `true` | bool | Разрешает агенту автоматизацию общего браузера через `playwright-cli`. |
+| `opencode.transport` | `OPENCODE_TRANSPORT` | `"managed"` | `managed`, `http` | Режим работы с `opencode serve`: `managed` — `engram-core` сам запускает и перезапускает процесс; `http` — подключение к внешнему серверу по `opencode.server_url`. |
+| `opencode.bin` | `OPENCODE_BIN` | `"opencode"` | string | Путь или имя исполняемого файла OpenCode CLI (`opencode serve`). |
+| `opencode.port` | `OPENCODE_PORT` | `4096` | int `1–65535` | Локальный порт `opencode serve` в режиме `managed`. |
+| `opencode.server_url` | `OPENCODE_SERVER_URL` | `""` | string (URL) | Адрес HTTP REST + SSE сервера `opencode serve`. Если пусто — в режиме `managed` используется `http://127.0.0.1:<opencode.port>`. |
+| `opencode.server_password` | `OPENCODE_SERVER_PASSWORD` (fallback `OPENCODE_PASSWORD`) | `""` | string (secret) | Пароль авторизации для `opencode serve`. Если пусто — в режиме `managed` генерируется автоматически при запуске. |
+| `opencode.workdir` | `OPENCODE_WORKDIR` | `"/workspace"` | string (path) | Рабочая директория агента OpenCode. |
+| `opencode.home` | `OPENCODE_HOME` | `"/var/lib/engram/opencode"` | string (path) | Каталог состояния и конфигурации OpenCode (том `opencode_home`, генерируемый `opencode.json`). |
+| `opencode.skills_host_dir` | — (CLI/Compose) | `"./data/skills"` | string (path) | Хостовый каталог персональных скиллов (сидируется из `./core/skills`, не попадает в git). |
+| `opencode.skills_dir` | `ENGRAM_SKILLS_DIR` | `"/var/lib/engram/skills"` | string (path) | Путь к каталогу скиллов в рантайме (линкуется в `<opencode.home>/config/opencode/skills` и `$HOME/.agents/skills`). |
+| `opencode.provider` | `OPENCODE_PROVIDER` | `"qwen"` | string | Идентификатор LLM-провайдера в генерируемом `opencode.json`. |
+| `opencode.api_key` | `OPENCODE_API_KEY` / `OPENCODE_PROVIDER_API_KEY` / `DASHSCOPE_API_KEY` | `""` | string (secret) | API-ключ Alibaba Cloud Model Studio / DashScope. Инжектируется в `opencode.json` как `{env:OPENCODE_PROVIDER_API_KEY}` (без OAuth device-code login). |
+| `opencode.region` | `OPENCODE_REGION` | `"ap-southeast-1"` | string | Регион Alibaba Cloud Model Studio (например, `ap-southeast-1`, `cn-beijing`, `us-east-1`), используется вместе с `workspace_id` для автовывода `base_url` и `voice.realtime.ws_url`. |
+| `opencode.workspace_id` | `OPENCODE_WORKSPACE_ID` | `""` | string | Идентификатор workspace в Alibaba Cloud Model Studio. Требуется для автоматического вывода `opencode.base_url` и `voice.realtime.ws_url` из `opencode.region` (если URL не заданы явно). |
+| `opencode.base_url` | `OPENCODE_BASE_URL` | `""` | string (URL) | OpenAI-совместимый HTTP endpoint провайдера Alibaba Cloud Model Studio (например, `https://{workspace_id}.{region}.maas.aliyuncs.com/compatible-mode/v1`). Если пусто — выводится из `opencode.workspace_id` и `opencode.region`. (Для адреса локального `opencode serve` используйте `opencode.server_url`.) |
+| `opencode.working_model` | `OPENCODE_WORKING_MODEL` | `"qwen3.8-omni-flash"` | string | Основная агентская модель OpenCode (чат, инструменты, локальный голос, фоновые задачи и делегирование из `realtime`). |
+| `opencode.interactive_effort` | `OPENCODE_INTERACTIVE_EFFORT` | `"low"` | `low`, `medium`, `high` | Уровень `reasoning_effort` для интерактивных ответов (по умолчанию `"low"` для минимальной задержки). |
+| `opencode.tool_choice` | `OPENCODE_TOOL_CHOICE` | `"auto"` | string (`auto`, `required`, `none`) | Режим выбора MCP и встроенных инструментов моделью (по умолчанию `"auto"`). |
+| `opencode.reasoning_summary` | `OPENCODE_REASONING_SUMMARY` | `"concise"` | `none`, `concise`, `auto`, `detailed` | Формат краткого резюме рассуждений агента. |
+| `opencode.permission_mode` | `OPENCODE_PERMISSION_MODE` | `"allow"` | `allow`, `ask`, `read-only` | Политика выполнения инструментов/команд OpenCode (`allow` — без подтверждения, `ask` — запрашивать подтверждение, `read-only` — только чтение). |
+| `opencode.tool_progress_feedback_sec` | `OPENCODE_TOOL_PROGRESS_SEC` | `3.0` | float `>= 0` | Задержка (с) перед голосовой/UI-индикацией прогресса, если инструмент выполняется долго. |
+| `opencode.approval_timeout_sec` | `OPENCODE_APPROVAL_TIMEOUT_SEC` | `30.0` | float `>= 1` | Таймаут ожидания подтверждения tool-call внутри клиента OpenCode. |
+| `opencode.mock_mode` | `ENGRAM_OPENCODE_MOCK` | `false` | bool | Включает mock-режим OpenCode без реального вызова `opencode serve`. |
+| `opencode.playwright_cli_enabled` | `PLAYWRIGHT_CLI_ENABLED` | `true` | bool | Разрешает агенту автоматизацию общего браузера через `playwright-cli`. |
 
-### `codex.voice_thread` — Обслуживание голосового треда
+### `opencode.voice_thread` — Обслуживание голосовой сессии
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
-| `codex.voice_thread.compact_tokens` | `CODEX_VOICE_THREAD_COMPACT_TOKENS` | `35000` | int `>= 0` | Порог токенов для компактного сжатия истории голосового треда. |
-| `codex.voice_thread.compact_turns` | `CODEX_VOICE_THREAD_COMPACT_TURNS` | `12` | int `>= 0` | Порог числа ходов для компактного сжатия треда. |
-| `codex.voice_thread.rotate_max_tokens` | `CODEX_VOICE_THREAD_ROTATE_MAX_TOKENS` | `75000` | int `>= 0` | Порог токенов, после которого создаётся новый голосовой тред (с сохранением памяти в Obsidian/Qdrant). |
-| `codex.voice_thread.rotate_max_turns` | `CODEX_VOICE_THREAD_ROTATE_MAX_TURNS` | `35` | int `>= 0` | Максимальное число ходов в одном голосовом треде до ротации. |
-| `codex.voice_thread.rotate_max_age_hours` | `CODEX_VOICE_THREAD_ROTATE_MAX_AGE_HOURS` | `24` | int `>= 0` | Максимальный возраст голосового треда (часы) до ротации. |
-| `codex.voice_thread.maintenance_idle_sec` | `CODEX_VOICE_THREAD_MAINTENANCE_IDLE_SEC` | `15.0` | float `0–600` | Пауза простоя после ответа перед запуском compaction/ротации, чтобы не тормозить диалог. |
-| `codex.voice_thread.file` | `CODEX_VOICE_THREAD_FILE` | `"/var/lib/engram/data/voice_thread.json"` | string (path) | Файл хранения текущего `voice_thread_id` (также поддерживается legacy `VOICE_THREAD_FILE`). |
+| `opencode.voice_thread.compact_tokens` | `OPENCODE_VOICE_THREAD_COMPACT_TOKENS` | `35000` | int `>= 0` | Порог токенов для компактного сжатия истории голосовой сессии. |
+| `opencode.voice_thread.compact_turns` | `OPENCODE_VOICE_THREAD_COMPACT_TURNS` | `12` | int `>= 0` | Порог числа ходов для компактного сжатия сессии. |
+| `opencode.voice_thread.rotate_max_tokens` | `OPENCODE_VOICE_THREAD_ROTATE_MAX_TOKENS` | `75000` | int `>= 0` | Порог токенов, после которого создаётся новая голосовая сессия (с сохранением памяти в Obsidian/Qdrant). |
+| `opencode.voice_thread.rotate_max_turns` | `OPENCODE_VOICE_THREAD_ROTATE_MAX_TURNS` | `35` | int `>= 0` | Максимальное число ходов в одной голосовой сессии до ротации. |
+| `opencode.voice_thread.rotate_max_age_hours` | `OPENCODE_VOICE_THREAD_ROTATE_MAX_AGE_HOURS` | `24` | int `>= 0` | Максимальный возраст голосовой сессии (часы) до ротации. |
+| `opencode.voice_thread.maintenance_idle_sec` | `OPENCODE_VOICE_THREAD_MAINTENANCE_IDLE_SEC` | `15.0` | float `0–600` | Пауза простоя после ответа перед запуском compaction/ротации, чтобы не тормозить диалог. |
+| `opencode.voice_thread.file` | `OPENCODE_VOICE_THREAD_FILE` | `"/var/lib/engram/data/voice_thread.json"` | string (path) | Файл хранения идентификатора текущей постоянной голосовой сессии OpenCode. |
 
 ---
 
@@ -288,7 +302,7 @@ make check-config
 
 | Ключ YAML | По умолчанию | Допустимые значения | Описание и логика |
 | --- | --- | --- | --- |
-| `deployment.mode` | `"hybrid"` | `hybrid`, `docker` | `hybrid` — `engram-core` и `codex` работают на хосте, инфраструктура в Docker. `docker` — полный стек в Docker Compose. |
+| `deployment.mode` | `"hybrid"` | `hybrid`, `docker` | `hybrid` — `engram-core` и `opencode serve` работают на хосте, инфраструктура в Docker. `docker` — полный стек в Docker Compose. |
 | `deployment.services.core` | `"host"` | `host`, `docker` | Где запускается `engram-core`. |
 | `deployment.services.browser` | `"host"` | `host`, `docker` | Где запускается общий браузер / `browser-audio-bridge`. |
 | `deployment.services.ml_worker` | `"docker"` | `host`, `docker` | Где запускается `ml-worker`. |

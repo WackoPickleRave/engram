@@ -20,7 +20,7 @@ pub struct YamlConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice: Option<VoiceYaml>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub codex: Option<CodexYaml>,
+    pub opencode: Option<OpenCodeYaml>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialogue: Option<DialogueYaml>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -196,24 +196,72 @@ pub struct SttYaml {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct TtsChunkerYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_first_chars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_first_words: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_next_chars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clause_split_chars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_message_max_chars: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TtsSilenceTrimYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead_pad_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trail_pad_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fade_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct TtsYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub num_threads: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub streaming_single_http: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalization: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunker: Option<TtsChunkerYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silence_trim: Option<TtsSilenceTrimYaml>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RealtimeYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub voice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_detection: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback_local: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,11 +295,17 @@ pub struct MlWorkerYaml {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct CodexYaml {
+pub struct OpenCodeYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_password: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -261,21 +315,25 @@ pub struct CodexYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ws_url: Option<String>,
+    pub provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ws_bearer_token: Option<String>,
-    #[serde(alias = "voice_model", skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub working_model: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub voice_service_tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interactive_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_summary: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub approval_policy: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sandbox_mode: Option<String>,
+    pub permission_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_progress_feedback_sec: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -285,12 +343,12 @@ pub struct CodexYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub playwright_cli_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub voice_thread: Option<CodexVoiceThreadYaml>,
+    pub voice_thread: Option<OpenCodeVoiceThreadYaml>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct CodexVoiceThreadYaml {
+pub struct OpenCodeVoiceThreadYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -542,6 +600,16 @@ impl YamlConfig {
         if raw.trim().is_empty() {
             return Ok(Self::default());
         }
+        if let Ok(serde_yaml::Value::Mapping(map)) = serde_yaml::from_str::<serde_yaml::Value>(raw)
+        {
+            if map.contains_key(serde_yaml::Value::String("codex".to_string())) {
+                anyhow::bail!(
+                    "Unmigrated engram.yaml: top-level 'codex:' section is no longer supported. \
+                     Run './engram configure' or rename 'codex:' to 'opencode:' and update your \
+                     provider/model settings (see engram.example.yaml)."
+                );
+            }
+        }
         serde_yaml::from_str(raw).map_err(|err| anyhow::anyhow!("Invalid engram.yaml: {err}"))
     }
 
@@ -628,20 +696,49 @@ impl YamlConfig {
             }
             if let Some(tts) = &voice.tts {
                 put_str(&mut map, "TTS_ENGINE", &tts.engine);
+                put_str(&mut map, "TTS_VOICE", &tts.voice);
                 put_str(&mut map, "TTS_SPEAKER", &tts.speaker);
                 put_display(&mut map, "TTS_SAMPLE_RATE", &tts.sample_rate);
+                put_display(&mut map, "TTS_SPEED", &tts.speed);
+                put_display(&mut map, "TTS_SUPERTONIC_STEPS", &tts.steps);
                 put_display(&mut map, "TTS_NUM_THREADS", &tts.num_threads);
                 put_bool(&mut map, "TTS_STREAMING_SINGLE_HTTP", &tts.streaming_single_http);
+                put_str(&mut map, "TTS_NORMALIZATION", &tts.normalization);
+                if let Some(ch) = &tts.chunker {
+                    put_display(&mut map, "TTS_CHUNKER_MIN_FIRST_CHARS", &ch.min_first_chars);
+                    put_display(&mut map, "TTS_CHUNKER_MIN_FIRST_WORDS", &ch.min_first_words);
+                    put_display(&mut map, "TTS_CHUNKER_MIN_NEXT_CHARS", &ch.min_next_chars);
+                    put_display(
+                        &mut map,
+                        "TTS_CHUNKER_CLAUSE_SPLIT_CHARS",
+                        &ch.clause_split_chars,
+                    );
+                    put_display(
+                        &mut map,
+                        "TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS",
+                        &ch.short_message_max_chars,
+                    );
+                }
+                if let Some(st) = &tts.silence_trim {
+                    put_display(&mut map, "TTS_SILENCE_THRESHOLD", &st.threshold);
+                    put_display(&mut map, "TTS_SILENCE_LEAD_PAD_MS", &st.lead_pad_ms);
+                    put_display(&mut map, "TTS_SILENCE_TRAIL_PAD_MS", &st.trail_pad_ms);
+                    put_display(&mut map, "TTS_SILENCE_FADE_MS", &st.fade_ms);
+                }
             }
             if let Some(rt) = &voice.realtime {
-                put_str(&mut map, "CODEX_REALTIME_VOICE", &rt.voice);
-                put_bool(&mut map, "CODEX_REALTIME_FALLBACK_LOCAL", &rt.fallback_local);
-                put_display(&mut map, "CODEX_REALTIME_IDLE_TIMEOUT_SEC", &rt.idle_timeout_sec);
-                put_display(&mut map, "CODEX_REALTIME_INPUT_GAIN", &rt.input_gain);
-                put_display(&mut map, "CODEX_REALTIME_AGC_MAX_GAIN", &rt.agc_max_gain);
-                put_display(&mut map, "CODEX_REALTIME_NOISE_GATE_PEAK", &rt.noise_gate_peak);
-                put_display(&mut map, "CODEX_REALTIME_OUTPUT_GAIN", &rt.output_gain);
-                put_str(&mut map, "CODEX_REALTIME_PROMPT", &rt.prompt);
+                put_str(&mut map, "REALTIME_API_KEY", &rt.api_key);
+                put_str(&mut map, "REALTIME_MODEL", &rt.model);
+                put_str(&mut map, "REALTIME_WS_URL", &rt.ws_url);
+                put_str(&mut map, "REALTIME_VOICE", &rt.voice);
+                put_str(&mut map, "REALTIME_TURN_DETECTION", &rt.turn_detection);
+                put_bool(&mut map, "REALTIME_FALLBACK_LOCAL", &rt.fallback_local);
+                put_display(&mut map, "REALTIME_IDLE_TIMEOUT_SEC", &rt.idle_timeout_sec);
+                put_display(&mut map, "REALTIME_INPUT_GAIN", &rt.input_gain);
+                put_display(&mut map, "REALTIME_AGC_MAX_GAIN", &rt.agc_max_gain);
+                put_display(&mut map, "REALTIME_NOISE_GATE_PEAK", &rt.noise_gate_peak);
+                put_display(&mut map, "REALTIME_OUTPUT_GAIN", &rt.output_gain);
+                put_str(&mut map, "REALTIME_PROMPT", &rt.prompt);
             }
             if let Some(ml) = &voice.ml_worker {
                 put_str(&mut map, "ML_WORKER_URL", &ml.url);
@@ -652,40 +749,69 @@ impl YamlConfig {
             }
         }
 
-        if let Some(codex) = &self.codex {
-            put_str(&mut map, "CODEX_TRANSPORT", &codex.transport);
-            put_str(&mut map, "CODEX_BIN", &codex.bin);
-            put_str(&mut map, "CODEX_WORKDIR", &codex.workdir);
-            put_str(&mut map, "CODEX_HOME", &codex.home);
-            put_str(&mut map, "ENGRAM_SKILLS_DIR", &codex.skills_dir);
-            put_str(&mut map, "CODEX_WS_URL", &codex.ws_url);
-            put_str(&mut map, "CODEX_WS_BEARER_TOKEN", &codex.ws_bearer_token);
-            put_str(&mut map, "CODEX_WORKING_MODEL", &codex.working_model);
-            put_str(&mut map, "CODEX_VOICE_SERVICE_TIER", &codex.voice_service_tier);
-            put_str(&mut map, "CODEX_INTERACTIVE_EFFORT", &codex.interactive_effort);
-            put_str(&mut map, "CODEX_REASONING_SUMMARY", &codex.reasoning_summary);
-            put_str(&mut map, "CODEX_APPROVAL_POLICY", &codex.approval_policy);
-            put_str(&mut map, "CODEX_SANDBOX_MODE", &codex.sandbox_mode);
-            put_display(&mut map, "CODEX_TOOL_PROGRESS_SEC", &codex.tool_progress_feedback_sec);
-            put_display(&mut map, "CODEX_APPROVAL_TIMEOUT_SEC", &codex.approval_timeout_sec);
-            put_bool(&mut map, "ENGRAM_CODEX_MOCK", &codex.mock_mode);
-            put_bool(&mut map, "PLAYWRIGHT_CLI_ENABLED", &codex.playwright_cli_enabled);
-            if let Some(vt) = &codex.voice_thread {
-                put_display(&mut map, "CODEX_VOICE_THREAD_COMPACT_TOKENS", &vt.compact_tokens);
-                put_display(&mut map, "CODEX_VOICE_THREAD_COMPACT_TURNS", &vt.compact_turns);
-                put_display(&mut map, "CODEX_VOICE_THREAD_ROTATE_MAX_TOKENS", &vt.rotate_max_tokens);
-                put_display(&mut map, "CODEX_VOICE_THREAD_ROTATE_MAX_TURNS", &vt.rotate_max_turns);
+        if let Some(oc) = &self.opencode {
+            put_str(&mut map, "OPENCODE_TRANSPORT", &oc.transport);
+            put_str(&mut map, "OPENCODE_BIN", &oc.bin);
+            put_display(&mut map, "OPENCODE_PORT", &oc.port);
+            put_str(&mut map, "OPENCODE_SERVER_URL", &oc.server_url);
+            put_str(&mut map, "OPENCODE_SERVER_PASSWORD", &oc.server_password);
+            put_str(&mut map, "OPENCODE_WORKDIR", &oc.workdir);
+            put_str(&mut map, "OPENCODE_HOME", &oc.home);
+            put_str(&mut map, "ENGRAM_SKILLS_DIR", &oc.skills_dir);
+            put_str(&mut map, "OPENCODE_PROVIDER", &oc.provider);
+            put_str(&mut map, "OPENCODE_API_KEY", &oc.api_key);
+            put_str(&mut map, "OPENCODE_REGION", &oc.region);
+            put_str(&mut map, "OPENCODE_WORKSPACE_ID", &oc.workspace_id);
+            put_str(&mut map, "OPENCODE_BASE_URL", &oc.base_url);
+            put_str(&mut map, "OPENCODE_WORKING_MODEL", &oc.working_model);
+            put_str(&mut map, "OPENCODE_INTERACTIVE_EFFORT", &oc.interactive_effort);
+            put_str(&mut map, "OPENCODE_TOOL_CHOICE", &oc.tool_choice);
+            put_str(&mut map, "OPENCODE_REASONING_SUMMARY", &oc.reasoning_summary);
+            put_str(&mut map, "OPENCODE_PERMISSION_MODE", &oc.permission_mode);
+            put_display(
+                &mut map,
+                "OPENCODE_TOOL_PROGRESS_SEC",
+                &oc.tool_progress_feedback_sec,
+            );
+            put_display(
+                &mut map,
+                "OPENCODE_APPROVAL_TIMEOUT_SEC",
+                &oc.approval_timeout_sec,
+            );
+            put_bool(&mut map, "ENGRAM_OPENCODE_MOCK", &oc.mock_mode);
+            put_bool(&mut map, "PLAYWRIGHT_CLI_ENABLED", &oc.playwright_cli_enabled);
+            if let Some(vt) = &oc.voice_thread {
                 put_display(
                     &mut map,
-                    "CODEX_VOICE_THREAD_ROTATE_MAX_AGE_HOURS",
+                    "OPENCODE_VOICE_THREAD_COMPACT_TOKENS",
+                    &vt.compact_tokens,
+                );
+                put_display(
+                    &mut map,
+                    "OPENCODE_VOICE_THREAD_COMPACT_TURNS",
+                    &vt.compact_turns,
+                );
+                put_display(
+                    &mut map,
+                    "OPENCODE_VOICE_THREAD_ROTATE_MAX_TOKENS",
+                    &vt.rotate_max_tokens,
+                );
+                put_display(
+                    &mut map,
+                    "OPENCODE_VOICE_THREAD_ROTATE_MAX_TURNS",
+                    &vt.rotate_max_turns,
+                );
+                put_display(
+                    &mut map,
+                    "OPENCODE_VOICE_THREAD_ROTATE_MAX_AGE_HOURS",
                     &vt.rotate_max_age_hours,
                 );
                 put_display(
                     &mut map,
-                    "CODEX_VOICE_THREAD_MAINTENANCE_IDLE_SEC",
+                    "OPENCODE_VOICE_THREAD_MAINTENANCE_IDLE_SEC",
                     &vt.maintenance_idle_sec,
                 );
-                put_str(&mut map, "CODEX_VOICE_THREAD_FILE", &vt.file);
+                put_str(&mut map, "OPENCODE_VOICE_THREAD_FILE", &vt.file);
             }
         }
 
@@ -823,7 +949,22 @@ pub fn build_merged_env_map(
         }
     }
 
-    // 3. Explicit OS environment overrides (skip ENGRAM_DEFAULT_* and empty placeholders)
+    // 3. Explicit OS environment overrides (skip ENGRAM_DEFAULT_* and empty placeholders).
+    // Clear lower-precedence YAML/default aliases whenever OS env sets any key in the group.
+    const ALIAS_GROUPS: &[&[&str]] = &[
+        &["OPENCODE_API_KEY", "OPENCODE_PROVIDER_API_KEY", "DASHSCOPE_API_KEY"],
+        &["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"],
+    ];
+    for group in ALIAS_GROUPS {
+        let os_overrides_group = group
+            .iter()
+            .any(|key| os_env.get(*key).is_some_and(|v| !v.trim().is_empty()));
+        if os_overrides_group {
+            for key in *group {
+                merged.remove(*key);
+            }
+        }
+    }
     for (k, v) in os_env {
         if k.starts_with("ENGRAM_DEFAULT_") {
             continue;
@@ -867,9 +1008,9 @@ pub fn build_merged_env_map(
     Ok((merged, loaded_yaml_path))
 }
 
-/// Keys forwarded to child processes spawned by `engram-core` (`codex app-server`, MCP servers,
+/// Keys forwarded to child processes spawned by `engram-core` (`opencode serve`, MCP servers,
 /// `engram-t3`) so secrets and settings defined only in `engram.yaml` are available.
-pub const CODEX_CHILD_ENV_KEYS: &[&str] = &[
+pub const OPENCODE_CHILD_ENV_KEYS: &[&str] = &[
     "ENGRAM_CORE_INTERNAL_URL",
     "ENGRAM_ADMIN_TOKEN",
     "MUSIC_ASSISTANT_URL",
@@ -899,9 +1040,9 @@ pub const CODEX_CHILD_ENV_KEYS: &[&str] = &[
     "T3_BRIDGE_REQUEST_TIMEOUT_MS",
 ];
 
-pub fn collect_codex_child_env(merged: &HashMap<String, String>) -> HashMap<String, String> {
+pub fn collect_opencode_child_env(merged: &HashMap<String, String>) -> HashMap<String, String> {
     let mut child = HashMap::new();
-    for key in CODEX_CHILD_ENV_KEYS {
+    for key in OPENCODE_CHILD_ENV_KEYS {
         if let Some(val) = merged.get(*key) {
             if !val.trim().is_empty() {
                 child.insert((*key).to_string(), val.clone());
@@ -909,6 +1050,346 @@ pub fn collect_codex_child_env(merged: &HashMap<String, String>) -> HashMap<Stri
         }
     }
     child
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct YamlCredentialsPatch {
+    pub opencode_api_key: Option<String>,
+    pub alibaba_api_key: Option<String>,
+    pub workspace_id: Option<String>,
+}
+
+fn line_indent(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ').count()
+}
+
+fn is_blank_or_comment(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.starts_with('#')
+}
+
+fn matches_yaml_key(trimmed: &str, key: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix(key) else {
+        return false;
+    };
+    let Some(after_colon) = rest.strip_prefix(':') else {
+        return false;
+    };
+    after_colon.is_empty()
+        || after_colon.starts_with(' ')
+        || after_colon.starts_with('\t')
+        || after_colon.starts_with('#')
+}
+
+fn section_end(lines: &[String], header_idx: usize, header_indent: usize, limit: usize) -> usize {
+    for (idx, line) in lines.iter().enumerate().take(limit).skip(header_idx + 1) {
+        if !is_blank_or_comment(line) && line_indent(line) <= header_indent {
+            return idx;
+        }
+    }
+    limit
+}
+
+fn last_content_line_in_range(lines: &[String], start: usize, end: usize) -> Option<usize> {
+    (start..end).rev().find(|&i| !is_blank_or_comment(&lines[i]))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct YamlVoiceLocalPatch {
+    pub vad_threshold: Option<f64>,
+    pub vad_min_speech_ms: Option<u32>,
+    pub vad_silence_end_ms: Option<u32>,
+    pub vad_no_speech_timeout_sec: Option<f64>,
+    pub vad_max_utterance_sec: Option<f64>,
+    pub stt_engine: Option<String>,
+    pub stt_model: Option<String>,
+    pub stt_quantization: Option<String>,
+    pub tts_engine: Option<String>,
+    pub tts_voice: Option<String>,
+    pub tts_speaker: Option<String>,
+    pub tts_speed: Option<f64>,
+    pub tts_steps: Option<u32>,
+    pub tts_sample_rate: Option<u32>,
+    pub tts_normalization: Option<String>,
+    pub tts_chunker_min_first_chars: Option<usize>,
+    pub tts_chunker_min_first_words: Option<usize>,
+    pub tts_chunker_min_next_chars: Option<usize>,
+    pub tts_chunker_clause_split_chars: Option<usize>,
+    pub tts_chunker_short_message_max_chars: Option<usize>,
+    pub tts_silence_threshold: Option<f64>,
+    pub tts_silence_lead_pad_ms: Option<u32>,
+    pub tts_silence_trail_pad_ms: Option<u32>,
+    pub tts_silence_fade_ms: Option<u32>,
+}
+
+fn format_yaml_f64(v: f64) -> String {
+    let rounded = (v * 10_000.0).round() / 10_000.0;
+    if rounded.fract() == 0.0 {
+        format!("{rounded:.1}")
+    } else {
+        format!("{rounded:.4}").trim_end_matches('0').to_string()
+    }
+}
+
+// shortcut: line-based YAML section updater assumes standard 2-space block mappings; upgrade to a CST YAML editor if flow-style sections need in-place editing
+fn upsert_yaml_raw(lines: &mut Vec<String>, path: &[&str], rendered: &str) {
+    let mut range_start = 0usize;
+    let mut range_end = lines.len();
+    let mut parent_indent: Option<usize> = None;
+
+    for (depth, &seg) in path.iter().enumerate() {
+        let is_leaf = depth + 1 == path.len();
+        let child_indent = match parent_indent {
+            None => 0usize,
+            Some(p_ind) => (range_start..range_end)
+                .find(|&i| !is_blank_or_comment(&lines[i]) && line_indent(&lines[i]) > p_ind)
+                .map(|i| line_indent(&lines[i]))
+                .unwrap_or(p_ind + 2),
+        };
+
+        let found = (range_start..range_end).find(|&i| {
+            !is_blank_or_comment(&lines[i])
+                && line_indent(&lines[i]) == child_indent
+                && matches_yaml_key(lines[i][child_indent..].trim_end(), seg)
+        });
+
+        if let Some(idx) = found {
+            if is_leaf {
+                lines[idx] = format!("{}{}: {}", " ".repeat(child_indent), seg, rendered);
+                return;
+            }
+            // Normalize inline empty map/null header (e.g. `realtime: {}`) so children can be nested.
+            let after_colon = lines[idx][child_indent + seg.len() + 1..].trim();
+            let before_comment = after_colon.split('#').next().unwrap_or("").trim();
+            if matches!(before_comment, "{}" | "null" | "~") {
+                lines[idx] = format!("{}{}:", " ".repeat(child_indent), seg);
+            }
+            range_end = section_end(lines, idx, child_indent, range_end);
+            range_start = idx + 1;
+            parent_indent = Some(child_indent);
+        } else {
+            let insert_at = last_content_line_in_range(lines, range_start, range_end)
+                .map(|i| i + 1)
+                .unwrap_or(range_start);
+            let mut new_lines = Vec::new();
+            if depth == 0 && insert_at > 0 && !lines[insert_at - 1].trim().is_empty() {
+                new_lines.push(String::new());
+            }
+            let mut ind = child_indent;
+            for (offset, &rem) in path[depth..].iter().enumerate() {
+                if offset + 1 == path[depth..].len() {
+                    new_lines.push(format!("{}{}: {}", " ".repeat(ind), rem, rendered));
+                } else {
+                    new_lines.push(format!("{}{}:", " ".repeat(ind), rem));
+                    ind += 2;
+                }
+            }
+            lines.splice(insert_at..insert_at, new_lines);
+            return;
+        }
+    }
+}
+
+fn upsert_yaml_scalar(lines: &mut Vec<String>, path: &[&str], value: &str) {
+    let quoted = serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string());
+    upsert_yaml_raw(lines, path, &quoted);
+}
+
+fn update_yaml_lines(path: &Path, mutate: impl FnOnce(&mut Vec<String>)) -> anyhow::Result<()> {
+    let existing = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => {
+            return Err(anyhow::anyhow!(
+                "Failed to read YAML config {}: {err}",
+                path.display()
+            ));
+        }
+    };
+
+    let mut lines: Vec<String> = existing.lines().map(ToString::to_string).collect();
+    mutate(&mut lines);
+
+    let mut updated = lines.join("\n");
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+
+    // Validate before touching disk so we never persist malformed YAML.
+    YamlConfig::parse_str(&updated)
+        .map_err(|err| anyhow::anyhow!("Updated YAML failed schema validation: {err}"))?;
+
+    #[cfg(unix)]
+    let mode = fs::metadata(path)
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            let cur = m.permissions().mode() & 0o777;
+            if cur & 0o077 == 0 { cur } else { 0o600 }
+        })
+        .unwrap_or(0o600);
+    #[cfg(not(unix))]
+    let mode = 0o600u32;
+
+    if let Err(err) = crate::config::atomic_write_file_mode(path, updated.as_bytes(), Some(mode)) {
+        // Fallback for Docker single-file bind mounts where rename onto mountpoint returns EBUSY/EXDEV.
+        let is_mount_rename_err = err
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.raw_os_error())
+            .is_some_and(|code| code == libc::EBUSY || code == libc::EXDEV);
+        if !is_mount_rename_err {
+            return Err(err);
+        }
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+        f.write_all(updated.as_bytes())?;
+        f.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Atomically update `opencode.api_key`, `voice.realtime.api_key`, and/or `opencode.workspace_id`
+/// in `engram.yaml` while preserving comments and unrelated configuration.
+pub fn update_yaml_credentials(path: &Path, patch: &YamlCredentialsPatch) -> anyhow::Result<()> {
+    update_yaml_lines(path, |lines| {
+        if let Some(ref key) = patch.opencode_api_key {
+            upsert_yaml_scalar(lines, &["opencode", "api_key"], key);
+        }
+        if let Some(ref ws) = patch.workspace_id {
+            upsert_yaml_scalar(lines, &["opencode", "workspace_id"], ws);
+        }
+        if let Some(ref key) = patch.alibaba_api_key {
+            upsert_yaml_scalar(lines, &["voice", "realtime", "api_key"], key);
+        }
+    })
+}
+
+/// Atomically update `voice.vad.*`, `voice.stt.*`, and/or `voice.tts.*` fields in `engram.yaml`
+/// while preserving comments and unrelated configuration.
+pub fn update_yaml_voice_local_settings(
+    path: &Path,
+    patch: &YamlVoiceLocalPatch,
+) -> anyhow::Result<()> {
+    update_yaml_lines(path, |lines| {
+        if let Some(v) = patch.vad_threshold {
+            upsert_yaml_raw(lines, &["voice", "vad", "threshold"], &format_yaml_f64(v));
+        }
+        if let Some(v) = patch.vad_min_speech_ms {
+            upsert_yaml_raw(lines, &["voice", "vad", "min_speech_ms"], &v.to_string());
+        }
+        if let Some(v) = patch.vad_silence_end_ms {
+            upsert_yaml_raw(lines, &["voice", "vad", "silence_end_ms"], &v.to_string());
+        }
+        if let Some(v) = patch.vad_no_speech_timeout_sec {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "vad", "no_speech_timeout_sec"],
+                &format_yaml_f64(v),
+            );
+        }
+        if let Some(v) = patch.vad_max_utterance_sec {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "vad", "max_utterance_sec"],
+                &format_yaml_f64(v),
+            );
+        }
+        if let Some(ref v) = patch.stt_engine {
+            upsert_yaml_scalar(lines, &["voice", "stt", "engine"], v);
+        }
+        if let Some(ref v) = patch.stt_model {
+            upsert_yaml_scalar(lines, &["voice", "stt", "model"], v);
+        }
+        if let Some(ref v) = patch.stt_quantization {
+            upsert_yaml_scalar(lines, &["voice", "stt", "quantization"], v);
+        }
+        if let Some(ref v) = patch.tts_engine {
+            upsert_yaml_scalar(lines, &["voice", "tts", "engine"], v);
+        }
+        if let Some(ref v) = patch.tts_voice {
+            upsert_yaml_scalar(lines, &["voice", "tts", "voice"], v);
+        }
+        if let Some(ref v) = patch.tts_speaker {
+            upsert_yaml_scalar(lines, &["voice", "tts", "speaker"], v);
+        }
+        if let Some(v) = patch.tts_speed {
+            upsert_yaml_raw(lines, &["voice", "tts", "speed"], &format_yaml_f64(v));
+        }
+        if let Some(v) = patch.tts_steps {
+            upsert_yaml_raw(lines, &["voice", "tts", "steps"], &v.to_string());
+        }
+        if let Some(v) = patch.tts_sample_rate {
+            upsert_yaml_raw(lines, &["voice", "tts", "sample_rate"], &v.to_string());
+        }
+        if let Some(ref v) = patch.tts_normalization {
+            upsert_yaml_scalar(lines, &["voice", "tts", "normalization"], v);
+        }
+        if let Some(v) = patch.tts_chunker_min_first_chars {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "chunker", "min_first_chars"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_chunker_min_first_words {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "chunker", "min_first_words"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_chunker_min_next_chars {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "chunker", "min_next_chars"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_chunker_clause_split_chars {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "chunker", "clause_split_chars"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_chunker_short_message_max_chars {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "chunker", "short_message_max_chars"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_silence_threshold {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "silence_trim", "threshold"],
+                &format_yaml_f64(v),
+            );
+        }
+        if let Some(v) = patch.tts_silence_lead_pad_ms {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "silence_trim", "lead_pad_ms"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_silence_trail_pad_ms {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "silence_trim", "trail_pad_ms"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_silence_fade_ms {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "silence_trim", "fade_ms"],
+                &v.to_string(),
+            );
+        }
+    })
 }
 
 #[cfg(test)]
@@ -923,10 +1404,41 @@ mod tests {
         let env_map = cfg.to_env_map();
         assert_eq!(env_map.get("ENGRAM_ADMIN_PUBLIC_PORT").map(String::as_str), Some("18099"));
         assert_eq!(env_map.get("STT_ENGINE").map(String::as_str), Some("gigaam_onnx"));
+        assert_eq!(env_map.get("TTS_ENGINE").map(String::as_str), Some("supertonic"));
+        assert_eq!(env_map.get("TTS_VOICE").map(String::as_str), Some("F1"));
+        assert_eq!(env_map.get("TTS_SPEED").map(String::as_str), Some("1.05"));
+        assert_eq!(env_map.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("5"));
+        assert_eq!(env_map.get("TTS_NORMALIZATION").map(String::as_str), Some("tts"));
+        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_CHARS").map(String::as_str), Some("28"));
+        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str), Some("4"));
+        assert_eq!(env_map.get("TTS_CHUNKER_MIN_NEXT_CHARS").map(String::as_str), Some("12"));
+        assert_eq!(env_map.get("TTS_CHUNKER_CLAUSE_SPLIT_CHARS").map(String::as_str), Some("80"));
+        assert_eq!(
+            env_map.get("TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS").map(String::as_str),
+            Some("60")
+        );
+        assert_eq!(env_map.get("VOICE_PIPELINE_MODE").map(String::as_str), Some("realtime"));
+        assert_eq!(env_map.get("REALTIME_VOICE").map(String::as_str), Some("Tina"));
+        assert_eq!(
+            env_map.get("OPENCODE_WORKING_MODEL").map(String::as_str),
+            Some("qwen3.8-omni-flash")
+        );
         // Empty URLs in example YAML must not shadow topology defaults
         assert!(!env_map.contains_key("BARK_SERVER_URL"));
         assert!(!env_map.contains_key("ML_WORKER_URL"));
         assert!(!env_map.contains_key("MUSIC_ASSISTANT_URL"));
+    }
+
+    #[test]
+    fn unmigrated_codex_section_returns_actionable_error() {
+        let legacy_yaml = r#"
+codex:
+  transport: "stdio"
+  working_model: "gpt-6.3-astra"
+"#;
+        let err = YamlConfig::parse_str(legacy_yaml).unwrap_err().to_string();
+        assert!(err.contains("./engram configure"), "got: {err}");
+        assert!(err.contains("opencode:"), "got: {err}");
     }
 
     #[test]
@@ -1010,10 +1522,282 @@ notifications:
             Some("http://engram.lan/")
         );
 
-        let child_env = collect_codex_child_env(&merged);
+        let child_env = collect_opencode_child_env(&merged);
         assert_eq!(
             child_env.get("ENGRAM_ADMIN_TOKEN").map(String::as_str),
             Some("yaml-secret-token")
+        );
+    }
+
+    #[test]
+    fn os_env_opencode_auth_aliases_override_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        fs::write(
+            &yaml_path,
+            r#"
+opencode:
+  api_key: "yaml-api-key"
+  server_password: "yaml-server-password"
+"#,
+        )
+        .unwrap();
+
+        let base_env = |extra: &[(&str, &str)]| {
+            let mut env = HashMap::new();
+            env.insert("ENGRAM_CONFIG".to_string(), yaml_path.display().to_string());
+            for (k, v) in extra {
+                env.insert((*k).to_string(), (*v).to_string());
+            }
+            let (merged, _) = build_merged_env_map(&env).unwrap();
+            AppConfig::load_from_map(&merged)
+        };
+
+        // OPENCODE_PROVIDER_API_KEY in OS env overrides YAML opencode.api_key
+        let app = base_env(&[("OPENCODE_PROVIDER_API_KEY", "os-provider-key")]);
+        assert_eq!(app.opencode.api_key.expose(), "os-provider-key");
+        assert_eq!(app.opencode.server_password.expose(), "yaml-server-password");
+
+        // DASHSCOPE_API_KEY in OS env overrides YAML opencode.api_key
+        let app = base_env(&[("DASHSCOPE_API_KEY", "os-dashscope-key")]);
+        assert_eq!(app.opencode.api_key.expose(), "os-dashscope-key");
+
+        // OPENCODE_PASSWORD in OS env overrides YAML opencode.server_password
+        let app = base_env(&[("OPENCODE_PASSWORD", "os-password")]);
+        assert_eq!(app.opencode.server_password.expose(), "os-password");
+        assert_eq!(app.opencode.api_key.expose(), "yaml-api-key");
+
+        // Empty OS placeholders must NOT shadow YAML values
+        let app = base_env(&[
+            ("OPENCODE_PROVIDER_API_KEY", ""),
+            ("DASHSCOPE_API_KEY", "   "),
+            ("OPENCODE_PASSWORD", ""),
+        ]);
+        assert_eq!(app.opencode.api_key.expose(), "yaml-api-key");
+        assert_eq!(app.opencode.server_password.expose(), "yaml-server-password");
+    }
+
+    #[test]
+    fn update_yaml_credentials_updates_inserts_clears_and_preserves_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        fs::write(
+            &yaml_path,
+            r#"# top comment
+station:
+  ip: "192.0.2.10" # station ip comment
+voice:
+  pipeline_mode: "local"
+  realtime:
+    voice: "Tina"
+opencode:
+  api_key: ""
+  workspace_id: ""
+  working_model: "qwen3.8-omni-flash"
+"#,
+        )
+        .unwrap();
+
+        update_yaml_credentials(
+            &yaml_path,
+            &YamlCredentialsPatch {
+                opencode_api_key: Some("sk-open-\"quoted\"#1".to_string()),
+                alibaba_api_key: Some("sk-ali-secret:42".to_string()),
+                workspace_id: Some("ws-prod-1".to_string()),
+            },
+        )
+        .unwrap();
+
+        let raw = fs::read_to_string(&yaml_path).unwrap();
+        assert!(raw.contains("# top comment"));
+        assert!(raw.contains("ip: \"192.0.2.10\" # station ip comment"));
+        assert!(raw.contains("voice: \"Tina\""));
+        assert!(raw.contains("working_model: \"qwen3.8-omni-flash\""));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&yaml_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let parsed = YamlConfig::load_file(&yaml_path).unwrap();
+        let env = parsed.to_env_map();
+        assert_eq!(
+            env.get("OPENCODE_API_KEY").map(String::as_str),
+            Some("sk-open-\"quoted\"#1")
+        );
+        assert_eq!(
+            env.get("REALTIME_API_KEY").map(String::as_str),
+            Some("sk-ali-secret:42")
+        );
+        assert_eq!(
+            env.get("OPENCODE_WORKSPACE_ID").map(String::as_str),
+            Some("ws-prod-1")
+        );
+
+        // Clearing only alibaba_api_key must leave opencode.api_key and workspace_id untouched
+        update_yaml_credentials(
+            &yaml_path,
+            &YamlCredentialsPatch {
+                opencode_api_key: None,
+                alibaba_api_key: Some(String::new()),
+                workspace_id: None,
+            },
+        )
+        .unwrap();
+        let parsed2 = YamlConfig::load_file(&yaml_path).unwrap();
+        let env2 = parsed2.to_env_map();
+        assert_eq!(
+            env2.get("OPENCODE_API_KEY").map(String::as_str),
+            Some("sk-open-\"quoted\"#1")
+        );
+        assert!(!env2.contains_key("REALTIME_API_KEY"));
+        assert_eq!(
+            env2.get("OPENCODE_WORKSPACE_ID").map(String::as_str),
+            Some("ws-prod-1")
+        );
+
+        // Inserting into a minimal YAML that lacks both voice and opencode sections
+        let minimal_path = dir.path().join("minimal.yaml");
+        fs::write(&minimal_path, "station:\n  mock_mode: true\n").unwrap();
+        update_yaml_credentials(
+            &minimal_path,
+            &YamlCredentialsPatch {
+                opencode_api_key: Some("sk-min-oc".to_string()),
+                alibaba_api_key: Some("sk-min-ali".to_string()),
+                workspace_id: Some("ws-min".to_string()),
+            },
+        )
+        .unwrap();
+        let min_env = YamlConfig::load_file(&minimal_path).unwrap().to_env_map();
+        assert_eq!(min_env.get("OPENCODE_API_KEY").map(String::as_str), Some("sk-min-oc"));
+        assert_eq!(min_env.get("REALTIME_API_KEY").map(String::as_str), Some("sk-min-ali"));
+        assert_eq!(min_env.get("OPENCODE_WORKSPACE_ID").map(String::as_str), Some("ws-min"));
+    }
+
+    #[test]
+    fn update_yaml_voice_local_settings_updates_inserts_and_preserves_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        fs::write(
+            &yaml_path,
+            r#"# top comment
+station:
+  ip: "192.0.2.10" # keep station comment
+voice:
+  pipeline_mode: "local"
+  vad:
+    threshold: 0.5
+    min_speech_ms: 150
+  tts:
+    engine: "supertonic"
+    voice: "F1"
+    speed: 1.05
+    steps: 5
+  realtime:
+    voice: "Tina"
+opencode:
+  working_model: "qwen3.8-omni-flash"
+"#,
+        )
+        .unwrap();
+
+        update_yaml_voice_local_settings(
+            &yaml_path,
+            &YamlVoiceLocalPatch {
+                vad_threshold: Some(0.6500000000000001),
+                vad_min_speech_ms: Some(200),
+                vad_silence_end_ms: Some(900),
+                vad_no_speech_timeout_sec: Some(8.0),
+                vad_max_utterance_sec: Some(60.0),
+                stt_engine: Some("faster_whisper".to_string()),
+                stt_model: Some("small".to_string()),
+                stt_quantization: Some("none".to_string()),
+                tts_engine: Some("supertonic".to_string()),
+                tts_voice: Some("M3".to_string()),
+                tts_speaker: Some("kseniya".to_string()),
+                tts_speed: Some(1.2),
+                tts_steps: Some(10),
+                tts_sample_rate: Some(44100),
+                tts_normalization: Some("chat_and_tts".to_string()),
+                tts_chunker_min_first_chars: Some(42),
+                tts_chunker_min_first_words: Some(6),
+                tts_chunker_min_next_chars: Some(24),
+                tts_chunker_clause_split_chars: Some(120),
+                tts_chunker_short_message_max_chars: Some(90),
+                tts_silence_threshold: Some(0.012),
+                tts_silence_lead_pad_ms: Some(15),
+                tts_silence_trail_pad_ms: Some(30),
+                tts_silence_fade_ms: Some(8),
+            },
+        )
+        .unwrap();
+
+        let raw = fs::read_to_string(&yaml_path).unwrap();
+        assert!(raw.contains("# top comment"));
+        assert!(raw.contains("ip: \"192.0.2.10\" # keep station comment"));
+        assert!(raw.contains("voice: \"Tina\""));
+        assert!(raw.contains("working_model: \"qwen3.8-omni-flash\""));
+        assert!(raw.contains("threshold: 0.65\n"));
+
+        let env = YamlConfig::load_file(&yaml_path).unwrap().to_env_map();
+        assert_eq!(env.get("VAD_THRESHOLD").map(String::as_str), Some("0.65"));
+        assert_eq!(env.get("VAD_MIN_SPEECH_MS").map(String::as_str), Some("200"));
+        assert_eq!(env.get("VAD_SILENCE_END_MS").map(String::as_str), Some("900"));
+        assert_eq!(env.get("VAD_NO_SPEECH_TIMEOUT_SEC").map(String::as_str), Some("8"));
+        assert_eq!(env.get("VAD_MAX_UTTERANCE_SEC").map(String::as_str), Some("60"));
+        assert_eq!(env.get("STT_ENGINE").map(String::as_str), Some("faster_whisper"));
+        assert_eq!(env.get("STT_MODEL").map(String::as_str), Some("small"));
+        assert_eq!(env.get("STT_QUANTIZATION").map(String::as_str), Some("none"));
+        assert_eq!(env.get("TTS_ENGINE").map(String::as_str), Some("supertonic"));
+        assert_eq!(env.get("TTS_VOICE").map(String::as_str), Some("M3"));
+        assert_eq!(env.get("TTS_SPEAKER").map(String::as_str), Some("kseniya"));
+        assert_eq!(env.get("TTS_SPEED").map(String::as_str), Some("1.2"));
+        assert_eq!(env.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("10"));
+        assert_eq!(env.get("TTS_SAMPLE_RATE").map(String::as_str), Some("44100"));
+        assert_eq!(
+            env.get("TTS_NORMALIZATION").map(String::as_str),
+            Some("chat_and_tts")
+        );
+        assert_eq!(
+            env.get("TTS_CHUNKER_MIN_FIRST_CHARS").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            env.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(
+            env.get("TTS_CHUNKER_MIN_NEXT_CHARS").map(String::as_str),
+            Some("24")
+        );
+        assert_eq!(
+            env.get("TTS_CHUNKER_CLAUSE_SPLIT_CHARS").map(String::as_str),
+            Some("120")
+        );
+        assert_eq!(
+            env.get("TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS").map(String::as_str),
+            Some("90")
+        );
+
+        // Updating a single chunker field in-place preserves sibling chunker fields
+        update_yaml_voice_local_settings(
+            &yaml_path,
+            &YamlVoiceLocalPatch {
+                tts_chunker_min_first_words: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let env2 = YamlConfig::load_file(&yaml_path).unwrap().to_env_map();
+        assert_eq!(
+            env2.get("TTS_CHUNKER_MIN_FIRST_CHARS").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            env2.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str),
+            Some("2")
         );
     }
 }

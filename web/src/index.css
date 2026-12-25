@@ -54,6 +54,22 @@ body {
   box-shadow: var(--shadow-inset), 0 0 0 2px var(--signal-orange-tint);
 }
 
+.andeus-field[aria-invalid="true"] {
+  border-color: var(--negative);
+}
+
+.andeus-field[aria-invalid="true"]:focus {
+  border-color: var(--negative);
+  box-shadow: var(--shadow-inset), 0 0 0 2px var(--negative-tint);
+}
+
+.andeus-field-error {
+  display: block;
+  font: var(--type-label);
+  color: var(--negative);
+  line-height: 1.25;
+}
+
 .andeus-field:disabled {
   opacity: 0.5;
   cursor: not-allowed;
@@ -330,8 +346,8 @@ body {
   max-height: none !important;
 }
 
-/* Codex-style thinking shimmer text inside black-glass Screen */
-@keyframes codex-shimmer {
+/* OpenCode-style thinking shimmer text inside black-glass Screen */
+@keyframes opencode-shimmer {
   0% {
     background-position: 120% 0;
   }
@@ -340,7 +356,7 @@ body {
   }
 }
 
-.codex-shimmer {
+.opencode-shimmer {
   background: linear-gradient(
     90deg,
     #8c877d 0%,
@@ -355,5 +371,5 @@ body {
   -webkit-background-clip: text;
   background-clip: text;
   color: transparent;
-  animation: codex-shimmer 2.4s linear infinite;
+  animation: opencode-shimmer 2.4s linear infinite;
 }

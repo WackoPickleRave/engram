@@ -1,3 +1,5 @@
+export type VoicePipelineMode = "local" | "realtime";
+
 export type VoiceState =
   | "idle"
   | "listening"
@@ -197,12 +199,14 @@ export interface StatusSnapshot {
       llm_first_token_ms?: number | null;
       delegation_ms?: number | null;
       tts_first_audio_ms?: number | null;
+      tts_chunk_ms?: number | null;
       total_ms?: number | null;
       updated_at?: string | null;
     };
   };
   voice?: {
-    pipeline_mode?: "local" | "codex_realtime" | string;
+    pipeline_mode?: VoicePipelineMode | string;
+    realtime_configured?: boolean;
     realtime_status?: string;
     realtime_voice?: string;
     realtime_last_fallback_reason?: string | null;
@@ -211,17 +215,22 @@ export interface StatusSnapshot {
     tts_engine?: string;
   };
   media?: MediaState;
-  codex?: {
+  opencode?: {
+    connected?: boolean;
     authenticated?: boolean;
-    account_info?: string;
-    auth_flow?: {
-      status?: "idle" | "starting" | "awaiting_user" | string;
-      verification_url?: string;
-      user_code?: string;
-      error?: string | null;
-    };
+    opencode_api_key_set?: boolean;
+    alibaba_api_key_set?: boolean;
+    workspace_id?: string;
+    status?: string;
+    account?: string | null;
+    provider?: string;
+    working_model?: string;
+    realtime_model?: string;
+    reasoning_effort?: string;
+    tool_choice?: string;
     tasks?: BackgroundTask[];
   };
+  tasks?: BackgroundTask[];
   approvals?: Approval[];
   user_inputs?: UserInputRequest[];
   t3_watches?: T3Watch[];
@@ -237,6 +246,55 @@ export interface DialogueSettings {
   follow_up_vad_threshold: number;
   follow_up_vad_min_speech_ms: number;
   closing_ack_mode: "brief" | "silent";
+}
+
+export interface VoiceLocalVadSettings {
+  threshold: number;
+  min_speech_ms: number;
+  silence_end_ms: number;
+  no_speech_timeout_sec: number;
+  max_utterance_sec: number;
+}
+
+export interface VoiceLocalSttSettings {
+  engine: "gigaam_onnx" | "faster_whisper";
+  model: string;
+  quantization: "int8" | "none";
+}
+
+export type TtsNormalizationMode = "none" | "tts" | "chat_and_tts";
+
+export interface TtsChunkerSettings {
+  min_first_chars: number;
+  min_first_words: number;
+  min_next_chars: number;
+  clause_split_chars: number;
+  short_message_max_chars: number;
+}
+
+export interface TtsSilenceTrimSettings {
+  threshold: number;
+  lead_pad_ms: number;
+  trail_pad_ms: number;
+  fade_ms: number;
+}
+
+export interface VoiceLocalTtsSettings {
+  engine: "supertonic" | "silero" | "piper";
+  voice: "M1" | "M2" | "M3" | "M4" | "M5" | "F1" | "F2" | "F3" | "F4" | "F5";
+  speaker: string;
+  speed: number;
+  steps: number;
+  sample_rate: 16000 | 22050 | 24000 | 44100;
+  normalization: TtsNormalizationMode;
+  chunker: TtsChunkerSettings;
+  silence_trim: TtsSilenceTrimSettings;
+}
+
+export interface VoiceLocalSettings {
+  vad: VoiceLocalVadSettings;
+  stt: VoiceLocalSttSettings;
+  tts: VoiceLocalTtsSettings;
 }
 
 export interface RoomCorrectionBand {

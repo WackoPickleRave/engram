@@ -18,12 +18,14 @@ from deploy.cli.config_store import (
     REPO_ROOT,
     build_host_browser_env,
     build_host_core_env,
+    has_legacy_config,
     load_yaml_file,
+    migrate_legacy_config,
     parse_deployment_config,
     update_yaml_scalars,
     upsert_deployment_section,
 )
-from sync_compose_env import _fallback_parse_yaml  # type: ignore[import-not-found]
+from sync_compose_env import _fallback_parse_yaml, extract_compose_env  # type: ignore[import-not-found]
 
 
 class DeploymentTopologyTests(unittest.TestCase):
@@ -126,18 +128,22 @@ class DeploymentTopologyTests(unittest.TestCase):
             cfg_path.write_text("station:\n  ip: '127.0.0.1'\n", encoding="utf-8")
             dep = DeploymentConfig(mode="hybrid", data_dir=str(data_dir))
             yaml_data = {
-                "codex": {"home": "/var/lib/engram/codex", "workdir": "/workspace"},
+                "opencode": {"home": "/var/lib/engram/opencode", "workdir": "/workspace"},
                 "memory": {"obsidian_vault_path": "/custom/host/vault"},
                 "server": {"web": {"public_port": 18099}, "tts": {"public_port": 18095}},
             }
-            env = build_host_core_env(cfg_path, yaml_data, dep)
+            with patch.dict(os.environ, {}, clear=True):
+                env = build_host_core_env(cfg_path, yaml_data, dep)
             self.assertEqual(env["ENGRAM_DEFAULT_QDRANT_URL"], "http://127.0.0.1:6333")
             self.assertEqual(env["ENGRAM_DEFAULT_ML_WORKER_URL"], "http://127.0.0.1:8093")
-            self.assertTrue(env["CODEX_WORKDIR"].startswith(str(data_dir.resolve())))
+            self.assertEqual(env["OPENCODE_HOME"], str(data_dir.resolve() / "opencode"))
+            self.assertTrue(env["OPENCODE_WORKDIR"].startswith(str(data_dir.resolve())))
+            self.assertIn("OPENCODE_SKILLS_HOST_DIR", env)
+            self.assertIn("OPENCODE_SKILLS_DIR", env)
             # Explicit custom host path must NOT be overridden by container remapping
             self.assertNotIn("OBSIDIAN_VAULT_PATH", env)
             state_dir = data_dir.resolve() / "data"
-            self.assertEqual(env["CODEX_VOICE_THREAD_FILE"], str(state_dir / "voice_thread.json"))
+            self.assertEqual(env["OPENCODE_VOICE_THREAD_FILE"], str(state_dir / "voice_thread.json"))
             self.assertEqual(env["MEMORY_SEMANTIC_CACHE_FILE"], str(state_dir / "semantic_memory_cache.json"))
             self.assertNotIn("VOICE_THREAD_FILE", env)
             self.assertNotIn("SEMANTIC_MEMORY_CACHE_FILE", env)
@@ -151,12 +157,12 @@ class DeploymentTopologyTests(unittest.TestCase):
 
             # Custom host paths in engram.yaml must NOT be shadowed by default env vars.
             custom_yaml = {
-                "codex": {"voice_thread": {"file": "/custom/host/voice_thread.json"}},
+                "opencode": {"voice_thread": {"file": "/custom/host/voice_thread.json"}},
                 "memory": {"semantic_cache_file": "/custom/host/semantic_cache.json"},
             }
             with patch.dict(os.environ, {}, clear=True):
                 env_custom = build_host_core_env(cfg_path, custom_yaml, dep)
-            self.assertNotIn("CODEX_VOICE_THREAD_FILE", env_custom)
+            self.assertNotIn("OPENCODE_VOICE_THREAD_FILE", env_custom)
             self.assertNotIn("MEMORY_SEMANTIC_CACHE_FILE", env_custom)
 
             # Legacy env vars must NOT be shadowed by canonical defaults.
@@ -168,7 +174,7 @@ class DeploymentTopologyTests(unittest.TestCase):
                 env_legacy = build_host_core_env(cfg_path, {}, dep)
             self.assertEqual(env_legacy["VOICE_THREAD_FILE"], "/legacy/voice_thread.json")
             self.assertEqual(env_legacy["SEMANTIC_MEMORY_CACHE_FILE"], "/legacy/semantic_cache.json")
-            self.assertNotIn("CODEX_VOICE_THREAD_FILE", env_legacy)
+            self.assertNotIn("OPENCODE_VOICE_THREAD_FILE", env_legacy)
             self.assertNotIn("MEMORY_SEMANTIC_CACHE_FILE", env_legacy)
 
     def test_update_yaml_scalars_updates_nested_keys_and_preserves_comments(self) -> None:
@@ -182,8 +188,8 @@ class DeploymentTopologyTests(unittest.TestCase):
                 "server:\n"
                 "  web:\n"
                 "    public_port: 18099 # web port\n"
-                "codex:\n"
-                '  working_model: "gpt-6.3-astra"  # working model comment\n',
+                "opencode:\n"
+                '  working_model: "qwen3.8-omni-flash"  # working model comment\n',
                 encoding="utf-8",
             )
             update_yaml_scalars(
@@ -192,7 +198,8 @@ class DeploymentTopologyTests(unittest.TestCase):
                     ("station", "ip"): "192.0.2.42",
                     ("station", "esphome_port"): 6054,
                     ("server", "web", "public_port"): 80,
-                    ("codex", "working_model"): "gpt-5.4",
+                    ("opencode", "working_model"): "qwen3.8-omni-plus",
+                    ("opencode", "region"): "us-east-1",
                 },
             )
             text = cfg.read_text(encoding="utf-8")
@@ -203,7 +210,119 @@ class DeploymentTopologyTests(unittest.TestCase):
             self.assertEqual(parsed["station"]["ip"], "192.0.2.42")
             self.assertEqual(parsed["station"]["esphome_port"], 6054)
             self.assertEqual(parsed["server"]["web"]["public_port"], 80)
-            self.assertEqual(parsed["codex"]["working_model"], "gpt-5.4")
+            self.assertEqual(parsed["opencode"]["working_model"], "qwen3.8-omni-plus")
+            self.assertEqual(parsed["opencode"]["region"], "us-east-1")
+
+    def test_migrate_legacy_codex_config_to_opencode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "engram.yaml"
+            cfg.write_text(
+                "# User header comment\n"
+                "station:\n"
+                '  ip: "192.0.2.50"\n'
+                "\n"
+                "voice:\n"
+                "  # local | codex_realtime\n"
+                '  pipeline_mode: "codex_realtime"\n'
+                "  realtime:\n"
+                '    voice: "marin"\n'
+                "    fallback_local: true\n"
+                "\n"
+                "codex:\n"
+                '  transport: "stdio"\n'
+                '  bin: "codex"\n'
+                '  workdir: "/custom/work"\n'
+                '  home: "/var/lib/engram/codex"\n'
+                '  skills_host_dir: "./my/skills"\n'
+                '  ws_url: "ws://legacy"\n'
+                '  ws_bearer_token: "secret-legacy-token"\n'
+                '  working_model: "gpt-6.3-astra"\n'
+                '  voice_service_tier: "fast"\n'
+                '  interactive_effort: "medium"\n'
+                '  reasoning_summary: "detailed"\n'
+                '  approval_policy: "on-request"\n'
+                '  sandbox_mode: "danger-full-access"\n'
+                "  mock_mode: true\n"
+                "  playwright_cli_enabled: false\n"
+                "  voice_thread:\n"
+                "    compact_tokens: 42000\n"
+                "    compact_turns: 15\n"
+                "    rotate_max_tokens: 80000\n"
+                "    rotate_max_turns: 40\n"
+                "    rotate_max_age_hours: 12\n"
+                "    maintenance_idle_sec: 20.0\n"
+                "\n"
+                "dialogue:\n"
+                "  follow_up_timeout_sec: 5.5\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(has_legacy_config(load_yaml_file(cfg)))
+            self.assertTrue(migrate_legacy_config(cfg))
+
+            text = cfg.read_text(encoding="utf-8")
+            self.assertIn("# User header comment", text)
+            self.assertNotIn("codex:", text)
+            self.assertNotIn("ws_bearer_token", text)
+            self.assertNotIn("sandbox_mode", text)
+            self.assertNotIn("approval_policy", text)
+
+            parsed = load_yaml_file(cfg)
+            self.assertFalse(has_legacy_config(parsed))
+            self.assertNotIn("codex", parsed)
+            self.assertEqual(parsed["station"]["ip"], "192.0.2.50")
+            self.assertEqual(parsed["dialogue"]["follow_up_timeout_sec"], 5.5)
+
+            self.assertEqual(parsed["voice"]["pipeline_mode"], "realtime")
+            self.assertEqual(parsed["voice"]["realtime"]["model"], "qwen3.8-omni-flash-realtime")
+            self.assertEqual(parsed["voice"]["realtime"]["ws_url"], "")
+            self.assertEqual(parsed["voice"]["realtime"]["voice"], "Tina")
+            self.assertEqual(parsed["voice"]["realtime"]["turn_detection"], "semantic_vad")
+
+            oc = parsed["opencode"]
+            self.assertEqual(oc["transport"], "managed")
+            self.assertEqual(oc["bin"], "opencode")
+            self.assertEqual(oc["port"], 4096)
+            self.assertEqual(oc["workdir"], "/custom/work")
+            self.assertEqual(oc["home"], "/var/lib/engram/opencode")
+            self.assertEqual(oc["skills_host_dir"], "./my/skills")
+            self.assertEqual(oc["skills_dir"], "/var/lib/engram/skills")
+            self.assertEqual(oc["provider"], "qwen")
+            self.assertEqual(oc["region"], "ap-southeast-1")
+            self.assertEqual(oc["working_model"], "qwen3.8-omni-flash")
+            self.assertEqual(oc["interactive_effort"], "medium")
+            self.assertEqual(oc["tool_choice"], "auto")
+            self.assertEqual(oc["reasoning_summary"], "detailed")
+            self.assertIn("# allow | ask | read-only", text)
+            self.assertNotIn("# allow | ask | deny", text)
+            self.assertEqual(oc["permission_mode"], "ask")
+            self.assertTrue(oc["mock_mode"])
+            self.assertFalse(oc["playwright_cli_enabled"])
+            self.assertEqual(oc["voice_thread"]["compact_tokens"], 42000)
+            self.assertEqual(oc["voice_thread"]["rotate_max_turns"], 40)
+
+            # Second call is a clean no-op
+            self.assertFalse(migrate_legacy_config(cfg))
+
+            # Compose env sync uses opencode.skills_host_dir -> OPENCODE_SKILLS_HOST_DIR
+            env_map = extract_compose_env(parsed, "./engram.yaml")
+            self.assertEqual(env_map["OPENCODE_SKILLS_HOST_DIR"], "./my/skills")
+
+    def test_migrate_legacy_maps_invalid_none_enums_to_schema_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "engram.yaml"
+            cfg.write_text(
+                "voice:\n"
+                '  pipeline_mode: "codex_realtime"\n'
+                "  realtime:\n"
+                '    turn_detection: "none"\n'
+                "codex:\n"
+                '  interactive_effort: "none"\n',
+                encoding="utf-8",
+            )
+            self.assertTrue(migrate_legacy_config(cfg))
+            parsed = load_yaml_file(cfg)
+            self.assertEqual(parsed["opencode"]["interactive_effort"], "low")
+            self.assertEqual(parsed["voice"]["realtime"]["turn_detection"], "semantic_vad")
 
     def test_hybrid_host_core_env_linux_and_macos(self) -> None:
         linux_x64 = HostInfo(os_name="linux", arch="x86_64", docker_arch="amd64", is_ubuntu_debian=True)

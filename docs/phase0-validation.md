@@ -118,7 +118,7 @@ sec="$(uci show firewall | sed -n "s/^\(firewall\.[^.]*\)\.name='ENGRAM-Station-
 - [x] **ESPHome Native API без Home Assistant:** прямое подключение `aioesphomeapi` к `:6053` успешно — `voice_assistant_feature_flags=61` (`VOICE_ASSISTANT | SPEAKER | API_AUDIO | TIMERS | ANNOUNCE`), 23 сущности (`Media Player`, `Microphones`, `Panel`, `Follow-up duration`, `Microphone gain`, `Button`, `Hardware mic mute`, `Illuminance` и др.).
 - [x] **Sendspin:** слушает `ws://192.168.x.x:8928/sendspin` (`Яндекс Станция 2`), анонсируется по mDNS.
 - [x] **Сетевая активность:** `netstat -ntu` показывает **0 внешних соединений**; `auto_update=0` в `/data/pulsar/state.conf`.
-- [x] **Dev-окружение на хосте:** `Python 3.11+`, `Docker`, `ffmpeg`, `codex-cli` (`Logged in using ChatGPT`, `codex app-server` готов).
+- [x] **Dev-окружение на хосте:** `Python 3.11+`, `Docker`, `ffmpeg`, `opencode` (`opencode serve` готов; первоначальный Фаза-0 стенд был проверен на старом агентном рантайме, затем переведён на OpenCode + Qwen 3.8 Omni).
 - [ ] **Осталось выполнить:**
   1. Добавить правило `ENGRAM-Station-Block-WAN` на OpenWrt (раздел 2 выше).
   2. Провести живой акустический тест (пункты 4–7 чек-листа): речь + Sendspin-музыка (60–80%) + ducking + barge-in + физический mute.

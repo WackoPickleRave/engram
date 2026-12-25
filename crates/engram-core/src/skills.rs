@@ -84,7 +84,7 @@ pub struct SiblingSkillSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodexReloadStatus {
+pub struct OpenCodeReloadStatus {
     pub fsm_state: String,
     pub is_busy: bool,
     pub realtime_active: bool,
@@ -99,7 +99,7 @@ pub struct SkillsTreeResponse {
     pub main_skill: MainSkillSummary,
     pub skills: Vec<SiblingSkillSummary>,
     pub reload_recommended: bool,
-    pub codex_status: CodexReloadStatus,
+    pub opencode_status: OpenCodeReloadStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,18 +165,18 @@ pub struct DeleteSkillFileResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LoadedCodexSkill {
+pub struct LoadedOpenCodeSkill {
     pub name: String,
     pub description: String,
     pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodexReloadResponse {
+pub struct OpenCodeReloadResponse {
     pub ok: bool,
     pub skills_verified: bool,
     pub duration_ms: u64,
-    pub loaded_skills: Vec<LoadedCodexSkill>,
+    pub loaded_skills: Vec<LoadedOpenCodeSkill>,
     pub warnings: Vec<String>,
     pub thread_reset: bool,
     pub realtime_reset: bool,
@@ -509,10 +509,10 @@ pub fn parse_and_validate_frontmatter(content: &str) -> FrontmatterValidation {
 
 fn unquote_yaml_scalar(raw: &str) -> String {
     let s = raw.trim();
-    if s.len() >= 2 {
-        if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
-            return s[1..s.len() - 1].to_string();
-        }
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        return s[1..s.len() - 1].to_string();
     }
     s.to_string()
 }
@@ -762,19 +762,19 @@ pub struct LegacyMigrationReport {
     pub removed_entries: Vec<String>,
 }
 
-/// Migrates non-dot legacy skill entries from `$CODEX_HOME/skills/*` and `$HOME/.codex/skills/*`
+/// Migrates non-dot legacy skill entries from `<legacy_home>/skills/*` and `$HOME/.codex/skills/*`
 /// into `skills_dir` (seed-only, never overwriting existing files) and removes the legacy copies
 /// so they do not shadow `/var/lib/engram/skills`.
 /// Preserves `.system` and all dot-entries, and skips any legacy directory that resolves to `skills_dir`.
 pub fn migrate_legacy_skills_dirs(
-    codex_home: &Path,
+    legacy_home: &Path,
     home_dir: Option<&Path>,
     skills_dir: &Path,
 ) -> anyhow::Result<LegacyMigrationReport> {
     fs::create_dir_all(skills_dir)?;
     let canonical_skills_dir = fs::canonicalize(skills_dir)?;
 
-    let mut candidates = vec![codex_home.join("skills")];
+    let mut candidates = vec![legacy_home.join("skills")];
     if let Some(home) = home_dir {
         candidates.push(home.join(".codex/skills"));
     }
@@ -839,39 +839,37 @@ pub fn migrate_legacy_skills_dirs(
     Ok(report)
 }
 
-/// Configures `$HOME/.agents/skills -> <canonical skills_dir>` symlink cleanly on startup without losing data
-/// and without touching `$CODEX_HOME/skills/.system`.
-pub fn ensure_skills_symlink(home_dir: Option<&Path>, skills_dir: &Path) -> anyhow::Result<()> {
-    fs::create_dir_all(skills_dir)?;
-    let canonical_skills_dir = fs::canonicalize(skills_dir)?;
-    let Some(home) = home_dir else {
-        return Ok(());
-    };
-    let agents_dir = home.join(".agents");
-    fs::create_dir_all(&agents_dir)?;
-    let link_path = agents_dir.join("skills");
+/// Ensures a symlink at `link_path -> canonical_skills_dir`, migrating any pre-existing
+/// directory entries non-destructively before backing up the old path.
+fn ensure_dir_symlink_to_skills(
+    link_path: &Path,
+    canonical_skills_dir: &Path,
+) -> anyhow::Result<()> {
+    let parent = link_path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("symlink path has no parent: {}", link_path.display()))?;
+    fs::create_dir_all(parent)?;
 
-    match fs::symlink_metadata(&link_path) {
+    match fs::symlink_metadata(link_path) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            if let Ok(current_target) = fs::read_link(&link_path) {
+            if let Ok(current_target) = fs::read_link(link_path) {
                 if current_target == canonical_skills_dir {
                     return Ok(());
                 }
             }
-            fs::remove_file(&link_path)?;
-            create_dir_symlink(&canonical_skills_dir, &link_path)?;
+            fs::remove_file(link_path)?;
+            create_dir_symlink(canonical_skills_dir, link_path)?;
         }
         Ok(meta) if meta.is_dir() => {
-            let is_empty = fs::read_dir(&link_path)?.next().is_none();
+            let is_empty = fs::read_dir(link_path)?.next().is_none();
             if is_empty {
-                fs::remove_dir(&link_path)?;
+                fs::remove_dir(link_path)?;
             } else {
-                // Migrate any non-colliding entries into canonical_skills_dir, then back up the old dir.
                 let mut report = SeedReport::default();
                 if let Err(err) = seed_dir_recursive(
-                    &link_path,
-                    &link_path,
-                    &canonical_skills_dir,
+                    link_path,
+                    link_path,
+                    canonical_skills_dir,
                     &mut report,
                 ) {
                     warn!(
@@ -880,34 +878,34 @@ pub fn ensure_skills_symlink(home_dir: Option<&Path>, skills_dir: &Path) -> anyh
                         canonical_skills_dir.display()
                     );
                 }
-                let backup_path = agents_dir.join(format!(
+                let backup_path = parent.join(format!(
                     "skills.backup.{}",
                     uuid::Uuid::new_v4().simple()
                 ));
-                fs::rename(&link_path, &backup_path)?;
+                fs::rename(link_path, &backup_path)?;
                 warn!(
                     "Moved pre-existing non-empty {} directory to {} before creating skills symlink",
                     link_path.display(),
                     backup_path.display()
                 );
             }
-            create_dir_symlink(&canonical_skills_dir, &link_path)?;
+            create_dir_symlink(canonical_skills_dir, link_path)?;
         }
         Ok(_) => {
-            let backup_path = agents_dir.join(format!(
+            let backup_path = parent.join(format!(
                 "skills.backup.{}",
                 uuid::Uuid::new_v4().simple()
             ));
-            fs::rename(&link_path, &backup_path)?;
+            fs::rename(link_path, &backup_path)?;
             warn!(
                 "Moved pre-existing file {} to {} before creating skills symlink",
                 link_path.display(),
                 backup_path.display()
             );
-            create_dir_symlink(&canonical_skills_dir, &link_path)?;
+            create_dir_symlink(canonical_skills_dir, link_path)?;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            create_dir_symlink(&canonical_skills_dir, &link_path)?;
+            create_dir_symlink(canonical_skills_dir, link_path)?;
         }
         Err(err) => return Err(err.into()),
     }
@@ -917,6 +915,35 @@ pub fn ensure_skills_symlink(home_dir: Option<&Path>, skills_dir: &Path) -> anyh
         link_path.display(),
         canonical_skills_dir.display()
     );
+    Ok(())
+}
+
+/// Configures `$HOME/.agents/skills -> <canonical skills_dir>` symlink cleanly on startup without losing data.
+pub fn ensure_skills_symlink(home_dir: Option<&Path>, skills_dir: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(skills_dir)?;
+    let canonical_skills_dir = fs::canonicalize(skills_dir)?;
+    let Some(home) = home_dir else {
+        return Ok(());
+    };
+    let link_path = home.join(".agents").join("skills");
+    ensure_dir_symlink_to_skills(&link_path, &canonical_skills_dir)
+}
+
+/// Links `<opencode_home>/skills` and `<opencode_home>/config/opencode/skills` (the XDG config path
+/// used by managed `opencode serve`) to `<canonical skills_dir>` without losing existing files.
+pub fn sync_to_opencode_home(opencode_home: &Path, skills_dir: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(skills_dir)?;
+    let canonical_skills_dir = fs::canonicalize(skills_dir)?;
+    fs::create_dir_all(opencode_home)?;
+
+    let direct_link = opencode_home.join("skills");
+    if fs::canonicalize(&direct_link).ok().as_deref() != Some(canonical_skills_dir.as_path()) {
+        ensure_dir_symlink_to_skills(&direct_link, &canonical_skills_dir)?;
+    }
+    let xdg_link = opencode_home.join("config").join("opencode").join("skills");
+    if fs::canonicalize(&xdg_link).ok().as_deref() != Some(canonical_skills_dir.as_path()) {
+        ensure_dir_symlink_to_skills(&xdg_link, &canonical_skills_dir)?;
+    }
     Ok(())
 }
 
@@ -980,8 +1007,8 @@ pub fn load_main_skill_or_default(skills_dir: &Path) -> (String, bool) {
     (content, using_fallback)
 }
 
-/// Parses `skills/list` JSON-RPC response from `codex app-server` into normalized items.
-pub fn parse_codex_skills_list_response(val: &serde_json::Value) -> Vec<LoadedCodexSkill> {
+/// Parses OpenCode `/api/skill(s)` response into normalized items.
+pub fn parse_opencode_skills_list_response(val: &serde_json::Value) -> Vec<LoadedOpenCodeSkill> {
     let mut out = Vec::new();
     let mut push_skill_obj = |obj: &serde_json::Map<String, serde_json::Value>| {
         let name = obj
@@ -1001,18 +1028,25 @@ pub fn parse_codex_skills_list_response(val: &serde_json::Value) -> Vec<LoadedCo
             .to_string();
         let path = obj
             .get("path")
+            .or_else(|| obj.get("location"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim()
             .to_string();
-        out.push(LoadedCodexSkill {
+        out.push(LoadedOpenCodeSkill {
             name,
             description,
             path,
         });
     };
 
-    if let Some(data) = val.get("data").and_then(|v| v.as_array()) {
+    if let Some(arr) = val.as_array() {
+        for sk in arr {
+            if let Some(obj) = sk.as_object() {
+                push_skill_obj(obj);
+            }
+        }
+    } else if let Some(data) = val.get("data").and_then(|v| v.as_array()) {
         for entry in data {
             if let Some(skills) = entry.get("skills").and_then(|v| v.as_array()) {
                 for sk in skills {
@@ -1098,7 +1132,7 @@ impl SkillsManager {
     }
 
     /// Reads `MAIN.md` summary and all sibling skills under `skills_dir`.
-    pub fn list_skills_tree(&self, codex_status: CodexReloadStatus) -> SkillsTreeResponse {
+    pub fn list_skills_tree(&self, opencode_status: OpenCodeReloadStatus) -> SkillsTreeResponse {
         let (main_content, using_fallback) = load_main_skill_or_default(&self.skills_dir);
         let main_disk_meta = resolve_existing_skill_path(&self.skills_dir, "MAIN.md")
             .ok()
@@ -1164,8 +1198,8 @@ impl SkillsManager {
             skills_dir: self.skills_dir.to_string_lossy().to_string(),
             main_skill,
             skills,
-            reload_recommended: codex_status.reload_recommended,
-            codex_status,
+            reload_recommended: opencode_status.reload_recommended,
+            opencode_status,
         }
     }
 
@@ -1310,9 +1344,9 @@ impl SkillsManager {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Describe when Codex should use this skill.");
+                    .unwrap_or("Describe when OpenCode should use this skill.");
                 format!(
-                    "---\nname: {}\ndescription: {}\n---\n\n# {}\n\nInstructions for Codex.\n",
+                    "---\nname: {}\ndescription: {}\n---\n\n# {}\n\nInstructions for OpenCode.\n",
                     yaml_quote_if_needed(display_name),
                     yaml_quote_if_needed(desc),
                     display_name
@@ -1885,5 +1919,24 @@ $another_var
         assert!(!fallback);
         assert!(combined.starts_with("Base prompt"));
         assert!(combined.contains("## Private\nLocal instructions"));
+    }
+
+    #[test]
+    fn test_sync_to_opencode_home_links_direct_and_xdg_skills_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opencode_home = tmp.path().join("opencode_home");
+        let skills_dir = tmp.path().join("skills");
+        fs::create_dir_all(skills_dir.join("demo")).unwrap();
+        fs::write(skills_dir.join("demo/SKILL.md"), "---\nname: demo\ndescription: x\n---\n")
+            .unwrap();
+
+        sync_to_opencode_home(&opencode_home, &skills_dir).unwrap();
+        let canon = fs::canonicalize(&skills_dir).unwrap();
+        assert_eq!(fs::read_link(opencode_home.join("skills")).unwrap(), canon);
+        assert_eq!(
+            fs::read_link(opencode_home.join("config/opencode/skills")).unwrap(),
+            canon
+        );
+        assert!(opencode_home.join("config/opencode/skills/demo/SKILL.md").is_file());
     }
 }

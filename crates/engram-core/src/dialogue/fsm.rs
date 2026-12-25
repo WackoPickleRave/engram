@@ -13,18 +13,18 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::codex::realtime_webrtc::{
-    apply_soft_gain, downsample_48k_to_24k_pcm16_bytes, is_stale_requested_close, RealtimeEvent,
-    RealtimeWebRtcSession, NON_SILENCE_PEAK_THRESHOLD, REALTIME_STREAM_SAMPLE_RATE,
+use crate::opencode::client::{
+    describe_started_item, ApprovalDecision, OpenCodeApprovalRequest, OpenCodeClient,
+    OpenCodeUserInputRequest, PromptOptions, ThreadTokenUsage,
 };
-use crate::codex::rpc_client::{
-    describe_started_item, ApprovalDecision, CodexApprovalRequest, CodexRpcClient,
-    CodexUserInputRequest, ThreadTokenUsage,
+use crate::opencode::realtime_ws::{
+    apply_soft_gain, RealtimeEvent, RealtimeWsConfig, RealtimeWsSession,
+    DEFAULT_WS_CONNECT_TIMEOUT, NON_SILENCE_PEAK_THRESHOLD, REALTIME_STREAM_SAMPLE_RATE,
 };
 use crate::config::{
     sanitize_realtime_noise_gate_peak, BrowserMusicService, DialogueConfig,
-    DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, MemoryConfig, VoiceConfig,
-    VoicePipelineMode,
+    DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, MemoryConfig, SecretString,
+    TtsNormalizationMode, VoiceConfig, VoiceLocalSettings, VoicePipelineMode,
 };
 use crate::dialogue::chunker::SentenceChunker;
 use crate::dialogue::local_commands::{
@@ -189,23 +189,23 @@ pub fn build_voice_instructions_for_mode(
 
 const REALTIME_DELEGATION_PROMPT: &str = "\
 Ты ENGRAM — персональный голосовой ассистент. Отвечай кратко для озвучки вслух без Markdown и URL.\n\
-Все задачи с инструментами делегируй в Codex: долговременную память и профиль владельца, музыку, общий браузер и Cast, T3 Code, фоновые задачи и уведомления на телефон. \
-Если не знаешь факта о владельце — делегируй поиск в память Codex, не угадывай.";
+Все задачи с инструментами делегируй в OpenCode: долговременную память и профиль владельца, музыку, общий браузер и Cast, T3 Code, фоновые задачи и уведомления на телефон. \
+Если не знаешь факта о владельце — делегируй поиск в память OpenCode, не угадывай.";
 
 fn build_realtime_media_hint(settings: MediaPlaybackSettings) -> String {
     match settings.mode {
         MediaPlaybackMode::Link => {
-            "Музыка и радио: делегируй в Codex (Music Assistant).".to_string()
+            "Музыка и радио: делегируй в OpenCode (Music Assistant).".to_string()
         }
         MediaPlaybackMode::Browser => {
             let service = settings.browser_music_service;
             match service.service_url() {
                 Some(url) => format!(
-                    "Музыка (режим browser): делегируй в Codex ({} — {}).",
+                    "Музыка (режим browser): делегируй в OpenCode ({} — {}).",
                     browser_music_service_label(service),
                     url
                 ),
-                None => "Музыка (режим browser): делегируй в Codex и выбирай подходящий музыкальный веб-сервис по контексту."
+                None => "Музыка (режим browser): делегируй в OpenCode и выбирай подходящий музыкальный веб-сервис по контексту."
                     .to_string(),
             }
         }
@@ -252,13 +252,13 @@ const REALTIME_TRAILING_AUDIO_SUPPRESS_MS: u64 = 750;
 const REALTIME_CLOSING_SUPPRESS_FALLBACK_SEC: u64 = 10;
 const REALTIME_STALE_AUDIO_SLIDING_SUPPRESS_SEC: u64 = 3;
 const REALTIME_PROACTIVE_POST_DELEGATION_WINDOW_SEC: u64 = 15;
-/// Once the user's speech has been transcribed, Codex Realtime normally starts answering
+/// Once the user's speech has been transcribed, Realtime WS normally starts answering
 /// within a second or two of the last transcript/speech activity. If nothing arrives for
 /// this long, the session is treated as stalled and the turn falls back to local STT+TTS
-/// instead of leaving the user in silence until Codex closes the session (~30s).
+/// instead of leaving the user in silence until the server closes the session (~30s).
 const REALTIME_TRANSCRIPT_RESPONSE_STALL_MIN_SEC: u64 = 12;
 const REALTIME_TRANSCRIPT_DONE_RESPONSE_STALL_MIN_SEC: u64 = 7;
-/// Minimum response wait after speech ends when WebRTC is already connected and no
+/// Minimum response wait after speech ends when Realtime WS is already connected and no
 /// transcript delta has arrived yet (only applied when `vad_no_speech_timeout_sec >= 1.0`).
 const REALTIME_CONNECTED_NO_RESPONSE_MIN_SEC: u64 = 10;
 /// Watchdog fallback reason for a realtime turn that was transcribed but never answered.
@@ -271,7 +271,7 @@ const REALTIME_TRANSCRIPT_STALL_REASON: &str = "realtime_transcript_no_response_
 /// The wait restarts on every transcript delta/done and on VAD-detected speech, so a user
 /// who is still talking is never cut off. VAD speech only counts within `max_cap` of the
 /// watchdog start (background noise must not keep the wait alive forever); transcript
-/// activity always counts because Codex only transcribes real speech. Activity stamped
+/// activity always counts because Realtime ASR only transcribes real speech. Activity stamped
 /// before the watchdog started belongs to an earlier turn and is ignored.
 pub fn realtime_transcript_response_wait(
     now: Instant,
@@ -303,10 +303,17 @@ pub enum RealtimeErrorKind {
     /// `input_audio_buffer` empty/small): ignore without disturbing the active turn.
     Ignorable,
     /// Turn-scoped non-fatal error (e.g., `moderation`, `rate_limit_exceeded`):
-    /// reset only the active turn/clip while keeping `RealtimeWebRtcSession` alive.
+    /// reset only the active turn/clip while keeping `RealtimeWsSession` alive.
     NonFatalTurn,
     /// Fatal transport/auth/init error: shut down session and trigger fallback/reconnect.
     Fatal,
+}
+
+fn is_requested_realtime_close(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| {
+        let low = r.trim().to_ascii_lowercase();
+        low == "requested" || low.contains("requested")
+    })
 }
 
 /// Classify a `RealtimeEvent::Error` message into ignorable protocol race,
@@ -355,8 +362,10 @@ async fn abort_and_await_if_not_current(handle: Option<JoinHandle<()>>) {
 
 fn pcm16_frame_peak(pcm16_frame: &[u8]) -> u16 {
     pcm16_frame
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs())
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| i16::from_le_bytes(c).unsigned_abs())
         .max()
         .unwrap_or(0)
 }
@@ -403,8 +412,8 @@ pub fn trim_pcm16_silence(pcm16: &[u8]) -> &[u8] {
 fn pcm16_rms(pcm16: &[u8]) -> f32 {
     let mut sum_sq = 0.0_f64;
     let mut count = 0_usize;
-    for chunk in pcm16.chunks_exact(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+    for &chunk in pcm16.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(chunk) as f64 / 32768.0;
         sum_sq += s * s;
         count += 1;
     }
@@ -449,8 +458,8 @@ fn pcm16_rms_with_gain(pcm16: &[u8], gain: f32) -> f32 {
     let apply_gain = (effective_gain - 1.0).abs() > f32::EPSILON;
     let mut sum_sq = 0.0_f64;
     let mut count = 0_usize;
-    for chunk in pcm16.chunks_exact(2) {
-        let raw = i16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in pcm16.as_chunks::<2>().0 {
+        let raw = i16::from_le_bytes(chunk);
         let sample = if apply_gain {
             apply_soft_gain(raw, effective_gain)
         } else {
@@ -466,7 +475,7 @@ fn pcm16_rms_with_gain(pcm16: &[u8], gain: f32) -> f32 {
     (sum_sq / count as f64).sqrt() as f32
 }
 
-/// Sustained RMS speech gate for `codex_realtime` audio frames (16 kHz mono PCM16).
+/// Sustained RMS speech gate for `realtime` audio frames (16 kHz mono PCM16).
 /// Evaluates RMS consistently with the adaptive input AGC (`noise_gate_peak` + `agc_max_gain`)
 /// so quiet Station 2 VQE speech (`raw_peak ~ 141`) is detected while low room background
 /// (~15–25) and single-sample noise spikes are rejected.
@@ -607,7 +616,6 @@ struct VoiceThreadSettings {
     playback: MediaPlaybackSettings,
     pipeline_mode: VoicePipelineMode,
     working_model: String,
-    voice_service_tier: String,
     interactive_effort: String,
     reasoning_summary: String,
 }
@@ -653,7 +661,7 @@ struct FsmInner {
     ducked: bool,
     bg_approval_request: Option<BgApprovalRequestCallback>,
     bg_approval_resolved: Option<BgApprovalResolvedCallback>,
-    realtime_session: Option<Arc<RealtimeWebRtcSession>>,
+    realtime_session: Option<Arc<RealtimeWsSession>>,
     realtime_event_task: Option<JoinHandle<()>>,
     realtime_idle_task: Option<JoinHandle<()>>,
     realtime_connect_task: Option<JoinHandle<()>>,
@@ -714,6 +722,7 @@ struct FsmInner {
     last_audio_duration_ms: u32,
     last_audio_rms: f32,
     completed_realtime_turn: Option<CompletedTurnContext>,
+    last_realtime_turn_done: Option<(u64, String)>,
 }
 
 pub struct DialogueFsm {
@@ -727,7 +736,7 @@ pub struct DialogueFsm {
     admin_ui_url: Arc<std::sync::RwLock<Option<String>>>,
     state_store: StateStore,
     ml: Arc<dyn MlBackend>,
-    codex: Arc<CodexRpcClient>,
+    opencode: Arc<OpenCodeClient>,
     station: Arc<dyn StationBridge>,
     audio_publisher: Arc<dyn AudioClipPublisher>,
     on_local_media_command: Option<MediaCommandCallback>,
@@ -748,7 +757,7 @@ impl DialogueFsm {
         config: DialogueConfig,
         state_store: StateStore,
         ml: Arc<dyn MlBackend>,
-        codex: Arc<CodexRpcClient>,
+        opencode: Arc<OpenCodeClient>,
         station: Arc<dyn StationBridge>,
         audio_publisher: Arc<dyn AudioClipPublisher>,
         on_local_media_command: Option<MediaCommandCallback>,
@@ -770,7 +779,7 @@ impl DialogueFsm {
             admin_ui_url: Arc::new(std::sync::RwLock::new(None)),
             state_store,
             ml,
-            codex: Arc::clone(&codex),
+            opencode: Arc::clone(&opencode),
             station,
             audio_publisher,
             on_local_media_command,
@@ -878,6 +887,7 @@ impl DialogueFsm {
                 last_audio_duration_ms: 0,
                 last_audio_rms: 0.0,
                 completed_realtime_turn: None,
+                last_realtime_turn_done: None,
             })),
             state_mirror: Arc::new(std::sync::RwLock::new((FsmState::Idle, now))),
             turn_seq_mirror: Arc::new(AtomicU64::new(0)),
@@ -888,61 +898,61 @@ impl DialogueFsm {
         let _ = fsm.self_ref.set(Arc::downgrade(&fsm));
 
         let f1 = Arc::clone(&fsm);
-        codex
+        opencode
             .on_agent_delta(Arc::new(move |tid, turn_id, delta| {
                 let f = Arc::clone(&f1);
                 Box::pin(async move {
-                    f.on_codex_delta(&tid, turn_id.as_deref(), &delta).await;
+                    f.on_opencode_delta(&tid, turn_id.as_deref(), &delta).await;
                 })
             }))
             .await;
 
         let f1b = Arc::clone(&fsm);
-        codex
+        opencode
             .on_agent_message_completed(Arc::new(move |tid, turn_id, text| {
                 let f = Arc::clone(&f1b);
                 Box::pin(async move {
-                    f.on_codex_agent_message_completed(&tid, turn_id.as_deref(), text.as_deref())
+                    f.on_opencode_agent_message_completed(&tid, turn_id.as_deref(), text.as_deref())
                         .await;
                 })
             }))
             .await;
 
         let f1c = Arc::clone(&fsm);
-        codex
+        opencode
             .on_agent_choices(Arc::new(move |tid, turn_id, choices| {
                 let f = Arc::clone(&f1c);
                 Box::pin(async move {
-                    f.on_codex_agent_choices(&tid, turn_id.as_deref(), choices)
+                    f.on_opencode_agent_choices(&tid, turn_id.as_deref(), choices)
                         .await;
                 })
             }))
             .await;
 
         let f2 = Arc::clone(&fsm);
-        codex
+        opencode
             .on_turn_completed(Arc::new(move |tid, turn_id, params| {
                 let f = Arc::clone(&f2);
                 Box::pin(async move {
-                    f.on_codex_turn_completed(&tid, turn_id.as_deref(), &params)
+                    f.on_opencode_turn_completed(&tid, turn_id.as_deref(), &params)
                         .await;
                 })
             }))
             .await;
 
         let f3 = Arc::clone(&fsm);
-        codex
+        opencode
             .on_tool_progress(Arc::new(move |tid, turn_id, label| {
                 let f = Arc::clone(&f3);
                 Box::pin(async move {
-                    f.on_codex_tool_progress(&tid, turn_id.as_deref(), &label)
+                    f.on_opencode_tool_progress(&tid, turn_id.as_deref(), &label)
                         .await;
                 })
             }))
             .await;
 
         let f4 = Arc::clone(&fsm);
-        codex
+        opencode
             .set_approval_handler(
                 Arc::new(move |req| {
                     let f = Arc::clone(&f4);
@@ -953,7 +963,7 @@ impl DialogueFsm {
             .await;
 
         let f4b = Arc::clone(&fsm);
-        codex
+        opencode
             .set_user_input_handler(Arc::new(move |req| {
                 let f = Arc::clone(&f4b);
                 Box::pin(async move { f.handle_user_input_request(req).await })
@@ -961,85 +971,85 @@ impl DialogueFsm {
             .await;
 
         let f5 = Arc::clone(&fsm);
-        codex
+        opencode
             .on_disconnected(Arc::new(move |reason| {
                 let f = Arc::clone(&f5);
                 Box::pin(async move {
-                    f.on_codex_disconnected(&reason).await;
+                    f.on_opencode_disconnected(&reason).await;
                 })
             }))
             .await;
 
         let f6 = Arc::clone(&fsm);
-        codex
+        opencode
             .on_reasoning_completed(Arc::new(move |tid, turn_id, summary| {
                 let f = Arc::clone(&f6);
                 Box::pin(async move {
-                    f.on_codex_reasoning_completed(&tid, turn_id.as_deref(), &summary)
+                    f.on_opencode_reasoning_completed(&tid, turn_id.as_deref(), &summary)
                         .await;
                 })
             }))
             .await;
 
         let f7 = Arc::clone(&fsm);
-        codex
+        opencode
             .on_tool_completed(Arc::new(move |tid, turn_id, name, summary| {
                 let f = Arc::clone(&f7);
                 Box::pin(async move {
-                    f.on_codex_tool_completed(&tid, turn_id.as_deref(), &name, &summary)
+                    f.on_opencode_tool_completed(&tid, turn_id.as_deref(), &name, &summary)
                         .await;
                 })
             }))
             .await;
 
         let f8 = Arc::clone(&fsm);
-        codex
+        opencode
             .on_turn_started(Arc::new(move |tid, turn_id| {
                 let f = Arc::clone(&f8);
                 Box::pin(async move {
-                    f.on_codex_turn_started(&tid, turn_id.as_deref()).await;
+                    f.on_opencode_turn_started(&tid, turn_id.as_deref()).await;
                 })
             }))
             .await;
 
         let f9 = Arc::clone(&fsm);
-        codex
+        opencode
             .on_item_started(Arc::new(move |tid, turn_id, item| {
                 let f = Arc::clone(&f9);
                 Box::pin(async move {
-                    f.on_codex_item_started(&tid, turn_id.as_deref(), &item)
+                    f.on_opencode_item_started(&tid, turn_id.as_deref(), &item)
                         .await;
                 })
             }))
             .await;
 
         let f10 = Arc::clone(&fsm);
-        codex
+        opencode
             .on_reasoning_delta(Arc::new(move |tid, turn_id, delta| {
                 let f = Arc::clone(&f10);
                 Box::pin(async move {
-                    f.on_codex_reasoning_delta(&tid, turn_id.as_deref(), &delta)
+                    f.on_opencode_reasoning_delta(&tid, turn_id.as_deref(), &delta)
                         .await;
                 })
             }))
             .await;
 
         let f11 = Arc::clone(&fsm);
-        codex
+        opencode
             .on_token_usage(Arc::new(move |tid, _turn_id, usage| {
                 let f = Arc::clone(&f11);
                 Box::pin(async move {
-                    f.on_codex_token_usage(&tid, usage).await;
+                    f.on_opencode_token_usage(&tid, usage).await;
                 })
             }))
             .await;
 
         let f12 = Arc::clone(&fsm);
-        codex
-            .on_thread_compacted(Arc::new(move |tid, _turn_id| {
+        opencode
+            .on_session_compacted(Arc::new(move |tid, _turn_id| {
                 let f = Arc::clone(&f12);
                 Box::pin(async move {
-                    f.on_codex_thread_compacted(&tid).await;
+                    f.on_opencode_session_compacted(&tid).await;
                 })
             }))
             .await;
@@ -1063,12 +1073,92 @@ impl DialogueFsm {
 
     pub async fn configure_voice(&self, voice: VoiceConfig) {
         let mode_str = voice.pipeline_mode.as_str().to_string();
-        let rt_voice = voice.codex_realtime_voice.clone();
+        let rt_voice = voice.realtime_voice.clone();
+        let rt_configured = voice.is_realtime_configured();
+        let norm_tts = voice.tts_normalization.normalizes_tts();
+        let chunker_cfg = voice.tts_chunker;
         *self.voice_config.lock().await = voice;
+        {
+            let mut g = self.inner.lock().await;
+            g.chunker.set_normalize(norm_tts);
+            g.chunker.set_settings(chunker_cfg);
+        }
         self.state_store.update_voice(|v| {
             v.pipeline_mode = mode_str;
             v.realtime_voice = rt_voice;
+            v.realtime_configured = rt_configured;
         });
+    }
+
+    pub async fn tts_normalization_mode(&self) -> TtsNormalizationMode {
+        self.voice_config.lock().await.tts_normalization
+    }
+
+    fn format_assistant_chat_text(raw: &str, mode: TtsNormalizationMode) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !mode.normalizes_chat() {
+            return trimmed.to_string();
+        }
+        let normalized = crate::dialogue::tts_normalizer::normalize_for_tts(trimmed);
+        if normalized.is_empty() {
+            trimmed.to_string()
+        } else {
+            normalized
+        }
+    }
+
+    pub async fn local_voice_settings(&self) -> VoiceLocalSettings {
+        let vc = self.voice_config.lock().await;
+        VoiceLocalSettings::from_voice_config(&vc)
+    }
+
+    pub fn ml_backend(&self) -> Arc<dyn MlBackend> {
+        Arc::clone(&self.ml)
+    }
+
+    pub async fn update_local_voice_settings(&self, next: &VoiceLocalSettings) -> bool {
+        let restart_required = {
+            let mut vc = self.voice_config.lock().await;
+            let prev = VoiceLocalSettings::from_voice_config(&vc);
+            let restart_required = prev.stt_or_tts_changed(next);
+            next.apply_to_voice_config(&mut vc);
+            restart_required
+        };
+        {
+            let mut g = self.inner.lock().await;
+            g.chunker
+                .set_normalize(next.tts.normalization.normalizes_tts());
+            g.chunker.set_settings(next.tts.chunker);
+        }
+        restart_required
+    }
+
+    /// Update the Alibaba Cloud Realtime API key at runtime. Shuts down any active
+    /// Realtime WS session, and coerces pipeline mode back to `Local` if the key is cleared.
+    /// Returns `true` if pipeline mode was coerced from `Realtime` to `Local`.
+    pub async fn set_realtime_api_key(&self, api_key: String) -> bool {
+        let trimmed = api_key.trim().to_string();
+        let configured = !trimmed.is_empty();
+        let coerced_to_local = {
+            let mut vc = self.voice_config.lock().await;
+            vc.realtime_api_key = SecretString::secret(trimmed);
+            if !configured && vc.pipeline_mode == VoicePipelineMode::Realtime {
+                vc.pipeline_mode = VoicePipelineMode::Local;
+                true
+            } else {
+                false
+            }
+        };
+        self.shutdown_realtime(None).await;
+        self.state_store.update_voice(|v| {
+            v.realtime_configured = configured;
+            if coerced_to_local {
+                v.pipeline_mode = VoicePipelineMode::Local.as_str().to_string();
+                v.realtime_status = "inactive".to_string();
+                v.realtime_last_fallback_reason = None;
+            }
+        });
+        coerced_to_local
     }
 
     pub async fn configure_memory(&self, memory_cfg: MemoryConfig, archiver: HistoryArchiver) {
@@ -1110,8 +1200,8 @@ impl DialogueFsm {
         });
     }
 
-    pub fn codex_client(&self) -> &Arc<CodexRpcClient> {
-        &self.codex
+    pub fn opencode_client(&self) -> &Arc<OpenCodeClient> {
+        &self.opencode
     }
 
     pub async fn is_realtime_active(&self) -> bool {
@@ -1165,7 +1255,7 @@ impl DialogueFsm {
                 .is_some_and(|h| !h.is_finished())
     }
 
-    fn is_realtime_handling_codex_locked(g: &FsmInner) -> bool {
+    fn is_realtime_handling_opencode_locked(g: &FsmInner) -> bool {
         Self::has_active_realtime_locked(g)
             && !g.realtime_local_fallback_active
             && g.phrase_tx.is_none()
@@ -1182,7 +1272,7 @@ impl DialogueFsm {
                 .is_some_and(|h| !h.is_finished())
     }
 
-    fn is_local_codex_turn_busy_locked(g: &FsmInner) -> bool {
+    fn is_local_opencode_turn_busy_locked(g: &FsmInner) -> bool {
         g.realtime_local_fallback_active
             || g.active_turn_id.is_some()
             || matches!(
@@ -1207,7 +1297,7 @@ impl DialogueFsm {
                 state = g.state.as_str(),
                 local_fallback_active = g.realtime_local_fallback_active,
                 elapsed_ms = ?elapsed_ms,
-                "Codex realtime suppressed late/stale response activity"
+                "Realtime WS suppressed late/stale response activity"
             );
         }
         g.realtime_stale_response_in_flight = true;
@@ -1265,7 +1355,7 @@ impl DialogueFsm {
         };
         if recycle_stale {
             warn!(
-                "Recycling Codex realtime WebRTC session after stale response overlapped local fallback"
+                "Recycling Realtime WS session after stale response overlapped local fallback"
             );
             self.shutdown_realtime_inner(None, true, true, false).await;
             self.maybe_schedule_realtime_reconnect().await;
@@ -1297,9 +1387,6 @@ impl DialogueFsm {
         abort_event_task: bool,
         abort_idle_task: bool,
     ) -> DetachedRealtimeHandles {
-        let had_event_or_connect = g.realtime_event_task.is_some()
-            || g.realtime_connect_task.is_some()
-            || g.realtime_connecting;
         g.realtime_session_gen = g.realtime_session_gen.wrapping_add(1);
         g.realtime_connected = false;
         g.realtime_connecting = false;
@@ -1331,11 +1418,6 @@ impl DialogueFsm {
         g.current_turn_delegation_ms = None;
         let event_task = g.realtime_event_task.take();
         let session = g.realtime_session.take();
-        let fallback_stop_thread_id = if session.is_none() && had_event_or_connect {
-            g.voice_thread_id.clone()
-        } else {
-            None
-        };
         DetachedRealtimeHandles {
             session,
             event_task: if abort_event_task { event_task } else { None },
@@ -1347,7 +1429,6 @@ impl DialogueFsm {
             connect_task: g.realtime_connect_task.take(),
             reconnect_task: g.realtime_reconnect_task.take(),
             watchdog_task: g.realtime_watchdog_task.take(),
-            fallback_stop_thread_id,
         }
     }
 
@@ -1379,12 +1460,6 @@ impl DialogueFsm {
         abort_and_await_if_not_current(detached.event_task).await;
         if let Some(s) = detached.session {
             s.shutdown().await;
-        } else if let Some(tid) = detached.fallback_stop_thread_id {
-            if self.codex.is_connected() {
-                if let Err(err) = self.codex.realtime_stop(&tid).await {
-                    debug!("thread/realtime/stop during shutdown returned: {err}");
-                }
-            }
         }
         if clear_active_turn {
             self.state_store.clear_active_turn();
@@ -1436,7 +1511,7 @@ impl DialogueFsm {
     #[doc(hidden)]
     pub async fn attach_realtime_session_for_test(
         self: &Arc<Self>,
-        session: Arc<RealtimeWebRtcSession>,
+        session: Arc<RealtimeWsSession>,
     ) {
         let Some(event_rx) = session.take_event_rx().await else {
             return;
@@ -1502,9 +1577,9 @@ impl DialogueFsm {
         let (rt_input_gain, rt_agc_max_gain, rt_noise_gate_peak) = {
             let vc = self.voice_config.lock().await;
             (
-                vc.codex_realtime_input_gain,
-                vc.codex_realtime_agc_max_gain,
-                vc.codex_realtime_noise_gate_peak,
+                vc.realtime_input_gain,
+                vc.realtime_agc_max_gain,
+                vc.realtime_noise_gate_peak,
             )
         };
         {
@@ -1599,7 +1674,7 @@ impl DialogueFsm {
     }
 
     fn voice_thread_policy(&self) -> VoiceThreadPolicy {
-        VoiceThreadPolicy::from_codex_config(self.codex.config())
+        VoiceThreadPolicy::from_opencode_config(self.opencode.config())
     }
 
     fn cancel_voice_thread_maintenance_locked(g: &mut FsmInner) {
@@ -1654,12 +1729,11 @@ impl DialogueFsm {
     async fn current_voice_thread_settings(&self) -> VoiceThreadSettings {
         let playback = self.state_store.media_playback_settings();
         let pipeline_mode = self.voice_config.lock().await.pipeline_mode;
-        let cfg = self.codex.config();
+        let cfg = self.opencode.config();
         VoiceThreadSettings {
             playback,
             pipeline_mode,
             working_model: cfg.working_model.trim().to_string(),
-            voice_service_tier: cfg.voice_service_tier.trim().to_string(),
             interactive_effort: cfg.interactive_effort.trim().to_string(),
             reasoning_summary: cfg.reasoning_summary.trim().to_string(),
         }
@@ -1708,9 +1782,9 @@ impl DialogueFsm {
                     return Ok(tid);
                 }
                 if let Some(reason) = rotate_reason {
-                    info!("Rotating in-memory Codex voice thread {tid} ({reason})");
+                    info!("Rotating in-memory OpenCode voice session {tid} ({reason})");
                 } else if g.voice_thread_compacting {
-                    info!("Rotating Codex voice thread {tid} (voice wake arrived while compaction was in flight)");
+                    info!("Rotating OpenCode voice session {tid} (voice wake arrived while compaction was in flight)");
                 }
                 g.voice_thread_id = None;
                 g.voice_thread_meta = None;
@@ -1735,14 +1809,6 @@ impl DialogueFsm {
             &skills_dir,
             current_settings.pipeline_mode,
         );
-        let working_model = (!current_settings.working_model.is_empty())
-            .then_some(current_settings.working_model.as_str());
-        let voice_service_tier = (!current_settings.voice_service_tier.is_empty())
-            .then_some(current_settings.voice_service_tier.as_str());
-        let interactive_effort = (!current_settings.interactive_effort.is_empty())
-            .then_some(current_settings.interactive_effort.as_str());
-        let reasoning_summary = (!current_settings.reasoning_summary.is_empty())
-            .then_some(current_settings.reasoning_summary.as_str());
 
         if !had_in_memory_thread {
             if let Some(cfg) = memory_cfg.as_ref() {
@@ -1751,7 +1817,7 @@ impl DialogueFsm {
                         evaluate_voice_thread_action(&saved_rec, policy, now_sec)
                     {
                         info!(
-                            "Persisted Codex voice thread {} requires rotation ({reason}); starting a fresh thread",
+                            "Persisted OpenCode voice session {} requires rotation ({reason}); starting a fresh session",
                             saved_rec.thread_id
                         );
                         if let Err(err) = clear_voice_thread_id(&cfg.voice_thread_file) {
@@ -1761,16 +1827,8 @@ impl DialogueFsm {
                         let saved_id = saved_rec.thread_id.clone();
                         let resume_started = Instant::now();
                         match self
-                            .codex
-                            .resume_thread_with_options(
-                                &saved_id,
-                                &instructions,
-                                None,
-                                working_model,
-                                voice_service_tier,
-                                interactive_effort,
-                                reasoning_summary,
-                            )
+                            .opencode
+                            .resume_session(&saved_id, &instructions)
                             .await
                         {
                             Ok(resumed_id) => {
@@ -1778,7 +1836,7 @@ impl DialogueFsm {
                                 info!(
                                     thread_id = %resumed_id,
                                     resume_ms,
-                                    "Resumed persisted Codex voice thread"
+                                    "Resumed persisted OpenCode voice session"
                                 );
                                 saved_rec.thread_id = resumed_id.clone();
                                 if saved_rec.created_at_epoch_sec.is_none() {
@@ -1800,7 +1858,7 @@ impl DialogueFsm {
                             }
                             Err(err) => {
                                 warn!(
-                                    "Failed to resume persisted voice thread {saved_id}; starting a new thread: {err}"
+                                    "Failed to resume persisted voice session {saved_id}; starting a new session: {err}"
                                 );
                             }
                         }
@@ -1810,13 +1868,8 @@ impl DialogueFsm {
         }
 
         let tid = self
-            .codex
-            .start_thread_with_options(
-                &instructions,
-                None,
-                working_model,
-                voice_service_tier,
-            )
+            .opencode
+            .create_session(&instructions, None, Some("voice_main"))
             .await?;
         let new_rec = VoiceThreadRecord::new(&tid, chrono::Utc::now().timestamp());
         if let Some(cfg) = memory_cfg.as_ref() {
@@ -1872,7 +1925,7 @@ impl DialogueFsm {
             return;
         }
         let delay_sec = self
-            .codex
+            .opencode
             .config()
             .voice_thread_maintenance_idle_sec
             .clamp(0.0, 600.0);
@@ -1893,7 +1946,7 @@ impl DialogueFsm {
     }
 
     pub async fn run_voice_thread_maintenance_now(self: &Arc<Self>) -> VoiceThreadAction {
-        if !self.codex.is_connected() || !self.codex.is_authenticated() {
+        if !self.opencode.is_connected() || !self.opencode.is_authenticated() {
             return VoiceThreadAction::None;
         }
         let policy = self.voice_thread_policy();
@@ -1932,7 +1985,7 @@ impl DialogueFsm {
         if let Some(detached) = detached_rt {
             info!(
                 thread_id = %tid,
-                "Tearing down idle WebRTC session before voice thread maintenance"
+                "Tearing down idle Realtime WS session before voice session maintenance"
             );
             self.finish_detached_realtime_shutdown_core(detached, None, false)
                 .await;
@@ -1959,30 +2012,30 @@ impl DialogueFsm {
         match action {
             VoiceThreadAction::None => VoiceThreadAction::None,
             VoiceThreadAction::Rotate(reason) => {
-                info!("Auto-rotating idle Codex voice thread {tid} ({reason})");
+                info!("Auto-rotating idle OpenCode voice session {tid} ({reason})");
                 self.reset_voice_thread().await;
                 self.spawn_warmup_voice_thread();
                 action
             }
             VoiceThreadAction::Compact(reason) => {
-                info!("Auto-compacting idle Codex voice thread {tid} ({reason})");
+                info!("Auto-compacting idle OpenCode voice session {tid} ({reason})");
                 let compact_started = Instant::now();
-                match self.codex.compact_thread(&tid).await {
+                match self.opencode.compact_session(&tid).await {
                     Ok(_) => {
                         let compact_ms = compact_started.elapsed().as_millis() as u64;
                         info!(
                             thread_id = %tid,
                             compact_ms,
-                            "Started idle Codex voice thread compaction"
+                            "Started idle OpenCode voice session compaction"
                         );
-                        if self.codex.is_mock_mode() {
+                        if self.opencode.is_mock_mode() {
                             self.record_voice_thread_compacted(&tid).await;
                         }
                         action
                     }
                     Err(err) => {
                         warn!(
-                            "Auto-compaction failed for Codex voice thread {tid} ({err}); rotating to a fresh thread instead"
+                            "Auto-compaction failed for OpenCode voice session {tid} ({err}); rotating to a fresh session instead"
                         );
                         self.reset_voice_thread().await;
                         self.spawn_warmup_voice_thread();
@@ -1995,7 +2048,7 @@ impl DialogueFsm {
 
     async fn record_voice_thread_compacted(&self, thread_id: &str) {
         let now_sec = chrono::Utc::now().timestamp();
-        let is_mock = self.codex.is_mock_mode();
+        let is_mock = self.opencode.is_mock_mode();
         let rec_to_save = {
             let mut g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
@@ -2028,7 +2081,7 @@ impl DialogueFsm {
                     compact_ms = ?compact_ms,
                     compaction_count = meta.compaction_count,
                     total_turns = meta.turn_count,
-                    "Codex voice thread compacted"
+                    "OpenCode voice session compacted"
                 );
                 Some(meta.clone())
             } else {
@@ -2045,7 +2098,7 @@ impl DialogueFsm {
         }
     }
 
-    async fn on_codex_token_usage(&self, thread_id: &str, usage: ThreadTokenUsage) {
+    async fn on_opencode_token_usage(&self, thread_id: &str, usage: ThreadTokenUsage) {
         if usage.last_input_tokens == 0 {
             return;
         }
@@ -2069,14 +2122,14 @@ impl DialogueFsm {
         }
     }
 
-    async fn on_codex_thread_compacted(&self, thread_id: &str) {
+    async fn on_opencode_session_compacted(&self, thread_id: &str) {
         self.record_voice_thread_compacted(thread_id).await;
     }
 
     pub fn spawn_warmup_voice_thread(self: &Arc<Self>) {
-        if self.codex.is_mock_mode()
-            || !self.codex.is_connected()
-            || !self.codex.is_authenticated()
+        if self.opencode.is_mock_mode()
+            || !self.opencode.is_connected()
+            || !self.opencode.is_authenticated()
         {
             return;
         }
@@ -2084,9 +2137,9 @@ impl DialogueFsm {
         tokio::spawn(async move {
             match this.ensure_voice_thread().await {
                 Ok(tid) => {
-                    info!("Pre-warmed Codex voice thread {tid}");
+                    info!("Pre-warmed OpenCode voice session {tid}");
                     let voice_cfg = this.voice_config.lock().await.clone();
-                    if voice_cfg.pipeline_mode == VoicePipelineMode::CodexRealtime {
+                    if voice_cfg.pipeline_mode == VoicePipelineMode::Realtime {
                         let should_prewarm_rt = {
                             let mut g = this.inner.lock().await;
                             let idle_and_cold = g.state == FsmState::Idle
@@ -2102,13 +2155,13 @@ impl DialogueFsm {
                             idle_and_cold
                         };
                         if should_prewarm_rt {
-                            info!("Pre-warming Codex realtime WebRTC session");
+                            info!("Pre-warming Realtime WS session");
                             this.spawn_realtime_connect(voice_cfg).await;
                         }
                     }
                 }
                 Err(err) => {
-                    warn!("Codex voice thread warmup failed (will retry on first turn): {err}")
+                    warn!("OpenCode voice session warmup failed (will retry on first turn): {err}")
                 }
             }
         });
@@ -2595,7 +2648,7 @@ impl DialogueFsm {
 
         if recycle_stale_idle {
             warn!(
-                "Recycling Codex realtime WebRTC session on wake after stale response in Idle"
+                "Recycling Realtime WS session on wake after stale response in Idle"
             );
             self.shutdown_realtime_inner(None, true, true, false).await;
         }
@@ -2632,6 +2685,9 @@ impl DialogueFsm {
                 g.realtime_suppress_until_turn_done = false;
                 g.realtime_stale_response_in_flight = false;
                 if !stale && Self::has_active_realtime_locked(&g) {
+                    if let Some(sess) = &g.realtime_session {
+                        let _ = sess.send_response_cancel();
+                    }
                     g.realtime_ignore_audio_until = Some(
                         Instant::now() + Duration::from_millis(REALTIME_TRAILING_AUDIO_SUPPRESS_MS),
                     );
@@ -2640,7 +2696,7 @@ impl DialogueFsm {
             };
             if recycle_stale {
                 warn!(
-                    "Recycling Codex realtime WebRTC session on barge-in after stale response overlapped local fallback"
+                    "Recycling Realtime WS session on barge-in after stale response overlapped local fallback"
                 );
                 self.shutdown_realtime_inner(None, true, true, false).await;
             }
@@ -2648,7 +2704,7 @@ impl DialogueFsm {
 
         let voice_cfg = self.voice_config.lock().await.clone();
         let is_realtime_mode =
-            voice_cfg.pipeline_mode == VoicePipelineMode::CodexRealtime && !is_awaiting_approval;
+            voice_cfg.pipeline_mode == VoicePipelineMode::Realtime && !is_awaiting_approval;
         let mut realtime_ready = false;
         let mut should_spawn_connect = false;
         if is_realtime_mode {
@@ -2742,7 +2798,7 @@ impl DialogueFsm {
                 self.transition_locked(&mut g, FsmState::Listening, None);
             }
         }
-        // Kick off cold WebRTC connect and watchdog before ducking/wake-sound RPCs
+        // Kick off cold Realtime WS connect and watchdog before ducking/wake-sound RPCs
         // so SDP exchange runs in parallel with browser-audio-bridge / Pulsar I/O.
         if should_spawn_connect {
             self.spawn_realtime_connect(voice_cfg).await;
@@ -2792,7 +2848,7 @@ impl DialogueFsm {
 
     /// Stop an active Web UI live microphone session.
     ///
-    /// If Codex is currently thinking (`Thinking` or `realtime_delegation_in_flight`), Codex is
+    /// If OpenCode is currently thinking (`Thinking` or `realtime_delegation_in_flight`), OpenCode is
     /// NOT interrupted — the turn continues silently in the background so its tools complete and
     /// its text reply is saved to the transcript without ever speaking on Station 2.
     pub async fn stop_web_live_session(self: &Arc<Self>, session_id: u64) {
@@ -2804,7 +2860,7 @@ impl DialogueFsm {
                 ann_task: Option<JoinHandle<()>>,
             },
             ReturnIdle {
-                interrupt_codex: bool,
+                interrupt_opencode: bool,
                 was_ducked: bool,
             },
         }
@@ -2836,7 +2892,7 @@ impl DialogueFsm {
                 } else {
                     let keep_delegation_alive = g.realtime_delegation_in_flight;
                     TeardownMode::ReturnIdle {
-                        interrupt_codex: !keep_delegation_alive,
+                        interrupt_opencode: !keep_delegation_alive,
                         was_ducked: g.ducked,
                     }
                 }
@@ -2857,10 +2913,10 @@ impl DialogueFsm {
                 abort_and_await_if_not_current(ann_task).await;
             }
             TeardownMode::ReturnIdle {
-                interrupt_codex,
+                interrupt_opencode,
                 was_ducked,
             } => {
-                self.abort_active_response(interrupt_codex, true).await;
+                self.abort_active_response(interrupt_opencode, true).await;
                 if was_ducked {
                     self.return_to_idle().await;
                 } else {
@@ -2897,7 +2953,7 @@ impl DialogueFsm {
                                 .as_ref()
                                 .is_some_and(|h| !h.is_finished())
                     };
-                    if interrupt_codex {
+                    if interrupt_opencode {
                         self.state_store.clear_active_turn();
                     }
                     if need_rt_idle && self.state() == FsmState::Idle {
@@ -2972,9 +3028,9 @@ impl DialogueFsm {
         let (rt_input_gain, rt_agc_max_gain, rt_noise_gate_peak) = {
             let vc = self.voice_config.lock().await;
             (
-                vc.codex_realtime_input_gain,
-                vc.codex_realtime_agc_max_gain,
-                vc.codex_realtime_noise_gate_peak,
+                vc.realtime_input_gain,
+                vc.realtime_agc_max_gain,
+                vc.realtime_noise_gate_peak,
             )
         };
         let (
@@ -3084,7 +3140,7 @@ impl DialogueFsm {
                     self.after_return_to_idle_realtime().await;
                     return;
                 }
-                warn!("Codex realtime max utterance timeout ({max_utt}s) reached");
+                warn!("Realtime WS max utterance timeout ({max_utt}s) reached");
                 self.fallback_realtime_to_local(
                     "Realtime utterance timeout",
                     snap_seq,
@@ -3098,7 +3154,7 @@ impl DialogueFsm {
                 if let Err(err) = session.send_pcm16_16k(pcm16_frame.to_vec()) {
                     warn!("Realtime audio send failed: {err}");
                     self.fallback_realtime_to_local(
-                        &format!("WebRTC send error: {err}"),
+                        &format!("Realtime WS send error: {err}"),
                         snap_seq,
                         false,
                         false,
@@ -3280,6 +3336,9 @@ impl DialogueFsm {
                     g.realtime_suppress_until_turn_done = false;
                     g.realtime_stale_response_in_flight = false;
                     if had_rt_turn && has_active_rt {
+                        if let Some(sess) = &g.realtime_session {
+                            let _ = sess.send_response_cancel();
+                        }
                         g.realtime_ignore_audio_until = Some(
                             Instant::now()
                                 + Duration::from_millis(REALTIME_TRAILING_AUDIO_SUPPRESS_MS),
@@ -3392,13 +3451,11 @@ impl DialogueFsm {
                 if let Some(detached) = detached_rt {
                     self.finish_detached_realtime_shutdown(detached, None, true)
                         .await;
-                    if let Some((tid, turn_id)) = interrupt_target {
-                        if self.codex.is_connected() {
-                            if let Err(err) =
-                                self.codex.interrupt_turn(&tid, turn_id.as_deref()).await
-                            {
+                    if let Some((tid, _turn_id)) = interrupt_target {
+                        if self.opencode.is_connected() {
+                            if let Err(err) = self.opencode.interrupt_session(&tid).await {
                                 warn!(
-                                    "Failed to interrupt delegated Codex turn on realtime abort: {err}"
+                                    "Failed to interrupt delegated OpenCode turn on realtime abort: {err}"
                                 );
                             }
                         }
@@ -3408,12 +3465,10 @@ impl DialogueFsm {
                         self.maybe_schedule_realtime_reconnect().await;
                     }
                 } else {
-                    if let Some((tid, turn_id)) = interrupt_target {
-                        if self.codex.is_connected() {
-                            if let Err(err) =
-                                self.codex.interrupt_turn(&tid, turn_id.as_deref()).await
-                            {
-                                warn!("Failed to interrupt Codex turn on voice stop abort: {err}");
+                    if let Some((tid, _turn_id)) = interrupt_target {
+                        if self.opencode.is_connected() {
+                            if let Err(err) = self.opencode.interrupt_session(&tid).await {
+                                warn!("Failed to interrupt OpenCode turn on voice stop abort: {err}");
                             }
                         }
                     }
@@ -3560,7 +3615,7 @@ impl DialogueFsm {
         };
         if recycle_stale {
             warn!(
-                "Recycling Codex realtime WebRTC session on Tier 2 rejection after stale response overlapped local fallback"
+                "Recycling Realtime WS session on Tier 2 rejection after stale response overlapped local fallback"
             );
             self.shutdown_realtime_inner(None, true, true, false).await;
             self.inner.lock().await.realtime_reconnect_pending = true;
@@ -3764,7 +3819,7 @@ impl DialogueFsm {
 
         self.state_store.add_transcript("user", cleaned, None);
 
-        // Tier 3: Fast-Path Closing Intent Engine before Codex
+        // Tier 3: Fast-Path Closing Intent Engine before OpenCode
         if classification.is_closing {
             let close_reason = if classification.act == UserDialogueAct::ClosingExplicit {
                 CloseReason::ExplicitClosing
@@ -3790,7 +3845,7 @@ impl DialogueFsm {
             return;
         }
 
-        // 2. Local media command interception BEFORE calling Codex
+        // 2. Local media command interception BEFORE calling OpenCode
         if let Some(local_cmd) = match_local_command(cleaned) {
             info!(
                 "Intercepted local media command: {} ({:?})",
@@ -3822,7 +3877,7 @@ impl DialogueFsm {
             };
             if recycle_stale {
                 warn!(
-                    "Recycling Codex realtime WebRTC session on local media command after stale response overlapped local fallback"
+                    "Recycling Realtime WS session on local media command after stale response overlapped local fallback"
                 );
                 self.shutdown_realtime_inner(None, true, true, false).await;
                 self.inner.lock().await.realtime_reconnect_pending = true;
@@ -3910,8 +3965,8 @@ impl DialogueFsm {
             self.sync_dialogue_metrics_locked(&g);
         }
 
-        // 3. Interactive Codex turn
-        self.start_codex_turn(cleaned).await;
+        // 3. Interactive OpenCode turn
+        self.start_opencode_turn(cleaned).await;
     }
 
     /// Submit a text message from the web/mobile chat UI.
@@ -3974,7 +4029,7 @@ impl DialogueFsm {
             self.sync_dialogue_metrics_locked(&g);
         }
 
-        self.start_codex_turn_with_speak(cleaned, speak).await;
+        self.start_opencode_turn_with_speak(cleaned, speak).await;
         Ok(())
     }
 
@@ -3991,18 +4046,32 @@ impl DialogueFsm {
 
     /// Synthesize speech for playback in the Web UI browser (never routed to Station 2).
     pub async fn synthesize_web_tts(&self, text: &str) -> anyhow::Result<crate::ml_client::TtsAudio> {
-        let cleaned = crate::dialogue::chunker::clean_for_tts(text);
-        let normalized = crate::dialogue::tts_normalizer::normalize_for_tts(&cleaned);
-        let spoken = normalized.trim();
+        let mode = self.tts_normalization_mode().await;
+        let prepared = if mode.normalizes_tts() {
+            crate::dialogue::tts_normalizer::normalize_for_tts(text)
+        } else {
+            text.trim().to_string()
+        };
+        let spoken = prepared.trim();
         if spoken.is_empty() {
             return Err(anyhow::anyhow!("empty_tts_text"));
         }
         // Cap single-clip synthesis length so very long code-heavy replies stay snappy.
         let capped: String = spoken.chars().take(1800).collect();
-        self.ml.tts_synthesize(&capped).await
+        let tts_audio = self.ml.tts_synthesize(&capped).await?;
+        self.state_store
+            .record_tts_chunk_latency(tts_audio.latency_ms);
+        info!(
+            chunk_ms = format_args!("{:.1}", tts_audio.latency_ms),
+            bytes = tts_audio.pcm16.len(),
+            chars = capped.chars().count(),
+            engine = %tts_audio.engine,
+            "Web TTS synthesized"
+        );
+        Ok(tts_audio)
     }
 
-    /// Submit a Push-to-Talk message from the Web UI into the active Codex dialogue thread
+    /// Submit a Push-to-Talk message from the Web UI into the active OpenCode dialogue session
     /// and wait for the final assistant reply text. Station 2 stays completely silent.
     pub async fn handle_web_voice_message(
         self: &Arc<Self>,
@@ -4013,7 +4082,7 @@ impl DialogueFsm {
             return Err("empty_message".to_string());
         }
 
-        // Handle quick local media commands immediately without waiting on Codex.
+        // Handle quick local media commands immediately without waiting on OpenCode.
         if match_local_command(cleaned).is_some() {
             self.handle_text_message(cleaned, false).await?;
             return Ok("Выполнено.".to_string());
@@ -4055,11 +4124,15 @@ impl DialogueFsm {
         }
     }
 
-    async fn start_codex_turn(self: &Arc<Self>, user_text: &str) {
-        self.start_codex_turn_with_speak(user_text, true).await;
+    async fn start_opencode_turn(self: &Arc<Self>, user_text: &str) {
+        self.start_opencode_turn_with_speak(user_text, true).await;
     }
 
-    async fn start_codex_turn_with_speak(self: &Arc<Self>, user_text: &str, speak: bool) {
+    async fn start_opencode_turn_with_speak(self: &Arc<Self>, user_text: &str, speak: bool) {
+        let (norm_tts, chunker_cfg) = {
+            let vc = self.voice_config.lock().await;
+            (vc.tts_normalization.normalizes_tts(), vc.tts_chunker)
+        };
         let (epoch, phrase_rx) = {
             let mut g = self.inner.lock().await;
             Self::cancel_voice_thread_maintenance_locked(&mut g);
@@ -4071,6 +4144,8 @@ impl DialogueFsm {
             }
             self.transition_locked(&mut g, FsmState::Thinking, None);
             g.chunker.reset();
+            g.chunker.set_normalize(norm_tts);
+            g.chunker.set_settings(chunker_cfg);
             g.directive_filter = DialogueDirectiveFilter::new();
             g.choice_filter = ChoiceBlockFilter::new();
             g.current_turn_native_choices = None;
@@ -4104,7 +4179,7 @@ impl DialogueFsm {
                 let g = self.inner.lock().await;
                 if g.turn_seq != epoch {
                     info!(
-                        "Barge-in occurred during start_thread (epoch {epoch} != {})",
+                        "Barge-in occurred during create_session (epoch {epoch} != {})",
                         g.turn_seq
                     );
                     return;
@@ -4112,7 +4187,7 @@ impl DialogueFsm {
                 tid
             }
             Err(err) => {
-                self.handle_codex_turn_error(epoch, &err.to_string()).await;
+                self.handle_opencode_turn_error(epoch, &err.to_string()).await;
                 return;
             }
         };
@@ -4125,20 +4200,9 @@ impl DialogueFsm {
             self.inner.lock().await.tts_worker_task = Some(handle);
         }
 
-        let codex_cfg = self.codex.config();
-        let working_model = (!codex_cfg.working_model.trim().is_empty())
-            .then_some(codex_cfg.working_model.as_str());
-        let voice_service_tier = (!codex_cfg.voice_service_tier.trim().is_empty())
-            .then_some(codex_cfg.voice_service_tier.as_str());
         match self
-            .codex
-            .start_turn_with_options(
-                &thread_id,
-                user_text,
-                None,
-                working_model,
-                voice_service_tier,
-            )
+            .opencode
+            .send_prompt(&thread_id, user_text, PromptOptions::default())
             .await
         {
             Ok(turn_id) => {
@@ -4152,12 +4216,9 @@ impl DialogueFsm {
                     }
                 };
                 if stale {
-                    info!("Barge-in occurred while start_turn was in flight; interrupting {turn_id}");
-                    if self.codex.is_connected() {
-                        let _ = self
-                            .codex
-                            .interrupt_turn(&thread_id, Some(&turn_id))
-                            .await;
+                    info!("Barge-in occurred while send_prompt was in flight; interrupting {turn_id}");
+                    if self.opencode.is_connected() {
+                        let _ = self.opencode.interrupt_session(&thread_id).await;
                     }
                 } else if self.state_store.active_turn_snapshot().is_none() {
                     self.state_store.set_active_turn(Some(ActiveTurnSnapshot {
@@ -4171,12 +4232,12 @@ impl DialogueFsm {
                 }
             }
             Err(err) => {
-                self.handle_codex_turn_error(epoch, &err.to_string()).await;
+                self.handle_opencode_turn_error(epoch, &err.to_string()).await;
             }
         }
     }
 
-    async fn handle_codex_turn_error(self: &Arc<Self>, epoch: u64, err_msg: &str) {
+    async fn handle_opencode_turn_error(self: &Arc<Self>, epoch: u64, err_msg: &str) {
         let (is_current, was_silent_turn, turn_target, web_waiter) = {
             let mut g = self.inner.lock().await;
             let is_cur = g.turn_seq == epoch;
@@ -4189,7 +4250,7 @@ impl DialogueFsm {
             info!("Ignoring error from stale turn epoch {epoch}: {err_msg}");
             return;
         }
-        warn!("Failed to start Codex turn: {err_msg}");
+        warn!("Failed to start OpenCode turn: {err_msg}");
         if let Some(tx) = web_waiter {
             let _ = tx.send(Err(err_msg.to_string()));
         }
@@ -4197,7 +4258,7 @@ impl DialogueFsm {
         if !was_silent_turn {
             let _ = self
                 .speak_one_shot_for_target(
-                    "Не удалось связаться с ядром Codex. Проверьте статус на панели.",
+                    "Не удалось связаться с ядром OpenCode. Проверьте статус на панели.",
                     false,
                     turn_target,
                 )
@@ -4207,7 +4268,7 @@ impl DialogueFsm {
         self.after_return_to_idle_realtime().await;
     }
 
-    async fn on_codex_disconnected(&self, reason: &str) {
+    async fn on_opencode_disconnected(&self, reason: &str) {
         let (should_abort, pending_approval_id) = {
             let mut g = self.inner.lock().await;
             Self::cancel_voice_thread_maintenance_locked(&mut g);
@@ -4232,19 +4293,19 @@ impl DialogueFsm {
         };
 
         if let Some(aid) = pending_approval_id {
-            warn!("Codex disconnected during AwaitingApproval ({reason}); cancelling approval {aid}");
+            warn!("OpenCode disconnected during AwaitingApproval ({reason}); cancelling approval {aid}");
             self.state_store
-                .resolve_approval(&aid, false, "codex_disconnected", false);
+                .resolve_approval(&aid, false, "opencode_disconnected", false);
         }
 
         if should_abort {
-            warn!("Codex disconnected during active turn ({reason}); aborting and returning to IDLE");
+            warn!("OpenCode disconnected during active turn ({reason}); aborting and returning to IDLE");
             self.abort_active_response(false, true).await;
             self.return_to_idle().await;
         }
         if self.inner.lock().await.realtime_session.is_some() {
             self.shutdown_realtime_inner(
-                Some(("error", "codex_disconnected")),
+                Some(("error", "opencode_disconnected")),
                 true,
                 true,
                 true,
@@ -4253,15 +4314,15 @@ impl DialogueFsm {
         }
     }
 
-    // --- Codex streaming callbacks ---
+    // --- OpenCode streaming callbacks ---
 
-    async fn on_codex_turn_started(&self, thread_id: &str, turn_id: Option<&str>) {
+    async fn on_opencode_turn_started(&self, thread_id: &str, turn_id: Option<&str>) {
         let tid = {
             let g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
                 return;
             }
-            if Self::is_realtime_handling_codex_locked(&g) {
+            if Self::is_realtime_handling_opencode_locked(&g) {
                 return;
             }
             if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
@@ -4288,13 +4349,13 @@ impl DialogueFsm {
         }
     }
 
-    async fn on_codex_item_started(&self, thread_id: &str, turn_id: Option<&str>, item: &Value) {
+    async fn on_opencode_item_started(&self, thread_id: &str, turn_id: Option<&str>, item: &Value) {
         let rt_turn_id = {
             let g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
                 return;
             }
-            if Self::is_realtime_handling_codex_locked(&g) {
+            if Self::is_realtime_handling_opencode_locked(&g) {
                 if !(g.realtime_turn_active
                     || g.realtime_response_started
                     || g.realtime_delegation_in_flight)
@@ -4352,7 +4413,7 @@ impl DialogueFsm {
         });
     }
 
-    async fn on_codex_reasoning_delta(&self, thread_id: &str, turn_id: Option<&str>, delta: &str) {
+    async fn on_opencode_reasoning_delta(&self, thread_id: &str, turn_id: Option<&str>, delta: &str) {
         if delta.is_empty() {
             return;
         }
@@ -4361,7 +4422,7 @@ impl DialogueFsm {
             if g.voice_thread_id.as_deref() != Some(thread_id) {
                 return;
             }
-            if Self::is_realtime_handling_codex_locked(&g) {
+            if Self::is_realtime_handling_opencode_locked(&g) {
                 if !(g.realtime_turn_active
                     || g.realtime_response_started
                     || g.realtime_delegation_in_flight)
@@ -4408,12 +4469,12 @@ impl DialogueFsm {
         });
     }
 
-    async fn on_codex_delta(&self, thread_id: &str, turn_id: Option<&str>, delta: &str) {
+    async fn on_opencode_delta(&self, thread_id: &str, turn_id: Option<&str>, delta: &str) {
         let mut g = self.inner.lock().await;
         if g.voice_thread_id.as_deref() != Some(thread_id) {
             return;
         }
-        if Self::is_realtime_handling_codex_locked(&g) {
+        if Self::is_realtime_handling_opencode_locked(&g) {
             g.realtime_delegation_in_flight = true;
             if g.realtime_response_started || g.state == FsmState::Speaking {
                 g.realtime_filler_turn = true;
@@ -4492,7 +4553,7 @@ impl DialogueFsm {
         }
     }
 
-    async fn on_codex_agent_choices(
+    async fn on_opencode_agent_choices(
         &self,
         thread_id: &str,
         turn_id: Option<&str>,
@@ -4513,7 +4574,7 @@ impl DialogueFsm {
         g.current_turn_native_choices = Some(choices);
     }
 
-    async fn on_codex_agent_message_completed(
+    async fn on_opencode_agent_message_completed(
         &self,
         thread_id: &str,
         turn_id: Option<&str>,
@@ -4523,7 +4584,7 @@ impl DialogueFsm {
         if g.voice_thread_id.as_deref() != Some(thread_id) {
             return;
         }
-        if Self::is_realtime_handling_codex_locked(&g) {
+        if Self::is_realtime_handling_opencode_locked(&g) {
             return;
         }
         if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
@@ -4602,12 +4663,12 @@ impl DialogueFsm {
         g.current_item_has_deltas = false;
     }
 
-    async fn on_codex_tool_progress(&self, thread_id: &str, _turn_id: Option<&str>, label: &str) {
+    async fn on_opencode_tool_progress(&self, thread_id: &str, _turn_id: Option<&str>, label: &str) {
         let should_log = {
             let mut g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
                 false
-            } else if Self::is_realtime_handling_codex_locked(&g) {
+            } else if Self::is_realtime_handling_opencode_locked(&g) {
                 g.realtime_delegation_in_flight = true;
                 if g.realtime_response_started || g.state == FsmState::Speaking {
                     g.realtime_filler_turn = true;
@@ -4655,7 +4716,7 @@ impl DialogueFsm {
         }
     }
 
-    async fn on_codex_reasoning_completed(
+    async fn on_opencode_reasoning_completed(
         &self,
         thread_id: &str,
         turn_id: Option<&str>,
@@ -4670,7 +4731,7 @@ impl DialogueFsm {
             if g.voice_thread_id.as_deref() != Some(thread_id) {
                 return;
             }
-            if !Self::is_realtime_handling_codex_locked(&g) {
+            if !Self::is_realtime_handling_opencode_locked(&g) {
                 if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
                     return;
                 }
@@ -4697,7 +4758,7 @@ impl DialogueFsm {
         });
     }
 
-    async fn on_codex_tool_completed(
+    async fn on_opencode_tool_completed(
         &self,
         thread_id: &str,
         turn_id: Option<&str>,
@@ -4709,7 +4770,7 @@ impl DialogueFsm {
             if g.voice_thread_id.as_deref() != Some(thread_id) {
                 return;
             }
-            if !Self::is_realtime_handling_codex_locked(&g) {
+            if !Self::is_realtime_handling_opencode_locked(&g) {
                 if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
                     return;
                 }
@@ -4735,8 +4796,9 @@ impl DialogueFsm {
         });
     }
 
-    async fn on_codex_turn_completed(&self, thread_id: &str, turn_id: Option<&str>, _params: &Value) {
+    async fn on_opencode_turn_completed(&self, thread_id: &str, turn_id: Option<&str>, _params: &Value) {
         let now_sec = chrono::Utc::now().timestamp();
+        let norm_mode = self.tts_normalization_mode().await;
         let (transcript_info, rec_to_save, schedule_maintenance) = {
             let mut g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
@@ -4755,7 +4817,7 @@ impl DialogueFsm {
                 }
                 return;
             }
-            if Self::is_realtime_handling_codex_locked(&g) {
+            if Self::is_realtime_handling_opencode_locked(&g) {
                 let delegation_ms = g
                     .realtime_delegation_started_at
                     .take()
@@ -4780,7 +4842,7 @@ impl DialogueFsm {
                     info!(
                         thread_id = %thread_id,
                         delegation_ms = (dms * 10.0).round() / 10.0,
-                        "Codex realtime delegation turn completed"
+                        "Realtime WS delegation turn completed"
                     );
                     self.state_store.record_delegation_latency(dms);
                 }
@@ -4857,7 +4919,7 @@ impl DialogueFsm {
                 .take()
                 .or_else(|| g.choice_filter.choices());
             let was_silent_turn = !g.current_turn_speak;
-            let full = g.assistant_full_text.trim().to_string();
+            let full = Self::format_assistant_chat_text(&g.assistant_full_text, norm_mode);
             let user_text = g.current_turn_user_text.take().unwrap_or_default();
             let reasoning = std::mem::take(&mut g.current_turn_reasoning);
             let tools = std::mem::take(&mut g.current_turn_tools);
@@ -4946,6 +5008,13 @@ impl DialogueFsm {
 
     async fn synthesize_with_metrics(&self, phrase: &str) -> anyhow::Result<crate::ml_client::TtsAudio> {
         let tts_audio = self.ml.tts_synthesize(phrase).await?;
+        info!(
+            chunk_ms = format_args!("{:.1}", tts_audio.latency_ms),
+            bytes = tts_audio.pcm16.len(),
+            chars = phrase.chars().count(),
+            engine = %tts_audio.engine,
+            "TTS chunk synthesized"
+        );
         let mut g = self.inner.lock().await;
         if !g.first_audio_seen {
             g.first_audio_seen = true;
@@ -4960,6 +5029,9 @@ impl DialogueFsm {
                 Some(tts_audio.latency_ms),
                 Some(total_ms),
             );
+        } else {
+            self.state_store
+                .record_tts_chunk_latency(tts_audio.latency_ms);
         }
         Ok(tts_audio)
     }
@@ -5291,7 +5363,7 @@ impl DialogueFsm {
             };
             if recycle_stale {
                 warn!(
-                    "Recycling Codex realtime WebRTC session before FollowUp after stale response overlapped local fallback"
+                    "Recycling Realtime WS session before FollowUp after stale response overlapped local fallback"
                 );
                 self.shutdown_realtime_inner(None, true, true, false).await;
                 self.inner.lock().await.realtime_reconnect_pending = true;
@@ -5379,7 +5451,7 @@ impl DialogueFsm {
         }
     }
 
-    async fn abort_active_response(&self, interrupt_codex: bool, abort_audio_task: bool) {
+    async fn abort_active_response(&self, interrupt_opencode: bool, abort_audio_task: bool) {
         let (clip_id, tts_task, ann_task, audio_task, thread_id, turn_id) = {
             let mut g = self.inner.lock().await;
             self.bump_turn_seq_locked(&mut g);
@@ -5412,10 +5484,10 @@ impl DialogueFsm {
         abort_and_await_if_not_current(audio_task).await;
         abort_and_await_if_not_current(tts_task).await;
         abort_and_await_if_not_current(ann_task).await;
-        if interrupt_codex && self.codex.is_connected() {
-            if let (Some(tid), Some(turn_id)) = (thread_id, turn_id) {
-                if let Err(err) = self.codex.interrupt_turn(&tid, Some(&turn_id)).await {
-                    warn!("Failed to send turn/interrupt during barge-in: {err}");
+        if interrupt_opencode && self.opencode.is_connected() {
+            if let (Some(tid), Some(_turn_id)) = (thread_id, turn_id) {
+                if let Err(err) = self.opencode.interrupt_session(&tid).await {
+                    warn!("Failed to interrupt OpenCode session during barge-in: {err}");
                 }
             }
         }
@@ -5436,7 +5508,12 @@ impl DialogueFsm {
         start_conversation: bool,
         target: ResponseAudioTarget,
     ) -> bool {
-        let tts_text = crate::dialogue::tts_normalizer::normalize_for_tts(text);
+        let mode = self.tts_normalization_mode().await;
+        let tts_text = if mode.normalizes_tts() {
+            crate::dialogue::tts_normalizer::normalize_for_tts(text)
+        } else {
+            text.trim().to_string()
+        };
         if tts_text.is_empty() {
             return false;
         }
@@ -5473,7 +5550,17 @@ impl DialogueFsm {
         }
 
         let tts_audio = match self.ml.tts_synthesize(&tts_text).await {
-            Ok(a) => a,
+            Ok(a) => {
+                self.state_store.record_tts_chunk_latency(a.latency_ms);
+                info!(
+                    chunk_ms = format_args!("{:.1}", a.latency_ms),
+                    bytes = a.pcm16.len(),
+                    chars = tts_text.chars().count(),
+                    engine = %a.engine,
+                    "One-shot TTS synthesized"
+                );
+                a
+            }
             Err(err) => {
                 warn!("speak_one_shot TTS failed: {err}");
                 let should_idle = {
@@ -5572,13 +5659,13 @@ impl DialogueFsm {
 
     pub async fn handle_user_input_request(
         &self,
-        req: CodexUserInputRequest,
+        req: OpenCodeUserInputRequest,
     ) -> HashMap<String, Vec<String>> {
         let timeout_sec = self.config.approval_timeout_sec.max(180.0);
         let timeout_dur = Duration::from_secs_f64(timeout_sec);
 
         let (record, rx) = self.state_store.create_user_input_request(
-            &req.thread_id,
+            &req.session_id,
             req.turn_id.clone(),
             req.questions,
             timeout_sec,
@@ -5594,7 +5681,7 @@ impl DialogueFsm {
             let g = self.inner.lock().await;
             g.voice_thread_id
                 .as_deref()
-                .is_some_and(|id| id == req.thread_id)
+                .is_some_and(|id| id == req.session_id)
         };
 
         let step_id = format!("uinp-{}", record.request_id);
@@ -5644,7 +5731,7 @@ impl DialogueFsm {
         answers
     }
 
-    pub async fn handle_approval_request(&self, req: CodexApprovalRequest) -> ApprovalDecision {
+    pub async fn handle_approval_request(&self, req: OpenCodeApprovalRequest) -> ApprovalDecision {
         let timeout_sec = self.config.approval_timeout_sec;
         let timeout_dur = Duration::from_secs_f64(timeout_sec.max(0.05));
 
@@ -5653,7 +5740,7 @@ impl DialogueFsm {
             let is_vm = g
                 .voice_thread_id
                 .as_deref()
-                .is_some_and(|id| id == req.thread_id);
+                .is_some_and(|id| id == req.session_id);
             (
                 is_vm,
                 g.bg_approval_request.clone(),
@@ -5662,13 +5749,13 @@ impl DialogueFsm {
         };
 
         // Background worker approval path (does not hijack voice_main FSM)
-        if !is_voice_main && !req.thread_id.is_empty() {
+        if !is_voice_main && !req.session_id.is_empty() {
             if let Some(cb) = bg_req_cb {
                 let pre_aid = format!("appr-{}", &Uuid::new_v4().simple().to_string()[..8]);
-                if cb(req.thread_id.clone(), req.command.clone(), pre_aid.clone()).await {
+                if cb(req.session_id.clone(), req.command.clone(), pre_aid.clone()).await {
                     let (record, rx) = self.state_store.create_approval(
                         &req.command,
-                        format!("background ({})", req.thread_id),
+                        format!("background ({})", req.session_id),
                         timeout_sec,
                         Some(pre_aid),
                     );
@@ -5695,7 +5782,7 @@ impl DialogueFsm {
                         }
                     };
                     if let Some(res_cb) = bg_res_cb {
-                        res_cb(req.thread_id.clone(), approved).await;
+                        res_cb(req.session_id.clone(), approved).await;
                     }
                     return ApprovalDecision { approved, reason };
                 }
@@ -5704,12 +5791,12 @@ impl DialogueFsm {
 
         // Interactive voice_main approval path
         let initiator = if is_voice_main {
-            "voice_main (Codex)".to_string()
+            "voice_main (OpenCode)".to_string()
         } else {
-            let tid = if req.thread_id.is_empty() {
-                "codex"
+            let tid = if req.session_id.is_empty() {
+                "opencode"
             } else {
-                &req.thread_id
+                &req.session_id
             };
             format!("background ({tid})")
         };
@@ -5814,7 +5901,7 @@ impl DialogueFsm {
             let keep = matches!(prev_state, FsmState::Thinking | FsmState::Speaking)
                 && g.active_turn_id.is_some()
                 && (g.voice_thread_id.is_none()
-                    || g.voice_thread_id.as_deref() == Some(req.thread_id.as_str()));
+                    || g.voice_thread_id.as_deref() == Some(req.session_id.as_str()));
             if keep {
                 self.transition_locked(&mut g, FsmState::Thinking, None);
             }
@@ -5870,32 +5957,49 @@ impl DialogueFsm {
         let thread_id = match self.ensure_voice_thread().await {
             Ok(tid) => tid,
             Err(err) => {
-                warn!("Failed to ensure Codex voice thread for realtime: {err}");
+                warn!("Failed to ensure OpenCode voice session for realtime: {err}");
                 self.state_store.update_voice(|v| {
                     v.realtime_status = "fallback".to_string();
-                    v.realtime_last_fallback_reason = Some(format!("thread/start error: {err}"));
+                    v.realtime_last_fallback_reason = Some(format!("create_session error: {err}"));
                 });
                 return false;
             }
         };
 
-        let settings = self.state_store.media_playback_settings();
-        let prompt = Some(build_realtime_voice_prompt(
-            &voice_cfg.codex_realtime_prompt,
-            settings,
-        ));
+        if !voice_cfg.is_realtime_configured() {
+            warn!("Realtime voice requested but voice.realtime.api_key is not configured");
+            self.state_store.update_voice(|v| {
+                v.realtime_configured = false;
+                v.realtime_status = if voice_cfg.realtime_fallback_local {
+                    "fallback".to_string()
+                } else {
+                    "error".to_string()
+                };
+                v.realtime_last_fallback_reason =
+                    Some("Alibaba Cloud API key is not configured".to_string());
+            });
+            return false;
+        }
 
-        match RealtimeWebRtcSession::start(
-            Arc::clone(&self.codex),
-            thread_id,
-            prompt,
-            voice_cfg.codex_realtime_input_gain,
-            voice_cfg.codex_realtime_agc_max_gain,
-            voice_cfg.codex_realtime_noise_gate_peak,
-            voice_cfg.codex_realtime_output_gain,
-        )
-        .await
-        {
+        let settings = self.state_store.media_playback_settings();
+        let prompt = build_realtime_voice_prompt(&voice_cfg.realtime_prompt, settings);
+        let oc_cfg = self.opencode.effective_config();
+        let rt_cfg = RealtimeWsConfig {
+            ws_url: oc_cfg.resolved_realtime_ws_url(voice_cfg),
+            model: voice_cfg.realtime_model.clone(),
+            api_key: voice_cfg.realtime_api_key.expose().trim().to_string(),
+            workspace_id: oc_cfg.workspace_id.clone(),
+            voice: voice_cfg.realtime_voice.clone(),
+            turn_detection: voice_cfg.realtime_turn_detection.clone(),
+            instructions: prompt,
+            input_gain: voice_cfg.realtime_input_gain,
+            agc_max_gain: voice_cfg.realtime_agc_max_gain,
+            noise_gate_peak: voice_cfg.realtime_noise_gate_peak,
+            output_gain: voice_cfg.realtime_output_gain,
+            connect_timeout: DEFAULT_WS_CONNECT_TIMEOUT,
+        };
+
+        match RealtimeWsSession::start(Arc::clone(&self.opencode), thread_id, rt_cfg).await {
             Ok(session) => {
                 let session = Arc::new(session);
                 let Some(event_rx) = session.take_event_rx().await else {
@@ -5919,14 +6023,15 @@ impl DialogueFsm {
                 true
             }
             Err(err) => {
-                warn!("Codex realtime WebRTC startup failed: {err}");
+                warn!("Realtime WS startup failed: {err}");
                 self.state_store.update_voice(|v| {
-                    v.realtime_status = if voice_cfg.codex_realtime_fallback_local {
+                    v.realtime_status = if voice_cfg.realtime_fallback_local {
                         "fallback".to_string()
                     } else {
                         "error".to_string()
                     };
-                    v.realtime_last_fallback_reason = Some(format!("WebRTC start failed: {err}"));
+                    v.realtime_last_fallback_reason =
+                        Some(format!("Realtime WS start failed: {err}"));
                 });
                 false
             }
@@ -5962,7 +6067,7 @@ impl DialogueFsm {
                 if let Some(session) = session_opt {
                     for frame in pending {
                         if let Err(err) = session.send_pcm16_16k(frame) {
-                            warn!("Failed to flush buffered audio frame after async WebRTC connect: {err}");
+                            warn!("Failed to flush buffered audio frame after async Realtime WS connect: {err}");
                             break;
                         }
                     }
@@ -5979,7 +6084,7 @@ impl DialogueFsm {
                         && !g.realtime_response_started
                         && !g.utterance_finalized
                         && matches!(g.state, FsmState::Listening | FsmState::FollowUp);
-                    if active && voice_cfg.codex_realtime_fallback_local {
+                    if active && voice_cfg.realtime_fallback_local {
                         let enough = g.audio_buffer.len() >= 3200;
                         if !enough {
                             Self::cancel_realtime_watchdog_locked(&mut g);
@@ -5997,7 +6102,7 @@ impl DialogueFsm {
                 };
                 if should_fallback && has_enough_audio {
                     this.fallback_realtime_to_local(
-                        "Async WebRTC start failed",
+                        "Async Realtime WS start failed",
                         fallback_seq,
                         false,
                         false,
@@ -6017,7 +6122,7 @@ impl DialogueFsm {
                             warn!("VAD reset failed on realtime fallback: {err}");
                         }
                         // Arm a bounded safety timeout so Listening cannot hang indefinitely
-                        // if VoiceStop never arrives after async WebRTC connect fails.
+                        // if VoiceStop never arrives after async Realtime WS connect fails.
                         let timeout_sec = fresh_vc.vad_no_speech_timeout_sec.clamp(0.5, 60.0);
                         let fsm_ref = Arc::clone(&this);
                         let safety_handle = tokio::spawn(async move {
@@ -6061,7 +6166,7 @@ impl DialogueFsm {
         self: &Arc<Self>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
-            if self.voice_config.lock().await.pipeline_mode != VoicePipelineMode::CodexRealtime {
+            if self.voice_config.lock().await.pipeline_mode != VoicePipelineMode::Realtime {
                 return;
             }
             let attempt = {
@@ -6073,10 +6178,10 @@ impl DialogueFsm {
                 {
                     return;
                 }
-                if Self::is_local_codex_turn_busy_locked(&g) {
+                if Self::is_local_opencode_turn_busy_locked(&g) {
                     g.realtime_reconnect_pending = true;
                     info!(
-                        "Deferring Codex realtime WebRTC reconnect until active local turn completes"
+                        "Deferring Realtime WS reconnect until active local turn completes"
                     );
                     return;
                 }
@@ -6084,7 +6189,7 @@ impl DialogueFsm {
                 if g.realtime_reconnect_attempts >= MAX_REALTIME_RECONNECT_ATTEMPTS {
                     warn!(
                         attempts = g.realtime_reconnect_attempts,
-                        "Codex realtime reconnect limit reached; staying inactive"
+                        "Realtime WS reconnect limit reached; staying inactive"
                     );
                     return;
                 }
@@ -6092,12 +6197,12 @@ impl DialogueFsm {
                 g.realtime_reconnect_attempts
             };
             let backoff_ms = 500u64.saturating_mul(1u64 << (attempt - 1).min(4));
-            info!(attempt, backoff_ms, "Scheduling Codex realtime WebRTC reconnect");
+            info!(attempt, backoff_ms, "Scheduling Realtime WS reconnect");
             let this = Arc::clone(self);
             let handle = tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                 let fresh_voice_cfg = this.voice_config.lock().await.clone();
-                if fresh_voice_cfg.pipeline_mode != VoicePipelineMode::CodexRealtime {
+                if fresh_voice_cfg.pipeline_mode != VoicePipelineMode::Realtime {
                     this.inner.lock().await.realtime_reconnect_task = None;
                     return;
                 }
@@ -6105,17 +6210,17 @@ impl DialogueFsm {
                     let mut g = this.inner.lock().await;
                     if Self::has_active_realtime_locked(&g)
                         || g.realtime_connecting
-                        || !this.codex.is_connected()
+                        || !this.opencode.is_connected()
                     {
                         g.realtime_reconnect_task = None;
                         true
-                    } else if Self::is_local_codex_turn_busy_locked(&g) {
+                    } else if Self::is_local_opencode_turn_busy_locked(&g) {
                         g.realtime_reconnect_attempts =
                             g.realtime_reconnect_attempts.saturating_sub(1);
                         g.realtime_reconnect_pending = true;
                         g.realtime_reconnect_task = None;
                         info!(
-                            "Deferring scheduled Codex realtime WebRTC reconnect: local turn active"
+                            "Deferring scheduled Realtime WS reconnect: local turn active"
                         );
                         true
                     } else {
@@ -6146,7 +6251,7 @@ impl DialogueFsm {
 
     async fn run_realtime_event_loop(
         self: &Arc<Self>,
-        session: Option<Arc<RealtimeWebRtcSession>>,
+        session: Option<Arc<RealtimeWsSession>>,
         mut event_rx: mpsc::UnboundedReceiver<RealtimeEvent>,
         session_gen: u64,
     ) {
@@ -6190,7 +6295,7 @@ impl DialogueFsm {
                                         info!(
                                             turn_seq = g.turn_seq,
                                             elapsed_ms = ?elapsed_ms,
-                                            "Codex realtime first UserTranscriptDelta received"
+                                            "Realtime WS first UserTranscriptDelta received"
                                         );
                                     }
                                     g.realtime_speech_detected = true;
@@ -6202,7 +6307,7 @@ impl DialogueFsm {
                                     }
                                     if g.state == FsmState::FollowUp {
                                         Self::cancel_followup_locked(&mut g);
-                                        // Speech recognised by Codex but missed by the local
+                                        // Speech recognised by Realtime ASR but missed by the local
                                         // gate: still guard the turn against a stalled reply.
                                         arm_wd = !g.realtime_response_started
                                             && Self::realtime_watchdog_idle_locked(&g);
@@ -6236,7 +6341,7 @@ impl DialogueFsm {
                                     elapsed_ms = ?elapsed_ms,
                                     chars = trimmed.chars().count(),
                                     local_fallback_active = true,
-                                    "Codex realtime UserTranscriptDone received during local fallback"
+                                    "Realtime WS UserTranscriptDone received during local fallback"
                                 );
                             }
                             (false, None)
@@ -6250,7 +6355,7 @@ impl DialogueFsm {
                                     elapsed_ms = ?elapsed_ms,
                                     chars = trimmed.chars().count(),
                                     local_fallback_active = false,
-                                    "Codex realtime UserTranscriptDone received"
+                                    "Realtime WS UserTranscriptDone received"
                                 );
                             }
                             if g.realtime_turn_active && !trimmed.is_empty() {
@@ -6276,7 +6381,7 @@ impl DialogueFsm {
                                         || !g.current_turn_tools.is_empty()
                                     {
                                         // Delegation already executed or is executing this command
-                                        // via Codex MCP; mark handled so neither UserTranscriptDone
+                                        // via OpenCode MCP; mark handled so neither UserTranscriptDone
                                         // nor AssistantTurnDone fires on_local_media_command again.
                                         g.realtime_local_cmd_handled = true;
                                         None
@@ -6330,7 +6435,7 @@ impl DialogueFsm {
                         }
                         self.state_store.add_transcript(
                             "user",
-                            &format!("Локальная команда медиа: {trimmed}"),
+                            format!("Локальная команда медиа: {trimmed}"),
                             None,
                         );
                         if let Some(cb) = &self.on_local_media_command {
@@ -6340,8 +6445,8 @@ impl DialogueFsm {
                             cb(earcon).await;
                         }
                         self.send_station_stt_end(&trimmed).await;
-                        // Stop the active WebRTC session so Realtime cannot race to invoke
-                        // Codex MCP and double-execute or speak over the local command.
+                        // Stop the active Realtime WS session so Realtime cannot race to invoke
+                        // OpenCode MCP and double-execute or speak over the local command.
                         self.shutdown_realtime_inner(None, true, true, true).await;
                         let keep_short_window = {
                             let mut g = self.inner.lock().await;
@@ -6674,7 +6779,7 @@ impl DialogueFsm {
                         }
                     }
                 }
-                RealtimeEvent::AssistantAudioChunk { pcm16_48k, peak } => {
+                RealtimeEvent::AssistantAudioChunk { pcm16_24k, peak } => {
                     enum AudioAction {
                         StaleSession,
                         Skip,
@@ -6783,7 +6888,7 @@ impl DialogueFsm {
                                     proactive_from_idle,
                                     post_delegation_audio_ms = ?post_delegation_audio_ms,
                                     peak,
-                                    "Codex realtime first AssistantAudioChunk received"
+                                    "Realtime WS first AssistantAudioChunk received"
                                 );
                                 g.audio_buffer.clear();
                                 let user_text_to_record = if !proactive_from_idle
@@ -6847,7 +6952,6 @@ impl DialogueFsm {
                                 )
                                 .await;
                             }
-                            let pcm16_24k = downsample_48k_to_24k_pcm16_bytes(&pcm16_48k);
                             let Some((cid, url, web_done_rx)) = self
                                 .publish_stream_start_for_target(
                                     REALTIME_STREAM_SAMPLE_RATE,
@@ -6883,7 +6987,6 @@ impl DialogueFsm {
                             self.inner.lock().await.announce_task = Some(handle);
                         }
                         AudioAction::PushChunk(cid) => {
-                            let pcm16_24k = downsample_48k_to_24k_pcm16_bytes(&pcm16_48k);
                             self.publish_stream_chunk(&cid, pcm16_24k).await;
                         }
                     }
@@ -6913,7 +7016,7 @@ impl DialogueFsm {
                                     turn_seq = g.turn_seq,
                                     step_id = %step_id,
                                     elapsed_ms = ?elapsed_ms,
-                                    "Codex realtime DelegationStarted received"
+                                    "Realtime WS DelegationStarted received"
                                 );
                                 g.realtime_active_delegation_ids.insert(step_id);
                                 g.realtime_delegation_in_flight = true;
@@ -6961,7 +7064,7 @@ impl DialogueFsm {
                                 turn_seq = g.turn_seq,
                                 step_id = %step_id,
                                 was_in_flight = g.realtime_delegation_in_flight,
-                                "Codex realtime DelegationFailed received; clearing delegation state"
+                                "Realtime WS DelegationFailed received; clearing delegation state"
                             );
                             g.realtime_delegation_in_flight = false;
                             g.realtime_delegation_started_at = None;
@@ -7141,12 +7244,20 @@ impl DialogueFsm {
                             let suppressed = g.realtime_local_fallback_active
                                 || (!g.realtime_response_started
                                     && Self::is_realtime_audio_suppressed_locked(&mut g, now));
-                            if suppressed {
-                                if g.realtime_suppress_until_turn_done {
+                            let is_dup_turn_done = !g.realtime_response_started
+                                && g.assistant_full_text.trim().is_empty()
+                                && !final_text.trim().is_empty()
+                                && g.last_realtime_turn_done.as_ref().is_some_and(|(ep, prev)| {
+                                    *ep == g.turn_seq && prev == final_text.trim()
+                                });
+                            if suppressed || is_dup_turn_done {
+                                if suppressed && g.realtime_suppress_until_turn_done {
                                     g.realtime_suppress_until_turn_done = false;
                                     g.realtime_ignore_audio_until = None;
                                 }
-                                g.realtime_stale_response_in_flight = false;
+                                if suppressed {
+                                    g.realtime_stale_response_in_flight = false;
+                                }
                                 (false, None)
                             } else if !(g.realtime_response_started
                                 || (g.realtime_turn_active && g.state != FsmState::FollowUp)
@@ -7161,6 +7272,9 @@ impl DialogueFsm {
                                 }
                                 let txt =
                                     std::mem::take(&mut g.assistant_full_text).trim().to_string();
+                                if !txt.is_empty() {
+                                    g.last_realtime_turn_done = Some((g.turn_seq, txt.clone()));
+                                }
                                 let rt_user = std::mem::take(&mut g.realtime_user_transcript)
                                     .trim()
                                     .to_string();
@@ -7303,11 +7417,11 @@ impl DialogueFsm {
                 RealtimeEvent::Error(msg) => {
                     match classify_realtime_error(&msg) {
                         RealtimeErrorKind::Ignorable => {
-                            debug!("Ignoring benign Codex realtime protocol error: {msg}");
+                            debug!("Ignoring benign Realtime WS protocol error: {msg}");
                             continue;
                         }
                         RealtimeErrorKind::NonFatalTurn => {
-                            warn!("Codex realtime non-fatal turn error (keeping WebRTC session alive): {msg}");
+                            warn!("Realtime WS non-fatal turn error (keeping WS session alive): {msg}");
                             let outer_cid = active_clip_id.take();
                             let (stale_session, has_active, inner_cid, ann_task) = {
                                 let mut g = self.inner.lock().await;
@@ -7429,7 +7543,7 @@ impl DialogueFsm {
                     if stale_session {
                         break;
                     }
-                    warn!("Codex realtime fatal session error: {msg}");
+                    warn!("Realtime WS fatal session error: {msg}");
                     if let Some(cid) = outer_cid {
                         self.publish_stream_abort(&cid).await;
                         if inner_cid.as_deref() != Some(cid.as_str()) {
@@ -7446,7 +7560,7 @@ impl DialogueFsm {
                             .await;
                     } else {
                         let status = if resp_started
-                            && self.voice_config.lock().await.codex_realtime_fallback_local
+                            && self.voice_config.lock().await.realtime_fallback_local
                         {
                             "fallback"
                         } else {
@@ -7516,11 +7630,11 @@ impl DialogueFsm {
                     if stale_session {
                         break;
                     }
-                    if is_stale_requested_close(Some(msg.as_str())) {
+                    if is_requested_realtime_close(Some(msg.as_str())) {
                         info!(
                             reason = %msg,
                             turn_seq = epoch,
-                            "Codex realtime session closed (acknowledged stop)"
+                            "Realtime WS session closed (acknowledged stop)"
                         );
                     } else {
                         warn!(
@@ -7528,7 +7642,7 @@ impl DialogueFsm {
                             turn_seq = epoch,
                             fallback_to_local = should_fallback,
                             local_turn_active = excluded,
-                            "Codex realtime session closed by Codex"
+                            "Realtime WS session closed by server"
                         );
                     }
                     if let Some(cid) = outer_cid {
@@ -7574,7 +7688,7 @@ impl DialogueFsm {
         from_event_loop: bool,
         preserve_if_connected: bool,
     ) {
-        let fallback_enabled = self.voice_config.lock().await.codex_realtime_fallback_local;
+        let fallback_enabled = self.voice_config.lock().await.realtime_fallback_local;
         let (raw_audio, should_run, keep_connected_session, session_to_clear) = {
             let mut g = self.inner.lock().await;
             if g.turn_seq != expected_seq || !g.realtime_turn_active || g.realtime_response_started
@@ -7642,7 +7756,7 @@ impl DialogueFsm {
             });
             if should_run {
                 warn!(
-                    "Falling back to local STT+TTS pipeline while keeping connected WebRTC session alive: {reason}"
+                    "Falling back to local STT+TTS pipeline while keeping connected Realtime WS session alive: {reason}"
                 );
                 self.send_station_stt_end("").await;
                 self.spawn_process_recorded_audio(raw_audio, expected_seq)
@@ -7675,7 +7789,7 @@ impl DialogueFsm {
             .voice_config
             .lock()
             .await
-            .codex_realtime_idle_timeout_sec
+            .realtime_idle_timeout_sec
             .clamp(0.01, 1800.0);
         let this = Arc::clone(self);
         let handle = tokio::spawn(async move {
@@ -7691,7 +7805,7 @@ impl DialogueFsm {
                         .is_some_and(|t| t.elapsed() >= Duration::from_secs(180));
                     if !expired {
                         tracing::debug!(
-                            "Codex realtime idle timeout ({timeout_sec}s) deferred: delegation in flight."
+                            "Realtime WS idle timeout ({timeout_sec}s) deferred: delegation in flight."
                         );
                         continue;
                     }
@@ -7703,12 +7817,12 @@ impl DialogueFsm {
                     .is_some_and(|until| Instant::now() < until)
                 {
                     tracing::debug!(
-                        "Codex realtime idle timeout ({timeout_sec}s) deferred: post-delegation proactive window active."
+                        "Realtime WS idle timeout ({timeout_sec}s) deferred: post-delegation proactive window active."
                     );
                     continue;
                 }
                 drop(g);
-                info!("Codex realtime idle timeout ({timeout_sec}s); closing session.");
+                info!("Realtime WS idle timeout ({timeout_sec}s); closing session.");
                 this.shutdown_realtime_inner(None, true, false, true).await;
                 return;
             }
@@ -7791,10 +7905,10 @@ impl DialogueFsm {
             (
                 vc.vad_no_speech_timeout_sec.clamp(0.05, 60.0),
                 vc.vad_max_utterance_sec.clamp(1.0, 120.0),
-                vc.codex_realtime_fallback_local,
-                vc.codex_realtime_input_gain,
-                vc.codex_realtime_agc_max_gain,
-                vc.codex_realtime_noise_gate_peak,
+                vc.realtime_fallback_local,
+                vc.realtime_input_gain,
+                vc.realtime_agc_max_gain,
+                vc.realtime_noise_gate_peak,
                 vc.vad_threshold,
             )
         };
@@ -7928,13 +8042,13 @@ impl DialogueFsm {
                                     effective_stall,
                                 );
                                 if g.realtime_delegation_in_flight {
-                                    // Codex is running a delegated task; its lifecycle drives the reply.
+                                    // OpenCode is running a delegated task; its lifecycle drives the reply.
                                     g.realtime_watchdog_task = None;
                                     StepOutcome::Done(WatchdogAction::None)
                                 } else if let Some(remaining) = wait {
                                     StepOutcome::Sleep(remaining.max(Duration::from_millis(10)))
                                 } else {
-                                    // Codex heard the user but never started answering.
+                                    // Realtime WS heard the user but never started answering.
                                     g.realtime_watchdog_task = None;
                                     let quiet_ms = g
                                         .realtime_transcript_activity_at
@@ -7944,7 +8058,7 @@ impl DialogueFsm {
                                         quiet_ms = ?quiet_ms,
                                         transcript_chars = g.realtime_user_transcript.chars().count(),
                                         realtime_connected,
-                                        "Codex realtime transcribed the user but sent no response"
+                                        "Realtime WS transcribed the user but sent no response"
                                     );
                                     if fallback_enabled && has_buffered_audio {
                                         StepOutcome::Done(WatchdogAction::Fallback {
@@ -8000,7 +8114,7 @@ impl DialogueFsm {
                                 } else if fallback_enabled && has_buffered_audio {
                                     let reason = if !realtime_connected {
                                         format!(
-                                            "Codex realtime not connected before watchdog ({timeout_sec}s)"
+                                            "Realtime WS not connected before watchdog ({timeout_sec}s)"
                                         )
                                     } else {
                                         "realtime_connected_no_response_timeout".to_string()
@@ -8047,10 +8161,10 @@ impl DialogueFsm {
                         } else if fallback_enabled && has_buffered_audio {
                             let reason = if !realtime_connected {
                                 format!(
-                                    "Codex realtime not connected before watchdog ({timeout_sec}s)"
+                                    "Realtime WS not connected before watchdog ({timeout_sec}s)"
                                 )
                             } else {
-                                format!("Codex realtime response timeout ({timeout_sec}s)")
+                                format!("Realtime WS response timeout ({timeout_sec}s)")
                             };
                             if raw_peak >= vad_probe_min_peak
                                 && g.realtime_user_transcript.trim().is_empty()
@@ -8121,7 +8235,7 @@ impl DialogueFsm {
                                 g.realtime_watchdog_task = None;
                                 let reason = if !realtime_connected {
                                     format!(
-                                        "Codex realtime not connected before watchdog ({timeout_sec}s)"
+                                        "Realtime WS not connected before watchdog ({timeout_sec}s)"
                                     )
                                 } else if had_speech_hint {
                                     reason_hint
@@ -8188,7 +8302,7 @@ impl DialogueFsm {
                         agc_max_gain,
                         vad_confirmed,
                         realtime_connected,
-                        "Codex realtime watchdog fired (from_stop={from_stop}, timeout={timeout_sec}s): {reason}; falling back to local STT+TTS"
+                        "Realtime WS watchdog fired (from_stop={from_stop}, timeout={timeout_sec}s): {reason}; falling back to local STT+TTS"
                     );
                     let mut keep_session = reason != REALTIME_TRANSCRIPT_STALL_REASON;
                     if reason == "realtime_connected_no_response_timeout" {
@@ -8198,7 +8312,7 @@ impl DialogueFsm {
                         if g.realtime_consecutive_no_response >= 2 {
                             warn!(
                                 consecutive = g.realtime_consecutive_no_response,
-                                "Recycling wedged Codex realtime WebRTC session after consecutive no-response timeouts"
+                                "Recycling wedged Realtime WS session after consecutive no-response timeouts"
                             );
                             keep_session = false;
                         }
@@ -8222,7 +8336,7 @@ impl DialogueFsm {
                         agc_max_gain,
                         vad_confirmed,
                         realtime_connected,
-                        "Codex realtime watchdog fired (from_stop={from_stop}, timeout={timeout_sec}s); returning to IDLE without STT fallback"
+                        "Realtime WS watchdog fired (from_stop={from_stop}, timeout={timeout_sec}s); returning to IDLE without STT fallback"
                     );
                     this.station.send_stt_end("").await;
                     Self::clear_realtime_pending_audio_locked(&*this.inner.lock().await);
@@ -8237,13 +8351,12 @@ impl DialogueFsm {
 }
 
 struct DetachedRealtimeHandles {
-    session: Option<Arc<RealtimeWebRtcSession>>,
+    session: Option<Arc<RealtimeWsSession>>,
     event_task: Option<JoinHandle<()>>,
     idle_task: Option<JoinHandle<()>>,
     connect_task: Option<JoinHandle<()>>,
     reconnect_task: Option<JoinHandle<()>>,
     watchdog_task: Option<JoinHandle<()>>,
-    fallback_stop_thread_id: Option<String>,
 }
 
 enum StopAction {
@@ -8267,15 +8380,15 @@ mod tests {
     fn test_trim_pcm16_silence_trims_long_watchdog_buffer_and_keeps_quiet_speech() {
         // 6.0 s total @ 16 kHz PCM16: 1.5 s room noise (peak 15) + 0.8 s quiet speech (peak 113) + 3.7 s room noise
         let mut buf = Vec::with_capacity(6 * 32_000);
-        for i in 0..(24_000) {
+        for i in 0..24_000 {
             let s: i16 = if i % 2 == 0 { 15 } else { -15 };
             buf.extend_from_slice(&s.to_le_bytes());
         }
-        for i in 0..(12_800) {
+        for i in 0..12_800 {
             let s: i16 = ((i as f32 * 0.21).sin() * 113.0).round() as i16;
             buf.extend_from_slice(&s.to_le_bytes());
         }
-        for i in 0..(59_200) {
+        for i in 0..59_200 {
             let s: i16 = if i % 2 == 0 { 15 } else { -15 };
             buf.extend_from_slice(&s.to_le_bytes());
         }
@@ -8404,7 +8517,14 @@ mod tests {
         let snap1 = store.snapshot(None, None, false);
         assert_eq!(snap1["dialogue"]["latencies"]["stt_ms"], 728.4);
         assert_eq!(snap1["dialogue"]["latencies"]["llm_first_token_ms"], 3138.4);
+        assert_eq!(snap1["dialogue"]["latencies"]["tts_chunk_ms"], 438.4);
         assert_eq!(snap1["dialogue"]["latencies"]["total_ms"], 4874.0);
+
+        // Subsequent TTS chunk updates tts_chunk_ms while preserving turn fields
+        store.record_tts_chunk_latency(215.67);
+        let snap_chunk = store.snapshot(None, None, false);
+        assert_eq!(snap_chunk["dialogue"]["latencies"]["tts_chunk_ms"], 215.7);
+        assert_eq!(snap_chunk["dialogue"]["latencies"]["tts_first_audio_ms"], 438.4);
 
         // Realtime turn replaces total_ms and clears stale local STT/LLM/TTS fields
         store.set_turn_latencies(None, None, None, Some(1120.6));
@@ -8412,6 +8532,155 @@ mod tests {
         assert!(snap2["dialogue"]["latencies"]["stt_ms"].is_null());
         assert!(snap2["dialogue"]["latencies"]["llm_first_token_ms"].is_null());
         assert!(snap2["dialogue"]["latencies"]["tts_first_audio_ms"].is_null());
+        assert!(snap2["dialogue"]["latencies"]["tts_chunk_ms"].is_null());
         assert_eq!(snap2["dialogue"]["latencies"]["total_ms"], 1120.6);
+    }
+
+    #[tokio::test]
+    async fn test_tts_normalization_modes_apply_to_tts_chunker_and_chat() {
+        use crate::ml_client::{MlReadyzResponse, SttResult, TtsAudio, VadDecision};
+
+        struct CaptureTtsMl {
+            spoken: tokio::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl MlBackend for CaptureTtsMl {
+            fn tts_sample_rate(&self) -> u32 {
+                24000
+            }
+            async fn healthz(&self) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            async fn readyz(&self) -> anyhow::Result<MlReadyzResponse> {
+                unreachable!()
+            }
+            async fn vad_reset(&self, _session_id: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn vad_frame(
+                &self,
+                _session_id: &str,
+                _pcm16: &[u8],
+            ) -> anyhow::Result<VadDecision> {
+                unreachable!()
+            }
+            async fn stt_transcribe(
+                &self,
+                _pcm16: &[u8],
+                _sr: u32,
+            ) -> anyhow::Result<SttResult> {
+                unreachable!()
+            }
+            async fn tts_synthesize(&self, text: &str) -> anyhow::Result<TtsAudio> {
+                self.spoken.lock().await.push(text.to_string());
+                Ok(TtsAudio {
+                    pcm16: vec![0; 480],
+                    sample_rate: 24000,
+                    latency_ms: 1.0,
+                    engine: "mock".to_string(),
+                })
+            }
+        }
+
+        let sample = "Температура +25°C и Wi-Fi.";
+        let expected_norm = crate::dialogue::tts_normalizer::normalize_for_tts(sample);
+        assert_ne!(expected_norm, sample);
+
+        // 1. Chat formatting across all 3 modes
+        assert_eq!(
+            DialogueFsm::format_assistant_chat_text(sample, TtsNormalizationMode::None),
+            sample
+        );
+        assert_eq!(
+            DialogueFsm::format_assistant_chat_text(sample, TtsNormalizationMode::Tts),
+            sample
+        );
+        assert_eq!(
+            DialogueFsm::format_assistant_chat_text(sample, TtsNormalizationMode::ChatAndTts),
+            expected_norm
+        );
+
+        // 2. SentenceChunker respects normalize flag
+        let mut raw_chunker = SentenceChunker::default();
+        raw_chunker.set_normalize(false);
+        let mut raw_out = raw_chunker.feed(sample);
+        raw_out.extend(raw_chunker.flush());
+        assert_eq!(raw_out.join(" "), sample);
+
+        let mut norm_chunker = SentenceChunker::default();
+        norm_chunker.set_normalize(true);
+        let mut norm_out = norm_chunker.feed(sample);
+        norm_out.extend(norm_chunker.flush());
+        assert_eq!(norm_out.join(" "), expected_norm);
+
+        // 3. DialogueFsm live mode switching + synthesize_web_tts
+        struct NoopStation;
+        #[async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(
+                &self,
+                _media_url: &str,
+                _text: &str,
+                _start_conversation: bool,
+                _timeout: Duration,
+            ) -> bool {
+                true
+            }
+        }
+
+        let ml_impl = Arc::new(CaptureTtsMl {
+            spoken: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        let srv = crate::http_server::EngramHttpServer::new(
+            crate::config::AppConfig::default(),
+            store.clone(),
+        );
+        let clips = srv.clips();
+        let fsm = DialogueFsm::new(
+            DialogueConfig::default(),
+            store,
+            ml_impl.clone(),
+            opencode,
+            Arc::new(NoopStation),
+            clips,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+
+        let mut settings = fsm.local_voice_settings().await;
+        assert_eq!(settings.tts.normalization, TtsNormalizationMode::Tts);
+        fsm.synthesize_web_tts(sample).await.unwrap();
+
+        settings.tts.normalization = TtsNormalizationMode::None;
+        assert!(
+            !fsm.update_local_voice_settings(&settings).await,
+            "changing only normalization must not require ml-worker reload"
+        );
+        fsm.synthesize_web_tts(sample).await.unwrap();
+
+        settings.tts.normalization = TtsNormalizationMode::ChatAndTts;
+        assert!(!fsm.update_local_voice_settings(&settings).await);
+        fsm.synthesize_web_tts(sample).await.unwrap();
+
+        let spoken = ml_impl.spoken.lock().await;
+        assert_eq!(spoken.len(), 3);
+        assert_eq!(spoken[0], expected_norm);
+        assert_eq!(spoken[1], sample);
+        assert_eq!(spoken[2], expected_norm);
     }
 }

@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io::SeekFrom;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -42,25 +42,25 @@ use crate::cast::{
     CastStore,
     CastTransport, UnifiedStreamSettings,
 };
-use crate::codex::auth_flow::CodexDeviceAuthManager;
-use crate::codex::rpc_client::CodexRpcClient;
-use crate::codex::task_manager::BackgroundTaskManager;
 use crate::config::{
-    load_dialogue_settings, save_dialogue_settings, save_media_playback_settings,
-    save_voice_settings, AppConfig, BrowserMusicService, DialogueRuntimeSettings,
-    MediaPlaybackMode, MediaPlaybackSettings, VoicePipelineMode, VoiceSettings,
+    load_dialogue_settings, render_opencode_config_json, save_dialogue_settings,
+    save_media_playback_settings, save_voice_settings, AppConfig, BrowserMusicService,
+    DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, VoiceLocalSettings,
+    VoicePipelineMode, VoiceSettings,
 };
 use crate::dialogue::fsm::{AudioClipPublisher, DialogueFsm, FsmState, WebVoiceOutEvent};
 use crate::led_frame_hub::{LedFrameHub, LedFrameSubscription, LED_FRAME_BYTES};
 use crate::log_buffer::{
     demo_log_entries, filter_log_entries, LogBuffer, LogQueryFilter, LogSeverity,
-    DEFAULT_LOG_BUFFER_CAPACITY,
+    AVAILABLE_LOG_SOURCES, DEFAULT_LOG_BUFFER_CAPACITY,
 };
 use crate::media_client::MediaClient;
 use crate::memory::{demo_memory_graph, demo_memory_note, read_vault_note, NoteReadError};
 use crate::messengers::{
     default_messengers_file, MessengerError, MessengerInput, MessengersStore,
 };
+use crate::opencode::client::OpenCodeClient;
+use crate::opencode::task_manager::BackgroundTaskManager;
 use crate::t3_watch::T3WatchManager;
 use crate::pulsar_bridge::{LedControlError, LedController, LedPatch, PulsarBridge};
 use crate::room_correction::{
@@ -68,8 +68,9 @@ use crate::room_correction::{
     ToggleRoomCorrectionRequest,
 };
 use crate::skills::{
-    parse_codex_skills_list_response, CodexReloadResponse, CodexReloadStatus, CreateSkillRequest,
-    SkillsError, SkillsManager, WriteSkillFileRequest,
+    parse_opencode_skills_list_response, sync_to_opencode_home, CreateSkillRequest,
+    OpenCodeReloadResponse, OpenCodeReloadStatus, SkillsError, SkillsManager,
+    WriteSkillFileRequest,
 };
 use crate::state::{
     ActiveTurnSnapshot, ActivityEvent, ApprovalRecord, BackgroundTaskRecord, LedPanelState,
@@ -350,8 +351,7 @@ struct ServerAppState {
     log_buffer: LogBuffer,
     clips: Arc<TtsClipRegistry>,
     task_manager: Arc<tokio::sync::RwLock<Option<Arc<BackgroundTaskManager>>>>,
-    codex_client: Arc<tokio::sync::RwLock<Option<Arc<CodexRpcClient>>>>,
-    codex_auth: Arc<tokio::sync::RwLock<Option<Arc<CodexDeviceAuthManager>>>>,
+    opencode_client: Arc<tokio::sync::RwLock<Option<Arc<OpenCodeClient>>>>,
     led_controller: Arc<tokio::sync::RwLock<Option<Arc<dyn LedController>>>>,
     pulsar_bridge: Arc<tokio::sync::RwLock<Option<Arc<PulsarBridge>>>>,
     dialogue_fsm: Arc<tokio::sync::RwLock<Option<Arc<DialogueFsm>>>>,
@@ -365,6 +365,10 @@ struct ServerAppState {
     skills_manager: Arc<SkillsManager>,
     memory_store: Arc<crate::qdrant_memory::QdrantMemoryStore>,
     memory_consolidator: Arc<tokio::sync::RwLock<Option<Arc<crate::memory_consolidator::MemoryConsolidator>>>>,
+    yaml_config_path: Arc<tokio::sync::RwLock<Option<PathBuf>>>,
+    yaml_write_lock: Arc<tokio::sync::Mutex<()>>,
+    local_voice_settings: Arc<tokio::sync::RwLock<VoiceLocalSettings>>,
+    render_env_map: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
     http_client: reqwest::Client,
     stream_http_client: reqwest::Client,
     bark_proxy_client: reqwest::Client,
@@ -413,7 +417,19 @@ impl EngramHttpServer {
             &cfg_arc.station.room_correction_url,
             cfg_arc.station.mock_mode,
         ));
-        let skills_manager = Arc::new(SkillsManager::new(cfg_arc.codex.skills_dir.clone()));
+        let skills_manager = Arc::new(SkillsManager::new(cfg_arc.opencode.skills_dir.clone()));
+        state_store.set_opencode_metadata(
+            &cfg_arc.opencode.provider,
+            &cfg_arc.opencode.working_model,
+            &cfg_arc.voice.realtime_model,
+            &cfg_arc.opencode.interactive_effort,
+            &cfg_arc.opencode.tool_choice,
+        );
+        state_store.set_opencode_credentials_status(
+            !cfg_arc.opencode.api_key.is_empty(),
+            cfg_arc.voice.is_realtime_configured(),
+            &cfg_arc.opencode.workspace_id,
+        );
         let memory_store = crate::qdrant_memory::QdrantMemoryStore::new(
             cfg_arc.memory.clone(),
             Some(state_store.clone()),
@@ -421,6 +437,7 @@ impl EngramHttpServer {
         let default_phone_notifier = crate::notify::BarkNotifier::new(cfg_arc.bark.clone())
             .ok()
             .map(|n| Arc::new(n) as Arc<dyn crate::notify::PhoneNotifier>);
+        let initial_local_voice = VoiceLocalSettings::from_voice_config(&cfg_arc.voice);
         Self {
             app_state: ServerAppState {
                 config: cfg_arc,
@@ -428,8 +445,7 @@ impl EngramHttpServer {
                 log_buffer,
                 clips,
                 task_manager: Arc::new(tokio::sync::RwLock::new(None)),
-                codex_client: Arc::new(tokio::sync::RwLock::new(None)),
-                codex_auth: Arc::new(tokio::sync::RwLock::new(None)),
+                opencode_client: Arc::new(tokio::sync::RwLock::new(None)),
                 led_controller: Arc::new(tokio::sync::RwLock::new(None)),
                 pulsar_bridge: Arc::new(tokio::sync::RwLock::new(None)),
                 dialogue_fsm: Arc::new(tokio::sync::RwLock::new(None)),
@@ -443,6 +459,10 @@ impl EngramHttpServer {
                 skills_manager,
                 memory_store,
                 memory_consolidator: Arc::new(tokio::sync::RwLock::new(None)),
+                yaml_config_path: Arc::new(tokio::sync::RwLock::new(None)),
+                yaml_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+                local_voice_settings: Arc::new(tokio::sync::RwLock::new(initial_local_voice)),
+                render_env_map: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
                 http_client: reqwest::Client::builder()
                     .timeout(Duration::from_secs(25))
                     .build()
@@ -477,12 +497,8 @@ impl EngramHttpServer {
         *self.app_state.task_manager.write().await = Some(mgr);
     }
 
-    pub async fn set_codex_auth_manager(&self, mgr: Arc<CodexDeviceAuthManager>) {
-        *self.app_state.codex_auth.write().await = Some(mgr);
-    }
-
-    pub async fn set_codex_client(&self, codex: Arc<CodexRpcClient>) {
-        *self.app_state.codex_client.write().await = Some(codex);
+    pub async fn set_opencode_client(&self, opencode: Arc<OpenCodeClient>) {
+        *self.app_state.opencode_client.write().await = Some(opencode);
     }
 
     pub async fn set_led_controller(&self, ctrl: Arc<dyn LedController>) {
@@ -520,6 +536,14 @@ impl EngramHttpServer {
         consolidator: Arc<crate::memory_consolidator::MemoryConsolidator>,
     ) {
         *self.app_state.memory_consolidator.write().await = Some(consolidator);
+    }
+
+    pub async fn set_yaml_config_path(&self, path: Option<PathBuf>) {
+        *self.app_state.yaml_config_path.write().await = path;
+    }
+
+    pub async fn set_render_env_map(&self, env_map: HashMap<String, String>) {
+        *self.app_state.render_env_map.write().await = env_map;
     }
 
     #[cfg(test)]
@@ -562,6 +586,10 @@ impl EngramHttpServer {
             .route("/api/station/led", post(handle_station_led))
             .route("/api/voice/mode", post(handle_voice_mode))
             .route(
+                "/api/voice/local-settings",
+                get(handle_voice_local_settings_get).post(handle_voice_local_settings_post),
+            )
+            .route(
                 "/api/dialogue/settings",
                 get(handle_dialogue_settings_get).post(handle_dialogue_settings_post),
             )
@@ -589,9 +617,11 @@ impl EngramHttpServer {
                 "/api/media/music-assistant/connect",
                 post(handle_ma_connect),
             )
-            .route("/api/codex/login/start", post(handle_codex_login_start))
-            .route("/api/codex/login/cancel", post(handle_codex_login_cancel))
-            .route("/api/codex/login/status", get(handle_codex_login_status))
+            .route("/api/opencode/status", get(handle_opencode_status))
+            .route(
+                "/api/opencode/credentials",
+                post(handle_opencode_credentials),
+            )
             .route("/api/tasks/spawn", post(handle_task_spawn))
             .route("/api/tasks", get(handle_task_list))
             .route("/api/tasks/{task_id}", get(handle_task_status))
@@ -650,8 +680,11 @@ impl EngramHttpServer {
                     .delete(handle_skills_delete_file),
             )
             .route("/api/skills/create", post(handle_skills_create))
-            .route("/api/codex/reload-status", get(handle_codex_reload_status))
-            .route("/api/codex/reload", post(handle_codex_reload))
+            .route(
+                "/api/opencode/reload-status",
+                get(handle_opencode_reload_status),
+            )
+            .route("/api/opencode/reload", post(handle_opencode_reload))
             .route(
                 "/api/media/playback-mode",
                 get(handle_get_media_playback_mode).post(handle_set_media_playback_mode),
@@ -982,13 +1015,32 @@ struct StatusQuery {
     demo: Option<String>,
 }
 
+fn public_config_value(state: &ServerAppState) -> Value {
+    let mut val = state.config.to_public_value();
+    let (oc_set, ali_set, ws_id, _) = state.state_store.opencode_credentials_status();
+    if let Some(oc) = val.get_mut("opencode").and_then(Value::as_object_mut) {
+        oc.insert(
+            "api_key".to_string(),
+            Value::String(if oc_set { "***" } else { "" }.to_string()),
+        );
+        oc.insert("workspace_id".to_string(), Value::String(ws_id));
+    }
+    if let Some(voice) = val.get_mut("voice").and_then(Value::as_object_mut) {
+        voice.insert(
+            "realtime_api_key".to_string(),
+            Value::String(if ali_set { "***" } else { "" }.to_string()),
+        );
+    }
+    val
+}
+
 async fn handle_status(
     State(state): State<ServerAppState>,
     Query(q): Query<StatusQuery>,
 ) -> Response {
     let payload = state.state_store.snapshot(
         q.demo.as_deref(),
-        Some(state.config.to_public_value()),
+        Some(public_config_value(&state)),
         !state.config.server.admin_token.is_empty(),
     );
     (
@@ -1301,7 +1353,7 @@ fn validate_log_source(raw: Option<&str>) -> Result<String, Response> {
         .filter(|s| !s.is_empty())
         .unwrap_or("core")
         .to_ascii_lowercase();
-    if source == "core" {
+    if AVAILABLE_LOG_SOURCES.contains(&source.as_str()) {
         Ok(source)
     } else {
         Err((
@@ -1309,7 +1361,7 @@ fn validate_log_source(raw: Option<&str>) -> Result<String, Response> {
             Json(json!({
                 "ok": false,
                 "error": format!("unsupported_source: {source}"),
-                "available_sources": ["core"],
+                "available_sources": AVAILABLE_LOG_SOURCES,
             })),
         )
             .into_response())
@@ -1358,7 +1410,7 @@ async fn handle_logs(
             Json(json!({
                 "ok": true,
                 "source": source,
-                "available_sources": ["core"],
+                "available_sources": AVAILABLE_LOG_SOURCES,
                 "log_level": state.config.server.log_level,
                 "capacity": DEFAULT_LOG_BUFFER_CAPACITY,
                 "total_buffered": total_buffered,
@@ -1375,7 +1427,7 @@ async fn handle_logs(
         Json(json!({
             "ok": true,
             "source": source,
-            "available_sources": ["core"],
+            "available_sources": AVAILABLE_LOG_SOURCES,
             "log_level": state.config.server.log_level,
             "capacity": snap.capacity,
             "total_buffered": snap.total_buffered,
@@ -1417,7 +1469,7 @@ async fn handle_logs_stream(
         let entries = filter_log_entries(all.iter(), &filter, DEFAULT_LOG_BUFFER_CAPACITY);
         let initial_payload = json!({
             "source": source,
-            "available_sources": ["core"],
+            "available_sources": AVAILABLE_LOG_SOURCES,
             "log_level": state.config.server.log_level,
             "capacity": DEFAULT_LOG_BUFFER_CAPACITY,
             "total_buffered": total_buffered,
@@ -1451,7 +1503,7 @@ async fn handle_logs_stream(
     let initial_last_seq = snap.latest_seq;
     let initial_payload = json!({
         "source": source,
-        "available_sources": ["core"],
+        "available_sources": AVAILABLE_LOG_SOURCES,
         "log_level": state.config.server.log_level,
         "capacity": snap.capacity,
         "total_buffered": snap.total_buffered,
@@ -1467,34 +1519,42 @@ async fn handle_logs_stream(
         )
     });
 
-    let live_stream = stream::unfold((rx, initial_last_seq), |(mut rx, mut last_seq)| async move {
-        loop {
-            match rx.recv().await {
-                Ok(entry) => {
-                    if entry.seq <= last_seq {
-                        continue;
+    let stream_source = source.clone();
+    let live_stream = stream::unfold(
+        (rx, initial_last_seq, stream_source),
+        |(mut rx, mut last_seq, stream_source)| async move {
+            loop {
+                match rx.recv().await {
+                    Ok(entry) => {
+                        if entry.seq <= last_seq {
+                            continue;
+                        }
+                        if !entry.source.eq_ignore_ascii_case(&stream_source) {
+                            continue;
+                        }
+                        last_seq = entry.seq;
+                        let data =
+                            serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string());
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().event("log").data(data)),
+                            (rx, last_seq, stream_source),
+                        ));
                     }
-                    last_seq = entry.seq;
-                    let data = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string());
-                    return Some((
-                        Ok::<Event, Infallible>(Event::default().event("log").data(data)),
-                        (rx, last_seq),
-                    ));
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        return Some((
+                            Ok::<Event, Infallible>(
+                                Event::default()
+                                    .event("lagged")
+                                    .data(json!({ "skipped": skipped }).to_string()),
+                            ),
+                            (rx, last_seq, stream_source),
+                        ));
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    return Some((
-                        Ok::<Event, Infallible>(
-                            Event::default()
-                                .event("lagged")
-                                .data(json!({ "skipped": skipped }).to_string()),
-                        ),
-                        (rx, last_seq),
-                    ));
-                }
-                Err(broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
 
     let combined = futures_util::StreamExt::chain(initial_stream, live_stream);
     (
@@ -1571,7 +1631,7 @@ async fn handle_voice_mode(
 
     let mode = match req.mode.trim() {
         "local" => VoicePipelineMode::Local,
-        "codex_realtime" => VoicePipelineMode::CodexRealtime,
+        "realtime" | "codex_realtime" | "codex-realtime" => VoicePipelineMode::Realtime,
         _ => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -1580,6 +1640,17 @@ async fn handle_voice_mode(
                 .into_response();
         }
     };
+
+    if mode == VoicePipelineMode::Realtime && !state.state_store.is_alibaba_api_key_set() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "Alibaba Cloud API key is required for Realtime voice mode. Configure voice.realtime.api_key in Services & Account."
+            })),
+        )
+            .into_response();
+    }
 
     let fsm_opt = state.dialogue_fsm.read().await.clone();
     let Some(fsm) = fsm_opt else {
@@ -1604,6 +1675,342 @@ async fn handle_voice_mode(
     }
     let snap = state.state_store.snapshot(None, None, false);
     Json(json!({ "ok": true, "voice": snap["voice"] })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct VoiceLocalVadPatchRequest {
+    threshold: Option<f64>,
+    min_speech_ms: Option<u32>,
+    silence_end_ms: Option<u32>,
+    no_speech_timeout_sec: Option<f64>,
+    max_utterance_sec: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+struct VoiceLocalSttPatchRequest {
+    engine: Option<String>,
+    model: Option<String>,
+    quantization: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct VoiceLocalTtsChunkerPatchRequest {
+    min_first_chars: Option<usize>,
+    min_first_words: Option<usize>,
+    min_next_chars: Option<usize>,
+    clause_split_chars: Option<usize>,
+    short_message_max_chars: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
+struct VoiceLocalTtsSilenceTrimPatchRequest {
+    threshold: Option<f64>,
+    lead_pad_ms: Option<u32>,
+    trail_pad_ms: Option<u32>,
+    fade_ms: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
+struct VoiceLocalTtsPatchRequest {
+    engine: Option<String>,
+    voice: Option<String>,
+    speaker: Option<String>,
+    speed: Option<f64>,
+    steps: Option<u32>,
+    sample_rate: Option<u32>,
+    normalization: Option<String>,
+    chunker: Option<VoiceLocalTtsChunkerPatchRequest>,
+    silence_trim: Option<VoiceLocalTtsSilenceTrimPatchRequest>,
+}
+
+#[derive(Deserialize)]
+struct VoiceLocalSettingsPatchRequest {
+    vad: Option<VoiceLocalVadPatchRequest>,
+    stt: Option<VoiceLocalSttPatchRequest>,
+    tts: Option<VoiceLocalTtsPatchRequest>,
+}
+
+async fn handle_voice_local_settings_get(State(state): State<ServerAppState>) -> Response {
+    let settings = if let Some(fsm) = state.dialogue_fsm.read().await.clone() {
+        fsm.local_voice_settings().await
+    } else {
+        state.local_voice_settings.read().await.clone()
+    };
+    Json(json!({ "ok": true, "settings": settings })).into_response()
+}
+
+async fn handle_voice_local_settings_post(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+    body: Result<Json<VoiceLocalSettingsPatchRequest>, JsonRejection>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid_json: {err}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let fsm = state.dialogue_fsm.read().await.clone();
+    let current = if let Some(ref f) = fsm {
+        f.local_voice_settings().await
+    } else {
+        state.local_voice_settings.read().await.clone()
+    };
+
+    let mut next = current.clone();
+    let mut yaml_patch = crate::yaml_config::YamlVoiceLocalPatch::default();
+    let mut any_field = false;
+
+    if let Some(vad) = req.vad {
+        if let Some(v) = vad.threshold {
+            next.vad.threshold = v;
+            yaml_patch.vad_threshold = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = vad.min_speech_ms {
+            next.vad.min_speech_ms = v;
+            yaml_patch.vad_min_speech_ms = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = vad.silence_end_ms {
+            next.vad.silence_end_ms = v;
+            yaml_patch.vad_silence_end_ms = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = vad.no_speech_timeout_sec {
+            next.vad.no_speech_timeout_sec = v;
+            yaml_patch.vad_no_speech_timeout_sec = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = vad.max_utterance_sec {
+            next.vad.max_utterance_sec = v;
+            yaml_patch.vad_max_utterance_sec = Some(v);
+            any_field = true;
+        }
+    }
+    if let Some(stt) = req.stt {
+        if let Some(v) = stt.engine {
+            let trimmed = v.trim().to_string();
+            next.stt.engine = trimmed.clone();
+            yaml_patch.stt_engine = Some(trimmed);
+            any_field = true;
+        }
+        if let Some(v) = stt.model {
+            let trimmed = v.trim().to_string();
+            next.stt.model = trimmed.clone();
+            yaml_patch.stt_model = Some(trimmed);
+            any_field = true;
+        }
+        if let Some(v) = stt.quantization {
+            let trimmed = v.trim().to_string();
+            next.stt.quantization = trimmed.clone();
+            yaml_patch.stt_quantization = Some(trimmed);
+            any_field = true;
+        }
+    }
+    if let Some(tts) = req.tts {
+        if let Some(v) = tts.engine {
+            let trimmed = v.trim().to_string();
+            next.tts.engine = trimmed.clone();
+            yaml_patch.tts_engine = Some(trimmed);
+            any_field = true;
+        }
+        if let Some(v) = tts.voice {
+            let trimmed = v.trim().to_string();
+            next.tts.voice = trimmed.clone();
+            yaml_patch.tts_voice = Some(trimmed);
+            any_field = true;
+        }
+        if let Some(v) = tts.speaker {
+            let trimmed = v.trim().to_string();
+            next.tts.speaker = trimmed.clone();
+            yaml_patch.tts_speaker = Some(trimmed);
+            any_field = true;
+        }
+        if let Some(v) = tts.speed {
+            next.tts.speed = v;
+            yaml_patch.tts_speed = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = tts.steps {
+            next.tts.steps = v;
+            yaml_patch.tts_steps = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = tts.sample_rate {
+            next.tts.sample_rate = v;
+            yaml_patch.tts_sample_rate = Some(v);
+            any_field = true;
+        }
+        if let Some(v) = tts.normalization {
+            let trimmed = v.trim();
+            let Some(mode) = crate::config::TtsNormalizationMode::parse(trimmed) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "invalid_tts_normalization" })),
+                )
+                    .into_response();
+            };
+            next.tts.normalization = mode;
+            yaml_patch.tts_normalization = Some(mode.as_str().to_string());
+            any_field = true;
+        }
+        if let Some(ch) = tts.chunker {
+            if let Some(v) = ch.min_first_chars {
+                next.tts.chunker.min_first_chars = v;
+                yaml_patch.tts_chunker_min_first_chars = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = ch.min_first_words {
+                next.tts.chunker.min_first_words = v;
+                yaml_patch.tts_chunker_min_first_words = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = ch.min_next_chars {
+                next.tts.chunker.min_next_chars = v;
+                yaml_patch.tts_chunker_min_next_chars = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = ch.clause_split_chars {
+                next.tts.chunker.clause_split_chars = v;
+                yaml_patch.tts_chunker_clause_split_chars = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = ch.short_message_max_chars {
+                next.tts.chunker.short_message_max_chars = v;
+                yaml_patch.tts_chunker_short_message_max_chars = Some(v);
+                any_field = true;
+            }
+        }
+        if let Some(st) = tts.silence_trim {
+            if let Some(v) = st.threshold {
+                next.tts.silence_trim.threshold = v;
+                yaml_patch.tts_silence_threshold = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = st.lead_pad_ms {
+                next.tts.silence_trim.lead_pad_ms = v;
+                yaml_patch.tts_silence_lead_pad_ms = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = st.trail_pad_ms {
+                next.tts.silence_trim.trail_pad_ms = v;
+                yaml_patch.tts_silence_trail_pad_ms = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = st.fade_ms {
+                next.tts.silence_trim.fade_ms = v;
+                yaml_patch.tts_silence_fade_ms = Some(v);
+                any_field = true;
+            }
+        }
+    }
+
+    if !any_field {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "no_fields_to_update" })),
+        )
+            .into_response();
+    }
+
+    next.normalize();
+    if let Err(err) = next.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response();
+    }
+
+    let yaml_path = match state.yaml_config_path.read().await.clone() {
+        Some(p) => p,
+        None => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "yaml_config_path_not_configured" })),
+            )
+                .into_response();
+        }
+    };
+
+    {
+        let _guard = state.yaml_write_lock.lock().await;
+        if let Err(err) =
+            crate::yaml_config::update_yaml_voice_local_settings(&yaml_path, &yaml_patch)
+        {
+            warn!(
+                "Failed to persist local voice settings to {}: {err}",
+                yaml_path.display()
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("yaml_write_failed: {err}") })),
+            )
+                .into_response();
+        }
+    }
+
+    let stt_or_tts_changed = current.stt_or_tts_changed(&next);
+    *state.local_voice_settings.write().await = next.clone();
+    let applied_live = if let Some(ref f) = fsm {
+        f.update_local_voice_settings(&next).await;
+        true
+    } else {
+        false
+    };
+
+    let (restart_required, reload_error): (bool, Option<String>) = if stt_or_tts_changed {
+        if let Some(ref f) = fsm {
+            match f.ml_backend().reload_config(&next).await {
+                Ok(rep) => {
+                    state.state_store.update_voice(|v| {
+                        v.stt_engine = rep.stt.engine.clone();
+                        v.stt_available = rep.stt.available;
+                        v.stt_detail = rep.stt.detail.clone();
+                        v.tts_engine = rep.tts.engine.clone();
+                        v.tts_available = rep.tts.available;
+                        v.tts_detail = rep.tts.detail.clone();
+                    });
+                    (false, None)
+                }
+                Err(err) => {
+                    warn!("ML worker hot-reload failed after saving engram.yaml: {err}");
+                    (
+                        true,
+                        Some(crate::state::truncate_utf8_bytes(&err.to_string(), 240)),
+                    )
+                }
+            }
+        } else {
+            (true, Some("ml_worker_not_attached".to_string()))
+        }
+    } else {
+        (false, None)
+    };
+
+    let mut resp = json!({
+        "ok": true,
+        "settings": next,
+        "restart_required": restart_required,
+        "applied_live": applied_live,
+    });
+    if let Some(err) = reload_error {
+        resp["reload_error"] = json!(err);
+    }
+    Json(resp).into_response()
 }
 
 async fn handle_dialogue_settings_get(State(state): State<ServerAppState>) -> Response {
@@ -2251,11 +2658,20 @@ async fn handle_dialogue_tts(
         Ok(tts) if !tts.pcm16.is_empty() => {
             let wav = build_wav_from_pcm16(&tts.pcm16, tts.sample_rate);
             let clip_id = state.clips.register_web_wav(wav);
-            Json(json!({
+            let synth_ms = (tts.latency_ms * 10.0).round() / 10.0;
+            let mut resp = Json(json!({
                 "ok": true,
                 "audio_url": format!("/api/dialogue/voice-clip/{clip_id}.wav"),
+                "tts_synth_ms": synth_ms,
             }))
-            .into_response()
+            .into_response();
+            if let Ok(val) = axum::http::HeaderValue::from_str(&format!("{synth_ms:.1}")) {
+                resp.headers_mut().insert(
+                    axum::http::HeaderName::from_static("x-tts-synth-ms"),
+                    val,
+                );
+            }
+            resp
         }
         Ok(_) => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -3393,7 +3809,7 @@ async fn handle_loudness_leveling(
     }
 }
 
-// --- Codex Device Auth Admin API ---
+// --- OpenCode Status Admin API ---
 
 fn merge_ok(ok: bool, snap: Value) -> Value {
     let mut obj = match snap {
@@ -3404,19 +3820,16 @@ fn merge_ok(ok: bool, snap: Value) -> Value {
     Value::Object(obj)
 }
 
-async fn handle_codex_login_start(State(state): State<ServerAppState>) -> Response {
-    let auth_opt = state.codex_auth.read().await.clone();
-    let Some(auth) = auth_opt else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(json!({ "ok": false, "error": "codex_auth_unavailable" })),
-        )
-            .into_response();
-    };
-    let snap = auth.start(Duration::from_secs(3)).await;
-    let ok = snap.status != "failed";
-    let body = merge_ok(ok, serde_json::to_value(snap).unwrap_or_else(|_| json!({})));
+async fn handle_opencode_status(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+) -> Response {
+    let snap = state.state_store.snapshot(
+        q.demo.as_deref(),
+        Some(public_config_value(&state)),
+        !state.config.server.admin_token.is_empty(),
+    );
+    let body = merge_ok(true, snap["opencode"].clone());
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -3425,37 +3838,173 @@ async fn handle_codex_login_start(State(state): State<ServerAppState>) -> Respon
         .into_response()
 }
 
-async fn handle_codex_login_cancel(State(state): State<ServerAppState>) -> Response {
-    let auth_opt = state.codex_auth.read().await.clone();
-    let Some(auth) = auth_opt else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(json!({ "ok": false, "error": "codex_auth_unavailable" })),
-        )
-            .into_response();
-    };
-    let snap = auth.cancel().await;
-    let body = merge_ok(true, serde_json::to_value(snap).unwrap_or_else(|_| json!({})));
-    (
-        StatusCode::OK,
-        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(body),
-    )
-        .into_response()
+#[derive(Deserialize)]
+struct OpenCodeCredentialsRequest {
+    opencode_api_key: Option<String>,
+    alibaba_api_key: Option<String>,
+    workspace_id: Option<String>,
 }
 
-async fn handle_codex_login_status(State(state): State<ServerAppState>) -> Response {
-    let auth_opt = state.codex_auth.read().await.clone();
-    let snap = match auth_opt {
-        Some(auth) => auth.snapshot().await,
-        None => state.state_store.get_codex_auth_flow(),
+fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+async fn handle_opencode_credentials(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+    body: Result<Json<OpenCodeCredentialsRequest>, JsonRejection>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid_json: {err}") })),
+            )
+                .into_response();
+        }
     };
-    let body = merge_ok(true, serde_json::to_value(snap).unwrap_or_else(|_| json!({})));
+
+    if req.opencode_api_key.is_none() && req.alibaba_api_key.is_none() && req.workspace_id.is_none()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "no_fields_to_update" })),
+        )
+            .into_response();
+    }
+
+    let opencode_api_key = req.opencode_api_key.map(|v| v.trim().to_string());
+    let alibaba_api_key = req.alibaba_api_key.map(|v| v.trim().to_string());
+    let workspace_id = req.workspace_id.map(|v| v.trim().to_string());
+
+    if opencode_api_key.as_deref().is_some_and(has_control_chars)
+        || alibaba_api_key.as_deref().is_some_and(has_control_chars)
+        || workspace_id.as_deref().is_some_and(has_control_chars)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid_credential_characters" })),
+        )
+            .into_response();
+    }
+
+    let yaml_path = match state.yaml_config_path.read().await.clone() {
+        Some(p) => p,
+        None => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "yaml_config_path_not_configured" })),
+            )
+                .into_response();
+        }
+    };
+
+    let patch = crate::yaml_config::YamlCredentialsPatch {
+        opencode_api_key: opencode_api_key.clone(),
+        alibaba_api_key: alibaba_api_key.clone(),
+        workspace_id: workspace_id.clone(),
+    };
+
+    {
+        let _guard = state.yaml_write_lock.lock().await;
+        if let Err(err) = crate::yaml_config::update_yaml_credentials(&yaml_path, &patch) {
+            warn!(
+                "Failed to persist credentials to {}: {err}",
+                yaml_path.display()
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("yaml_write_failed: {err}") })),
+            )
+                .into_response();
+        }
+    }
+
+    let (prev_oc_set, prev_ali_set, prev_ws, _) = state.state_store.opencode_credentials_status();
+    let new_oc_set = opencode_api_key
+        .as_ref()
+        .map(|k| !k.is_empty())
+        .unwrap_or(prev_oc_set);
+    let new_ali_set = alibaba_api_key
+        .as_ref()
+        .map(|k| !k.is_empty())
+        .unwrap_or(prev_ali_set);
+    let new_ws = workspace_id.clone().unwrap_or(prev_ws);
+
+    state
+        .state_store
+        .set_opencode_credentials_status(new_oc_set, new_ali_set, new_ws.clone());
+
+    let fsm = state.dialogue_fsm.read().await.clone();
+    if let Some(ref f) = fsm {
+        if let Some(ref key) = alibaba_api_key {
+            let coerced_to_local = f.set_realtime_api_key(key.clone()).await;
+            if coerced_to_local {
+                if let Err(err) = save_voice_settings(
+                    &state.config.voice.voice_settings_file,
+                    &VoiceSettings {
+                        pipeline_mode: VoicePipelineMode::Local,
+                    },
+                ) {
+                    warn!(
+                        "Failed to persist coerced local voice mode to {}: {err}",
+                        state.config.voice.voice_settings_file.display()
+                    );
+                }
+            }
+        } else if workspace_id.is_some() {
+            f.shutdown_realtime(None).await;
+        }
+    }
+
+    let opencode = match state.opencode_client.read().await.clone() {
+        Some(c) => Some(c),
+        None => fsm.as_ref().map(|f| Arc::clone(f.opencode_client())),
+    };
+
+    if opencode_api_key.is_some() || workspace_id.is_some() {
+        if let Some(ref oc) = opencode {
+            oc.update_credentials(opencode_api_key.clone(), workspace_id.clone());
+            if workspace_id.is_some() {
+                let eff_cfg = oc.effective_config();
+                let env_map = state.render_env_map.read().await.clone();
+                let out = eff_cfg.config_json_path();
+                if let Err(err) = render_opencode_config_json(&eff_cfg, &out, &env_map) {
+                    warn!(
+                        "Failed to re-render {} after workspace update: {err}",
+                        out.display()
+                    );
+                }
+            }
+            let _reload_guard = state.skills_manager.reload_lock().lock().await;
+            if let Err(err) = oc.reconnect().await {
+                warn!("OpenCode reconnect after credential update failed: {err}");
+                state.state_store.set_opencode_authenticated(new_oc_set);
+            }
+        } else if opencode_api_key.is_some() {
+            state.state_store.set_opencode_authenticated(new_oc_set);
+        }
+    }
+
+    let (oc_set, ali_set, ws_id, status) = state.state_store.opencode_credentials_status();
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(body),
+        Json(json!({
+            "ok": true,
+            "opencode_api_key_set": oc_set,
+            "alibaba_api_key_set": ali_set,
+            "workspace_id": ws_id,
+            "status": status,
+        })),
     )
         .into_response()
 }
@@ -3985,7 +4534,7 @@ fn skills_error_response(err: SkillsError) -> Response {
         .into_response()
 }
 
-async fn build_codex_reload_status(state: &ServerAppState) -> CodexReloadStatus {
+async fn build_opencode_reload_status(state: &ServerAppState) -> OpenCodeReloadStatus {
     let fsm = state.dialogue_fsm.read().await.clone();
     let (fsm_state, is_busy, realtime_active) = if let Some(f) = fsm.as_ref() {
         let st = f.state();
@@ -4005,7 +4554,7 @@ async fn build_codex_reload_status(state: &ServerAppState) -> CodexReloadStatus 
         .map(|m| m.list_tasks(false).len())
         .unwrap_or(0);
 
-    CodexReloadStatus {
+    OpenCodeReloadStatus {
         fsm_state,
         is_busy,
         realtime_active,
@@ -4016,9 +4565,9 @@ async fn build_codex_reload_status(state: &ServerAppState) -> CodexReloadStatus 
 }
 
 async fn handle_skills_list(State(state): State<ServerAppState>) -> Response {
-    let codex_status = build_codex_reload_status(&state).await;
+    let opencode_status = build_opencode_reload_status(&state).await;
     let mgr = Arc::clone(&state.skills_manager);
-    match tokio::task::spawn_blocking(move || mgr.list_skills_tree(codex_status)).await {
+    match tokio::task::spawn_blocking(move || mgr.list_skills_tree(opencode_status)).await {
         Ok(tree) => (
             StatusCode::OK,
             [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -4097,8 +4646,8 @@ async fn handle_skills_delete_file(
     }
 }
 
-async fn handle_codex_reload_status(State(state): State<ServerAppState>) -> Response {
-    let status = build_codex_reload_status(&state).await;
+async fn handle_opencode_reload_status(State(state): State<ServerAppState>) -> Response {
+    let status = build_opencode_reload_status(&state).await;
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -4107,22 +4656,29 @@ async fn handle_codex_reload_status(State(state): State<ServerAppState>) -> Resp
         .into_response()
 }
 
-async fn handle_codex_reload(State(state): State<ServerAppState>) -> Response {
+async fn handle_opencode_reload(State(state): State<ServerAppState>) -> Response {
     let _reload_guard = state.skills_manager.reload_lock().lock().await;
     let started_at = std::time::Instant::now();
 
     let mut warnings = state.skills_manager.validate_all_for_reload();
+    if let Err(err) = sync_to_opencode_home(
+        &state.config.opencode.opencode_home,
+        &state.config.opencode.skills_dir,
+    ) {
+        warnings.push(format!("skills_sync_warning: {err}"));
+    }
+
     let fsm = state.dialogue_fsm.read().await.clone();
-    let codex = match state.codex_client.read().await.clone() {
+    let opencode = match state.opencode_client.read().await.clone() {
         Some(c) => Some(c),
-        None => fsm.as_ref().map(|f| Arc::clone(f.codex_client())),
+        None => fsm.as_ref().map(|f| Arc::clone(f.opencode_client())),
     };
 
-    let Some(codex) = codex else {
+    let Some(opencode) = opencode else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(CodexReloadResponse {
+            Json(OpenCodeReloadResponse {
                 ok: false,
                 skills_verified: false,
                 duration_ms: started_at.elapsed().as_millis() as u64,
@@ -4131,17 +4687,17 @@ async fn handle_codex_reload(State(state): State<ServerAppState>) -> Response {
                 thread_reset: false,
                 realtime_reset: false,
                 reloaded_at: chrono::Utc::now().to_rfc3339(),
-                error: Some("codex_client_unavailable".to_string()),
+                error: Some("opencode_client_unavailable".to_string()),
             }),
         )
             .into_response();
     };
 
-    if let Err(err) = codex.reconnect().await {
+    if let Err(err) = opencode.reconnect().await {
         return (
             StatusCode::BAD_GATEWAY,
             [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(CodexReloadResponse {
+            Json(OpenCodeReloadResponse {
                 ok: false,
                 skills_verified: false,
                 duration_ms: started_at.elapsed().as_millis() as u64,
@@ -4150,14 +4706,14 @@ async fn handle_codex_reload(State(state): State<ServerAppState>) -> Response {
                 thread_reset: false,
                 realtime_reset: false,
                 reloaded_at: chrono::Utc::now().to_rfc3339(),
-                error: Some(format!("codex_reconnect_failed: {err}")),
+                error: Some(format!("opencode_reconnect_failed: {err}")),
             }),
         )
             .into_response();
     }
 
-    let (loaded_skills, skills_verified, verify_error) = match codex.list_skills(true).await {
-        Ok(val) => (parse_codex_skills_list_response(&val), true, None),
+    let (loaded_skills, skills_verified, verify_error) = match opencode.list_skills().await {
+        Ok(val) => (parse_opencode_skills_list_response(&val), true, None),
         Err(err) => {
             let msg = format!("skills_list_verification_failed: {err}");
             warnings.push(msg.clone());
@@ -4178,7 +4734,7 @@ async fn handle_codex_reload(State(state): State<ServerAppState>) -> Response {
         return (
             StatusCode::BAD_GATEWAY,
             [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(CodexReloadResponse {
+            Json(OpenCodeReloadResponse {
                 ok: false,
                 skills_verified: false,
                 duration_ms: started_at.elapsed().as_millis() as u64,
@@ -4198,7 +4754,7 @@ async fn handle_codex_reload(State(state): State<ServerAppState>) -> Response {
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-        Json(CodexReloadResponse {
+        Json(OpenCodeReloadResponse {
             ok: true,
             skills_verified: true,
             duration_ms: started_at.elapsed().as_millis() as u64,
@@ -4283,7 +4839,7 @@ async fn handle_browser_select(
     )
     .await;
     if resp.status().is_success() {
-        reset_playwright_cli_sessions(&state.config.codex.workdir).await;
+        reset_playwright_cli_sessions(&state.config.opencode.workdir).await;
     }
     resp
 }
@@ -4303,7 +4859,7 @@ async fn handle_browser_restart(
     let token = state.config.server.admin_token.expose();
     let resp = proxy_bridge_json(&state.http_client, Method::POST, &url, None, token).await;
     if resp.status().is_success() {
-        reset_playwright_cli_sessions(&state.config.codex.workdir).await;
+        reset_playwright_cli_sessions(&state.config.opencode.workdir).await;
     }
     resp
 }
@@ -6368,7 +6924,7 @@ mod tests {
     async fn test_voice_mode_api_persistence_and_fallback_reset() {
         use axum::body::to_bytes;
         use tower::ServiceExt;
-        use crate::codex::rpc_client::CodexRpcClient;
+        use crate::opencode::client::OpenCodeClient;
         use crate::config::{load_voice_settings, VoiceSettings};
         use crate::dialogue::fsm::{DialogueFsm, StationBridge};
         use crate::ml_client::MockMlClient;
@@ -6396,6 +6952,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.server.admin_token = crate::config::SecretString::secret("secret-token");
         cfg.voice.voice_settings_file = voice_settings_path.clone();
+        cfg.voice.realtime_api_key = crate::config::SecretString::secret("sk-test-alibaba");
 
         let store = StateStore::new(false);
         store.update_voice(|v| {
@@ -6405,12 +6962,12 @@ mod tests {
 
         let srv = Arc::new(EngramHttpServer::new(cfg.clone(), store.clone()));
         let ml = Arc::new(MockMlClient::from_voice_config(&cfg.voice));
-        let codex = CodexRpcClient::new(cfg.codex.clone(), Some(store.clone()), None);
+        let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(store.clone()), None);
         let fsm = DialogueFsm::new(
             cfg.dialogue.clone(),
             store.clone(),
             ml,
-            codex,
+            opencode,
             Arc::new(NoopStation),
             srv.clips(),
             None,
@@ -6430,7 +6987,7 @@ mod tests {
                     .uri("/api/voice/mode")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"mode":"codex_realtime"}"#))
+                    .body(Body::from(r#"{"mode":"realtime"}"#))
                     .unwrap(),
             )
             .await
@@ -6439,12 +6996,640 @@ mod tests {
         let body: Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["ok"], true);
-        assert_eq!(body["voice"]["pipeline_mode"], "codex_realtime");
+        assert_eq!(body["voice"]["pipeline_mode"], "realtime");
         assert_eq!(body["voice"]["realtime_status"], "inactive");
         assert!(body["voice"]["realtime_last_fallback_reason"].is_null());
 
         let persisted = load_voice_settings(&voice_settings_path, VoiceSettings::default());
-        assert_eq!(persisted.pipeline_mode, VoicePipelineMode::CodexRealtime);
+        assert_eq!(persisted.pipeline_mode, VoicePipelineMode::Realtime);
+    }
+
+    #[tokio::test]
+    async fn test_opencode_credentials_and_voice_mode_alibaba_guard() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+        use crate::dialogue::fsm::StationBridge;
+
+        struct NoopStation;
+        #[async_trait::async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(
+                &self,
+                _media_url: &str,
+                _text: &str,
+                _start_conversation: bool,
+                _timeout: std::time::Duration,
+            ) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        let voice_settings_path = dir.path().join("voice_settings.json");
+        std::fs::write(
+            &yaml_path,
+            "voice:\n  pipeline_mode: \"local\"\n  realtime:\n    api_key: \"\"\nopencode:\n  api_key: \"\"\n  workspace_id: \"\"\n",
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_token = crate::config::SecretString::secret("adm-secret");
+        cfg.voice.voice_settings_file = voice_settings_path.clone();
+        cfg.opencode.mock_mode = true;
+
+        let store = StateStore::new(false);
+        let srv = Arc::new(EngramHttpServer::new(cfg.clone(), store.clone()));
+        srv.set_yaml_config_path(Some(yaml_path.clone())).await;
+
+        let ml = Arc::new(crate::ml_client::MockMlClient::from_voice_config(&cfg.voice));
+        let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(store.clone()), None);
+        opencode.start().await.unwrap();
+        let fsm = DialogueFsm::new(
+            cfg.dialogue.clone(),
+            store.clone(),
+            ml,
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        fsm.configure_voice(cfg.voice.clone()).await;
+        srv.set_dialogue_fsm(Arc::clone(&fsm)).await;
+        srv.set_opencode_client(Arc::clone(&opencode)).await;
+
+        let router = srv.build_admin_router();
+
+        // 1. Realtime voice mode rejected when Alibaba API key is missing
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/mode")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"mode":"realtime"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(
+            body["error"],
+            "Alibaba Cloud API key is required for Realtime voice mode. Configure voice.realtime.api_key in Services & Account."
+        );
+
+        // 2. Unauthenticated POST /api/opencode/credentials is rejected
+        let unauth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/opencode/credentials")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"opencode_api_key":"sk-oc-1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Save both keys + workspace_id to YAML; secrets must not leak in response or /api/status
+        let save_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/opencode/credentials")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"opencode_api_key":"sk-oc-secret-99","alibaba_api_key":"sk-ali-secret-77","workspace_id":"ws-42"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let save_bytes = to_bytes(save_resp.into_body(), 4096).await.unwrap();
+        let save_text = String::from_utf8_lossy(&save_bytes);
+        assert!(!save_text.contains("sk-oc-secret-99"));
+        assert!(!save_text.contains("sk-ali-secret-77"));
+        let save_json: Value = serde_json::from_slice(&save_bytes).unwrap();
+        assert_eq!(save_json["ok"], true);
+        assert_eq!(save_json["opencode_api_key_set"], true);
+        assert_eq!(save_json["alibaba_api_key_set"], true);
+        assert_eq!(save_json["workspace_id"], "ws-42");
+
+        // Verify YAML on disk persisted both keys
+        let env_disk = crate::yaml_config::YamlConfig::load_file(&yaml_path)
+            .unwrap()
+            .to_env_map();
+        assert_eq!(
+            env_disk.get("OPENCODE_API_KEY").map(String::as_str),
+            Some("sk-oc-secret-99")
+        );
+        assert_eq!(
+            env_disk.get("REALTIME_API_KEY").map(String::as_str),
+            Some("sk-ali-secret-77")
+        );
+        assert_eq!(
+            env_disk.get("OPENCODE_WORKSPACE_ID").map(String::as_str),
+            Some("ws-42")
+        );
+
+        // Verify /api/status never leaks secrets and reports flags accurately
+        let st_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_bytes = to_bytes(st_resp.into_body(), 65536).await.unwrap();
+        let st_text = String::from_utf8_lossy(&st_bytes);
+        assert!(!st_text.contains("sk-oc-secret-99"));
+        assert!(!st_text.contains("sk-ali-secret-77"));
+        let st_json: Value = serde_json::from_slice(&st_bytes).unwrap();
+        assert_eq!(st_json["opencode"]["opencode_api_key_set"], true);
+        assert_eq!(st_json["opencode"]["alibaba_api_key_set"], true);
+        assert_eq!(st_json["opencode"]["workspace_id"], "ws-42");
+        assert_eq!(st_json["voice"]["realtime_configured"], true);
+
+        // 4. Now enabling realtime voice mode succeeds
+        let rt_ok = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/mode")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"mode":"realtime"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rt_ok.status(), StatusCode::OK);
+
+        // 5. Clearing Alibaba key coerces pipeline_mode back to local and blocks realtime again
+        let clear_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/opencode/credentials")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"alibaba_api_key":""}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        let clear_json: Value =
+            serde_json::from_slice(&to_bytes(clear_resp.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(clear_json["opencode_api_key_set"], true);
+        assert_eq!(clear_json["alibaba_api_key_set"], false);
+        assert_eq!(fsm.pipeline_mode().await, VoicePipelineMode::Local);
+
+        let rt_blocked = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/mode")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"mode":"realtime"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rt_blocked.status(), StatusCode::BAD_REQUEST);
+
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_voice_local_settings_validation_persist_and_live_vad() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        struct NoopStation;
+        #[async_trait]
+        impl crate::dialogue::fsm::StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(
+                &self,
+                _media_url: &str,
+                _text: &str,
+                _start_conversation: bool,
+                _timeout: Duration,
+            ) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        std::fs::write(
+            &yaml_path,
+            "# keep header\nstation:\n  ip: \"192.0.2.10\"\nvoice:\n  pipeline_mode: \"local\"\n  vad:\n    threshold: 0.5\n    min_speech_ms: 150\n    silence_end_ms: 700\n    no_speech_timeout_sec: 6.0\n    max_utterance_sec: 45.0\n  stt:\n    engine: \"gigaam_onnx\"\n    model: \"v2_ctc\"\n    quantization: \"int8\"\n  tts:\n    engine: \"supertonic\"\n    voice: \"F1\"\n    speed: 1.05\n    steps: 5\n    sample_rate: 24000\nopencode:\n  api_key: \"sk-never-leak-this\"\n",
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_token = crate::config::SecretString::secret("adm-secret");
+        cfg.opencode.mock_mode = true;
+
+        let store = StateStore::new(false);
+        let srv = Arc::new(EngramHttpServer::new(cfg.clone(), store.clone()));
+        srv.set_yaml_config_path(Some(yaml_path.clone())).await;
+
+        let ml = Arc::new(crate::ml_client::MockMlClient::from_voice_config(&cfg.voice));
+        let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(store.clone()), None);
+        opencode.start().await.unwrap();
+        let fsm = DialogueFsm::new(
+            cfg.dialogue.clone(),
+            store.clone(),
+            ml,
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        fsm.configure_voice(cfg.voice.clone()).await;
+        srv.set_dialogue_fsm(Arc::clone(&fsm)).await;
+
+        let router = srv.build_admin_router();
+
+        // 1. GET returns current local settings without secrets
+        let get_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_bytes = to_bytes(get_resp.into_body(), 16384).await.unwrap();
+        assert!(!String::from_utf8_lossy(&get_bytes).contains("sk-never-leak-this"));
+        let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
+        assert_eq!(get_json["ok"], true);
+        assert_eq!(get_json["settings"]["vad"]["threshold"], 0.5);
+        assert_eq!(get_json["settings"]["tts"]["voice"], "F1");
+        assert_eq!(get_json["settings"]["tts"]["normalization"], "tts");
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_chars"], 28);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_words"], 4);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_next_chars"], 12);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["clause_split_chars"], 80);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["short_message_max_chars"], 60);
+
+        // 2. Unauthenticated POST is rejected with 401
+        let unauth_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"vad":{"threshold":0.6}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Out-of-range / invalid enum values return 400
+        for bad_body in [
+            r#"{"vad":{"threshold":0.99}}"#,
+            r#"{"vad":{"min_speech_ms":10}}"#,
+            r#"{"stt":{"engine":"unknown_stt"}}"#,
+            r#"{"stt":{"quantization":"fp16"}}"#,
+            r#"{"tts":{"engine":"invalid_tts"}}"#,
+            r#"{"tts":{"voice":"Z9"}}"#,
+            r#"{"tts":{"speed":3.0}}"#,
+            r#"{"tts":{"steps":0}}"#,
+            r#"{"tts":{"sample_rate":8000}}"#,
+            r#"{"tts":{"normalization":"bogus"}}"#,
+            r#"{"tts":{"chunker":{"min_first_chars":9}}}"#,
+            r#"{"tts":{"chunker":{"min_first_chars":151}}}"#,
+            r#"{"tts":{"chunker":{"min_first_words":0}}}"#,
+            r#"{"tts":{"chunker":{"min_first_words":13}}}"#,
+            r#"{"tts":{"chunker":{"min_next_chars":9}}}"#,
+            r#"{"tts":{"chunker":{"min_next_chars":251}}}"#,
+            r#"{"tts":{"chunker":{"clause_split_chars":29}}}"#,
+            r#"{"tts":{"chunker":{"clause_split_chars":351}}}"#,
+            r#"{"tts":{"chunker":{"short_message_max_chars":19}}}"#,
+            r#"{"tts":{"chunker":{"short_message_max_chars":301}}}"#,
+        ] {
+            let bad = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/voice/local-settings")
+                        .header(header::AUTHORIZATION, "Bearer adm-secret")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "body={bad_body}");
+        }
+
+        // 4. VAD-only update persists to YAML, applies live to FSM, and does NOT require worker restart
+        let vad_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"vad":{"threshold":0.65,"min_speech_ms":220,"silence_end_ms":850,"no_speech_timeout_sec":7.5,"max_utterance_sec":50.0}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vad_resp.status(), StatusCode::OK);
+        let vad_json: Value =
+            serde_json::from_slice(&to_bytes(vad_resp.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(vad_json["ok"], true);
+        assert_eq!(vad_json["applied_live"], true);
+        assert_eq!(vad_json["restart_required"], false);
+        assert_eq!(fsm.local_voice_settings().await.vad.threshold, 0.65);
+        assert_eq!(fsm.local_voice_settings().await.vad.min_speech_ms, 220);
+
+        // 5. STT + TTS update hot-reloads ml-worker (restart_required=false), updates StateStore, and persists to YAML
+        let stt_tts_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"stt":{"engine":"faster_whisper","model":"small","quantization":"none"},"tts":{"engine":"supertonic","voice":"M2","speaker":"kseniya","speed":1.25,"steps":12,"sample_rate":44100}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stt_tts_resp.status(), StatusCode::OK);
+        let stt_tts_json: Value =
+            serde_json::from_slice(&to_bytes(stt_tts_resp.into_body(), 16384).await.unwrap())
+                .unwrap();
+        assert_eq!(stt_tts_json["ok"], true);
+        assert_eq!(stt_tts_json["applied_live"], true);
+        assert_eq!(stt_tts_json["restart_required"], false);
+        assert!(stt_tts_json.get("reload_error").is_none());
+        assert_eq!(stt_tts_json["settings"]["tts"]["voice"], "M2");
+        assert_eq!(stt_tts_json["settings"]["tts"]["steps"], 12);
+        let snap = store.snapshot(None, None, false);
+        assert_eq!(snap["voice"]["stt_engine"], "faster_whisper:small");
+        assert_eq!(snap["voice"]["tts_engine"], "supertonic:M2");
+        assert!(snap["voice"]["tts_detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("voice=M2"));
+        assert!(snap["voice"]["tts_detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("steps=12"));
+
+        let disk_raw = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(disk_raw.contains("# keep header"));
+        assert!(disk_raw.contains("sk-never-leak-this"));
+        let disk_env = crate::yaml_config::YamlConfig::load_file(&yaml_path)
+            .unwrap()
+            .to_env_map();
+        assert_eq!(disk_env.get("VAD_THRESHOLD").map(String::as_str), Some("0.65"));
+        assert_eq!(disk_env.get("STT_ENGINE").map(String::as_str), Some("faster_whisper"));
+        assert_eq!(disk_env.get("TTS_VOICE").map(String::as_str), Some("M2"));
+        assert_eq!(disk_env.get("TTS_SPEED").map(String::as_str), Some("1.25"));
+        assert_eq!(disk_env.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("12"));
+        assert_eq!(disk_env.get("TTS_SAMPLE_RATE").map(String::as_str), Some("44100"));
+
+        // 6. When ml-worker reload fails, YAML is still saved and response sets restart_required=true + reload_error
+        struct OfflineReloadMl(crate::ml_client::MockMlClient);
+        #[async_trait]
+        impl crate::ml_client::MlBackend for OfflineReloadMl {
+            async fn healthz(&self) -> anyhow::Result<bool> {
+                self.0.healthz().await
+            }
+            async fn readyz(&self) -> anyhow::Result<crate::ml_client::MlReadyzResponse> {
+                self.0.readyz().await
+            }
+            async fn vad_reset(&self, session_id: &str) -> anyhow::Result<()> {
+                self.0.vad_reset(session_id).await
+            }
+            async fn vad_frame(
+                &self,
+                session_id: &str,
+                pcm16: &[u8],
+            ) -> anyhow::Result<crate::ml_client::VadDecision> {
+                self.0.vad_frame(session_id, pcm16).await
+            }
+            async fn stt_transcribe(
+                &self,
+                pcm16: &[u8],
+                sample_rate: u32,
+            ) -> anyhow::Result<crate::ml_client::SttResult> {
+                self.0.stt_transcribe(pcm16, sample_rate).await
+            }
+            async fn tts_synthesize(&self, text: &str) -> anyhow::Result<crate::ml_client::TtsAudio> {
+                self.0.tts_synthesize(text).await
+            }
+            fn tts_sample_rate(&self) -> u32 {
+                self.0.tts_sample_rate()
+            }
+            async fn reload_config(
+                &self,
+                _settings: &VoiceLocalSettings,
+            ) -> anyhow::Result<crate::ml_client::MlConfigReloadResponse> {
+                Err(anyhow::anyhow!("ml-worker offline"))
+            }
+        }
+        let offline_ml = Arc::new(OfflineReloadMl(
+            crate::ml_client::MockMlClient::from_voice_config(&cfg.voice),
+        ));
+        let offline_fsm = DialogueFsm::new(
+            cfg.dialogue.clone(),
+            store.clone(),
+            offline_ml,
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        offline_fsm.configure_voice(cfg.voice.clone()).await;
+        srv.set_dialogue_fsm(Arc::clone(&offline_fsm)).await;
+
+        let err_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"tts":{"voice":"F4"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_resp.status(), StatusCode::OK);
+        let err_json: Value =
+            serde_json::from_slice(&to_bytes(err_resp.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(err_json["ok"], true);
+        assert_eq!(err_json["restart_required"], true);
+        assert_eq!(err_json["reload_error"], "ml-worker offline");
+        let disk_env_after = crate::yaml_config::YamlConfig::load_file(&yaml_path)
+            .unwrap()
+            .to_env_map();
+        assert_eq!(disk_env_after.get("TTS_VOICE").map(String::as_str), Some("F4"));
+
+        // 7. Changing ONLY tts.normalization applies live without calling ml-worker reload (restart_required=false even when ml-worker is offline)
+        let norm_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"tts":{"normalization":"chat_and_tts"}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(norm_resp.status(), StatusCode::OK);
+        let norm_json: Value =
+            serde_json::from_slice(&to_bytes(norm_resp.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(norm_json["ok"], true);
+        assert_eq!(norm_json["applied_live"], true);
+        assert_eq!(norm_json["restart_required"], false);
+        assert!(norm_json.get("reload_error").is_none());
+        assert_eq!(norm_json["settings"]["tts"]["normalization"], "chat_and_tts");
+        let disk_env_norm = crate::yaml_config::YamlConfig::load_file(&yaml_path)
+            .unwrap()
+            .to_env_map();
+        assert_eq!(
+            disk_env_norm.get("TTS_NORMALIZATION").map(String::as_str),
+            Some("chat_and_tts")
+        );
+
+        // 8. Changing ONLY tts.chunker applies live without calling ml-worker reload (restart_required=false even when ml-worker is offline)
+        let chunker_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"tts":{"chunker":{"min_first_chars":18,"min_first_words":2,"min_next_chars":20,"clause_split_chars":110,"short_message_max_chars":45}}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunker_resp.status(), StatusCode::OK);
+        let chunker_json: Value =
+            serde_json::from_slice(&to_bytes(chunker_resp.into_body(), 16384).await.unwrap())
+                .unwrap();
+        assert_eq!(chunker_json["ok"], true);
+        assert_eq!(chunker_json["applied_live"], true);
+        assert_eq!(chunker_json["restart_required"], false);
+        assert!(chunker_json.get("reload_error").is_none());
+        assert_eq!(chunker_json["settings"]["tts"]["chunker"]["min_first_chars"], 18);
+        assert_eq!(chunker_json["settings"]["tts"]["chunker"]["min_first_words"], 2);
+        assert_eq!(chunker_json["settings"]["tts"]["chunker"]["min_next_chars"], 20);
+        assert_eq!(chunker_json["settings"]["tts"]["chunker"]["clause_split_chars"], 110);
+        assert_eq!(chunker_json["settings"]["tts"]["chunker"]["short_message_max_chars"], 45);
+        assert_eq!(
+            offline_fsm.local_voice_settings().await.tts.chunker,
+            crate::config::TtsChunkerSettings {
+                min_first_chars: 18,
+                min_first_words: 2,
+                min_next_chars: 20,
+                clause_split_chars: 110,
+                short_message_max_chars: 45,
+            }
+        );
+        let disk_env_chunker = crate::yaml_config::YamlConfig::load_file(&yaml_path)
+            .unwrap()
+            .to_env_map();
+        assert_eq!(
+            disk_env_chunker
+                .get("TTS_CHUNKER_MIN_FIRST_CHARS")
+                .map(String::as_str),
+            Some("18")
+        );
+        assert_eq!(
+            disk_env_chunker
+                .get("TTS_CHUNKER_MIN_FIRST_WORDS")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            disk_env_chunker
+                .get("TTS_CHUNKER_MIN_NEXT_CHARS")
+                .map(String::as_str),
+            Some("20")
+        );
+        assert_eq!(
+            disk_env_chunker
+                .get("TTS_CHUNKER_CLAUSE_SPLIT_CHARS")
+                .map(String::as_str),
+            Some("110")
+        );
+        assert_eq!(
+            disk_env_chunker
+                .get("TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS")
+                .map(String::as_str),
+            Some("45")
+        );
+
+        opencode.stop().await;
     }
 
     #[tokio::test]
@@ -7038,10 +8223,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_skills_crud_validation_and_codex_reload_api() {
+    async fn test_skills_crud_validation_and_opencode_reload_api() {
         use axum::body::to_bytes;
         use tower::ServiceExt;
-        use crate::codex::rpc_client::CodexRpcClient;
+        use crate::opencode::client::OpenCodeClient;
         use crate::dialogue::fsm::{DialogueFsm, StationBridge};
         use crate::ml_client::MockMlClient;
         use crate::skills::MAX_SKILL_FILE_BYTES;
@@ -7052,9 +8237,9 @@ mod tests {
 
         let mut cfg = AppConfig::default();
         cfg.server.admin_token = crate::config::SecretString::secret("secret-token");
-        cfg.codex.skills_dir = skills_dir.clone();
-        cfg.codex.mock_mode = true;
-        cfg.codex.codex_home = tmp.path().join("codex");
+        cfg.opencode.skills_dir = skills_dir.clone();
+        cfg.opencode.mock_mode = true;
+        cfg.opencode.opencode_home = tmp.path().join("opencode");
 
         struct NoopStation;
         #[async_trait::async_trait]
@@ -7076,8 +8261,8 @@ mod tests {
         let state = StateStore::new(false);
         let srv = EngramHttpServer::new(cfg.clone(), state.clone());
 
-        let codex = CodexRpcClient::new(cfg.codex.clone(), Some(state.clone()), None);
-        codex.start().await.unwrap();
+        let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(state.clone()), None);
+        opencode.start().await.unwrap();
         let ml: Arc<dyn crate::ml_client::MlBackend> =
             Arc::new(MockMlClient::from_voice_config(&cfg.voice));
         let station: Arc<dyn StationBridge> = Arc::new(NoopStation);
@@ -7085,7 +8270,7 @@ mod tests {
             cfg.dialogue.clone(),
             state.clone(),
             ml,
-            Arc::clone(&codex),
+            Arc::clone(&opencode),
             station,
             srv.clips(),
             None,
@@ -7096,7 +8281,7 @@ mod tests {
         .await;
         fsm.configure_skills_dir(skills_dir.clone());
         srv.set_dialogue_fsm(Arc::clone(&fsm)).await;
-        srv.set_codex_client(Arc::clone(&codex)).await;
+        srv.set_opencode_client(Arc::clone(&opencode)).await;
 
         let app = srv.build_admin_router();
 
@@ -7235,12 +8420,12 @@ mod tests {
             .unwrap();
         assert_eq!(del_main.status(), StatusCode::FORBIDDEN);
 
-        // 7. GET /api/codex/reload-status -> reload_recommended: true
+        // 7. GET /api/opencode/reload-status -> reload_recommended: true
         let status_resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/codex/reload-status")
+                    .uri("/api/opencode/reload-status")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .body(Body::empty())
                     .unwrap(),
@@ -7254,13 +8439,35 @@ mod tests {
         assert_eq!(status_json["reload_recommended"], true);
         assert_eq!(status_json["is_busy"], false);
 
-        // 8. POST /api/codex/reload -> ok: true, clears reload_recommended
+        // 7b. GET /api/opencode/status -> exposes OpenCode metadata expected by Web UI
+        let oc_status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/opencode/status")
+                    .header(header::AUTHORIZATION, "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oc_status_resp.status(), StatusCode::OK);
+        let oc_status_json: Value =
+            serde_json::from_slice(&to_bytes(oc_status_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(oc_status_json["ok"], true);
+        assert_eq!(oc_status_json["connected"], true);
+        assert_eq!(oc_status_json["provider"], cfg.opencode.provider);
+        assert_eq!(oc_status_json["working_model"], cfg.opencode.working_model);
+        assert_eq!(oc_status_json["realtime_model"], cfg.voice.realtime_model);
+
+        // 8. POST /api/opencode/reload -> ok: true, clears reload_recommended
         let reload_resp = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/codex/reload")
+                    .uri("/api/opencode/reload")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .body(Body::empty())
                     .unwrap(),
@@ -7294,86 +8501,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_codex_reload_fails_when_skills_list_verification_fails() {
+    async fn test_opencode_reload_fails_when_skills_list_verification_fails() {
         use axum::body::to_bytes;
         use tower::ServiceExt;
-        use crate::codex::rpc_client::{CodexRpcClient, CodexTransport};
+        use crate::opencode::client::{
+            ApprovalDecision, OpenCodeBackend, OpenCodeClient, OpenCodeServerInfo,
+            OpenCodeSseEvent, PromptOptions,
+        };
 
-        struct FailingSkillsListTransport {
-            inbound_tx: tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<Option<Value>>>>,
-            inbound_rx: tokio::sync::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Option<Value>>>>,
-        }
-        impl FailingSkillsListTransport {
-            fn new() -> Self {
-                Self {
-                    inbound_tx: tokio::sync::Mutex::new(None),
-                    inbound_rx: tokio::sync::Mutex::new(None),
-                }
-            }
-        }
+        struct FailingSkillsListBackend;
         #[async_trait::async_trait]
-        impl CodexTransport for FailingSkillsListTransport {
-            async fn start(&self) -> anyhow::Result<()> {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                *self.inbound_tx.lock().await = Some(tx);
-                *self.inbound_rx.lock().await = Some(rx);
+        impl OpenCodeBackend for FailingSkillsListBackend {
+            async fn start(&self) -> anyhow::Result<OpenCodeServerInfo> {
+                self.info().await
+            }
+            async fn stop(&self) -> anyhow::Result<()> {
                 Ok(())
             }
-            async fn send(&self, payload: Value) -> anyhow::Result<()> {
-                let method = payload.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                let Some(id) = payload.get("id").cloned() else {
-                    return Ok(());
-                };
-                let msg = match method {
-                    "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": { "codexHome": "/tmp/mock" } }),
-                    "account/read" => json!({ "jsonrpc": "2.0", "id": id, "result": { "account": { "type": "chatgpt" } } }),
-                    "skills/list" => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32000, "message": "skills/list failed" }
-                    }),
-                    _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-                };
-                if let Some(tx) = self.inbound_tx.lock().await.as_ref() {
-                    let _ = tx.send(Some(msg));
-                }
+            async fn info(&self) -> anyhow::Result<OpenCodeServerInfo> {
+                Ok(OpenCodeServerInfo {
+                    version: Some("mock-v2".to_string()),
+                    directory: None,
+                    raw: json!({}),
+                })
+            }
+            async fn create_session(
+                &self,
+                _title: Option<&str>,
+                _cwd: Option<&str>,
+                _system: Option<&str>,
+            ) -> anyhow::Result<String> {
+                Ok("ses_fail_skills".to_string())
+            }
+            async fn get_session(&self, session_id: &str) -> anyhow::Result<Value> {
+                Ok(json!({ "id": session_id }))
+            }
+            async fn delete_session(&self, _session_id: &str) -> anyhow::Result<()> {
                 Ok(())
             }
-            async fn receive(&self) -> anyhow::Result<Option<Value>> {
-                let mut g = self.inbound_rx.lock().await;
-                if let Some(rx) = g.as_mut() {
-                    Ok(rx.recv().await.flatten())
-                } else {
-                    Ok(None)
-                }
+            async fn list_messages(&self, _session_id: &str) -> anyhow::Result<Vec<Value>> {
+                Ok(Vec::new())
             }
-            async fn close(&self) -> anyhow::Result<()> {
-                if let Some(tx) = self.inbound_tx.lock().await.take() {
-                    let _ = tx.send(None);
-                }
-                Ok(())
+            async fn prompt(
+                &self,
+                _session_id: &str,
+                _text: &str,
+                _opts: PromptOptions,
+            ) -> anyhow::Result<String> {
+                Ok("turn_1".to_string())
+            }
+            async fn interrupt(&self, _session_id: &str) -> anyhow::Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn compact(&self, _session_id: &str) -> anyhow::Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn reply_permission(
+                &self,
+                _session_id: &str,
+                _request_id: &str,
+                _decision: &ApprovalDecision,
+            ) -> anyhow::Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn reply_form(
+                &self,
+                _session_id: &str,
+                _request_id: &str,
+                _answers: &HashMap<String, Vec<String>>,
+            ) -> anyhow::Result<Value> {
+                Ok(json!({ "ok": true }))
+            }
+            async fn list_skills(&self) -> anyhow::Result<Value> {
+                anyhow::bail!("skills/list failed")
+            }
+            async fn subscribe_events(
+                &self,
+            ) -> anyhow::Result<tokio::sync::mpsc::UnboundedReceiver<OpenCodeSseEvent>> {
+                let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                Ok(rx)
             }
         }
 
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = AppConfig::default();
         cfg.server.admin_token = crate::config::SecretString::secret("secret-token");
-        cfg.codex.skills_dir = tmp.path().join("skills");
-        std::fs::create_dir_all(&cfg.codex.skills_dir).unwrap();
+        cfg.opencode.skills_dir = tmp.path().join("skills");
+        cfg.opencode.opencode_home = tmp.path().join("opencode");
+        std::fs::create_dir_all(&cfg.opencode.skills_dir).unwrap();
 
         let state = StateStore::new(false);
         let srv = EngramHttpServer::new(cfg.clone(), state.clone());
-        let transport: Arc<dyn CodexTransport> = Arc::new(FailingSkillsListTransport::new());
-        let codex = CodexRpcClient::new(cfg.codex.clone(), Some(state), Some(transport));
-        codex.start().await.unwrap();
-        srv.set_codex_client(codex).await;
+        let backend: Arc<dyn OpenCodeBackend> = Arc::new(FailingSkillsListBackend);
+        let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(state), Some(backend));
+        opencode.start().await.unwrap();
+        srv.set_opencode_client(opencode).await;
 
         let app = srv.build_admin_router();
         let resp = app
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/codex/reload")
+                    .uri("/api/opencode/reload")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .body(Body::empty())
                     .unwrap(),
@@ -7475,7 +8704,7 @@ mod tests {
         let buf = LogBuffer::new(32);
         buf.push("INFO", "engram_core::fsm", "core", "wake word".into());
         buf.push("WARN", "engram_core::media", "core", "ducking retry".into());
-        buf.push("ERROR", "engram_core::codex", "core", "rpc disconnect".into());
+        buf.push("ERROR", "engram_core::opencode", "core", "sse disconnect".into());
 
         let srv = EngramHttpServer::with_log_buffer(cfg, StateStore::new(false), buf);
 

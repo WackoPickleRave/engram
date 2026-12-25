@@ -1,4 +1,6 @@
+#[cfg(not(target_os = "linux"))]
 use crate::state::CalibrationState;
+#[cfg(not(target_os = "linux"))]
 use anyhow::Result;
 use std::path::Path;
 
@@ -39,7 +41,6 @@ mod linux_impl {
     use std::io::Write;
     use std::os::raw::{c_char, c_int, c_uint, c_void};
     use std::os::unix::io::AsRawFd;
-    use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::Arc;
@@ -106,6 +107,7 @@ mod linux_impl {
         fn acquire(path: &str) -> Result<Self> {
             let file = OpenOptions::new()
                 .create(true)
+                .truncate(false)
                 .read(true)
                 .write(true)
                 .open(path)
@@ -365,9 +367,11 @@ mod linux_impl {
         close: unsafe extern "C" fn(*mut c_void) -> c_int,
         set_params:
             unsafe extern "C" fn(*mut c_void, c_int, c_int, c_uint, c_uint, c_int, c_uint) -> c_int,
+        #[allow(dead_code)]
         prepare: unsafe extern "C" fn(*mut c_void) -> c_int,
         recover: unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int,
         writei: unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> isize,
+        #[allow(dead_code)]
         readi: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> isize,
         drain: unsafe extern "C" fn(*mut c_void) -> c_int,
     }
@@ -403,6 +407,7 @@ mod linux_impl {
     }
 
     const SND_PCM_STREAM_PLAYBACK: c_int = 0;
+    #[allow(dead_code)]
     const SND_PCM_STREAM_CAPTURE: c_int = 1;
     const SND_PCM_FORMAT_S16_LE: c_int = 2;
     const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
@@ -446,7 +451,7 @@ mod linux_impl {
                 let white = ((rng >> 40) as f32 / 8_388_608.0) - 1.0;
                 b0 = 0.99886 * b0 + white * 0.0555179;
                 b1 = 0.99332 * b1 + white * 0.0750759;
-                b2 = 0.96900 * b2 + white * 0.1538520;
+                b2 = 0.96900 * b2 + white * 0.153_852;
                 b3 = 0.86650 * b3 + white * 0.3104856;
                 b4 = 0.55000 * b4 + white * 0.5329522;
                 b5 = -0.7616 * b5 - white * 0.0168980;
@@ -503,10 +508,8 @@ mod linux_impl {
 
         // 3. Ensure comfortable calibration volume (~40% = 102) without touching EQ/DRC switches
         if let Some((orig_val, pct)) = get_master_volume() {
-            if pct < 30 || pct > 65 {
-                if set_master_volume(102).is_ok() {
-                    guard.orig_volume = Some(orig_val);
-                }
+            if !(30..=65).contains(&pct) && set_master_volume(102).is_ok() {
+                guard.orig_volume = Some(orig_val);
             }
         }
 
@@ -606,8 +609,8 @@ mod linux_impl {
                 loop_err = Some(anyhow!("arecord capture read failed: {e}"));
                 break;
             }
-            for (idx, chunk) in raw_bytes.chunks_exact(2).enumerate() {
-                raw_buf[idx] = i16::from_le_bytes([chunk[0], chunk[1]]);
+            for (idx, &chunk) in raw_bytes.as_chunks::<2>().0.iter().enumerate() {
+                raw_buf[idx] = i16::from_le_bytes(chunk);
             }
             let n = CHUNK_FRAMES;
 
@@ -625,9 +628,9 @@ mod linux_impl {
                 loop_err = Some(e);
                 break;
             }
-            for m in 0..4 {
+            for (m, mic_buf) in mic_bufs.iter().enumerate() {
                 if let Err(e) = evil.check(
-                    unsafe { (evil.se_mic)(m as c_int, mic_bufs[m].as_ptr(), n, se) },
+                    unsafe { (evil.se_mic)(m as c_int, mic_buf.as_ptr(), n, se) },
                     "OnMicReceived",
                 ) {
                     loop_err = Some(e);
@@ -637,9 +640,9 @@ mod linux_impl {
             if loop_err.is_some() {
                 break;
             }
-            for s in 0..2 {
+            for (s, spk_buf) in spk_bufs.iter().enumerate() {
                 if let Err(e) = evil.check(
-                    unsafe { (evil.se_spk)(s as c_int, spk_bufs[s].as_ptr(), n, se) },
+                    unsafe { (evil.se_spk)(s as c_int, spk_buf.as_ptr(), n, se) },
                     "OnSpeakerReceived",
                 ) {
                     loop_err = Some(e);

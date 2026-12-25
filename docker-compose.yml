@@ -43,19 +43,20 @@ services:
       ENGRAM_ADMIN_HOST: "0.0.0.0"
       ENGRAM_ADMIN_HTTP_PORT: "8099"
       ENGRAM_CORE_INTERNAL_URL: "http://127.0.0.1:8099"
-      CODEX_WORKDIR: "/workspace"
-      CODEX_HOME: "/var/lib/engram/codex"
+      OPENCODE_WORKDIR: "/workspace"
+      OPENCODE_HOME: "/var/lib/engram/opencode"
+      OPENCODE_PROVIDER_API_KEY: "${OPENCODE_PROVIDER_API_KEY:-}"
       HF_HOME: "/var/lib/engram/models/hf"
       XDG_CACHE_HOME: "/var/lib/engram/models/xdg"
       ENGRAM_DEFAULT_BROWSER_AUDIO_STREAM_URL: "http://browser-audio-bridge:8098/stream.flac"
     volumes:
       - ${ENGRAM_CONFIG_FILE:-./engram.yaml}:/etc/engram/engram.yaml:ro
-      - codex_home:/var/lib/engram/codex
+      - opencode_home:/var/lib/engram/opencode
       - engram_data:/var/lib/engram/data
       - engram_models:/var/lib/engram/models
       - engram_workspace:/workspace
       - ${OBSIDIAN_VAULT_VOLUME:-engram_vault}:/var/lib/engram/vault
-      - ${ENGRAM_SKILLS_DIR:-./data/skills}:/var/lib/engram/skills
+      - ${OPENCODE_SKILLS_HOST_DIR:-./data/skills}:/var/lib/engram/skills
     depends_on:
       engram-ml-worker:
         condition: service_healthy
@@ -104,7 +105,7 @@ services:
       - ${ENGRAM_CONFIG_FILE:-./engram.yaml}:/etc/engram/engram.yaml:ro
       - browser_profiles:/var/lib/engram/browser-profiles
       # Browser credentials vault: gitignored host folder ./secrets (credentials.toml),
-      # bind-mounted ONLY here (never into engram-core/Codex). UI edits land in the host file.
+      # bind-mounted ONLY here (never into engram-core/OpenCode). UI edits land in the host file.
       - ${ENGRAM_SECRETS_DIR:-./secrets}:/var/lib/engram/credentials
     ports:
       # Loopback-only HTTP control & stream (CDP port 9222 stays strictly on internal Docker network)
@@ -142,7 +143,7 @@ services:
 
 volumes:
   bark_data:
-  codex_home:
+  opencode_home:
   engram_data:
   engram_models:
   engram_qdrant:

@@ -1,6 +1,7 @@
-//! Background GPT Memory Consolidator: buffers completed voice turns into coherent dialogue
-//! episodes, runs a silent Codex turn so GPT extracts Topics, Facts, importance scores,
-//! weighted relationships, and Qdrant sparse concept weights, and commits them to `QdrantMemoryStore`.
+//! Background Memory Consolidator: buffers completed voice turns into coherent dialogue
+//! episodes, runs a silent tool-free OpenCode turn (`-notools` model variant) to extract Topics,
+//! Facts, importance scores, weighted relationships, and Qdrant sparse concept weights, and
+//! commits them to `QdrantMemoryStore`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -12,8 +13,8 @@ use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::codex::rpc_client::CodexRpcClient;
 use crate::memory::{redact_secrets, HistoryTurnEntry};
+use crate::opencode::client::{OpenCodeClient, PromptDelivery, PromptOptions};
 use crate::qdrant_memory::{normalize_node_id, QdrantMemoryStore, UpsertMemoryInput};
 
 pub const MEMORY_CONSOLIDATOR_INSTRUCTIONS: &str = "\
@@ -141,7 +142,7 @@ struct BufferState {
 
 pub struct MemoryConsolidator {
     store: Arc<QdrantMemoryStore>,
-    codex: Arc<CodexRpcClient>,
+    opencode: Arc<OpenCodeClient>,
     idle_debounce: Duration,
     max_buffered_turns: usize,
     buffer: Mutex<BufferState>,
@@ -152,13 +153,13 @@ pub struct MemoryConsolidator {
 impl MemoryConsolidator {
     pub async fn new(
         store: Arc<QdrantMemoryStore>,
-        codex: Arc<CodexRpcClient>,
+        opencode: Arc<OpenCodeClient>,
         idle_debounce_sec: f64,
         max_buffered_turns: usize,
     ) -> Arc<Self> {
         let consolidator = Arc::new(Self {
             store,
-            codex: Arc::clone(&codex),
+            opencode: Arc::clone(&opencode),
             idle_debounce: Duration::from_secs_f64(idle_debounce_sec.clamp(0.05, 600.0)),
             max_buffered_turns: max_buffered_turns.clamp(1, 50),
             buffer: Mutex::new(BufferState {
@@ -170,12 +171,12 @@ impl MemoryConsolidator {
         });
 
         let c_delta = Arc::clone(&consolidator);
-        codex
-            .on_agent_delta(Arc::new(move |tid, _turn_id, delta| {
+        opencode
+            .on_agent_delta(Arc::new(move |sid, _turn_id, delta| {
                 let c = Arc::clone(&c_delta);
                 Box::pin(async move {
                     let mut map = c.in_flight.lock().await;
-                    if let Some(slot) = map.get_mut(&tid) {
+                    if let Some(slot) = map.get_mut(&sid) {
                         slot.output.push_str(&delta);
                     }
                 })
@@ -183,13 +184,13 @@ impl MemoryConsolidator {
             .await;
 
         let c_msg = Arc::clone(&consolidator);
-        codex
-            .on_agent_message_completed(Arc::new(move |tid, _turn_id, text_opt| {
+        opencode
+            .on_agent_message_completed(Arc::new(move |sid, _turn_id, text_opt| {
                 let c = Arc::clone(&c_msg);
                 Box::pin(async move {
                     if let Some(full) = text_opt {
                         let mut map = c.in_flight.lock().await;
-                        if let Some(slot) = map.get_mut(&tid) {
+                        if let Some(slot) = map.get_mut(&sid) {
                             if slot.output.trim().is_empty() || full.len() > slot.output.len() {
                                 slot.output = full;
                             }
@@ -200,11 +201,11 @@ impl MemoryConsolidator {
             .await;
 
         let c_done = Arc::clone(&consolidator);
-        codex
-            .on_turn_completed(Arc::new(move |tid, _turn_id, params| {
+        opencode
+            .on_turn_completed(Arc::new(move |sid, _turn_id, params| {
                 let c = Arc::clone(&c_done);
                 Box::pin(async move {
-                    let entry = c.in_flight.lock().await.remove(&tid);
+                    let entry = c.in_flight.lock().await.remove(&sid);
                     if let Some(mut slot) = entry {
                         if slot.output.trim().is_empty() {
                             if let Some(fallback) = extract_turn_text_fallback(&params) {
@@ -220,14 +221,14 @@ impl MemoryConsolidator {
             .await;
 
         let c_disc = Arc::clone(&consolidator);
-        codex
+        opencode
             .on_disconnected(Arc::new(move |reason| {
                 let c = Arc::clone(&c_disc);
                 Box::pin(async move {
                     let mut map = c.in_flight.lock().await;
                     for (_, mut slot) in map.drain() {
                         if let Some(tx) = slot.done_tx.take() {
-                            let _ = tx.send(Err(format!("Codex disconnected: {reason}")));
+                            let _ = tx.send(Err(format!("OpenCode disconnected: {reason}")));
                         }
                     }
                 })
@@ -318,38 +319,57 @@ impl MemoryConsolidator {
     }
 
     async fn run_gpt_extraction(&self, prompt: &str) -> anyhow::Result<String> {
-        let thread_id = self
-            .codex
-            .start_thread(MEMORY_CONSOLIDATOR_INSTRUCTIONS, None)
+        let session_id = self
+            .opencode
+            .create_session(
+                MEMORY_CONSOLIDATOR_INSTRUCTIONS,
+                None,
+                Some("memory-consolidation"),
+            )
             .await?;
 
         let (done_tx, done_rx) = oneshot::channel();
         self.in_flight.lock().await.insert(
-            thread_id.clone(),
+            session_id.clone(),
             InFlightConsolidation {
                 output: String::new(),
                 done_tx: Some(done_tx),
             },
         );
 
+        // Use the `-notools` model variant so tool-free consolidation never sends `tool_choice: "auto"`.
+        let notools_model = self.opencode.config().full_notools_model_id();
+        let prompt_opts = PromptOptions {
+            delivery: PromptDelivery::Queue,
+            model: Some(notools_model),
+            system: Some(MEMORY_CONSOLIDATOR_INSTRUCTIONS.to_string()),
+            reasoning_effort: Some("low".to_string()),
+            reasoning_summary: Some("none".to_string()),
+        };
+
         if let Err(err) = self
-            .codex
-            .start_turn_with_summary(&thread_id, prompt, Some("low"), None, None, Some("none"))
+            .opencode
+            .send_prompt(&session_id, prompt, prompt_opts)
             .await
         {
-            self.in_flight.lock().await.remove(&thread_id);
+            self.in_flight.lock().await.remove(&session_id);
+            let _ = self.opencode.delete_session(&session_id).await;
             return Err(err);
         }
 
-        match tokio::time::timeout(Duration::from_secs(75), done_rx).await {
+        let res = match tokio::time::timeout(Duration::from_secs(75), done_rx).await {
             Ok(Ok(Ok(text))) => Ok(text),
-            Ok(Ok(Err(err))) => anyhow::bail!(err),
-            Ok(Err(_)) => anyhow::bail!("Consolidator completion channel dropped"),
+            Ok(Ok(Err(err))) => Err(anyhow::anyhow!(err)),
+            Ok(Err(_)) => Err(anyhow::anyhow!("Consolidator completion channel dropped")),
             Err(_) => {
-                self.in_flight.lock().await.remove(&thread_id);
-                anyhow::bail!("Background GPT memory consolidation timed out")
+                self.in_flight.lock().await.remove(&session_id);
+                Err(anyhow::anyhow!(
+                    "Background memory consolidation timed out"
+                ))
             }
-        }
+        };
+        let _ = self.opencode.delete_session(&session_id).await;
+        res
     }
 }
 
@@ -630,5 +650,47 @@ pub async fn apply_consolidation_payload(
         topics_upserted,
         facts_upserted,
         edges_created,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{MemoryConfig, OpenCodeConfig};
+    use crate::opencode::client::{InMemoryMockOpenCodeBackend, OpenCodeBackend};
+
+    #[tokio::test]
+    async fn consolidator_uses_notools_model_variant() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_cfg = MemoryConfig {
+            obsidian_vault_path: dir.path().join("vault"),
+            semantic_cache_file: dir.path().join("cache.json"),
+            qdrant_mock: true,
+            ..MemoryConfig::default()
+        };
+        let store = QdrantMemoryStore::new(mem_cfg, None);
+        store.initialize().await;
+
+        let mock = InMemoryMockOpenCodeBackend::new(true);
+        mock.set_next_reply(r#"{"skip": true}"#).await;
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig::default(),
+            None,
+            Some(Arc::clone(&mock) as Arc<dyn OpenCodeBackend>),
+        );
+        opencode.start().await.unwrap();
+
+        let consolidator = MemoryConsolidator::new(store, Arc::clone(&opencode), 0.1, 4).await;
+        let turn = HistoryTurnEntry::now("стоп", vec![], vec![], "Хорошо.");
+        let summary = consolidator.consolidate_turns(&[turn]).await.unwrap();
+        assert!(summary.skipped);
+
+        let prompts = mock.recorded_prompts().await;
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(
+            prompts[0].opts.model.as_deref(),
+            Some("qwen/qwen3.8-omni-flash-notools")
+        );
+        opencode.stop().await;
     }
 }

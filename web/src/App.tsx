@@ -63,7 +63,7 @@ export function App() {
     prevIsMobileRef.current = isMobile;
   }, [isMobile, activeTab]);
 
-  // Notify when a new interactive choice arrives (from Codex requestUserInput or assistant [[CHOICES:...]])
+  // Notify when a new interactive choice arrives (from OpenCode requestUserInput or assistant [[CHOICES:...]])
   useEffect(() => {
     const candidates: Array<{ id: string; question: string; options: string[] }> = [];
 
@@ -201,8 +201,9 @@ export function App() {
 
   const systemNeedsAttention =
     core.authRequiredBanner ||
-    (Boolean(core.statusSnap?.codex) &&
-      core.statusSnap?.codex?.authenticated === false &&
+    (Boolean(core.statusSnap?.opencode) &&
+      (core.statusSnap?.opencode?.authenticated === false ||
+        core.statusSnap?.opencode?.connected === false) &&
       !core.isDemoActive);
 
   const isViewportFill = isViewportFillLayout(

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   AudioLines,
   BookOpen,
@@ -29,10 +29,13 @@ import { MessengersView } from "@/components/MessengersView";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { apiFetch } from "@/lib/api";
 import { fmtDuration, formatClock } from "@/lib/format";
+import { DEFAULT_TTS_CHUNKER_SETTINGS, setCachedTtsChunkerSettings } from "@/lib/ttsChunker";
 import type {
   DialogueSettings,
   RoomCorrectionState,
   StatusSnapshot,
+  VoiceLocalSettings,
+  VoicePipelineMode,
 } from "@/types/engram";
 
 const DEFAULT_DIALOGUE: DialogueSettings = {
@@ -45,6 +48,199 @@ const DEFAULT_DIALOGUE: DialogueSettings = {
   follow_up_vad_min_speech_ms: 220,
   closing_ack_mode: "brief",
 };
+
+const DEFAULT_VOICE_LOCAL: VoiceLocalSettings = {
+  vad: {
+    threshold: 0.5,
+    min_speech_ms: 150,
+    silence_end_ms: 700,
+    no_speech_timeout_sec: 6.0,
+    max_utterance_sec: 45.0,
+  },
+  stt: {
+    engine: "gigaam_onnx",
+    model: "v2_ctc",
+    quantization: "int8",
+  },
+  tts: {
+    engine: "supertonic",
+    voice: "F1",
+    speaker: "baya",
+    speed: 1.05,
+    steps: 5,
+    sample_rate: 24000,
+    normalization: "tts",
+    chunker: { ...DEFAULT_TTS_CHUNKER_SETTINGS },
+    silence_trim: {
+      threshold: 0.008,
+      lead_pad_ms: 30,
+      trail_pad_ms: 50,
+      fade_ms: 5,
+    },
+  },
+};
+
+const SUPERTONIC_VOICE_OPTIONS = [
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "M1",
+  "M2",
+  "M3",
+  "M4",
+  "M5",
+] as const;
+
+const SILERO_SPEAKER_OPTIONS = ["baya", "kseniya", "xenia", "aidar", "eugene"] as const;
+
+const TTS_SAMPLE_RATE_OPTIONS = [16000, 22050, 24000, 44100] as const;
+
+type NumericKind = "int" | "float";
+
+type LocalVoiceNumericField =
+  | "vad.min_speech_ms"
+  | "vad.silence_end_ms"
+  | "vad.no_speech_timeout_sec"
+  | "vad.max_utterance_sec"
+  | "tts.chunker.min_first_chars"
+  | "tts.chunker.min_first_words"
+  | "tts.chunker.min_next_chars"
+  | "tts.chunker.clause_split_chars"
+  | "tts.chunker.short_message_max_chars"
+  | "tts.silence_trim.lead_pad_ms"
+  | "tts.silence_trim.trail_pad_ms"
+  | "tts.silence_trim.fade_ms"
+  | "tts.silence_trim.threshold";
+
+const LOCAL_VOICE_NUMERIC_KINDS: Record<LocalVoiceNumericField, NumericKind> = {
+  "vad.min_speech_ms": "int",
+  "vad.silence_end_ms": "int",
+  "vad.no_speech_timeout_sec": "float",
+  "vad.max_utterance_sec": "float",
+  "tts.chunker.min_first_chars": "int",
+  "tts.chunker.min_first_words": "int",
+  "tts.chunker.min_next_chars": "int",
+  "tts.chunker.clause_split_chars": "int",
+  "tts.chunker.short_message_max_chars": "int",
+  "tts.silence_trim.lead_pad_ms": "int",
+  "tts.silence_trim.trail_pad_ms": "int",
+  "tts.silence_trim.fade_ms": "int",
+  "tts.silence_trim.threshold": "float",
+};
+
+function parseNumericDraft(
+  raw: string,
+  kind: NumericKind
+): { ok: true; value: number } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Обязательное поле" };
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value)) {
+    return { ok: false, error: "Введите число" };
+  }
+  if (kind === "int" && !Number.isInteger(value)) {
+    return { ok: false, error: "Введите целое число" };
+  }
+  return { ok: true, value };
+}
+
+function mergeVoiceLocalSettings(s: VoiceLocalSettings): VoiceLocalSettings {
+  const mergedChunker = {
+    ...DEFAULT_VOICE_LOCAL.tts.chunker,
+    ...s.tts?.chunker,
+  };
+  const mergedSilenceTrim = {
+    ...DEFAULT_VOICE_LOCAL.tts.silence_trim,
+    ...s.tts?.silence_trim,
+  };
+  return {
+    vad: { ...DEFAULT_VOICE_LOCAL.vad, ...s.vad },
+    stt: { ...DEFAULT_VOICE_LOCAL.stt, ...s.stt },
+    tts: {
+      ...DEFAULT_VOICE_LOCAL.tts,
+      ...s.tts,
+      chunker: mergedChunker,
+      silence_trim: mergedSilenceTrim,
+    },
+  };
+}
+
+function localVoiceNumericDraftsFrom(
+  s: VoiceLocalSettings
+): Record<LocalVoiceNumericField, string> {
+  return {
+    "vad.min_speech_ms": String(s.vad.min_speech_ms),
+    "vad.silence_end_ms": String(s.vad.silence_end_ms),
+    "vad.no_speech_timeout_sec": String(s.vad.no_speech_timeout_sec),
+    "vad.max_utterance_sec": String(s.vad.max_utterance_sec),
+    "tts.chunker.min_first_chars": String(s.tts.chunker.min_first_chars),
+    "tts.chunker.min_first_words": String(s.tts.chunker.min_first_words),
+    "tts.chunker.min_next_chars": String(s.tts.chunker.min_next_chars),
+    "tts.chunker.clause_split_chars": String(s.tts.chunker.clause_split_chars),
+    "tts.chunker.short_message_max_chars": String(s.tts.chunker.short_message_max_chars),
+    "tts.silence_trim.lead_pad_ms": String(s.tts.silence_trim.lead_pad_ms),
+    "tts.silence_trim.trail_pad_ms": String(s.tts.silence_trim.trail_pad_ms),
+    "tts.silence_trim.fade_ms": String(s.tts.silence_trim.fade_ms),
+    "tts.silence_trim.threshold": String(s.tts.silence_trim.threshold),
+  };
+}
+
+function NumericField({
+  id,
+  label,
+  value,
+  error,
+  min,
+  max,
+  step,
+  disabled,
+  className,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  error?: string;
+  min: number;
+  max: number;
+  step: number;
+  disabled?: boolean;
+  className: string;
+  onChange: (raw: string) => void;
+}) {
+  const errId = `${id}-err`;
+  return (
+    <label
+      className={`flex flex-col gap-1 text-xs ${className} ${
+        error ? "text-[var(--negative)]" : "text-[var(--text-2)]"
+      }`}
+    >
+      <span>{label}</span>
+      <input
+        id={id}
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        disabled={disabled}
+        value={value}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? errId : undefined}
+        onChange={(e) => onChange(e.target.value)}
+        className="andeus-field tabular w-full"
+      />
+      {error && (
+        <span id={errId} role="alert" className="andeus-field-error">
+          {error}
+        </span>
+      )}
+    </label>
+  );
+}
 
 export type SystemSubTab =
   | "voice_audio"
@@ -129,8 +325,16 @@ export function SystemView({
   };
 
   const [tokenInput, setTokenInput] = useState(token);
-  const [copyFeedback, setCopyFeedback] = useState("");
-  const [codexErr, setCodexErr] = useState("");
+  const [opencodeKeyInput, setOpencodeKeyInput] = useState("");
+  const [alibabaKeyInput, setAlibabaKeyInput] = useState("");
+  const [workspaceIdInput, setWorkspaceIdInput] = useState("");
+  const workspaceDirtyRef = useRef(false);
+  const [credsBusy, setCredsBusy] = useState(false);
+  const [credsFeedback, setCredsFeedback] = useState("");
+  const [credsFeedbackError, setCredsFeedbackError] = useState(false);
+  const [opencodeReloading, setOpencodeReloading] = useState(false);
+  const [opencodeFeedback, setOpencodeFeedback] = useState("");
+  const [opencodeErr, setOpencodeErr] = useState("");
   const [voiceFeedback, setVoiceFeedback] = useState("");
 
   const [barkConfigured, setBarkConfigured] = useState(false);
@@ -140,8 +344,20 @@ export function SystemView({
   const [barkFeedback, setBarkFeedback] = useState("");
   const [barkFeedbackError, setBarkFeedbackError] = useState(false);
 
+  const fieldIdPrefix = useId();
   const [dialogue, setDialogue] = useState<DialogueSettings>(DEFAULT_DIALOGUE);
+  const [dialogueBaseSecDraft, setDialogueBaseSecDraft] = useState(
+    String(DEFAULT_DIALOGUE.follow_up_base_sec)
+  );
   const [dialogueFeedback, setDialogueFeedback] = useState("");
+
+  const [localVoice, setLocalVoice] = useState<VoiceLocalSettings>(DEFAULT_VOICE_LOCAL);
+  const [localVoiceDrafts, setLocalVoiceDrafts] = useState<
+    Record<LocalVoiceNumericField, string>
+  >(() => localVoiceNumericDraftsFrom(DEFAULT_VOICE_LOCAL));
+  const [localVoiceBusy, setLocalVoiceBusy] = useState(false);
+  const [localVoiceFeedback, setLocalVoiceFeedback] = useState("");
+  const [localVoiceFeedbackError, setLocalVoiceFeedbackError] = useState(false);
 
   const [musicMode, setMusicMode] = useState<"link" | "browser">("link");
   const [musicService, setMusicService] = useState("youtube_music");
@@ -162,6 +378,12 @@ export function SystemView({
   useEffect(() => {
     setTokenInput(token);
   }, [token]);
+
+  useEffect(() => {
+    if (!workspaceDirtyRef.current && statusSnap?.opencode?.workspace_id !== undefined) {
+      setWorkspaceIdInput(statusSnap.opencode.workspace_id || "");
+    }
+  }, [statusSnap?.opencode?.workspace_id]);
 
   const loadBarkStatus = useCallback(async () => {
     if (isDemoActive) return;
@@ -237,9 +459,25 @@ export function SystemView({
       onUnauthorized,
     });
     if (res.ok && res.data?.settings) {
-      setDialogue({ ...DEFAULT_DIALOGUE, ...res.data.settings });
+      const merged = { ...DEFAULT_DIALOGUE, ...res.data.settings };
+      setDialogue(merged);
+      setDialogueBaseSecDraft(String(merged.follow_up_base_sec));
     }
   }, [onUnauthorized]);
+
+  const loadLocalVoice = useCallback(async () => {
+    if (isDemoActive) return;
+    const res = await apiFetch<{ ok?: boolean; settings?: VoiceLocalSettings }>(
+      "/api/voice/local-settings",
+      { demoMode, onUnauthorized }
+    );
+    if (res.ok && res.data?.settings) {
+      const merged = mergeVoiceLocalSettings(res.data.settings);
+      setCachedTtsChunkerSettings(merged.tts.chunker);
+      setLocalVoice(merged);
+      setLocalVoiceDrafts(localVoiceNumericDraftsFrom(merged));
+    }
+  }, [demoMode, isDemoActive, onUnauthorized]);
 
   const loadMusicMode = useCallback(async () => {
     const res = await apiFetch<{
@@ -268,9 +506,10 @@ export function SystemView({
 
   useEffect(() => {
     void loadDialogue();
+    void loadLocalVoice();
     void loadMusicMode();
     void loadRoomCorrection();
-  }, [loadDialogue, loadMusicMode, loadRoomCorrection]);
+  }, [loadDialogue, loadLocalVoice, loadMusicMode, loadRoomCorrection]);
 
   useEffect(() => {
     if (!rc?.calibrating) return;
@@ -294,7 +533,78 @@ export function SystemView({
     }
   };
 
-  const setVoiceMode = async (mode: "local" | "codex_realtime") => {
+  const dialogueBaseSecParsed = parseNumericDraft(dialogueBaseSecDraft, "float");
+  const dialogueBaseSecError = dialogueBaseSecParsed.ok
+    ? undefined
+    : dialogueBaseSecParsed.error;
+
+  const localVoiceErrors: Partial<Record<LocalVoiceNumericField, string>> = {};
+  for (const field of Object.keys(LOCAL_VOICE_NUMERIC_KINDS) as LocalVoiceNumericField[]) {
+    const parsed = parseNumericDraft(localVoiceDrafts[field], LOCAL_VOICE_NUMERIC_KINDS[field]);
+    if (!parsed.ok) {
+      localVoiceErrors[field] = parsed.error;
+    }
+  }
+  const hasLocalVoiceErrors = Object.keys(localVoiceErrors).length > 0;
+
+  const updateLocalVoiceNumber = (
+    field: LocalVoiceNumericField,
+    raw: string,
+    apply: (prev: VoiceLocalSettings, value: number) => VoiceLocalSettings
+  ) => {
+    setLocalVoiceDrafts((prev) => ({ ...prev, [field]: raw }));
+    const parsed = parseNumericDraft(raw, LOCAL_VOICE_NUMERIC_KINDS[field]);
+    if (parsed.ok) {
+      setLocalVoice((prev) => apply(prev, parsed.value));
+    }
+  };
+
+  const saveLocalVoice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (localVoiceBusy || isDemoActive || hasLocalVoiceErrors) return;
+    setLocalVoiceBusy(true);
+    setLocalVoiceFeedback("");
+    setLocalVoiceFeedbackError(false);
+    const res = await apiFetch<{
+      ok?: boolean;
+      settings?: VoiceLocalSettings;
+      restart_required?: boolean;
+      applied_live?: boolean;
+      reload_error?: string;
+      error?: string;
+    }>("/api/voice/local-settings", {
+      method: "POST",
+      body: localVoice,
+      demoMode,
+      onUnauthorized,
+    });
+    setLocalVoiceBusy(false);
+    if (res.ok && res.data?.ok) {
+      if (res.data.settings) {
+        const merged = mergeVoiceLocalSettings(res.data.settings);
+        setCachedTtsChunkerSettings(merged.tts.chunker);
+        setLocalVoice(merged);
+        setLocalVoiceDrafts(localVoiceNumericDraftsFrom(merged));
+      } else {
+        setCachedTtsChunkerSettings(localVoice.tts.chunker);
+      }
+      setLocalVoiceFeedback(
+        res.data.restart_required
+          ? `Сохранено в engram.yaml; параметры VAD применены сразу. Для новых параметров STT/TTS перезапустите engram-ml-worker.${
+              res.data.reload_error ? ` (${res.data.reload_error})` : ""
+            }`
+          : "Сохранено в engram.yaml и применено сразу."
+      );
+      onRefreshStatus();
+    } else if (!res.unauthorized) {
+      setLocalVoiceFeedbackError(true);
+      setLocalVoiceFeedback(
+        res.data?.error || res.error || "Не удалось сохранить настройки локальной речи"
+      );
+    }
+  };
+
+  const setVoiceMode = async (mode: VoicePipelineMode) => {
     if (isDemoActive) return;
     setVoiceFeedback("Переключение…");
     const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/voice/mode", {
@@ -351,23 +661,96 @@ export function SystemView({
     }
   };
 
-  const startCodexLogin = async () => {
-    if (isDemoActive) return;
-    setCodexErr("");
-    const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/codex/login/start", {
-      method: "POST",
-      onUnauthorized,
-    });
-    if (!res.ok || res.data?.ok === false) {
-      setCodexErr(res.error || "Не удалось начать авторизацию");
+  const navigateToServicesAccount = () => {
+    handleSubTabChange("services_account");
+    if (isMobile) {
+      setMobileView("detail");
     }
-    onRefreshStatus();
+    window.scrollTo?.(0, 0);
   };
 
-  const cancelCodexLogin = async () => {
-    if (isDemoActive) return;
-    await apiFetch("/api/codex/login/cancel", { method: "POST", onUnauthorized });
-    onRefreshStatus();
+  const saveCredentials = async (payload: {
+    opencode_api_key?: string;
+    alibaba_api_key?: string;
+    workspace_id?: string;
+  }) => {
+    if (credsBusy || isDemoActive) return;
+    if (
+      payload.opencode_api_key === undefined &&
+      payload.alibaba_api_key === undefined &&
+      payload.workspace_id === undefined
+    ) {
+      return;
+    }
+    setCredsBusy(true);
+    setCredsFeedback("");
+    setCredsFeedbackError(false);
+    const res = await apiFetch<{
+      ok?: boolean;
+      opencode_api_key_set?: boolean;
+      alibaba_api_key_set?: boolean;
+      workspace_id?: string;
+      status?: string;
+      error?: string;
+    }>("/api/opencode/credentials", {
+      method: "POST",
+      body: payload,
+      demoMode,
+      onUnauthorized,
+    });
+    setCredsBusy(false);
+    if (res.ok && res.data?.ok) {
+      if (payload.opencode_api_key !== undefined) setOpencodeKeyInput("");
+      if (payload.alibaba_api_key !== undefined) setAlibabaKeyInput("");
+      if (payload.workspace_id !== undefined) {
+        workspaceDirtyRef.current = false;
+        setWorkspaceIdInput(res.data.workspace_id ?? payload.workspace_id);
+      }
+      setCredsFeedback("Ключи сохранены в engram.yaml");
+      onRefreshStatus();
+    } else if (!res.unauthorized) {
+      setCredsFeedbackError(true);
+      setCredsFeedback(res.data?.error || res.error || "Не удалось сохранить ключи");
+    }
+  };
+
+  const handleCredentialsSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const payload: {
+      opencode_api_key?: string;
+      alibaba_api_key?: string;
+      workspace_id?: string;
+    } = {};
+    if (opencodeKeyInput.trim()) {
+      payload.opencode_api_key = opencodeKeyInput.trim();
+    }
+    if (alibabaKeyInput.trim()) {
+      payload.alibaba_api_key = alibabaKeyInput.trim();
+    }
+    const currentWs = statusSnap?.opencode?.workspace_id || "";
+    if (workspaceIdInput.trim() !== currentWs) {
+      payload.workspace_id = workspaceIdInput.trim();
+    }
+    void saveCredentials(payload);
+  };
+
+  const reloadOpencode = async () => {
+    if (isDemoActive || opencodeReloading) return;
+    setOpencodeReloading(true);
+    setOpencodeErr("");
+    setOpencodeFeedback("");
+    const res = await apiFetch<{ ok?: boolean; error?: string }>("/api/opencode/reload", {
+      method: "POST",
+      demoMode,
+      onUnauthorized,
+    });
+    setOpencodeReloading(false);
+    if (res.ok && res.data?.ok !== false) {
+      setOpencodeFeedback("OpenCode перезагружен");
+      onRefreshStatus();
+    } else if (!res.unauthorized) {
+      setOpencodeErr(res.data?.error || res.error || "Не удалось перезагрузить OpenCode");
+    }
   };
 
   const toggleRc = async (enabled: boolean) => {
@@ -425,16 +808,22 @@ export function SystemView({
     return `Ночь · ${n}%`;
   };
 
-  const codex = statusSnap?.codex;
-  const authFlow = codex?.auth_flow;
-  const awaitingDevice =
-    authFlow?.status === "awaiting_user" &&
-    Boolean(authFlow.verification_url) &&
-    Boolean(authFlow.user_code);
+  const opencode = statusSnap?.opencode;
+  const opencodeKeySet = Boolean(opencode?.opencode_api_key_set);
+  const alibabaKeySet = Boolean(
+    opencode?.alibaba_api_key_set ?? statusSnap?.voice?.realtime_configured
+  );
+  const opencodeReady =
+    Boolean(opencode?.connected ?? opencode?.authenticated) &&
+    opencode?.authenticated !== false;
 
-  const voiceMode = (statusSnap?.voice?.pipeline_mode || "local") as
-    | "local"
-    | "codex_realtime";
+  const voiceMode: VoicePipelineMode =
+    statusSnap?.voice?.pipeline_mode === "realtime" ? "realtime" : "local";
+  const realtimeNeedsAlibabaKey = !isDemoActive && !alibabaKeySet;
+  const hasPendingCredentialEdits =
+    Boolean(opencodeKeyInput.trim()) ||
+    Boolean(alibabaKeyInput.trim()) ||
+    workspaceIdInput.trim() !== (opencode?.workspace_id || "");
   const dlgSnap = statusSnap?.dialogue;
   const dlgLiveText =
     dlgSnap && dlgSnap.fsm_state !== "IDLE" && (dlgSnap.turn_count || 0) > 0
@@ -445,7 +834,9 @@ export function SystemView({
   const servicesOkCount = services.filter((s) => s.status === "ok").length;
   const servicesNeedsAttention =
     authRequiredBanner ||
-    (Boolean(codex) && codex?.authenticated === false && !isDemoActive);
+    (Boolean(opencode) &&
+      (opencode?.authenticated === false || opencode?.connected === false) &&
+      !isDemoActive);
 
   const dialogueModeShort =
     dialogue.mode === "continuous"
@@ -454,16 +845,16 @@ export function SystemView({
         ? "вопросы"
         : "выкл";
   const voiceSubtitle = `${
-    voiceMode === "codex_realtime" ? "Codex Realtime" : "Локальный"
+    voiceMode === "realtime" ? "Qwen Omni Realtime" : "Локальный"
   } · диалог: ${dialogueModeShort}${rc?.enabled ? " · DSP" : ""}`;
 
   const servicesSubtitle = authRequiredBanner
     ? "Требуется токен оператора"
-    : codex?.authenticated === false && !isDemoActive
-      ? "Codex: требуется вход"
+    : opencode && (opencode.authenticated === false || opencode.connected === false) && !isDemoActive
+      ? "OpenCode: требуется настройка"
       : services.length > 0
-        ? `${codex?.authenticated ? "Codex активен" : "Codex"} · ${servicesOkCount}/${services.length} сервисов`
-        : "Codex, Bark и сервисы";
+        ? `${opencodeReady ? "OpenCode активен" : "OpenCode"} · ${servicesOkCount}/${services.length} сервисов`
+        : "OpenCode, Bark и сервисы";
 
   const activeSectionTitle =
     SYSTEM_TABS.find((t) => t.value === subTab)?.label ?? "Система";
@@ -678,7 +1069,7 @@ export function SystemView({
             title="Режим и диалог"
             action={
               <Badge tone="ink">
-                {voiceMode === "codex_realtime" ? "Realtime" : "Локальный"}
+                {voiceMode === "realtime" ? "Realtime" : "Локальный"}
               </Badge>
             }
           >
@@ -686,14 +1077,45 @@ export function SystemView({
               <Segmented
                 label="Пайплайн"
                 value={voiceMode}
-                onChange={(m) => void setVoiceMode(m as "local" | "codex_realtime")}
+                onChange={(m) => void setVoiceMode(m as VoicePipelineMode)}
                 options={[
                   { value: "local", label: "Локальный (STT + TTS)", disabled: isDemoActive },
-                  { value: "codex_realtime", label: "Codex Realtime", disabled: isDemoActive },
+                  {
+                    value: "realtime",
+                    label: "Qwen Omni Realtime (WebSocket)",
+                    disabled: isDemoActive || realtimeNeedsAlibabaKey,
+                    title: realtimeNeedsAlibabaKey
+                      ? "Для включения голосового режима введите токен Alibaba в разделе «Сервисы и Аккаунт»"
+                      : undefined,
+                    tooltip: realtimeNeedsAlibabaKey ? (
+                      <span>
+                        Для включения голосового режима введите токен Alibaba в разделе{" "}
+                        <button
+                          type="button"
+                          onClick={navigateToServicesAccount}
+                          className="cursor-pointer font-semibold text-[var(--signal-orange)] underline underline-offset-2"
+                        >
+                          Сервисы и Аккаунт
+                        </button>
+                      </span>
+                    ) : undefined,
+                  },
                 ]}
               />
+              {realtimeNeedsAlibabaKey && (
+                <div className="text-xs text-[var(--text-2)]">
+                  Для включения голосового режима введите токен Alibaba в разделе{" "}
+                  <button
+                    type="button"
+                    onClick={navigateToServicesAccount}
+                    className="cursor-pointer font-semibold text-[var(--signal-orange)] underline underline-offset-2"
+                  >
+                    Сервисы и Аккаунт
+                  </button>
+                </div>
+              )}
               <div className="text-xs text-[var(--text-3)]">
-                Режим: {statusSnap?.voice?.pipeline_mode || "local"} · WebRTC:{" "}
+                Режим: {statusSnap?.voice?.pipeline_mode || "local"} · WebSocket:{" "}
                 {statusSnap?.voice?.realtime_status || "inactive"}
               </div>
               {voiceFeedback && (
@@ -726,27 +1148,59 @@ export function SystemView({
                 ]}
               />
 
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <label className="text-xs text-[var(--text-2)]">Базовое окно (сек)</label>
-                <input
-                  type="number"
-                  min={dialogue.follow_up_min_sec}
-                  max={dialogue.follow_up_max_sec}
-                  step={0.5}
-                  disabled={isDemoActive}
-                  value={dialogue.follow_up_base_sec}
-                  onChange={(e) => {
-                    const v = parseFloat(e.target.value);
-                    if (Number.isFinite(v)) {
-                      const clamped = Math.max(
-                        dialogue.follow_up_min_sec,
-                        Math.min(dialogue.follow_up_max_sec, v)
-                      );
-                      void saveDialogue({ ...dialogue, follow_up_base_sec: clamped });
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <label
+                    htmlFor={`${fieldIdPrefix}-dialogue-base-sec`}
+                    className={`text-xs ${
+                      dialogueBaseSecError ? "text-[var(--negative)]" : "text-[var(--text-2)]"
+                    }`}
+                  >
+                    Базовое окно (сек)
+                  </label>
+                  <input
+                    id={`${fieldIdPrefix}-dialogue-base-sec`}
+                    type="number"
+                    min={dialogue.follow_up_min_sec}
+                    max={dialogue.follow_up_max_sec}
+                    step={0.5}
+                    disabled={isDemoActive}
+                    value={dialogueBaseSecDraft}
+                    aria-invalid={dialogueBaseSecError ? true : undefined}
+                    aria-describedby={
+                      dialogueBaseSecError
+                        ? `${fieldIdPrefix}-dialogue-base-sec-err`
+                        : undefined
                     }
-                  }}
-                  className="andeus-field tabular max-w-[96px]"
-                />
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setDialogueBaseSecDraft(raw);
+                      const parsed = parseNumericDraft(raw, "float");
+                      if (parsed.ok) {
+                        const clamped = Math.max(
+                          dialogue.follow_up_min_sec,
+                          Math.min(dialogue.follow_up_max_sec, parsed.value)
+                        );
+                        void saveDialogue({ ...dialogue, follow_up_base_sec: clamped });
+                      }
+                    }}
+                    onBlur={() => {
+                      if (dialogueBaseSecParsed.ok) {
+                        setDialogueBaseSecDraft(String(dialogue.follow_up_base_sec));
+                      }
+                    }}
+                    className="andeus-field tabular max-w-[96px]"
+                  />
+                </div>
+                {dialogueBaseSecError && (
+                  <span
+                    id={`${fieldIdPrefix}-dialogue-base-sec-err`}
+                    role="alert"
+                    className="andeus-field-error text-right"
+                  >
+                    {dialogueBaseSecError}
+                  </span>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -854,6 +1308,625 @@ export function SystemView({
               </form>
             )}
           </Card>
+
+          {/* Local Speech Pipeline Settings (VAD, STT, TTS) */}
+          {voiceMode === "local" && (
+            <div className="lg:col-span-2">
+              <Card
+                label="ЛОКАЛЬНЫЙ ПАЙПЛАЙН"
+                title="Локальная речь (VAD, STT и TTS)"
+              >
+                <form onSubmit={saveLocalVoice} className="space-y-4">
+                  {/* VAD */}
+                  <div className="space-y-2.5">
+                    <div className="text-sm font-semibold text-[var(--text-1)]">
+                      VAD (обнаружение речи)
+                    </div>
+
+                    <div className="flex flex-wrap items-start gap-3">
+                      <div className="min-w-[220px] flex-[2_1_220px] pt-2">
+                        <Slider
+                          width="100%"
+                          min={0.05}
+                          max={0.95}
+                          step={0.05}
+                          value={localVoice.vad.threshold}
+                          disabled={isDemoActive || localVoiceBusy}
+                          label="Порог уверенности VAD"
+                          format={(v) => v.toFixed(2)}
+                          onChange={(v) =>
+                            setLocalVoice((prev) => ({
+                              ...prev,
+                              vad: {
+                                ...prev.vad,
+                                threshold: Math.round(v * 100) / 100,
+                              },
+                            }))
+                          }
+                        />
+                      </div>
+
+                      <NumericField
+                        id={`${fieldIdPrefix}-vad-min-speech`}
+                        label="Мин. длительность речи (мс)"
+                        min={50}
+                        max={1000}
+                        step={10}
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoiceDrafts["vad.min_speech_ms"]}
+                        error={localVoiceErrors["vad.min_speech_ms"]}
+                        className="min-w-[115px] flex-[1_1_115px]"
+                        onChange={(raw) =>
+                          updateLocalVoiceNumber("vad.min_speech_ms", raw, (prev, v) => ({
+                            ...prev,
+                            vad: { ...prev.vad, min_speech_ms: v },
+                          }))
+                        }
+                      />
+
+                      <NumericField
+                        id={`${fieldIdPrefix}-vad-silence-end`}
+                        label="Пауза конца фразы (мс)"
+                        min={200}
+                        max={2500}
+                        step={50}
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoiceDrafts["vad.silence_end_ms"]}
+                        error={localVoiceErrors["vad.silence_end_ms"]}
+                        className="min-w-[115px] flex-[1_1_115px]"
+                        onChange={(raw) =>
+                          updateLocalVoiceNumber("vad.silence_end_ms", raw, (prev, v) => ({
+                            ...prev,
+                            vad: { ...prev.vad, silence_end_ms: v },
+                          }))
+                        }
+                      />
+
+                      <NumericField
+                        id={`${fieldIdPrefix}-vad-no-speech`}
+                        label="Таймаут тишины (с)"
+                        min={1}
+                        max={20}
+                        step={0.5}
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoiceDrafts["vad.no_speech_timeout_sec"]}
+                        error={localVoiceErrors["vad.no_speech_timeout_sec"]}
+                        className="min-w-[115px] flex-[1_1_115px]"
+                        onChange={(raw) =>
+                          updateLocalVoiceNumber(
+                            "vad.no_speech_timeout_sec",
+                            raw,
+                            (prev, v) => ({
+                              ...prev,
+                              vad: { ...prev.vad, no_speech_timeout_sec: v },
+                            })
+                          )
+                        }
+                      />
+
+                      <NumericField
+                        id={`${fieldIdPrefix}-vad-max-utterance`}
+                        label="Макс. длина фразы (с)"
+                        min={5}
+                        max={120}
+                        step={1}
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoiceDrafts["vad.max_utterance_sec"]}
+                        error={localVoiceErrors["vad.max_utterance_sec"]}
+                        className="min-w-[115px] flex-[1_1_115px]"
+                        onChange={(raw) =>
+                          updateLocalVoiceNumber("vad.max_utterance_sec", raw, (prev, v) => ({
+                            ...prev,
+                            vad: { ...prev.vad, max_utterance_sec: v },
+                          }))
+                        }
+                      />
+                    </div>
+
+                    <div className="text-xs text-[var(--text-3)]">
+                      Ниже — выше чувствительность к тихой речи; выше — меньше ложных срабатываний на шум.
+                    </div>
+                  </div>
+
+                  {/* STT */}
+                  <div className="space-y-3 border-t border-[var(--border-hair)] pt-3">
+                    <div className="text-sm font-semibold text-[var(--text-1)]">
+                      STT (голос в текст)
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <Select
+                        label="Движок"
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoice.stt.engine}
+                        options={[
+                          { value: "gigaam_onnx", label: "GigaAM ONNX (gigaam_onnx)" },
+                          { value: "faster_whisper", label: "Faster-Whisper (faster_whisper)" },
+                        ]}
+                        onChange={(e) =>
+                          setLocalVoice((prev) => ({
+                            ...prev,
+                            stt: {
+                              ...prev.stt,
+                              engine: e.target.value as VoiceLocalSettings["stt"]["engine"],
+                            },
+                          }))
+                        }
+                      />
+                      <Input
+                        label="Модель"
+                        value={localVoice.stt.model}
+                        disabled={isDemoActive || localVoiceBusy}
+                        placeholder="v2_ctc"
+                        onChange={(val) =>
+                          setLocalVoice((prev) => ({
+                            ...prev,
+                            stt: { ...prev.stt, model: val },
+                          }))
+                        }
+                      />
+                      <Select
+                        label="Квантование"
+                        disabled={isDemoActive || localVoiceBusy}
+                        value={localVoice.stt.quantization}
+                        options={[
+                          { value: "int8", label: "int8 (быстрее на CPU)" },
+                          { value: "none", label: "none (без квантования)" },
+                        ]}
+                        onChange={(e) =>
+                          setLocalVoice((prev) => ({
+                            ...prev,
+                            stt: {
+                              ...prev.stt,
+                              quantization: e.target.value as VoiceLocalSettings["stt"]["quantization"],
+                            },
+                          }))
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  {/* TTS */}
+                  <div className="space-y-3 border-t border-[var(--border-hair)] pt-3">
+                    <div className="text-sm font-semibold text-[var(--text-1)]">
+                      TTS (текст в голос)
+                    </div>
+                    <div className="flex flex-wrap items-end gap-3">
+                      <div className="min-w-[170px] flex-[1_1_170px]">
+                        <Select
+                          label="Движок"
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoice.tts.engine}
+                          options={[
+                            { value: "supertonic", label: "Supertonic 3 (supertonic)" },
+                            { value: "silero", label: "Silero (silero)" },
+                            { value: "piper", label: "Piper (piper)" },
+                          ]}
+                          onChange={(e) =>
+                            setLocalVoice((prev) => ({
+                              ...prev,
+                              tts: {
+                                ...prev.tts,
+                                engine: e.target.value as VoiceLocalSettings["tts"]["engine"],
+                              },
+                            }))
+                          }
+                        />
+                      </div>
+
+                      {localVoice.tts.engine === "supertonic" && (
+                        <div className="min-w-[130px] flex-[1_1_130px]">
+                          <Select
+                            label="Голос"
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.voice}
+                            options={SUPERTONIC_VOICE_OPTIONS.map((v) => ({ value: v, label: v }))}
+                            onChange={(e) =>
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  voice: e.target.value as VoiceLocalSettings["tts"]["voice"],
+                                },
+                              }))
+                            }
+                          />
+                        </div>
+                      )}
+
+                      {localVoice.tts.engine === "silero" && (
+                        <div className="min-w-[130px] flex-[1_1_130px]">
+                          <Select
+                            label="Диктор"
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.speaker}
+                            options={[
+                              ...SILERO_SPEAKER_OPTIONS.map((sp) => ({ value: sp, label: sp })),
+                              ...(!SILERO_SPEAKER_OPTIONS.includes(
+                                localVoice.tts.speaker as (typeof SILERO_SPEAKER_OPTIONS)[number]
+                              ) && localVoice.tts.speaker
+                                ? [{ value: localVoice.tts.speaker, label: localVoice.tts.speaker }]
+                                : []),
+                            ]}
+                            onChange={(e) =>
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: { ...prev.tts, speaker: e.target.value },
+                              }))
+                            }
+                          />
+                        </div>
+                      )}
+
+                      {localVoice.tts.engine === "piper" && (
+                        <div className="min-w-[160px] flex-[1_1_160px]">
+                          <Input
+                            label="Диктор / модель"
+                            value={localVoice.tts.speaker}
+                            disabled={isDemoActive || localVoiceBusy}
+                            placeholder="ru_RU-dmitri-medium"
+                            onChange={(val) =>
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: { ...prev.tts, speaker: val },
+                              }))
+                            }
+                          />
+                        </div>
+                      )}
+
+                      <div className="min-w-[140px] flex-[1_1_140px]">
+                        <Select
+                          label="Частота дискретизации"
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={String(localVoice.tts.sample_rate)}
+                          options={TTS_SAMPLE_RATE_OPTIONS.map((sr) => ({
+                            value: String(sr),
+                            label: `${sr} Гц`,
+                          }))}
+                          onChange={(e) => {
+                            const sr = parseInt(e.target.value, 10) as VoiceLocalSettings["tts"]["sample_rate"];
+                            if (Number.isFinite(sr)) {
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: { ...prev.tts, sample_rate: sr },
+                              }));
+                            }
+                          }}
+                        />
+                      </div>
+
+                      <div className="min-w-[200px] flex-[1.4_1_200px]">
+                        <Select
+                          label="Нормализация текста"
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoice.tts.normalization}
+                          options={[
+                            { value: "none", label: "Не делать нормализацию" },
+                            { value: "tts", label: "Делать для TTS" },
+                            { value: "chat_and_tts", label: "Делать и в чате и для TTS" },
+                          ]}
+                          onChange={(e) =>
+                            setLocalVoice((prev) => ({
+                              ...prev,
+                              tts: {
+                                ...prev.tts,
+                                normalization: e.target.value as VoiceLocalSettings["tts"]["normalization"],
+                              },
+                            }))
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    {localVoice.tts.engine === "supertonic" && (
+                      <div className="flex flex-wrap items-end gap-4">
+                        <div className="min-w-[200px] flex-[1_1_200px]">
+                          <Slider
+                            width="100%"
+                            min={0.7}
+                            max={2.0}
+                            step={0.05}
+                            value={localVoice.tts.speed}
+                            disabled={isDemoActive || localVoiceBusy}
+                            label="Скорость"
+                            format={(v) => `${v.toFixed(2)}×`}
+                            onChange={(v) =>
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  speed: Math.round(v * 100) / 100,
+                                },
+                              }))
+                            }
+                          />
+                        </div>
+                        <div className="min-w-[200px] flex-[1_1_200px]">
+                          <Slider
+                            width="100%"
+                            min={1}
+                            max={Math.max(20, localVoice.tts.steps)}
+                            step={1}
+                            value={localVoice.tts.steps}
+                            disabled={isDemoActive || localVoiceBusy}
+                            label="Шаги качества"
+                            format={(v) => `${Math.round(v)}`}
+                            onChange={(v) =>
+                              setLocalVoice((prev) => ({
+                                ...prev,
+                                tts: { ...prev.tts, steps: Math.round(v) },
+                              }))
+                            }
+                          />
+                        </div>
+                      </div>
+                    )}
+                    {/* TTS Buffer, Chunking & Silence Trim */}
+                    <div className="space-y-2.5 border-t border-[var(--border-hair)] pt-3">
+                      <div className="text-sm font-semibold text-[var(--text-1)]">
+                        Буфер, нарезка и обрезка тишины TTS
+                      </div>
+
+                      <div className="flex flex-wrap items-start gap-3">
+                        <NumericField
+                          id={`${fieldIdPrefix}-chunk-first-chars`}
+                          label="1-й кусок (симв.)"
+                          min={10}
+                          max={150}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.chunker.min_first_chars"]}
+                          error={localVoiceErrors["tts.chunker.min_first_chars"]}
+                          className="min-w-[120px] flex-[1_1_120px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.chunker.min_first_chars",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  chunker: { ...prev.tts.chunker, min_first_chars: v },
+                                },
+                              })
+                            )
+                          }
+                        />
+
+                        <NumericField
+                          id={`${fieldIdPrefix}-chunk-first-words`}
+                          label="1-й кусок (слов)"
+                          min={1}
+                          max={12}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.chunker.min_first_words"]}
+                          error={localVoiceErrors["tts.chunker.min_first_words"]}
+                          className="min-w-[120px] flex-[1_1_120px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.chunker.min_first_words",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  chunker: { ...prev.tts.chunker, min_first_words: v },
+                                },
+                              })
+                            )
+                          }
+                        />
+
+                        <NumericField
+                          id={`${fieldIdPrefix}-chunk-next-chars`}
+                          label="След. куски (симв.)"
+                          min={10}
+                          max={250}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.chunker.min_next_chars"]}
+                          error={localVoiceErrors["tts.chunker.min_next_chars"]}
+                          className="min-w-[120px] flex-[1_1_120px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.chunker.min_next_chars",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  chunker: { ...prev.tts.chunker, min_next_chars: v },
+                                },
+                              })
+                            )
+                          }
+                        />
+
+                        <NumericField
+                          id={`${fieldIdPrefix}-chunk-clause-split`}
+                          label="Разрыв фразы (симв.)"
+                          min={30}
+                          max={350}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.chunker.clause_split_chars"]}
+                          error={localVoiceErrors["tts.chunker.clause_split_chars"]}
+                          className="min-w-[120px] flex-[1_1_120px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.chunker.clause_split_chars",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  chunker: { ...prev.tts.chunker, clause_split_chars: v },
+                                },
+                              })
+                            )
+                          }
+                        />
+
+                        <NumericField
+                          id={`${fieldIdPrefix}-chunk-short-msg`}
+                          label="Без нарезки до (симв.)"
+                          min={20}
+                          max={300}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.chunker.short_message_max_chars"]}
+                          error={localVoiceErrors["tts.chunker.short_message_max_chars"]}
+                          className="min-w-[120px] flex-[1_1_120px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.chunker.short_message_max_chars",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  chunker: { ...prev.tts.chunker, short_message_max_chars: v },
+                                },
+                              })
+                            )
+                          }
+                        />
+
+                        <NumericField
+                          id={`${fieldIdPrefix}-trim-lead`}
+                          label="Тишина нач. (мс)"
+                          min={0}
+                          max={200}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.silence_trim.lead_pad_ms"]}
+                          error={localVoiceErrors["tts.silence_trim.lead_pad_ms"]}
+                          className="min-w-[115px] flex-[1_1_115px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.silence_trim.lead_pad_ms",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  silence_trim: { ...prev.tts.silence_trim, lead_pad_ms: v },
+                                },
+                              })
+                            )
+                          }
+                        />
+
+                        <NumericField
+                          id={`${fieldIdPrefix}-trim-trail`}
+                          label="Тишина кон. (мс)"
+                          min={0}
+                          max={300}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.silence_trim.trail_pad_ms"]}
+                          error={localVoiceErrors["tts.silence_trim.trail_pad_ms"]}
+                          className="min-w-[115px] flex-[1_1_115px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.silence_trim.trail_pad_ms",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  silence_trim: { ...prev.tts.silence_trim, trail_pad_ms: v },
+                                },
+                              })
+                            )
+                          }
+                        />
+
+                        <NumericField
+                          id={`${fieldIdPrefix}-trim-fade`}
+                          label="Fade (мс)"
+                          min={0}
+                          max={50}
+                          step={1}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.silence_trim.fade_ms"]}
+                          error={localVoiceErrors["tts.silence_trim.fade_ms"]}
+                          className="min-w-[100px] flex-[1_1_100px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.silence_trim.fade_ms",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  silence_trim: { ...prev.tts.silence_trim, fade_ms: v },
+                                },
+                              })
+                            )
+                          }
+                        />
+
+                        <NumericField
+                          id={`${fieldIdPrefix}-trim-threshold`}
+                          label="Порог тишины"
+                          min={0.001}
+                          max={0.1}
+                          step={0.001}
+                          disabled={isDemoActive || localVoiceBusy}
+                          value={localVoiceDrafts["tts.silence_trim.threshold"]}
+                          error={localVoiceErrors["tts.silence_trim.threshold"]}
+                          className="min-w-[115px] flex-[1_1_115px]"
+                          onChange={(raw) =>
+                            updateLocalVoiceNumber(
+                              "tts.silence_trim.threshold",
+                              raw,
+                              (prev, v) => ({
+                                ...prev,
+                                tts: {
+                                  ...prev.tts,
+                                  silence_trim: { ...prev.tts.silence_trim, threshold: v },
+                                },
+                              })
+                            )
+                          }
+                        />
+                      </div>
+
+                      <div className="text-xs text-[var(--text-3)]">
+                        Меньше значения нарезки — быстрее первый звук; меньше тишина в начале/конце — плотнее стыки между кусками. Применяется сразу.
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Save */}
+                  <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border-hair)] pt-3">
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="s"
+                      disabled={isDemoActive || localVoiceBusy || hasLocalVoiceErrors}
+                    >
+                      {localVoiceBusy ? "Сохранение…" : "Сохранить"}
+                    </Button>
+                    {localVoiceFeedback && (
+                      <span
+                        className={`text-xs font-medium ${
+                          localVoiceFeedbackError
+                            ? "text-[var(--negative)]"
+                            : "text-[var(--positive)]"
+                        }`}
+                        aria-live="polite"
+                      >
+                        {localVoiceFeedback}
+                      </span>
+                    )}
+                  </div>
+                </form>
+              </Card>
+            </div>
+          )}
 
           {/* Room Correction (CamillaDSP) */}
           <div className="lg:col-span-2">
@@ -1004,21 +2077,63 @@ export function SystemView({
 
       {!showMobileMenu && subTab === "services_account" && (
         <div className="grid grid-cols-1 items-start gap-[var(--page-gap)] lg:grid-cols-2">
-          {/* Left column: Codex Auth, Bark Push Notifications, and Site Credentials Vault */}
+          {/* Left column: OpenCode Status, Bark Push Notifications, and Site Credentials Vault */}
           <div className="flex flex-col gap-[var(--page-gap)]">
-            {/* Codex Auth & Operator Token */}
+            {/* OpenCode (Qwen Omni) Status, Reload & Operator Token */}
             <Card
             label="ДОСТУП И АВТОРИЗАЦИЯ"
-            title="Codex (ChatGPT) и токен"
+            title="OpenCode (Qwen Omni)"
             action={
-              <Badge tone={codex?.authenticated ? "positive" : "accent"} led>
-                {codex?.authenticated ? "Авторизован" : "Требуется вход"}
+              <Badge tone={opencodeReady ? "positive" : "accent"} led>
+                {opencodeReady
+                  ? "Подключён"
+                  : opencode?.authenticated === false
+                    ? "Нет API-ключа"
+                    : "Не подключён"}
               </Badge>
             }
           >
-            <div className="text-xs text-[var(--text-2)]">
-              {codex?.account_info ||
-                (codex?.authenticated ? "Подписка ChatGPT активна" : "Не выполнен вход")}
+            <div className="space-y-1.5 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3 text-xs text-[var(--text-2)]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Статус</span>
+                <span className="font-medium text-[var(--text-1)]">
+                  {opencode?.status || (opencodeReady ? "ready" : "offline")}
+                  {opencode?.account ? ` · ${opencode.account}` : ""}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Авторизация</span>
+                <span className="font-medium text-[var(--text-1)]">
+                  {opencode?.authenticated
+                    ? "API-ключ активен (engram.yaml)"
+                    : "API-ключ не настроен"}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Провайдер</span>
+                <span className="font-mono text-[var(--text-1)]">
+                  {opencode?.provider || "—"}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Рабочая модель</span>
+                <span className="font-mono text-[var(--text-1)]">
+                  {opencode?.working_model || "—"}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Realtime-модель</span>
+                <span className="font-mono text-[var(--text-1)]">
+                  {opencode?.realtime_model || "—"}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[var(--text-3)]">Параметры</span>
+                <span className="font-mono text-[var(--text-1)]">
+                  reasoning: {opencode?.reasoning_effort || "low"} · tool_choice:{" "}
+                  {opencode?.tool_choice || "auto"}
+                </span>
+              </div>
             </div>
 
             {isDemoActive && (
@@ -1027,117 +2142,202 @@ export function SystemView({
               </div>
             )}
 
-            {(codexErr || authFlow?.error) && (
+            {opencodeErr && (
               <div className="rounded-[4px] border border-[var(--negative)] bg-[var(--negative-tint)] p-3 text-xs text-[var(--negative)]">
-                {codexErr || authFlow?.error}
+                {opencodeErr}
               </div>
             )}
 
-            {!awaitingDevice ? (
-              <div>
-                <Button
-                  variant="primary"
-                  size="m"
-                  disabled={isDemoActive}
-                  onClick={() => void startCodexLogin()}
-                >
-                  Начать Device Auth
-                </Button>
-              </div>
-            ) : (
-              <div className="space-y-3 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3.5 text-xs">
-                <div>
-                  <div className="text-[var(--text-3)]">1. Откройте ссылку авторизации:</div>
-                  {authFlow?.verification_url?.startsWith("https://") ? (
-                    <a
-                      href={authFlow.verification_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="mt-1 inline-block font-semibold text-[var(--signal-orange)] underline"
-                    >
-                      {authFlow.verification_url}
-                    </a>
-                  ) : (
-                    <span>—</span>
-                  )}
-                </div>
-
-                <div>
-                  <div className="text-[var(--text-3)]">2. Введите одноразовый код:</div>
-                  <div className="mt-1.5 flex items-center gap-2">
-                    <Screen padding={8}>
-                      <code className="font-mono text-base font-bold tracking-widest text-[var(--screen-orange)]">
-                        {authFlow?.user_code}
-                      </code>
-                    </Screen>
-                    <Button
-                      variant="secondary"
-                      size="s"
-                      icon="copy"
-                      onClick={async () => {
-                        if (!authFlow?.user_code) return;
-                        try {
-                          await navigator.clipboard.writeText(authFlow.user_code);
-                          setCopyFeedback("Код скопирован");
-                        } catch {
-                          setCopyFeedback("Не удалось скопировать");
-                        }
-                      }}
-                    >
-                      Копировать
-                    </Button>
-                  </div>
-                  {copyFeedback && (
-                    <div className="mt-1 text-[var(--positive)]">{copyFeedback}</div>
-                  )}
-                </div>
-
-                <Button
-                  variant="secondary"
-                  size="s"
-                  disabled={isDemoActive}
-                  onClick={() => void cancelCodexLogin()}
-                >
-                  Отменить вход
-                </Button>
+            {opencodeFeedback && (
+              <div className="text-xs font-medium text-[var(--positive)]" aria-live="polite">
+                {opencodeFeedback}
               </div>
             )}
 
-            <div className="space-y-2.5 border-t border-[var(--border-hair)] pt-3">
-              <Input
-                label="Bearer-токен оператора (sessionStorage)"
-                type="password"
-                value={tokenInput}
-                onChange={setTokenInput}
-                placeholder="Введите ENGRAM_ADMIN_TOKEN"
-                autoComplete="off"
-              />
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="primary"
-                  size="s"
-                  onClick={() => onSaveToken(tokenInput)}
-                >
-                  Сохранить в сессии
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="s"
-                  onClick={() => {
-                    setTokenInput("");
-                    onSaveToken("");
-                  }}
-                >
-                  Очистить
-                </Button>
-              </div>
-              {authFeedback && (
-                <div className="text-xs font-medium text-[var(--signal-orange)]" aria-live="polite">
-                  {authFeedback}
-                </div>
-              )}
+            <div>
+              <Button
+                variant="primary"
+                size="m"
+                icon="reload"
+                disabled={isDemoActive || opencodeReloading}
+                onClick={() => void reloadOpencode()}
+              >
+                {opencodeReloading ? "Перезагрузка…" : "Перезагрузить OpenCode"}
+              </Button>
             </div>
+
+            <form
+              onSubmit={handleCredentialsSubmit}
+              className="space-y-3 border-t border-[var(--border-hair)] pt-3"
+              autoComplete="off"
+            >
+              <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-2)]">
+                API-ключи провайдеров
+              </div>
+
+              <div className="space-y-1.5 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--text-1)]">
+                    Токен OpenCode
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Badge tone={opencodeKeySet ? "positive" : "accent"} led>
+                      {opencodeKeySet ? "Задан" : "Не задан"}
+                    </Badge>
+                    {opencodeKeySet && (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="s"
+                        disabled={isDemoActive || credsBusy}
+                        onClick={() => void saveCredentials({ opencode_api_key: "" })}
+                      >
+                        Очистить
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                <Input
+                  label="Токен OpenCode (opencode.api_key)"
+                  type="password"
+                  value={opencodeKeyInput}
+                  onChange={setOpencodeKeyInput}
+                  placeholder={
+                    opencodeKeySet
+                      ? "•••••••• (введите новый, чтобы заменить)"
+                      : "Введите API-ключ для OpenCode"
+                  }
+                  hint="Сохраняется в engram.yaml (opencode.api_key)"
+                  disabled={isDemoActive || credsBusy}
+                  autoComplete="off"
+                />
+              </div>
+
+              <div className="space-y-2 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[var(--text-1)]">
+                      Токен Alibaba Cloud (Qwen Realtime)
+                    </div>
+                    <div className="text-[11px] text-[var(--text-3)]">
+                      Опционально — нужен только для голосового режима (Realtime)
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Badge tone={alibabaKeySet ? "positive" : "neutral"} led>
+                      {alibabaKeySet ? "Задан" : "Не задан"}
+                    </Badge>
+                    {alibabaKeySet && (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="s"
+                        disabled={isDemoActive || credsBusy}
+                        onClick={() => void saveCredentials({ alibaba_api_key: "" })}
+                      >
+                        Очистить
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                <Input
+                  label="Токен Alibaba Cloud (voice.realtime.api_key)"
+                  type="password"
+                  value={alibabaKeyInput}
+                  onChange={setAlibabaKeyInput}
+                  placeholder={
+                    alibabaKeySet
+                      ? "•••••••• (введите новый, чтобы заменить)"
+                      : "Введите API-ключ Alibaba Cloud (Model Studio)"
+                  }
+                  hint="Опционально — нужен только для голосового режима (Realtime); сохраняется в engram.yaml"
+                  disabled={isDemoActive || credsBusy}
+                  autoComplete="off"
+                />
+                <Input
+                  label="Workspace ID (опционально, Model Studio)"
+                  type="text"
+                  value={workspaceIdInput}
+                  onChange={(val) => {
+                    workspaceDirtyRef.current = true;
+                    setWorkspaceIdInput(val);
+                  }}
+                  placeholder="Например: ws-xxxxxxxx"
+                  hint="Несекретный идентификатор рабочего пространства (opencode.workspace_id)"
+                  disabled={isDemoActive || credsBusy}
+                  autoComplete="off"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="s"
+                  disabled={isDemoActive || credsBusy || !hasPendingCredentialEdits}
+                >
+                  {credsBusy ? "Сохранение…" : "Сохранить"}
+                </Button>
+                {credsFeedback && (
+                  <span
+                    className={`text-xs font-medium ${
+                      credsFeedbackError ? "text-[var(--negative)]" : "text-[var(--positive)]"
+                    }`}
+                    aria-live="polite"
+                  >
+                    {credsFeedback}
+                  </span>
+                )}
+              </div>
+            </form>
           </Card>
+
+            {/* Browser Session Admin Token (distinct from YAML-persisted API keys) */}
+            <Card
+              label="СЕССИЯ БРАУЗЕРА"
+              title="Токен оператора (ENGRAM_ADMIN_TOKEN)"
+              action={
+                <Badge tone={token ? "positive" : "neutral"} led>
+                  {token ? "В сессии" : "Не задан"}
+                </Badge>
+              }
+            >
+              <div className="space-y-2.5">
+                <Input
+                  label="Bearer-токен оператора (sessionStorage)"
+                  type="password"
+                  value={tokenInput}
+                  onChange={setTokenInput}
+                  placeholder="Введите ENGRAM_ADMIN_TOKEN"
+                  hint="Хранится только в sessionStorage браузера для доступа к API; не записывается в engram.yaml"
+                  autoComplete="off"
+                />
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="primary"
+                    size="s"
+                    onClick={() => onSaveToken(tokenInput)}
+                  >
+                    Сохранить в сессии
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="s"
+                    onClick={() => {
+                      setTokenInput("");
+                      onSaveToken("");
+                    }}
+                  >
+                    Очистить
+                  </Button>
+                </div>
+                {authFeedback && (
+                  <div className="text-xs font-medium text-[var(--signal-orange)]" aria-live="polite">
+                    {authFeedback}
+                  </div>
+                )}
+              </div>
+            </Card>
 
             {/* Bark iPhone/Phone Push Notifications */}
             <Card

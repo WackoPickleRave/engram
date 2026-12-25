@@ -105,7 +105,7 @@ export function TasksView({
     <div className="grid grid-cols-1 gap-[var(--page-gap)] lg:grid-cols-12">
       {/* Left: Spawn Form */}
       <div className="flex flex-col gap-[var(--page-gap)] lg:col-span-4">
-        <Card label="CODEX TASKS" title="Запустить фоновую задачу">
+        <Card label="OPENCODE TASKS" title="Запустить фоновую задачу">
           <p className="text-xs text-[var(--text-3)]">
             Агент выполнит инструкцию в фоне, пока вы продолжаете диалог со Станцией.
           </p>
@@ -126,7 +126,7 @@ export function TasksView({
                 className="andeus-field"
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
-                placeholder="Инструкция для Codex…"
+                placeholder="Инструкция для OpenCode…"
                 disabled={isDemoActive || spawnBusy}
                 required
               />

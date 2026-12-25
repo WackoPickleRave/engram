@@ -245,60 +245,129 @@ impl ServerConfig {
     }
 }
 
-pub const DEFAULT_CODEX_WORKING_MODEL: &str = "gpt-6.3-astra";
+pub const DEFAULT_OPENCODE_PROVIDER: &str = "qwen";
+pub const DEFAULT_OPENCODE_REGION: &str = "ap-southeast-1";
+pub const DEFAULT_OPENCODE_WORKING_MODEL: &str = "qwen3.8-omni-flash";
+pub const DEFAULT_REALTIME_MODEL: &str = "qwen3.8-omni-flash-realtime";
+pub const DEFAULT_REALTIME_VOICE: &str = "Tina";
+pub const DEFAULT_REALTIME_TURN_DETECTION: &str = "semantic_vad";
+
+/// Derive the Alibaba Cloud Model Studio OpenAI-compatible HTTP base URL when `base_url` is empty
+/// and `workspace_id` is configured.
+pub fn derive_qwen_base_url(base_url: &str, workspace_id: &str, region: &str) -> String {
+    let explicit = base_url.trim().trim_end_matches('/');
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    let ws_id = workspace_id.trim();
+    if ws_id.is_empty() {
+        return String::new();
+    }
+    let reg = if region.trim().is_empty() {
+        DEFAULT_OPENCODE_REGION
+    } else {
+        region.trim()
+    };
+    format!("https://{ws_id}.{reg}.maas.aliyuncs.com/compatible-mode/v1")
+}
+
+/// Derive the Alibaba Cloud Model Studio Realtime WebSocket URL when `ws_url` is empty
+/// and `workspace_id` is configured.
+pub fn derive_qwen_realtime_ws_url(ws_url: &str, workspace_id: &str, region: &str) -> String {
+    let explicit = ws_url.trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    let ws_id = workspace_id.trim();
+    if ws_id.is_empty() {
+        return String::new();
+    }
+    let reg = if region.trim().is_empty() {
+        DEFAULT_OPENCODE_REGION
+    } else {
+        region.trim()
+    };
+    format!("wss://{ws_id}.{reg}.maas.aliyuncs.com/api-ws/v1/realtime")
+}
+
+/// Normalize `opencode.working_model`: the `-realtime` model is Realtime WebSocket-only and
+/// must be normalized to the HTTP Chat Completions sibling `qwen3.8-omni-flash`.
+pub fn normalize_opencode_working_model(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_OPENCODE_WORKING_MODEL.to_string();
+    }
+    if trimmed.eq_ignore_ascii_case(DEFAULT_REALTIME_MODEL) {
+        tracing::warn!(
+            "opencode.working_model was set to '{}' (Realtime WebSocket only); normalizing to '{}'",
+            trimmed,
+            DEFAULT_OPENCODE_WORKING_MODEL
+        );
+        return DEFAULT_OPENCODE_WORKING_MODEL.to_string();
+    }
+    trimmed.to_string()
+}
 
 #[derive(Debug, Clone, Serialize)]
-pub struct CodexConfig {
-    pub transport: String,
+pub struct OpenCodeConfig {
+    pub transport: String, // "managed" | "http"
     pub bin_path: String,
+    pub port: u16,
+    pub server_url: String,
+    pub server_password: SecretString,
     pub workdir: PathBuf,
-    pub codex_home: PathBuf,
+    pub opencode_home: PathBuf,
     pub skills_dir: PathBuf,
-    pub ws_url: String,
-    pub ws_bearer_token: SecretString,
-    /// Working/agentic Codex model for interactive thread (`thread/start` & `turn/start`),
-    /// realtime delegation, and background tasks. Defaults to `"gpt-6.3-astra"`.
+    pub provider: String,
+    pub api_key: SecretString,
+    pub region: String,
+    pub workspace_id: String,
+    pub base_url: String,
+    /// HTTP Chat Completions model for interactive sessions, tool use, realtime delegation,
+    /// and background tasks. Defaults to `"qwen3.8-omni-flash"`.
     pub working_model: String,
-    /// Optional Codex service tier for interactive voice turns (e.g. `"fast"`).
-    /// Empty string inherits the server default.
-    pub voice_service_tier: String,
     pub interactive_effort: String,
+    pub tool_choice: String,
     pub reasoning_summary: String,
-    pub approval_policy: String,
-    pub sandbox_mode: String,
+    pub permission_mode: String, // "allow" | "ask" | "read-only"
     pub tool_progress_feedback_sec: f64,
     pub approval_timeout_sec: f64,
     pub mock_mode: bool,
-    /// Trigger `thread/compact/start` when last turn input tokens >= threshold (0 = disabled).
+    /// Trigger session compaction when last turn input tokens >= threshold (0 = disabled).
     pub voice_thread_compact_tokens: u64,
-    /// Trigger `thread/compact/start` after N turns since thread start/last compact (0 = disabled).
+    /// Trigger session compaction after N turns since session start/last compact (0 = disabled).
     pub voice_thread_compact_turns: u32,
-    /// Rotate to a fresh voice thread when last turn input tokens >= threshold (0 = disabled).
+    /// Rotate to a fresh voice session when last turn input tokens >= threshold (0 = disabled).
     pub voice_thread_rotate_max_tokens: u64,
-    /// Rotate to a fresh voice thread after N total turns (0 = disabled).
+    /// Rotate to a fresh voice session after N total turns (0 = disabled).
     pub voice_thread_rotate_max_turns: u32,
-    /// Rotate to a fresh voice thread once thread age reaches N hours (0 = disabled).
+    /// Rotate to a fresh voice session once session age reaches N hours (0 = disabled).
     pub voice_thread_rotate_max_age_hours: u64,
-    /// Idle delay (seconds) after returning to Idle before running background thread maintenance.
+    /// Idle delay (seconds) after returning to Idle before running background session maintenance.
     pub voice_thread_maintenance_idle_sec: f64,
 }
 
-impl Default for CodexConfig {
+impl Default for OpenCodeConfig {
     fn default() -> Self {
         Self {
-            transport: "stdio".to_string(),
-            bin_path: "codex".to_string(),
+            transport: "managed".to_string(),
+            bin_path: "opencode".to_string(),
+            port: 4096,
+            server_url: String::new(),
+            server_password: SecretString::secret(""),
             workdir: PathBuf::from("/workspace"),
-            codex_home: PathBuf::from("/var/lib/engram/codex"),
+            opencode_home: PathBuf::from("/var/lib/engram/opencode"),
             skills_dir: PathBuf::from("/var/lib/engram/skills"),
-            ws_url: String::new(),
-            ws_bearer_token: SecretString::secret(""),
-            working_model: DEFAULT_CODEX_WORKING_MODEL.to_string(),
-            voice_service_tier: String::new(),
+            provider: DEFAULT_OPENCODE_PROVIDER.to_string(),
+            api_key: SecretString::secret(""),
+            region: DEFAULT_OPENCODE_REGION.to_string(),
+            workspace_id: String::new(),
+            base_url: String::new(),
+            working_model: DEFAULT_OPENCODE_WORKING_MODEL.to_string(),
             interactive_effort: "low".to_string(),
-            reasoning_summary: DEFAULT_CODEX_REASONING_SUMMARY.to_string(),
-            approval_policy: "never".to_string(),
-            sandbox_mode: "danger-full-access".to_string(),
+            tool_choice: "auto".to_string(),
+            reasoning_summary: DEFAULT_OPENCODE_REASONING_SUMMARY.to_string(),
+            permission_mode: "allow".to_string(),
             tool_progress_feedback_sec: 3.0,
             approval_timeout_sec: 30.0,
             mock_mode: false,
@@ -312,18 +381,58 @@ impl Default for CodexConfig {
     }
 }
 
+impl OpenCodeConfig {
+    pub fn resolved_base_url(&self) -> String {
+        derive_qwen_base_url(&self.base_url, &self.workspace_id, &self.region)
+    }
+
+    pub fn resolved_realtime_ws_url(&self, voice: &VoiceConfig) -> String {
+        derive_qwen_realtime_ws_url(&voice.realtime_ws_url, &self.workspace_id, &self.region)
+    }
+
+    pub fn resolved_server_url(&self) -> String {
+        let explicit = self.server_url.trim().trim_end_matches('/');
+        if !explicit.is_empty() {
+            explicit.to_string()
+        } else {
+            format!("http://127.0.0.1:{}", self.port)
+        }
+    }
+
+    pub fn full_working_model_id(&self) -> String {
+        let provider = if self.provider.trim().is_empty() {
+            DEFAULT_OPENCODE_PROVIDER
+        } else {
+            self.provider.trim()
+        };
+        let model = normalize_opencode_working_model(&self.working_model);
+        format!("{provider}/{model}")
+    }
+
+    /// Model variant configured without `tool_choice` in `opencode.json` for tool-free calls
+    /// such as background memory consolidation.
+    pub fn full_notools_model_id(&self) -> String {
+        format!("{}-notools", self.full_working_model_id())
+    }
+
+    pub fn config_json_path(&self) -> PathBuf {
+        self.opencode_home.join("opencode.json")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VoicePipelineMode {
     #[default]
     Local,
-    CodexRealtime,
+    #[serde(alias = "codex_realtime", alias = "codex-realtime")]
+    Realtime,
 }
 
 impl VoicePipelineMode {
     pub fn from_env_str(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "codex_realtime" | "codex-realtime" | "realtime" => Self::CodexRealtime,
+            "realtime" | "codex_realtime" | "codex-realtime" => Self::Realtime,
             _ => Self::Local,
         }
     }
@@ -331,8 +440,149 @@ impl VoicePipelineMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Local => "local",
-            Self::CodexRealtime => "codex_realtime",
+            Self::Realtime => "realtime",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsNormalizationMode {
+    None,
+    #[default]
+    Tts,
+    ChatAndTts,
+}
+
+impl TtsNormalizationMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "tts" => Some(Self::Tts),
+            "chat_and_tts" => Some(Self::ChatAndTts),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Tts => "tts",
+            Self::ChatAndTts => "chat_and_tts",
+        }
+    }
+
+    pub fn normalizes_tts(self) -> bool {
+        matches!(self, Self::Tts | Self::ChatAndTts)
+    }
+
+    pub fn normalizes_chat(self) -> bool {
+        matches!(self, Self::ChatAndTts)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TtsChunkerSettings {
+    pub min_first_chars: usize,
+    pub min_first_words: usize,
+    pub min_next_chars: usize,
+    pub clause_split_chars: usize,
+    pub short_message_max_chars: usize,
+}
+
+impl Default for TtsChunkerSettings {
+    fn default() -> Self {
+        Self {
+            min_first_chars: 28,
+            min_first_words: 4,
+            min_next_chars: 12,
+            clause_split_chars: 80,
+            short_message_max_chars: 60,
+        }
+    }
+}
+
+impl TtsChunkerSettings {
+    pub fn sanitized(self) -> Self {
+        Self {
+            min_first_chars: self.min_first_chars.clamp(10, 150),
+            min_first_words: self.min_first_words.clamp(1, 12),
+            min_next_chars: self.min_next_chars.clamp(10, 250),
+            clause_split_chars: self.clause_split_chars.clamp(30, 350),
+            short_message_max_chars: self.short_message_max_chars.clamp(20, 300),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(10..=150).contains(&self.min_first_chars) {
+            return Err("tts_chunker_min_first_chars_out_of_range".to_string());
+        }
+        if !(1..=12).contains(&self.min_first_words) {
+            return Err("tts_chunker_min_first_words_out_of_range".to_string());
+        }
+        if !(10..=250).contains(&self.min_next_chars) {
+            return Err("tts_chunker_min_next_chars_out_of_range".to_string());
+        }
+        if !(30..=350).contains(&self.clause_split_chars) {
+            return Err("tts_chunker_clause_split_chars_out_of_range".to_string());
+        }
+        if !(20..=300).contains(&self.short_message_max_chars) {
+            return Err("tts_chunker_short_message_max_chars_out_of_range".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TtsSilenceTrimSettings {
+    pub threshold: f64,
+    pub lead_pad_ms: u32,
+    pub trail_pad_ms: u32,
+    pub fade_ms: u32,
+}
+
+impl Default for TtsSilenceTrimSettings {
+    fn default() -> Self {
+        Self {
+            threshold: 0.008,
+            lead_pad_ms: 30,
+            trail_pad_ms: 50,
+            fade_ms: 5,
+        }
+    }
+}
+
+impl TtsSilenceTrimSettings {
+    pub fn sanitized(self) -> Self {
+        let threshold = if self.threshold.is_finite() {
+            self.threshold.clamp(0.001, 0.1)
+        } else {
+            0.008
+        };
+        Self {
+            threshold,
+            lead_pad_ms: self.lead_pad_ms.clamp(0, 200),
+            trail_pad_ms: self.trail_pad_ms.clamp(0, 300),
+            fade_ms: self.fade_ms.clamp(0, 50),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.threshold.is_finite() || !(0.001..=0.1).contains(&self.threshold) {
+            return Err("tts_silence_threshold_out_of_range".to_string());
+        }
+        if self.lead_pad_ms > 200 {
+            return Err("tts_silence_lead_pad_ms_out_of_range".to_string());
+        }
+        if self.trail_pad_ms > 300 {
+            return Err("tts_silence_trail_pad_ms_out_of_range".to_string());
+        }
+        if self.fade_ms > 50 {
+            return Err("tts_silence_fade_ms_out_of_range".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -346,19 +596,30 @@ pub struct VoiceConfig {
     pub vad_max_utterance_sec: f64,
     pub stt_engine: String,
     pub stt_model: String,
+    pub stt_quantization: String,
     pub tts_engine: String,
+    pub tts_voice: String,
     pub tts_speaker: String,
+    pub tts_speed: f64,
+    pub tts_steps: u32,
     pub tts_sample_rate: u32,
     pub tts_streaming_single_http: bool,
+    pub tts_normalization: TtsNormalizationMode,
+    pub tts_chunker: TtsChunkerSettings,
+    pub tts_silence_trim: TtsSilenceTrimSettings,
     pub pipeline_mode: VoicePipelineMode,
-    pub codex_realtime_voice: String,
-    pub codex_realtime_fallback_local: bool,
-    pub codex_realtime_prompt: String,
-    pub codex_realtime_idle_timeout_sec: f64,
-    pub codex_realtime_input_gain: f32,
-    pub codex_realtime_agc_max_gain: f32,
-    pub codex_realtime_noise_gate_peak: u16,
-    pub codex_realtime_output_gain: f32,
+    pub realtime_api_key: SecretString,
+    pub realtime_model: String,
+    pub realtime_ws_url: String,
+    pub realtime_voice: String,
+    pub realtime_turn_detection: String,
+    pub realtime_fallback_local: bool,
+    pub realtime_prompt: String,
+    pub realtime_idle_timeout_sec: f64,
+    pub realtime_input_gain: f32,
+    pub realtime_agc_max_gain: f32,
+    pub realtime_noise_gate_peak: u16,
+    pub realtime_output_gain: f32,
     pub voice_settings_file: PathBuf,
 }
 
@@ -373,21 +634,210 @@ impl Default for VoiceConfig {
             vad_max_utterance_sec: 45.0,
             stt_engine: "gigaam_onnx".to_string(),
             stt_model: "v2_ctc".to_string(),
-            tts_engine: "silero".to_string(),
+            stt_quantization: "int8".to_string(),
+            tts_engine: "supertonic".to_string(),
+            tts_voice: "F1".to_string(),
             tts_speaker: "baya".to_string(),
+            tts_speed: 1.05,
+            tts_steps: 5,
             tts_sample_rate: 24000,
             tts_streaming_single_http: true,
+            tts_normalization: TtsNormalizationMode::Tts,
+            tts_chunker: TtsChunkerSettings::default(),
+            tts_silence_trim: TtsSilenceTrimSettings::default(),
             pipeline_mode: VoicePipelineMode::Local,
-            codex_realtime_voice: "marin".to_string(),
-            codex_realtime_fallback_local: true,
-            codex_realtime_prompt: "Ты голосовой ассистент ENGRAM для умного дома. Отвечай кратко, естественно и по делу на русском языке, без markdown-разметки.".to_string(),
-            codex_realtime_idle_timeout_sec: 600.0,
-            codex_realtime_input_gain: 3.0,
-            codex_realtime_agc_max_gain: 48.0,
-            codex_realtime_noise_gate_peak: crate::codex::realtime_webrtc::DEFAULT_NOISE_GATE_PEAK,
-            codex_realtime_output_gain: 3.5,
+            realtime_api_key: SecretString::secret(""),
+            realtime_model: DEFAULT_REALTIME_MODEL.to_string(),
+            realtime_ws_url: String::new(),
+            realtime_voice: DEFAULT_REALTIME_VOICE.to_string(),
+            realtime_turn_detection: DEFAULT_REALTIME_TURN_DETECTION.to_string(),
+            realtime_fallback_local: true,
+            realtime_prompt: "Ты голосовой ассистент ENGRAM для умного дома. Отвечай кратко, естественно и по делу на русском языке, без markdown-разметки.".to_string(),
+            realtime_idle_timeout_sec: 600.0,
+            realtime_input_gain: 3.0,
+            realtime_agc_max_gain: 48.0,
+            realtime_noise_gate_peak: crate::opencode::realtime_ws::DEFAULT_NOISE_GATE_PEAK,
+            realtime_output_gain: 3.5,
             voice_settings_file: PathBuf::from("/var/lib/engram/data/voice_settings.json"),
         }
+    }
+}
+
+pub const VALID_STT_ENGINES: &[&str] = &["gigaam_onnx", "faster_whisper"];
+pub const VALID_STT_QUANTIZATIONS: &[&str] = &["int8", "none"];
+pub const VALID_TTS_ENGINES: &[&str] = &["supertonic", "silero", "piper"];
+pub const VALID_SUPERTONIC_VOICES: &[&str] = &[
+    "M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5",
+];
+pub const VALID_TTS_SAMPLE_RATES: &[u32] = &[16000, 22050, 24000, 44100];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceLocalVadSettings {
+    pub threshold: f64,
+    pub min_speech_ms: u32,
+    pub silence_end_ms: u32,
+    pub no_speech_timeout_sec: f64,
+    pub max_utterance_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceLocalSttSettings {
+    pub engine: String,
+    pub model: String,
+    pub quantization: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceLocalTtsSettings {
+    pub engine: String,
+    pub voice: String,
+    pub speaker: String,
+    pub speed: f64,
+    pub steps: u32,
+    pub sample_rate: u32,
+    #[serde(default)]
+    pub normalization: TtsNormalizationMode,
+    #[serde(default)]
+    pub chunker: TtsChunkerSettings,
+    #[serde(default)]
+    pub silence_trim: TtsSilenceTrimSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceLocalSettings {
+    pub vad: VoiceLocalVadSettings,
+    pub stt: VoiceLocalSttSettings,
+    pub tts: VoiceLocalTtsSettings,
+}
+
+impl VoiceLocalSettings {
+    pub fn from_voice_config(cfg: &VoiceConfig) -> Self {
+        Self {
+            vad: VoiceLocalVadSettings {
+                threshold: cfg.vad_threshold,
+                min_speech_ms: cfg.vad_min_speech_ms,
+                silence_end_ms: cfg.vad_silence_end_ms,
+                no_speech_timeout_sec: cfg.vad_no_speech_timeout_sec,
+                max_utterance_sec: cfg.vad_max_utterance_sec,
+            },
+            stt: VoiceLocalSttSettings {
+                engine: cfg.stt_engine.clone(),
+                model: cfg.stt_model.clone(),
+                quantization: cfg.stt_quantization.clone(),
+            },
+            tts: VoiceLocalTtsSettings {
+                engine: cfg.tts_engine.clone(),
+                voice: cfg.tts_voice.clone(),
+                speaker: cfg.tts_speaker.clone(),
+                speed: cfg.tts_speed,
+                steps: cfg.tts_steps,
+                sample_rate: cfg.tts_sample_rate,
+                normalization: cfg.tts_normalization,
+                chunker: cfg.tts_chunker,
+                silence_trim: cfg.tts_silence_trim,
+            },
+        }
+    }
+
+    pub fn apply_to_voice_config(&self, cfg: &mut VoiceConfig) {
+        cfg.vad_threshold = self.vad.threshold;
+        cfg.vad_min_speech_ms = self.vad.min_speech_ms;
+        cfg.vad_silence_end_ms = self.vad.silence_end_ms;
+        cfg.vad_no_speech_timeout_sec = self.vad.no_speech_timeout_sec;
+        cfg.vad_max_utterance_sec = self.vad.max_utterance_sec;
+        cfg.stt_engine = self.stt.engine.clone();
+        cfg.stt_model = self.stt.model.clone();
+        cfg.stt_quantization = self.stt.quantization.clone();
+        cfg.tts_engine = self.tts.engine.clone();
+        cfg.tts_voice = self.tts.voice.clone();
+        cfg.tts_speaker = self.tts.speaker.clone();
+        cfg.tts_speed = self.tts.speed;
+        cfg.tts_steps = self.tts.steps;
+        cfg.tts_sample_rate = self.tts.sample_rate;
+        cfg.tts_normalization = self.tts.normalization;
+        cfg.tts_chunker = self.tts.chunker;
+        cfg.tts_silence_trim = self.tts.silence_trim;
+    }
+
+    pub fn stt_or_tts_changed(&self, other: &Self) -> bool {
+        self.stt != other.stt
+            || self.tts.engine != other.tts.engine
+            || self.tts.voice != other.tts.voice
+            || self.tts.speaker != other.tts.speaker
+            || (self.tts.speed - other.tts.speed).abs() > 1e-6
+            || self.tts.steps != other.tts.steps
+            || self.tts.sample_rate != other.tts.sample_rate
+            || (self.tts.silence_trim.threshold - other.tts.silence_trim.threshold).abs() > 1e-6
+            || self.tts.silence_trim.lead_pad_ms != other.tts.silence_trim.lead_pad_ms
+            || self.tts.silence_trim.trail_pad_ms != other.tts.silence_trim.trail_pad_ms
+            || self.tts.silence_trim.fade_ms != other.tts.silence_trim.fade_ms
+    }
+
+    pub fn normalize(&mut self) {
+        self.stt.engine = self.stt.engine.trim().to_string();
+        self.stt.model = self.stt.model.trim().to_string();
+        self.stt.quantization = self.stt.quantization.trim().to_string();
+        self.tts.engine = self.tts.engine.trim().to_string();
+        self.tts.voice = self.tts.voice.trim().to_string();
+        self.tts.speaker = self.tts.speaker.trim().to_string();
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.vad.threshold.is_finite() || !(0.05..=0.95).contains(&self.vad.threshold) {
+            return Err("vad_threshold_out_of_range".to_string());
+        }
+        if !(50..=1000).contains(&self.vad.min_speech_ms) {
+            return Err("vad_min_speech_ms_out_of_range".to_string());
+        }
+        if !(200..=2500).contains(&self.vad.silence_end_ms) {
+            return Err("vad_silence_end_ms_out_of_range".to_string());
+        }
+        if !self.vad.no_speech_timeout_sec.is_finite()
+            || !(1.0..=20.0).contains(&self.vad.no_speech_timeout_sec)
+        {
+            return Err("vad_no_speech_timeout_sec_out_of_range".to_string());
+        }
+        if !self.vad.max_utterance_sec.is_finite()
+            || !(5.0..=120.0).contains(&self.vad.max_utterance_sec)
+        {
+            return Err("vad_max_utterance_sec_out_of_range".to_string());
+        }
+        if !VALID_STT_ENGINES.contains(&self.stt.engine.as_str()) {
+            return Err("invalid_stt_engine".to_string());
+        }
+        if self.stt.model.is_empty() || self.stt.model.chars().any(char::is_control) {
+            return Err("invalid_stt_model".to_string());
+        }
+        if !VALID_STT_QUANTIZATIONS.contains(&self.stt.quantization.as_str()) {
+            return Err("invalid_stt_quantization".to_string());
+        }
+        if !VALID_TTS_ENGINES.contains(&self.tts.engine.as_str()) {
+            return Err("invalid_tts_engine".to_string());
+        }
+        if !VALID_SUPERTONIC_VOICES.contains(&self.tts.voice.as_str()) {
+            return Err("invalid_tts_voice".to_string());
+        }
+        if self.tts.speaker.is_empty() || self.tts.speaker.chars().any(char::is_control) {
+            return Err("invalid_tts_speaker".to_string());
+        }
+        if !self.tts.speed.is_finite() || !(0.7..=2.0).contains(&self.tts.speed) {
+            return Err("tts_speed_out_of_range".to_string());
+        }
+        if !(1..=100).contains(&self.tts.steps) {
+            return Err("tts_steps_out_of_range".to_string());
+        }
+        if !VALID_TTS_SAMPLE_RATES.contains(&self.tts.sample_rate) {
+            return Err("invalid_tts_sample_rate".to_string());
+        }
+        self.tts.chunker.validate()?;
+        self.tts.silence_trim.validate()?;
+        Ok(())
+    }
+}
+
+impl VoiceConfig {
+    pub fn is_realtime_configured(&self) -> bool {
+        !self.realtime_api_key.is_empty()
     }
 }
 
@@ -739,7 +1189,7 @@ impl Default for DialogueConfig {
 pub struct AppConfig {
     pub station: StationConfig,
     pub server: ServerConfig,
-    pub codex: CodexConfig,
+    pub opencode: OpenCodeConfig,
     pub voice: VoiceConfig,
     pub ml_worker: MlWorkerConfig,
     pub media: MediaConfig,
@@ -884,7 +1334,7 @@ impl Default for MemoryConfig {
     }
 }
 
-/// Sanitize `CODEX_REALTIME_INPUT_GAIN` into `0.5..=8.0`, falling back to `3.0` on non-finite values.
+/// Sanitize `REALTIME_INPUT_GAIN` into `0.5..=8.0`, falling back to `3.0` on non-finite values.
 pub fn sanitize_realtime_input_gain(raw: f64) -> f32 {
     if raw.is_finite() {
         (raw as f32).clamp(0.5, 8.0)
@@ -893,7 +1343,7 @@ pub fn sanitize_realtime_input_gain(raw: f64) -> f32 {
     }
 }
 
-/// Sanitize `CODEX_REALTIME_AGC_MAX_GAIN` into `1.0..=64.0`, falling back to `48.0` on non-finite values.
+/// Sanitize `REALTIME_AGC_MAX_GAIN` into `1.0..=64.0`, falling back to `48.0` on non-finite values.
 pub fn sanitize_realtime_agc_max_gain(raw: f64) -> f32 {
     if raw.is_finite() {
         (raw as f32).clamp(1.0, 64.0)
@@ -902,11 +1352,11 @@ pub fn sanitize_realtime_agc_max_gain(raw: f64) -> f32 {
     }
 }
 
-/// Sanitize `CODEX_REALTIME_NOISE_GATE_PEAK` into `1..=4000`, falling back to
+/// Sanitize `REALTIME_NOISE_GATE_PEAK` into `1..=4000`, falling back to
 /// `DEFAULT_NOISE_GATE_PEAK` (55) when `0`.
 pub fn sanitize_realtime_noise_gate_peak(raw: u16) -> u16 {
     if raw == 0 {
-        crate::codex::realtime_webrtc::DEFAULT_NOISE_GATE_PEAK
+        crate::opencode::realtime_ws::DEFAULT_NOISE_GATE_PEAK
     } else {
         raw.clamp(1, 4000)
     }
@@ -1003,41 +1453,62 @@ impl AppConfig {
                 log_level: get_str("ENGRAM_LOG_LEVEL", "INFO"),
                 demo_mode: get_bool("ENGRAM_DEMO_MODE", false),
             },
-            codex: CodexConfig {
-                transport: get_str("CODEX_TRANSPORT", "stdio"),
-                bin_path: get_str("CODEX_BIN", "codex"),
-                workdir: PathBuf::from(get_str("CODEX_WORKDIR", "/workspace")),
-                codex_home: PathBuf::from(get_str("CODEX_HOME", "/var/lib/engram/codex")),
-                skills_dir: PathBuf::from(get_str("ENGRAM_SKILLS_DIR", "/var/lib/engram/skills")),
-                ws_url: get_str("CODEX_WS_URL", ""),
-                ws_bearer_token: SecretString::secret(get_str("CODEX_WS_BEARER_TOKEN", "")),
-                working_model: get("CODEX_WORKING_MODEL")
-                    .or_else(|| get("CODEX_VOICE_MODEL"))
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| DEFAULT_CODEX_WORKING_MODEL.to_string()),
-                voice_service_tier: get_str("CODEX_VOICE_SERVICE_TIER", ""),
-                interactive_effort: get_str("CODEX_INTERACTIVE_EFFORT", "low"),
-                reasoning_summary: get_str("CODEX_REASONING_SUMMARY", DEFAULT_CODEX_REASONING_SUMMARY)
+            opencode: OpenCodeConfig {
+                transport: get_str("OPENCODE_TRANSPORT", "managed")
                     .trim()
                     .to_ascii_lowercase(),
-                approval_policy: get_str("CODEX_APPROVAL_POLICY", "never"),
-                sandbox_mode: get_str("CODEX_SANDBOX_MODE", "danger-full-access"),
-                tool_progress_feedback_sec: get_f64("CODEX_TOOL_PROGRESS_SEC", 3.0),
-                approval_timeout_sec: get_f64("CODEX_APPROVAL_TIMEOUT_SEC", 30.0),
-                mock_mode: get_bool("ENGRAM_CODEX_MOCK", false),
-                voice_thread_compact_tokens: get_u64("CODEX_VOICE_THREAD_COMPACT_TOKENS", 35_000),
-                voice_thread_compact_turns: get_u32("CODEX_VOICE_THREAD_COMPACT_TURNS", 12),
+                bin_path: get_str("OPENCODE_BIN", "opencode"),
+                port: get_u16("OPENCODE_PORT", 4096),
+                server_url: get_str("OPENCODE_SERVER_URL", ""),
+                server_password: SecretString::secret(
+                    get("OPENCODE_SERVER_PASSWORD")
+                        .or_else(|| get("OPENCODE_PASSWORD"))
+                        .unwrap_or(""),
+                ),
+                workdir: PathBuf::from(get_str("OPENCODE_WORKDIR", "/workspace")),
+                opencode_home: PathBuf::from(get_str("OPENCODE_HOME", "/var/lib/engram/opencode")),
+                skills_dir: PathBuf::from(get_str("ENGRAM_SKILLS_DIR", "/var/lib/engram/skills")),
+                provider: get_str("OPENCODE_PROVIDER", DEFAULT_OPENCODE_PROVIDER),
+                api_key: SecretString::secret(
+                    get("OPENCODE_API_KEY")
+                        .or_else(|| get("OPENCODE_PROVIDER_API_KEY"))
+                        .or_else(|| get("DASHSCOPE_API_KEY"))
+                        .unwrap_or(""),
+                ),
+                region: get_str("OPENCODE_REGION", DEFAULT_OPENCODE_REGION),
+                workspace_id: get_str("OPENCODE_WORKSPACE_ID", ""),
+                base_url: get_str("OPENCODE_BASE_URL", ""),
+                working_model: normalize_opencode_working_model(&get_str(
+                    "OPENCODE_WORKING_MODEL",
+                    DEFAULT_OPENCODE_WORKING_MODEL,
+                )),
+                interactive_effort: get_str("OPENCODE_INTERACTIVE_EFFORT", "low"),
+                tool_choice: get_str("OPENCODE_TOOL_CHOICE", "auto"),
+                reasoning_summary: get_str(
+                    "OPENCODE_REASONING_SUMMARY",
+                    DEFAULT_OPENCODE_REASONING_SUMMARY,
+                )
+                .trim()
+                .to_ascii_lowercase(),
+                permission_mode: get_str("OPENCODE_PERMISSION_MODE", "allow")
+                    .trim()
+                    .to_ascii_lowercase(),
+                tool_progress_feedback_sec: get_f64("OPENCODE_TOOL_PROGRESS_SEC", 3.0),
+                approval_timeout_sec: get_f64("OPENCODE_APPROVAL_TIMEOUT_SEC", 30.0),
+                mock_mode: get_bool("ENGRAM_OPENCODE_MOCK", false),
+                voice_thread_compact_tokens: get_u64("OPENCODE_VOICE_THREAD_COMPACT_TOKENS", 35_000),
+                voice_thread_compact_turns: get_u32("OPENCODE_VOICE_THREAD_COMPACT_TURNS", 12),
                 voice_thread_rotate_max_tokens: get_u64(
-                    "CODEX_VOICE_THREAD_ROTATE_MAX_TOKENS",
+                    "OPENCODE_VOICE_THREAD_ROTATE_MAX_TOKENS",
                     75_000,
                 ),
-                voice_thread_rotate_max_turns: get_u32("CODEX_VOICE_THREAD_ROTATE_MAX_TURNS", 35),
+                voice_thread_rotate_max_turns: get_u32("OPENCODE_VOICE_THREAD_ROTATE_MAX_TURNS", 35),
                 voice_thread_rotate_max_age_hours: get_u64(
-                    "CODEX_VOICE_THREAD_ROTATE_MAX_AGE_HOURS",
+                    "OPENCODE_VOICE_THREAD_ROTATE_MAX_AGE_HOURS",
                     24,
                 ),
                 voice_thread_maintenance_idle_sec: get_f64(
-                    "CODEX_VOICE_THREAD_MAINTENANCE_IDLE_SEC",
+                    "OPENCODE_VOICE_THREAD_MAINTENANCE_IDLE_SEC",
                     15.0,
                 )
                 .clamp(0.0, 600.0),
@@ -1051,34 +1522,93 @@ impl AppConfig {
                 vad_max_utterance_sec: get_f64("VAD_MAX_UTTERANCE_SEC", 45.0),
                 stt_engine: get_str("STT_ENGINE", "gigaam_onnx"),
                 stt_model: get_str("STT_MODEL", "v2_ctc"),
-                tts_engine: get_str("TTS_ENGINE", "silero"),
-                tts_speaker: get_str("TTS_SPEAKER", "baya"),
+                stt_quantization: get_str("STT_QUANTIZATION", "int8"),
+                tts_engine: get_str("TTS_ENGINE", "supertonic"),
+                tts_voice: get("TTS_VOICE")
+                    .or_else(|| {
+                        get("TTS_SPEAKER").filter(|v| VALID_SUPERTONIC_VOICES.contains(v))
+                    })
+                    .unwrap_or("F1")
+                    .to_string(),
+                tts_speaker: get("TTS_SPEAKER").unwrap_or("baya").to_string(),
+                tts_speed: get_f64("TTS_SPEED", 1.05),
+                tts_steps: get_u32("TTS_SUPERTONIC_STEPS", 5),
                 tts_sample_rate: get_u32("TTS_SAMPLE_RATE", 24000),
                 tts_streaming_single_http: get_bool("TTS_STREAMING_SINGLE_HTTP", true),
+                tts_normalization: {
+                    let raw = get_str("TTS_NORMALIZATION", "tts");
+                    TtsNormalizationMode::parse(&raw).unwrap_or_else(|| {
+                        tracing::warn!("Invalid TTS_NORMALIZATION={raw:?}; defaulting to 'tts'");
+                        TtsNormalizationMode::Tts
+                    })
+                },
+                tts_chunker: {
+                    let defaults = TtsChunkerSettings::default();
+                    TtsChunkerSettings {
+                        min_first_chars: get_usize(
+                            "TTS_CHUNKER_MIN_FIRST_CHARS",
+                            defaults.min_first_chars,
+                        ),
+                        min_first_words: get_usize(
+                            "TTS_CHUNKER_MIN_FIRST_WORDS",
+                            defaults.min_first_words,
+                        ),
+                        min_next_chars: get_usize(
+                            "TTS_CHUNKER_MIN_NEXT_CHARS",
+                            defaults.min_next_chars,
+                        ),
+                        clause_split_chars: get_usize(
+                            "TTS_CHUNKER_CLAUSE_SPLIT_CHARS",
+                            defaults.clause_split_chars,
+                        ),
+                        short_message_max_chars: get_usize(
+                            "TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS",
+                            defaults.short_message_max_chars,
+                        ),
+                    }
+                    .sanitized()
+                },
+                tts_silence_trim: {
+                    let defaults = TtsSilenceTrimSettings::default();
+                    TtsSilenceTrimSettings {
+                        threshold: get_f64("TTS_SILENCE_THRESHOLD", defaults.threshold),
+                        lead_pad_ms: get_u32("TTS_SILENCE_LEAD_PAD_MS", defaults.lead_pad_ms),
+                        trail_pad_ms: get_u32("TTS_SILENCE_TRAIL_PAD_MS", defaults.trail_pad_ms),
+                        fade_ms: get_u32("TTS_SILENCE_FADE_MS", defaults.fade_ms),
+                    }
+                    .sanitized()
+                },
                 pipeline_mode: VoicePipelineMode::from_env_str(&get_str(
                     "VOICE_PIPELINE_MODE",
                     "local",
                 )),
-                codex_realtime_voice: get_str("CODEX_REALTIME_VOICE", "marin"),
-                codex_realtime_fallback_local: get_bool("CODEX_REALTIME_FALLBACK_LOCAL", true),
-                codex_realtime_prompt: get_str(
-                    "CODEX_REALTIME_PROMPT",
+                realtime_api_key: SecretString::secret(get_str("REALTIME_API_KEY", "")),
+                realtime_model: get_str("REALTIME_MODEL", DEFAULT_REALTIME_MODEL),
+                realtime_ws_url: get_str("REALTIME_WS_URL", ""),
+                realtime_voice: get_str("REALTIME_VOICE", DEFAULT_REALTIME_VOICE),
+                realtime_turn_detection: get_str(
+                    "REALTIME_TURN_DETECTION",
+                    DEFAULT_REALTIME_TURN_DETECTION,
+                ),
+                realtime_fallback_local: get_bool("REALTIME_FALLBACK_LOCAL", true),
+                realtime_prompt: get_str(
+                    "REALTIME_PROMPT",
                     "Ты голосовой ассистент ENGRAM для умного дома. Отвечай кратко, естественно и по делу на русском языке, без markdown-разметки.",
                 ),
-                codex_realtime_idle_timeout_sec: get_f64("CODEX_REALTIME_IDLE_TIMEOUT_SEC", 600.0),
-                codex_realtime_input_gain: sanitize_realtime_input_gain(get_f64(
-                    "CODEX_REALTIME_INPUT_GAIN",
+                realtime_idle_timeout_sec: get_f64("REALTIME_IDLE_TIMEOUT_SEC", 600.0),
+                realtime_input_gain: sanitize_realtime_input_gain(get_f64(
+                    "REALTIME_INPUT_GAIN",
                     3.0,
                 )),
-                codex_realtime_agc_max_gain: sanitize_realtime_agc_max_gain(get_f64(
-                    "CODEX_REALTIME_AGC_MAX_GAIN",
+                realtime_agc_max_gain: sanitize_realtime_agc_max_gain(get_f64(
+                    "REALTIME_AGC_MAX_GAIN",
                     48.0,
                 )),
-                codex_realtime_noise_gate_peak: sanitize_realtime_noise_gate_peak(get_u16(
-                    "CODEX_REALTIME_NOISE_GATE_PEAK",
-                    crate::codex::realtime_webrtc::DEFAULT_NOISE_GATE_PEAK,
+                realtime_noise_gate_peak: sanitize_realtime_noise_gate_peak(get_u16(
+                    "REALTIME_NOISE_GATE_PEAK",
+                    crate::opencode::realtime_ws::DEFAULT_NOISE_GATE_PEAK,
                 )),
-                codex_realtime_output_gain: get_f64("CODEX_REALTIME_OUTPUT_GAIN", 3.5)
+                realtime_output_gain: get_f64("REALTIME_OUTPUT_GAIN", 3.5)
                     .clamp(0.5, 10.0) as f32,
                 voice_settings_file: PathBuf::from(get_str(
                     "VOICE_SETTINGS_FILE",
@@ -1170,7 +1700,7 @@ impl AppConfig {
                     "/var/lib/engram/models/xdg",
                 )),
                 voice_thread_file: PathBuf::from(
-                    get("CODEX_VOICE_THREAD_FILE")
+                    get("OPENCODE_VOICE_THREAD_FILE")
                         .or_else(|| get("VOICE_THREAD_FILE"))
                         .unwrap_or("/var/lib/engram/data/voice_thread.json"),
                 ),
@@ -1206,9 +1736,9 @@ impl AppConfig {
     }
 
     pub fn validate_runtime(&self) -> Result<(), String> {
-        validate_codex_approval_policy(&self.codex.approval_policy)?;
-        validate_codex_sandbox_mode(&self.codex.sandbox_mode)?;
-        validate_codex_reasoning_summary(&self.codex.reasoning_summary)?;
+        validate_opencode_transport(&self.opencode.transport)?;
+        validate_opencode_permission_mode(&self.opencode.permission_mode)?;
+        validate_opencode_reasoning_summary(&self.opencode.reasoning_summary)?;
         if !self.server.demo_mode
             && self.station.is_configured()
             && !self.server.is_announce_host_configured()
@@ -1234,59 +1764,58 @@ pub fn parse_bool(raw: &str) -> bool {
     )
 }
 
-pub const VALID_CODEX_APPROVAL_POLICIES: &[&str] = &["never", "on-request", "untrusted"];
-pub const VALID_CODEX_SANDBOX_MODES: &[&str] =
-    &["danger-full-access", "workspace-write", "read-only"];
-pub const DEFAULT_CODEX_REASONING_SUMMARY: &str = "concise";
-pub const VALID_CODEX_REASONING_SUMMARIES: &[&str] = &["none", "concise", "auto", "detailed"];
+pub const VALID_OPENCODE_TRANSPORTS: &[&str] = &["managed", "http"];
+pub const VALID_OPENCODE_PERMISSION_MODES: &[&str] = &["allow", "ask", "read-only"];
+pub const DEFAULT_OPENCODE_REASONING_SUMMARY: &str = "concise";
+pub const VALID_OPENCODE_REASONING_SUMMARIES: &[&str] = &["none", "concise", "auto", "detailed"];
 
-pub fn validate_codex_reasoning_summary(summary: &str) -> Result<(), String> {
-    if VALID_CODEX_REASONING_SUMMARIES.contains(&summary) {
+pub fn validate_opencode_transport(transport: &str) -> Result<(), String> {
+    if VALID_OPENCODE_TRANSPORTS.contains(&transport) {
         Ok(())
     } else {
         Err(format!(
-            "Invalid CODEX_REASONING_SUMMARY {:?}; expected one of: {}",
-            summary,
-            VALID_CODEX_REASONING_SUMMARIES.join(", ")
+            "Invalid OPENCODE_TRANSPORT {:?}; expected one of: {}",
+            transport,
+            VALID_OPENCODE_TRANSPORTS.join(", ")
         ))
     }
 }
 
-pub fn validate_codex_approval_policy(policy: &str) -> Result<(), String> {
-    if VALID_CODEX_APPROVAL_POLICIES.contains(&policy) {
+pub fn validate_opencode_permission_mode(mode: &str) -> Result<(), String> {
+    if VALID_OPENCODE_PERMISSION_MODES.contains(&mode) {
         Ok(())
     } else {
         Err(format!(
-            "Invalid CODEX_APPROVAL_POLICY {:?}; expected one of: {}",
-            policy,
-            VALID_CODEX_APPROVAL_POLICIES.join(", ")
-        ))
-    }
-}
-
-pub fn validate_codex_sandbox_mode(mode: &str) -> Result<(), String> {
-    if VALID_CODEX_SANDBOX_MODES.contains(&mode) {
-        Ok(())
-    } else {
-        Err(format!(
-            "Invalid CODEX_SANDBOX_MODE {:?}; expected one of: {}",
+            "Invalid OPENCODE_PERMISSION_MODE {:?}; expected one of: {}",
             mode,
-            VALID_CODEX_SANDBOX_MODES.join(", ")
+            VALID_OPENCODE_PERMISSION_MODES.join(", ")
         ))
     }
 }
 
-/// Atomically render `core/config/codex_config.toml.template` to `$CODEX_HOME/config.toml`
-/// without ever touching `auth.json` or writing secret token values into TOML.
-pub fn render_codex_config_toml(
-    template_path: &Path,
+pub fn validate_opencode_reasoning_summary(summary: &str) -> Result<(), String> {
+    if VALID_OPENCODE_REASONING_SUMMARIES.contains(&summary) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invalid OPENCODE_REASONING_SUMMARY {:?}; expected one of: {}",
+            summary,
+            VALID_OPENCODE_REASONING_SUMMARIES.join(", ")
+        ))
+    }
+}
+
+/// Atomically render `<opencode.home>/opencode.json` (`0600` on Unix) with zero raw secrets.
+/// API keys are referenced via `{env:OPENCODE_PROVIDER_API_KEY}`, and MCP secrets are inherited
+/// exclusively through process environment variables rather than written to disk.
+pub fn render_opencode_config_json(
+    cfg: &OpenCodeConfig,
     output_path: &Path,
     env: &HashMap<String, String>,
 ) -> anyhow::Result<bool> {
-    if !template_path.is_file() {
-        return Ok(false);
-    }
-    let mut text = fs::read_to_string(template_path)?;
+    validate_opencode_transport(&cfg.transport).map_err(anyhow::Error::msg)?;
+    validate_opencode_permission_mode(&cfg.permission_mode).map_err(anyhow::Error::msg)?;
+    validate_opencode_reasoning_summary(&cfg.reasoning_summary).map_err(anyhow::Error::msg)?;
 
     let env_or = |key: &str, default: &str| -> String {
         env.get(key)
@@ -1294,15 +1823,99 @@ pub fn render_codex_config_toml(
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| default.to_string())
     };
-    let toml_str = |val: &str| -> String {
-        serde_json::to_string(val).unwrap_or_else(|_| "\"\"".to_string())
-    };
 
-    let approval_policy = env_or("CODEX_APPROVAL_POLICY", "never");
-    validate_codex_approval_policy(&approval_policy).map_err(anyhow::Error::msg)?;
-    let sandbox_mode = env_or("CODEX_SANDBOX_MODE", "danger-full-access");
-    validate_codex_sandbox_mode(&sandbox_mode).map_err(anyhow::Error::msg)?;
-    let realtime_voice = env_or("CODEX_REALTIME_VOICE", "marin");
+    let provider = if cfg.provider.trim().is_empty() {
+        DEFAULT_OPENCODE_PROVIDER.to_string()
+    } else {
+        cfg.provider.trim().to_string()
+    };
+    let working_model = normalize_opencode_working_model(&cfg.working_model);
+    let notools_model = format!("{working_model}-notools");
+    let effort = if cfg.interactive_effort.trim().is_empty() {
+        "low".to_string()
+    } else {
+        cfg.interactive_effort.trim().to_string()
+    };
+    let tool_choice = if cfg.tool_choice.trim().is_empty() {
+        "auto".to_string()
+    } else {
+        cfg.tool_choice.trim().to_string()
+    };
+    let base_url = cfg.resolved_base_url();
+
+    let mut provider_settings = serde_json::Map::new();
+    if !base_url.is_empty() {
+        provider_settings.insert("baseURL".to_string(), serde_json::Value::String(base_url));
+    }
+    provider_settings.insert(
+        "apiKey".to_string(),
+        serde_json::Value::String("{env:OPENCODE_PROVIDER_API_KEY}".to_string()),
+    );
+
+    let mut models = serde_json::Map::new();
+    // Model 1: default working model with `tool_choice` and `reasoning_effort` (never `thinking_budget`).
+    models.insert(
+        working_model.clone(),
+        serde_json::json!({
+            "name": working_model,
+            "settings": {
+                "reasoningEffort": effort,
+            },
+            "body": {
+                "reasoning_effort": effort,
+                "tool_choice": tool_choice,
+            }
+        }),
+    );
+    // Model 2: tool-free alias (`-notools`) without `tool_choice` to avoid HTTP 400 on tool-free calls.
+    models.insert(
+        notools_model,
+        serde_json::json!({
+            "name": format!("{working_model} (no tools)"),
+            "id": working_model,
+            "settings": {
+                "reasoningEffort": effort,
+            },
+            "body": {
+                "reasoning_effort": effort,
+            }
+        }),
+    );
+
+    let mut providers = serde_json::Map::new();
+    providers.insert(
+        provider.clone(),
+        serde_json::json!({
+            "name": "Alibaba Cloud Model Studio (Qwen)",
+            "package": "@opencode/ai/providers/openai-compatible",
+            "settings": serde_json::Value::Object(provider_settings),
+            "models": serde_json::Value::Object(models),
+        }),
+    );
+
+    // OpenCode V2 evaluates permission rules sequentially (last match wins).
+    // Built-in `websearch` is always denied (live lookups use `playwright-cli` or direct HTTP).
+    let permissions = match cfg.permission_mode.as_str() {
+        "allow" => serde_json::json!([
+            { "action": "*", "resource": "*", "effect": "allow" },
+            { "action": "websearch", "resource": "*", "effect": "deny" }
+        ]),
+        "ask" => serde_json::json!([
+            { "action": "*", "resource": "*", "effect": "ask" },
+            { "action": "read", "resource": "*", "effect": "allow" },
+            { "action": "mcp.use", "resource": "engram-media:*", "effect": "allow" },
+            { "action": "mcp.use", "resource": "engram-tasks:*", "effect": "allow" },
+            { "action": "mcp.use", "resource": "engram-memory:*", "effect": "allow" },
+            { "action": "websearch", "resource": "*", "effect": "deny" }
+        ]),
+        "read-only" => serde_json::json!([
+            { "action": "*", "resource": "*", "effect": "deny" },
+            { "action": "read", "resource": "*", "effect": "allow" },
+            { "action": "mcp.use", "resource": "engram-memory:*", "effect": "allow" },
+            { "action": "websearch", "resource": "*", "effect": "deny" }
+        ]),
+        _ => unreachable!("validated above"),
+    };
 
     let admin_port = env_or("ENGRAM_ADMIN_HTTP_PORT", "8099");
     let core_url = env_or(
@@ -1331,50 +1944,71 @@ pub fn render_codex_config_toml(
         "MUSIC_KNOWLEDGE_USER_AGENT",
         "ENGRAM-Media-MCP/0.1.0 (https://github.com/engram)",
     );
-    let obsidian_vault_path = env_or("OBSIDIAN_VAULT_PATH", "/var/lib/engram/vault");
-    let local_embedding_model = env_or("LOCAL_EMBEDDING_MODEL", "Xenova/multilingual-e5-small");
-    let hf_home = env_or("HF_HOME", "/var/lib/engram/models/hf");
-    let xdg_cache_home = env_or("XDG_CACHE_HOME", "/var/lib/engram/models/xdg");
 
-    let replacements = [
-        ("${CODEX_APPROVAL_POLICY}", toml_str(&approval_policy)),
-        ("${CODEX_SANDBOX_MODE}", toml_str(&sandbox_mode)),
-        ("${CODEX_REALTIME_VOICE}", toml_str(&realtime_voice)),
-        ("${ENGRAM_CORE_INTERNAL_URL}", toml_str(&core_url)),
-        ("${MUSIC_ASSISTANT_URL}", toml_str(&ma_url)),
-        ("${MUSIC_ASSISTANT_PLAYER_NAME}", toml_str(&ma_player)),
-        ("${MEDIA_DUCK_VOLUME}", toml_str(&duck_vol)),
-        ("${BROWSER_AUDIO_BRIDGE_URL}", toml_str(&bridge_url)),
-        ("${BROWSER_AUDIO_STREAM_URL}", toml_str(&stream_url)),
-        ("${MEDIA_CACHE_DIR}", toml_str(&cache_dir)),
-        ("${MEDIA_CACHE_MAX_BYTES}", toml_str(&cache_max_bytes)),
-        ("${MEDIA_CACHE_BASE_URL}", toml_str(&cache_base_url)),
-        ("${MUSICBRAINZ_BASE_URL}", toml_str(&musicbrainz_base_url)),
-        ("${LISTENBRAINZ_API_URL}", toml_str(&listenbrainz_api_url)),
-        ("${LISTENBRAINZ_LABS_URL}", toml_str(&listenbrainz_labs_url)),
-        (
-            "${MUSIC_KNOWLEDGE_CACHE_DIR}",
-            toml_str(&music_knowledge_cache_dir),
-        ),
-        (
-            "${MUSIC_KNOWLEDGE_USER_AGENT}",
-            toml_str(&music_knowledge_user_agent),
-        ),
-        ("${OBSIDIAN_VAULT_PATH}", toml_str(&obsidian_vault_path)),
-        ("${LOCAL_EMBEDDING_MODEL}", toml_str(&local_embedding_model)),
-        ("${HF_HOME}", toml_str(&hf_home)),
-        ("${XDG_CACHE_HOME}", toml_str(&xdg_cache_home)),
-    ];
+    let doc = serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "model": format!("{provider}/{working_model}"),
+        "providers": serde_json::Value::Object(providers),
+        "websearch": false,
+        "permissions": permissions,
+        "mcp": {
+            "servers": {
+                "engram-media": {
+                    "type": "local",
+                    "command": ["engram-media-mcp", "--transport", "stdio"],
+                    "disabled": false,
+                    "environment": {
+                        "ENGRAM_CORE_INTERNAL_URL": core_url,
+                        "MUSIC_ASSISTANT_URL": ma_url,
+                        "MUSIC_ASSISTANT_PLAYER_NAME": ma_player,
+                        "MEDIA_DUCK_VOLUME": duck_vol,
+                        "BROWSER_AUDIO_BRIDGE_URL": bridge_url,
+                        "BROWSER_AUDIO_STREAM_URL": stream_url,
+                        "MEDIA_CACHE_DIR": cache_dir,
+                        "MEDIA_CACHE_MAX_BYTES": cache_max_bytes,
+                        "MEDIA_CACHE_BASE_URL": cache_base_url,
+                        "MUSICBRAINZ_BASE_URL": musicbrainz_base_url,
+                        "LISTENBRAINZ_API_URL": listenbrainz_api_url,
+                        "LISTENBRAINZ_LABS_URL": listenbrainz_labs_url,
+                        "MUSIC_KNOWLEDGE_CACHE_DIR": music_knowledge_cache_dir,
+                        "MUSIC_KNOWLEDGE_USER_AGENT": music_knowledge_user_agent,
+                    }
+                },
+                "engram-tasks": {
+                    "type": "local",
+                    "command": ["engram-tasks-mcp", "--transport", "stdio"],
+                    "disabled": false,
+                    "environment": {
+                        "ENGRAM_CORE_INTERNAL_URL": core_url,
+                    }
+                },
+                "engram-memory": {
+                    "type": "local",
+                    "command": ["engram-memory-mcp", "--transport", "stdio"],
+                    "disabled": false,
+                    "environment": {
+                        "ENGRAM_CORE_INTERNAL_URL": core_url,
+                    }
+                }
+            }
+        }
+    });
 
-    for (key, val) in replacements {
-        text = text.replace(key, &val);
-    }
-
-    atomic_write_file(output_path, text.as_bytes())?;
+    let mut rendered = serde_json::to_string_pretty(&doc)?;
+    rendered.push('\n');
+    atomic_write_file_mode(output_path, rendered.as_bytes(), Some(0o600))?;
     Ok(true)
 }
 
 pub(crate) fn atomic_write_file(output_path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    atomic_write_file_mode(output_path, bytes, None)
+}
+
+pub(crate) fn atomic_write_file_mode(
+    output_path: &Path,
+    bytes: &[u8],
+    unix_mode: Option<u32>,
+) -> anyhow::Result<()> {
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1390,6 +2024,13 @@ pub(crate) fn atomic_write_file(output_path: &Path, bytes: &[u8]) -> anyhow::Res
 
     let write_res = (|| -> std::io::Result<()> {
         let mut f = fs::File::create(&tmp_path)?;
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
         f.write_all(bytes)?;
         f.sync_all()?;
         fs::rename(&tmp_path, output_path)?;
@@ -1557,69 +2198,69 @@ mod tests {
     }
 
     #[test]
-    fn test_codex_realtime_input_gain_parsing_clamp_and_non_finite() {
+    fn test_realtime_input_gain_parsing_clamp_and_non_finite() {
         let default_cfg = AppConfig::load_from_map(&HashMap::new());
-        assert!((default_cfg.voice.codex_realtime_input_gain - 3.0).abs() < f32::EPSILON);
+        assert!((default_cfg.voice.realtime_input_gain - 3.0).abs() < f32::EPSILON);
 
         let mut env = HashMap::new();
-        env.insert("CODEX_REALTIME_INPUT_GAIN".to_string(), "4.5".to_string());
+        env.insert("REALTIME_INPUT_GAIN".to_string(), "4.5".to_string());
         let cfg = AppConfig::load_from_map(&env);
-        assert!((cfg.voice.codex_realtime_input_gain - 4.5).abs() < f32::EPSILON);
+        assert!((cfg.voice.realtime_input_gain - 4.5).abs() < f32::EPSILON);
 
-        env.insert("CODEX_REALTIME_INPUT_GAIN".to_string(), "15.0".to_string());
-        assert!((AppConfig::load_from_map(&env).voice.codex_realtime_input_gain - 8.0).abs() < f32::EPSILON);
+        env.insert("REALTIME_INPUT_GAIN".to_string(), "15.0".to_string());
+        assert!((AppConfig::load_from_map(&env).voice.realtime_input_gain - 8.0).abs() < f32::EPSILON);
 
-        env.insert("CODEX_REALTIME_INPUT_GAIN".to_string(), "0.1".to_string());
-        assert!((AppConfig::load_from_map(&env).voice.codex_realtime_input_gain - 0.5).abs() < f32::EPSILON);
+        env.insert("REALTIME_INPUT_GAIN".to_string(), "0.1".to_string());
+        assert!((AppConfig::load_from_map(&env).voice.realtime_input_gain - 0.5).abs() < f32::EPSILON);
 
-        env.insert("CODEX_REALTIME_INPUT_GAIN".to_string(), "NaN".to_string());
-        assert!((AppConfig::load_from_map(&env).voice.codex_realtime_input_gain - 3.0).abs() < f32::EPSILON);
+        env.insert("REALTIME_INPUT_GAIN".to_string(), "NaN".to_string());
+        assert!((AppConfig::load_from_map(&env).voice.realtime_input_gain - 3.0).abs() < f32::EPSILON);
 
-        env.insert("CODEX_REALTIME_INPUT_GAIN".to_string(), "inf".to_string());
-        assert!((AppConfig::load_from_map(&env).voice.codex_realtime_input_gain - 3.0).abs() < f32::EPSILON);
+        env.insert("REALTIME_INPUT_GAIN".to_string(), "inf".to_string());
+        assert!((AppConfig::load_from_map(&env).voice.realtime_input_gain - 3.0).abs() < f32::EPSILON);
     }
 
     #[test]
-    fn test_codex_realtime_agc_max_gain_parsing_clamp_and_non_finite() {
+    fn test_realtime_agc_max_gain_parsing_clamp_and_non_finite() {
         let default_cfg = AppConfig::load_from_map(&HashMap::new());
-        assert!((default_cfg.voice.codex_realtime_agc_max_gain - 48.0).abs() < f32::EPSILON);
-        assert_eq!(default_cfg.voice.codex_realtime_noise_gate_peak, 55);
-        assert!((default_cfg.voice.codex_realtime_idle_timeout_sec - 600.0).abs() < f64::EPSILON);
+        assert!((default_cfg.voice.realtime_agc_max_gain - 48.0).abs() < f32::EPSILON);
+        assert_eq!(default_cfg.voice.realtime_noise_gate_peak, 55);
+        assert!((default_cfg.voice.realtime_idle_timeout_sec - 600.0).abs() < f64::EPSILON);
 
         let mut env = HashMap::new();
-        env.insert("CODEX_REALTIME_AGC_MAX_GAIN".to_string(), "25.0".to_string());
-        env.insert("CODEX_REALTIME_NOISE_GATE_PEAK".to_string(), "80".to_string());
+        env.insert("REALTIME_AGC_MAX_GAIN".to_string(), "25.0".to_string());
+        env.insert("REALTIME_NOISE_GATE_PEAK".to_string(), "80".to_string());
         let parsed = AppConfig::load_from_map(&env);
-        assert!((parsed.voice.codex_realtime_agc_max_gain - 25.0).abs() < f32::EPSILON);
-        assert_eq!(parsed.voice.codex_realtime_noise_gate_peak, 80);
+        assert!((parsed.voice.realtime_agc_max_gain - 25.0).abs() < f32::EPSILON);
+        assert_eq!(parsed.voice.realtime_noise_gate_peak, 80);
 
-        env.insert("CODEX_REALTIME_AGC_MAX_GAIN".to_string(), "120.0".to_string());
-        env.insert("CODEX_REALTIME_NOISE_GATE_PEAK".to_string(), "9000".to_string());
+        env.insert("REALTIME_AGC_MAX_GAIN".to_string(), "120.0".to_string());
+        env.insert("REALTIME_NOISE_GATE_PEAK".to_string(), "9000".to_string());
         let clamped_hi = AppConfig::load_from_map(&env);
-        assert!((clamped_hi.voice.codex_realtime_agc_max_gain - 64.0).abs() < f32::EPSILON);
-        assert_eq!(clamped_hi.voice.codex_realtime_noise_gate_peak, 4000);
+        assert!((clamped_hi.voice.realtime_agc_max_gain - 64.0).abs() < f32::EPSILON);
+        assert_eq!(clamped_hi.voice.realtime_noise_gate_peak, 4000);
 
-        env.insert("CODEX_REALTIME_AGC_MAX_GAIN".to_string(), "0.2".to_string());
-        env.insert("CODEX_REALTIME_NOISE_GATE_PEAK".to_string(), "0".to_string());
+        env.insert("REALTIME_AGC_MAX_GAIN".to_string(), "0.2".to_string());
+        env.insert("REALTIME_NOISE_GATE_PEAK".to_string(), "0".to_string());
         let clamped_lo = AppConfig::load_from_map(&env);
-        assert!((clamped_lo.voice.codex_realtime_agc_max_gain - 1.0).abs() < f32::EPSILON);
-        assert_eq!(clamped_lo.voice.codex_realtime_noise_gate_peak, 55);
+        assert!((clamped_lo.voice.realtime_agc_max_gain - 1.0).abs() < f32::EPSILON);
+        assert_eq!(clamped_lo.voice.realtime_noise_gate_peak, 55);
 
-        env.insert("CODEX_REALTIME_AGC_MAX_GAIN".to_string(), "NaN".to_string());
+        env.insert("REALTIME_AGC_MAX_GAIN".to_string(), "NaN".to_string());
         assert!(
-            (AppConfig::load_from_map(&env).voice.codex_realtime_agc_max_gain - 48.0).abs()
+            (AppConfig::load_from_map(&env).voice.realtime_agc_max_gain - 48.0).abs()
                 < f32::EPSILON
         );
 
-        env.insert("CODEX_REALTIME_AGC_MAX_GAIN".to_string(), "inf".to_string());
+        env.insert("REALTIME_AGC_MAX_GAIN".to_string(), "inf".to_string());
         assert!(
-            (AppConfig::load_from_map(&env).voice.codex_realtime_agc_max_gain - 48.0).abs()
+            (AppConfig::load_from_map(&env).voice.realtime_agc_max_gain - 48.0).abs()
                 < f32::EPSILON
         );
     }
 
     #[test]
-    fn test_voice_settings_load_save_and_fallback() {
+    fn test_voice_settings_load_save_legacy_alias_and_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let settings_path = dir.path().join("voice_settings.json");
         let defaults = VoiceSettings {
@@ -1631,10 +2272,22 @@ mod tests {
 
         // Save and reload
         let updated = VoiceSettings {
-            pipeline_mode: VoicePipelineMode::CodexRealtime,
+            pipeline_mode: VoicePipelineMode::Realtime,
         };
         save_voice_settings(&settings_path, &updated).unwrap();
         assert_eq!(load_voice_settings(&settings_path, defaults), updated);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&settings_path).unwrap())
+                .unwrap()["pipeline_mode"],
+            "realtime"
+        );
+
+        // Legacy persisted "codex_realtime" maps cleanly to VoicePipelineMode::Realtime
+        fs::write(&settings_path, r#"{"pipeline_mode":"codex_realtime"}"#).unwrap();
+        assert_eq!(
+            load_voice_settings(&settings_path, defaults).pipeline_mode,
+            VoicePipelineMode::Realtime
+        );
 
         // Corrupt JSON -> safe fallback
         fs::write(&settings_path, "{corrupt").unwrap();
@@ -1642,22 +2295,113 @@ mod tests {
     }
 
     #[test]
-    fn render_codex_config_without_secret_leak() {
-        let dir = tempfile::tempdir().unwrap();
-        let codex_home = dir.path().join("codex");
-        fs::create_dir_all(&codex_home).unwrap();
+    fn test_qwen_url_derivation_model_normalization_and_opencode_json_render() {
+        assert_eq!(
+            derive_qwen_base_url("", "ws-abc123", "ap-southeast-1"),
+            "https://ws-abc123.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+        );
+        assert_eq!(
+            derive_qwen_realtime_ws_url("", "ws-abc123", "ap-southeast-1"),
+            "wss://ws-abc123.ap-southeast-1.maas.aliyuncs.com/api-ws/v1/realtime"
+        );
+        assert_eq!(
+            derive_qwen_base_url("https://custom.example/v1/", "ws-abc123", "ap-southeast-1"),
+            "https://custom.example/v1"
+        );
+        assert_eq!(
+            normalize_opencode_working_model("qwen3.8-omni-flash-realtime"),
+            "qwen3.8-omni-flash"
+        );
 
-        let tpl_toml = Path::new("../../core/config/codex_config.toml.template");
-        if tpl_toml.is_file() {
-            let mut env = HashMap::new();
-            env.insert("T3_BRIDGE_TOKEN".to_string(), "super-secret-t3-tok".to_string());
-            env.insert("ENGRAM_ADMIN_TOKEN".to_string(), "super-secret-adm-tok".to_string());
-            let out_toml = codex_home.join("config.toml");
-            render_codex_config_toml(tpl_toml, &out_toml, &env).unwrap();
-            let rendered = fs::read_to_string(&out_toml).unwrap();
-            assert!(rendered.contains("http://browser-audio-bridge:8098/stream.flac"));
-            assert!(!rendered.contains("super-secret-t3-tok"));
-            assert!(!rendered.contains("super-secret-adm-tok"));
+        let dir = tempfile::tempdir().unwrap();
+        let opencode_home = dir.path().join("opencode");
+        let out_json = opencode_home.join("opencode.json");
+
+        let mut env = HashMap::new();
+        env.insert("OPENCODE_WORKSPACE_ID".to_string(), "ws-test1".to_string());
+        env.insert("OPENCODE_API_KEY".to_string(), "sk-super-secret-qwen-key".to_string());
+        env.insert("T3_BRIDGE_TOKEN".to_string(), "super-secret-t3-tok".to_string());
+        env.insert("ENGRAM_ADMIN_TOKEN".to_string(), "super-secret-adm-tok".to_string());
+        env.insert(
+            "OPENCODE_WORKING_MODEL".to_string(),
+            "qwen3.8-omni-flash-realtime".to_string(),
+        );
+        let cfg = AppConfig::load_from_map(&env);
+        assert_eq!(cfg.opencode.working_model, "qwen3.8-omni-flash");
+        assert_eq!(
+            cfg.opencode.full_working_model_id(),
+            "qwen/qwen3.8-omni-flash"
+        );
+        assert_eq!(
+            cfg.opencode.full_notools_model_id(),
+            "qwen/qwen3.8-omni-flash-notools"
+        );
+
+        assert!(render_opencode_config_json(&cfg.opencode, &out_json, &env).unwrap());
+        let raw = fs::read_to_string(&out_json).unwrap();
+        assert!(!raw.contains("sk-super-secret-qwen-key"));
+        assert!(!raw.contains("super-secret-t3-tok"));
+        assert!(!raw.contains("super-secret-adm-tok"));
+        assert!(!raw.contains("thinking_budget"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&out_json).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed["providers"]["qwen"]["package"],
+            "@opencode/ai/providers/openai-compatible"
+        );
+        assert_eq!(
+            parsed["providers"]["qwen"]["settings"]["baseURL"],
+            "https://ws-test1.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1"
+        );
+        assert_eq!(
+            parsed["providers"]["qwen"]["settings"]["apiKey"],
+            "{env:OPENCODE_PROVIDER_API_KEY}"
+        );
+        assert_eq!(
+            parsed["providers"]["qwen"]["models"]["qwen3.8-omni-flash"]["body"]["tool_choice"],
+            "auto"
+        );
+        assert!(parsed["providers"]["qwen"]["models"]["qwen3.8-omni-flash-notools"]["body"]
+            .get("tool_choice")
+            .is_none());
+        assert_eq!(
+            parsed["providers"]["qwen"]["models"]["qwen3.8-omni-flash-notools"]["id"],
+            "qwen3.8-omni-flash"
+        );
+        assert_eq!(parsed["mcp"]["servers"]["engram-media"]["type"], "local");
+        assert_eq!(parsed["mcp"]["servers"]["engram-media"]["disabled"], false);
+        assert_eq!(parsed["mcp"]["servers"]["engram-tasks"]["type"], "local");
+        assert_eq!(parsed["mcp"]["servers"]["engram-memory"]["type"], "local");
+        assert_eq!(parsed["websearch"], false);
+        assert_eq!(
+            parsed["permissions"],
+            serde_json::json!([
+                { "action": "*", "resource": "*", "effect": "allow" },
+                { "action": "websearch", "resource": "*", "effect": "deny" }
+            ])
+        );
+
+        for mode in ["ask", "read-only"] {
+            let mut mode_cfg = cfg.opencode.clone();
+            mode_cfg.permission_mode = mode.to_string();
+            assert!(render_opencode_config_json(&mode_cfg, &out_json, &env).unwrap());
+            let mode_parsed: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
+            assert_eq!(
+                mode_parsed["permissions"].as_array().and_then(|a| a.last()),
+                Some(&serde_json::json!({
+                    "action": "websearch",
+                    "resource": "*",
+                    "effect": "deny"
+                }))
+            );
         }
     }
 

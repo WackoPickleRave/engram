@@ -10,13 +10,10 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, Mutex};
 
-use engram_core::codex::rpc_client::{
-    extract_reasoning_summary, extract_tool_call_summary, CodexRpcClient, CodexTransport,
-};
 use engram_core::config::{
-    render_codex_config_toml, AppConfig, CodexConfig, DialogueConfig, MemoryConfig, VoiceConfig,
+    render_opencode_config_json, AppConfig, DialogueConfig, MemoryConfig, OpenCodeConfig,
+    VoiceConfig,
 };
-use engram_core::skills::{ensure_skills_symlink, seed_skills_dir};
 use engram_core::dialogue::fsm::{AudioClipPublisher, DialogueFsm, StationBridge};
 use engram_core::dialogue::thread_lifecycle::VoiceThreadAction;
 use engram_core::http_server::EngramHttpServer;
@@ -28,96 +25,163 @@ use engram_core::memory::{
     DEFAULT_PROFILE_TEMPLATE, PROFILE_MAX_BYTES,
 };
 use engram_core::ml_client::MockMlClient;
+use engram_core::opencode::client::{
+    extract_reasoning_summary, extract_tool_call_summary, ApprovalDecision,
+    InMemoryMockOpenCodeBackend, OpenCodeBackend, OpenCodeClient, OpenCodeServerInfo,
+    OpenCodeSseEvent, PromptOptions,
+};
+use engram_core::skills::{ensure_skills_symlink, seed_skills_dir, sync_to_opencode_home};
 use engram_core::state::StateStore;
 
 #[derive(Clone)]
-struct MockMemoryCodexTransport {
+struct MockMemoryOpenCodeBackend {
     fail_resume: Arc<std::sync::atomic::AtomicBool>,
     fail_compact: Arc<std::sync::atomic::AtomicBool>,
-    next_thread_seq: Arc<std::sync::atomic::AtomicU64>,
+    next_session_seq: Arc<std::sync::atomic::AtomicU64>,
     sent_requests: Arc<Mutex<Vec<(String, Value)>>>,
-    tx_in: mpsc::UnboundedSender<Option<Value>>,
-    rx_in: Arc<Mutex<Option<mpsc::UnboundedReceiver<Option<Value>>>>>,
+    event_tx: mpsc::UnboundedSender<OpenCodeSseEvent>,
+    event_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<OpenCodeSseEvent>>>>,
 }
 
-impl MockMemoryCodexTransport {
+impl MockMemoryOpenCodeBackend {
     fn new(fail_resume: bool) -> Arc<Self> {
-        let (tx_in, rx_in) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
         Arc::new(Self {
             fail_resume: Arc::new(std::sync::atomic::AtomicBool::new(fail_resume)),
             fail_compact: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            next_thread_seq: Arc::new(std::sync::atomic::AtomicU64::new(42)),
+            next_session_seq: Arc::new(std::sync::atomic::AtomicU64::new(42)),
             sent_requests: Arc::new(Mutex::new(Vec::new())),
-            tx_in,
-            rx_in: Arc::new(Mutex::new(Some(rx_in))),
+            event_tx,
+            event_rx: Arc::new(Mutex::new(Some(event_rx))),
         })
+    }
+
+    fn emit_event(&self, event: &str, data: Value) {
+        let _ = self.event_tx.send(OpenCodeSseEvent {
+            event: Some(event.to_string()),
+            id: None,
+            data,
+        });
     }
 }
 
 #[async_trait]
-impl CodexTransport for MockMemoryCodexTransport {
-    async fn start(&self) -> anyhow::Result<()> {
+impl OpenCodeBackend for MockMemoryOpenCodeBackend {
+    async fn start(&self) -> anyhow::Result<OpenCodeServerInfo> {
+        self.info().await
+    }
+
+    async fn stop(&self) -> anyhow::Result<()> {
         Ok(())
     }
 
-    async fn send(&self, payload: Value) -> anyhow::Result<()> {
-        let id = payload.get("id").cloned();
-        let method = payload
-            .get("method")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let params = payload.get("params").cloned().unwrap_or(json!({}));
-        self.sent_requests.lock().await.push((method.clone(), params.clone()));
+    async fn info(&self) -> anyhow::Result<OpenCodeServerInfo> {
+        Ok(OpenCodeServerInfo {
+            version: Some("mock-v2".to_string()),
+            directory: None,
+            raw: json!({}),
+        })
+    }
 
-        let Some(id) = id else {
-            return Ok(());
-        };
+    async fn create_session(
+        &self,
+        title: Option<&str>,
+        cwd: Option<&str>,
+        system: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let seq = self
+            .next_session_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.sent_requests.lock().await.push((
+            "session/create".to_string(),
+            json!({ "title": title, "cwd": cwd, "system": system }),
+        ));
+        Ok(format!("ses-new-{seq}"))
+    }
 
-        let response = match method.as_str() {
-            "initialize" => json!({ "jsonrpc": "2.0", "id": id, "result": { "serverInfo": { "name": "mock" } } }),
-            "account/read" => json!({ "jsonrpc": "2.0", "id": id, "result": { "authenticated": true, "account": { "type": "chatgpt", "planType": "plus" } } }),
-            "thread/resume" => {
-                if self.fail_resume.load(std::sync::atomic::Ordering::SeqCst) {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "Thread not found" } })
-                } else {
-                    let tid = params
-                        .get("threadId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("thr-resumed");
-                    json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": tid } } })
-                }
-            }
-            "thread/start" => {
-                let seq = self
-                    .next_thread_seq
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                json!({ "jsonrpc": "2.0", "id": id, "result": { "thread": { "id": format!("thr-new-{seq}") } } })
-            }
-            "thread/compact/start" => {
-                if self.fail_compact.load(std::sync::atomic::Ordering::SeqCst) {
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "Compact failed" } })
-                } else {
-                    json!({ "jsonrpc": "2.0", "id": id, "result": {} })
-                }
-            }
-            _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-        };
-        let _ = self.tx_in.send(Some(response));
+    async fn get_session(&self, session_id: &str) -> anyhow::Result<Value> {
+        self.sent_requests.lock().await.push((
+            "session/get".to_string(),
+            json!({ "sessionID": session_id }),
+        ));
+        if self.fail_resume.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("Session not found");
+        }
+        Ok(json!({ "id": session_id }))
+    }
+
+    async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
+        self.sent_requests.lock().await.push((
+            "session/delete".to_string(),
+            json!({ "sessionID": session_id }),
+        ));
         Ok(())
     }
 
-    async fn receive(&self) -> anyhow::Result<Option<Value>> {
-        let mut guard = self.rx_in.lock().await;
-        let Some(rx) = guard.as_mut() else {
-            return Ok(None);
-        };
-        Ok(rx.recv().await.flatten())
+    async fn list_messages(&self, _session_id: &str) -> anyhow::Result<Vec<Value>> {
+        Ok(Vec::new())
     }
 
-    async fn close(&self) -> anyhow::Result<()> {
-        let _ = self.tx_in.send(None);
-        Ok(())
+    async fn prompt(
+        &self,
+        session_id: &str,
+        text: &str,
+        _opts: PromptOptions,
+    ) -> anyhow::Result<String> {
+        self.sent_requests.lock().await.push((
+            "session/prompt".to_string(),
+            json!({ "sessionID": session_id, "text": text }),
+        ));
+        Ok("turn-1".to_string())
+    }
+
+    async fn interrupt(&self, session_id: &str) -> anyhow::Result<Value> {
+        self.sent_requests.lock().await.push((
+            "session/interrupt".to_string(),
+            json!({ "sessionID": session_id }),
+        ));
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn compact(&self, session_id: &str) -> anyhow::Result<Value> {
+        self.sent_requests.lock().await.push((
+            "session/compact".to_string(),
+            json!({ "sessionID": session_id }),
+        ));
+        if self.fail_compact.load(std::sync::atomic::Ordering::SeqCst) {
+            anyhow::bail!("Compact failed");
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn reply_permission(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _decision: &ApprovalDecision,
+    ) -> anyhow::Result<Value> {
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn reply_form(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _answers: &HashMap<String, Vec<String>>,
+    ) -> anyhow::Result<Value> {
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn list_skills(&self) -> anyhow::Result<Value> {
+        Ok(json!({ "skills": [] }))
+    }
+
+    async fn subscribe_events(&self) -> anyhow::Result<mpsc::UnboundedReceiver<OpenCodeSseEvent>> {
+        self.event_rx
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("event stream already taken"))
     }
 }
 
@@ -169,7 +233,7 @@ fn test_bootstrap_vault_is_idempotent_and_loads_profile_safely() {
     assert_eq!(fs::read_to_string(&profile_path).unwrap(), DEFAULT_PROFILE_TEMPLATE);
     assert!(workdir.join("vault").symlink_metadata().is_ok());
 
-    // Untouched default template should be skipped when building Codex instructions.
+    // Untouched default template should be skipped when building OpenCode instructions.
     assert_eq!(load_profile_instructions(&vault), None);
 
     // Custom profile content is preserved across re-bootstrap and truncated safely at 3 KB.
@@ -270,12 +334,12 @@ async fn test_voice_thread_persistence_resume_fallback_and_reset() {
         Some("thr-saved-1")
     );
 
-    // 1) Successful thread/resume
-    let transport_ok = MockMemoryCodexTransport::new(false);
-    let client_ok = CodexRpcClient::new(
-        CodexConfig::default(),
+    // 1) Successful session resume
+    let backend_ok = MockMemoryOpenCodeBackend::new(false);
+    let client_ok = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(StateStore::new(false)),
-        Some(transport_ok.clone()),
+        Some(backend_ok.clone()),
     );
     client_ok.start().await.unwrap();
 
@@ -305,24 +369,24 @@ async fn test_voice_thread_persistence_resume_fallback_and_reset() {
 
     let resumed = fsm_ok.ensure_voice_thread().await.unwrap();
     assert_eq!(resumed, "thr-saved-1");
-    assert!(transport_ok
+    assert!(backend_ok
         .sent_requests
         .lock()
         .await
         .iter()
-        .any(|(m, _)| m == "thread/resume"));
+        .any(|(m, _)| m == "session/get"));
 
     // Reset clears both memory and persisted file
     fsm_ok.reset_voice_thread().await;
     assert_eq!(load_voice_thread_id(&thread_file), None);
 
-    // 2) Failed thread/resume falls back to thread/start with Profile.md injected and saves new ID
+    // 2) Failed session resume falls back to create_session with Profile.md injected and saves new ID
     save_voice_thread_id(&thread_file, "thr-expired-99").unwrap();
-    let transport_fail = MockMemoryCodexTransport::new(true);
-    let client_fail = CodexRpcClient::new(
-        CodexConfig::default(),
+    let backend_fail = MockMemoryOpenCodeBackend::new(true);
+    let client_fail = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         Some(StateStore::new(false)),
-        Some(transport_fail.clone()),
+        Some(backend_fail.clone()),
     );
     client_fail.start().await.unwrap();
 
@@ -351,19 +415,19 @@ async fn test_voice_thread_persistence_resume_fallback_and_reset() {
         .await;
 
     let started = fsm_fail.ensure_voice_thread().await.unwrap();
-    assert_eq!(started, "thr-new-42");
+    assert_eq!(started, "ses-new-42");
     assert_eq!(
         load_voice_thread_id(&thread_file).as_deref(),
-        Some("thr-new-42")
+        Some("ses-new-42")
     );
 
-    let reqs = transport_fail.sent_requests.lock().await;
+    let reqs = backend_fail.sent_requests.lock().await;
     let start_params = reqs
         .iter()
-        .find(|(m, _)| m == "thread/start")
+        .find(|(m, _)| m == "session/create")
         .map(|(_, p)| p)
-        .expect("thread/start should be called on resume failure");
-    let instructions = start_params["developerInstructions"].as_str().unwrap();
+        .expect("session/create should be called on resume failure");
+    let instructions = start_params["system"].as_str().unwrap();
     assert!(instructions.contains("engram-memory-mcp"));
     assert!(instructions.contains("Хозяин предпочитает краткие ответы."));
 
@@ -372,7 +436,7 @@ async fn test_voice_thread_persistence_resume_fallback_and_reset() {
 }
 
 #[test]
-fn test_render_codex_config_toml_and_sync_obsidian_skill() {
+fn test_render_opencode_config_json_and_sync_obsidian_skill() {
     let tmp = TempDir::new().unwrap();
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -381,30 +445,41 @@ fn test_render_codex_config_toml_and_sync_obsidian_skill() {
         .unwrap()
         .to_path_buf();
 
-    let tpl_path = repo_root.join("core/config/codex_config.toml.template");
-    let out_toml = tmp.path().join("codex/config.toml");
+    let out_json = tmp.path().join("opencode/opencode.json");
     let mut env = HashMap::new();
     env.insert(
         "ENGRAM_CORE_INTERNAL_URL".to_string(),
         "http://127.0.0.1:18099".to_string(),
     );
 
-    assert!(render_codex_config_toml(&tpl_path, &out_toml, &env).unwrap());
-    let rendered = fs::read_to_string(&out_toml).unwrap();
-    assert!(rendered.contains("[mcp_servers.engram-memory-mcp]"));
-    assert!(rendered.contains("command = \"engram-memory-mcp\""));
-    assert!(rendered.contains("args = [\"--transport\", \"stdio\"]"));
-    assert!(rendered.contains("ENGRAM_CORE_INTERNAL_URL = \"http://127.0.0.1:18099\""));
-    assert!(!rendered.contains("obsidian-hybrid-search"));
+    let oc_cfg = OpenCodeConfig::default();
+    assert!(render_opencode_config_json(&oc_cfg, &out_json, &env).unwrap());
+    let rendered: Value =
+        serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
+    let mem_mcp = &rendered["mcp"]["servers"]["engram-memory"];
+    assert_eq!(
+        mem_mcp["command"],
+        json!(["engram-memory-mcp", "--transport", "stdio"])
+    );
+    assert_eq!(
+        mem_mcp["environment"]["ENGRAM_CORE_INTERNAL_URL"],
+        "http://127.0.0.1:18099"
+    );
+    assert!(rendered["mcp"]["servers"].get("obsidian-hybrid-search").is_none());
 
     let seed_dir = repo_root.join("core/skills");
     let skills_dir = tmp.path().join("skills");
     let user_home = tmp.path().join("user_home");
+    let opencode_home = tmp.path().join("opencode");
     seed_skills_dir(&[seed_dir.as_path()], &skills_dir).unwrap();
     ensure_skills_symlink(Some(&user_home), &skills_dir).unwrap();
+    sync_to_opencode_home(&opencode_home, &skills_dir).unwrap();
     assert!(skills_dir.join("engram-memory/SKILL.md").is_file());
     assert!(user_home
         .join(".agents/skills/engram-memory/SKILL.md")
+        .is_file());
+    assert!(opencode_home
+        .join("skills/engram-memory/SKILL.md")
         .is_file());
 }
 
@@ -641,9 +716,9 @@ async fn test_memory_http_endpoints_auth_demo_assets_and_traversal() {
     let admin_base = format!("http://127.0.0.1:{}", server.admin_bound_port());
     let client = reqwest::Client::new();
 
-    // 1. Static asset /assets/memory-graph.js returns 200 and JS Content-Type
+    // 1. Static asset /assets/app.js returns 200 and JS Content-Type
     let asset = client
-        .get(format!("{admin_base}/assets/memory-graph.js"))
+        .get(format!("{admin_base}/assets/app.js"))
         .send()
         .await
         .unwrap();
@@ -899,112 +974,47 @@ async fn test_background_gpt_consolidator_with_qdrant_wire_protocol_and_supersed
         let _ = axum::serve(q_listener, qdrant_app).await;
     });
 
-    // Mock Codex transport returning structured GPT consolidation JSON
-    #[derive(Clone)]
-    struct ConsolidatorMockTransport {
-        tx_in: mpsc::UnboundedSender<Option<Value>>,
-        rx_in: Arc<Mutex<Option<mpsc::UnboundedReceiver<Option<Value>>>>>,
-    }
-    #[async_trait]
-    impl CodexTransport for ConsolidatorMockTransport {
-        async fn start(&self) -> anyhow::Result<()> {
-            Ok(())
-        }
-        async fn send(&self, payload: Value) -> anyhow::Result<()> {
-            let Some(id) = payload.get("id").cloned() else {
-                return Ok(());
-            };
-            let method = payload.get("method").and_then(|v| v.as_str()).unwrap_or("");
-            match method {
-                "initialize" => {
-                    let _ = self.tx_in.send(Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })));
-                }
-                "account/read" => {
-                    let _ = self.tx_in.send(Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "authenticated": true, "planType": "plus" }
-                    })));
-                }
-                "thread/start" => {
-                    let _ = self.tx_in.send(Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "thread": { "id": "thr-mem-bg-1" } }
-                    })));
-                }
-                "turn/start" => {
-                    let _ = self.tx_in.send(Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "turn": { "id": "turn-mem-1" } }
-                    })));
-                    let gpt_json = json!({
-                        "skip": false,
-                        "episode": {
-                            "title": "Переход с латте на фильтр-кофе утром",
-                            "summary": "Владелец решил отказаться от молочного латте утром в пользу чистого фильтр-кофе.",
-                            "importance": 0.81,
-                            "tags": ["кофе", "утро"],
-                            "concepts": { "фильтр кофе": 0.95, "кофе": 0.9, "утро": 0.8 }
-                        },
-                        "topics": [
-                            {
-                                "id": "topic:utrennie-privychki",
-                                "title": "Утренние привычки и напитки",
-                                "summary": "Утренний режим, кофе и атмосфера",
-                                "importance": 0.9,
-                                "tags": ["утро", "привычки"],
-                                "concepts": { "утро": 0.95, "кофе": 0.9, "ритуал": 0.85 }
-                            }
-                        ],
-                        "facts": [
-                            {
-                                "id": "memory:drinks-filter-coffee",
-                                "title": "Пьёт фильтр-кофе вместо латте",
-                                "summary": "По утрам пьёт чёрный фильтр-кофе без молока",
-                                "importance": 0.88,
-                                "tags": ["кофе"],
-                                "concepts": { "фильтр": 0.95, "кофе": 0.9, "без молока": 0.85 },
-                                "supersedes": ["memory:old-latte"]
-                            }
-                        ],
-                        "superseded_ids": ["memory:old-latte"],
-                        "edges": [
-                            { "source": "episode", "target": "topic:utrennie-privychki", "weight": 0.94, "relation": "обсуждалась тема" },
-                            { "source": "memory:drinks-filter-coffee", "target": "topic:utrennie-privychki", "weight": 0.91, "relation": "новая привычка" }
-                        ]
-                    });
-                    let fenced = format!("```json\n{}\n```", serde_json::to_string_pretty(&gpt_json).unwrap());
-                    let _ = self.tx_in.send(Some(json!({
-                        "jsonrpc": "2.0",
-                        "method": "item/agentMessage/delta",
-                        "params": { "threadId": "thr-mem-bg-1", "turnId": "turn-mem-1", "delta": fenced }
-                    })));
-                    let _ = self.tx_in.send(Some(json!({
-                        "jsonrpc": "2.0",
-                        "method": "turn/completed",
-                        "params": { "threadId": "thr-mem-bg-1", "turnId": "turn-mem-1" }
-                    })));
-                }
-                _ => {
-                    let _ = self.tx_in.send(Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })));
-                }
+    // Mock OpenCode backend returning structured consolidation JSON
+    let gpt_json = json!({
+        "skip": false,
+        "episode": {
+            "title": "Переход с латте на фильтр-кофе утром",
+            "summary": "Владелец решил отказаться от молочного латте утром в пользу чистого фильтр-кофе.",
+            "importance": 0.81,
+            "tags": ["кофе", "утро"],
+            "concepts": { "фильтр кофе": 0.95, "кофе": 0.9, "утро": 0.8 }
+        },
+        "topics": [
+            {
+                "id": "topic:utrennie-privychki",
+                "title": "Утренние привычки и напитки",
+                "summary": "Утренний режим, кофе и атмосфера",
+                "importance": 0.9,
+                "tags": ["утро", "привычки"],
+                "concepts": { "утро": 0.95, "кофе": 0.9, "ритуал": 0.85 }
             }
-            Ok(())
-        }
-        async fn receive(&self) -> anyhow::Result<Option<Value>> {
-            let mut g = self.rx_in.lock().await;
-            let Some(rx) = g.as_mut() else {
-                return Ok(None);
-            };
-            Ok(rx.recv().await.flatten())
-        }
-        async fn close(&self) -> anyhow::Result<()> {
-            let _ = self.tx_in.send(None);
-            Ok(())
-        }
-    }
+        ],
+        "facts": [
+            {
+                "id": "memory:drinks-filter-coffee",
+                "title": "Пьёт фильтр-кофе вместо латте",
+                "summary": "По утрам пьёт чёрный фильтр-кофе без молока",
+                "importance": 0.88,
+                "tags": ["кофе"],
+                "concepts": { "фильтр": 0.95, "кофе": 0.9, "без молока": 0.85 },
+                "supersedes": ["memory:old-latte"]
+            }
+        ],
+        "superseded_ids": ["memory:old-latte"],
+        "edges": [
+            { "source": "episode", "target": "topic:utrennie-privychki", "weight": 0.94, "relation": "обсуждалась тема" },
+            { "source": "memory:drinks-filter-coffee", "target": "topic:utrennie-privychki", "weight": 0.91, "relation": "новая привычка" }
+        ]
+    });
+    let fenced = format!(
+        "```json\n{}\n```",
+        serde_json::to_string_pretty(&gpt_json).unwrap()
+    );
 
     let tmp = TempDir::new().unwrap();
     let mem_cfg = MemoryConfig {
@@ -1034,15 +1044,17 @@ async fn test_background_gpt_consolidator_with_qdrant_wire_protocol_and_supersed
         })
         .await;
 
-    let (tx_in, rx_in) = mpsc::unbounded_channel();
-    let transport = Arc::new(ConsolidatorMockTransport {
-        tx_in,
-        rx_in: Arc::new(Mutex::new(Some(rx_in))),
-    });
-    let codex = CodexRpcClient::new(CodexConfig::default(), None, Some(transport));
-    codex.start().await.unwrap();
+    let mock_backend = InMemoryMockOpenCodeBackend::new(true);
+    mock_backend.set_next_reply(fenced).await;
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        None,
+        Some(Arc::clone(&mock_backend) as Arc<dyn OpenCodeBackend>),
+    );
+    opencode.start().await.unwrap();
 
-    let consolidator = MemoryConsolidator::new(Arc::clone(&store), Arc::clone(&codex), 30.0, 8).await;
+    let consolidator =
+        MemoryConsolidator::new(Arc::clone(&store), Arc::clone(&opencode), 30.0, 8).await;
     consolidator.enqueue_turn(HistoryTurnEntry::now(
         "Я больше не пью латте по утрам, перешёл на чистый фильтр-кофе.",
         vec![],
@@ -1071,7 +1083,7 @@ async fn test_background_gpt_consolidator_with_qdrant_wire_protocol_and_supersed
     assert!(graph.nodes.iter().all(|n| n.group != "history"));
     assert_eq!(qstate.points.lock().await.len(), 4);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[cfg(unix)]
@@ -1139,19 +1151,19 @@ async fn test_voice_thread_auto_rotates_expired_persisted_thread_on_ensure() {
     let old_rec = VoiceThreadRecord::new("thr-stale-48h", old_created);
     save_voice_thread_record(&thread_file, &old_rec).unwrap();
 
-    let transport = MockMemoryCodexTransport::new(false);
-    let codex = CodexRpcClient::new(
-        CodexConfig::default(),
+    let backend = MockMemoryOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
         None,
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.expect("start codex");
+    opencode.start().await.expect("start opencode");
 
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         StateStore::new(false),
         Arc::new(MockMlClient::from_voice_config(&VoiceConfig::default())),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::new(NoopStation),
         Arc::new(NoopPublisher),
         None,
@@ -1169,10 +1181,10 @@ async fn test_voice_thread_auto_rotates_expired_persisted_thread_on_ensure() {
         .await;
 
     let tid = fsm.ensure_voice_thread().await.expect("ensure_voice_thread");
-    assert_eq!(tid, "thr-new-42");
+    assert_eq!(tid, "ses-new-42");
 
-    // Must NOT have called thread/resume for the expired thread.
-    let methods: Vec<String> = transport
+    // Must NOT have called session/get for the expired session.
+    let methods: Vec<String> = backend
         .sent_requests
         .lock()
         .await
@@ -1180,16 +1192,16 @@ async fn test_voice_thread_auto_rotates_expired_persisted_thread_on_ensure() {
         .map(|(m, _)| m.clone())
         .collect();
     assert!(
-        !methods.iter().any(|m| m == "thread/resume"),
-        "expired persisted thread should rotate instead of resuming: {methods:?}"
+        !methods.iter().any(|m| m == "session/get"),
+        "expired persisted session should rotate instead of resuming: {methods:?}"
     );
-    assert!(methods.iter().any(|m| m == "thread/start"));
+    assert!(methods.iter().any(|m| m == "session/create"));
 
     let persisted = load_voice_thread_record(&thread_file).expect("new persisted record");
-    assert_eq!(persisted.thread_id, "thr-new-42");
+    assert_eq!(persisted.thread_id, "ses-new-42");
     assert_eq!(persisted.turn_count, 0);
 
-    codex.stop().await;
+    opencode.stop().await;
 }
 
 #[tokio::test]
@@ -1199,28 +1211,28 @@ async fn test_voice_thread_auto_compacts_on_token_threshold_and_falls_back_to_ro
     bootstrap_obsidian_vault(&vault, None).unwrap();
     let thread_file = dir.path().join("voice_thread.json");
 
-    let transport = MockMemoryCodexTransport::new(false);
-    let codex_cfg = CodexConfig {
+    let backend = MockMemoryOpenCodeBackend::new(false);
+    let oc_cfg = OpenCodeConfig {
         voice_thread_compact_tokens: 50_000,
         voice_thread_compact_turns: 20,
         voice_thread_rotate_max_tokens: 120_000,
         voice_thread_rotate_max_turns: 60,
         voice_thread_rotate_max_age_hours: 24,
         voice_thread_maintenance_idle_sec: 60.0,
-        ..CodexConfig::default()
+        ..OpenCodeConfig::default()
     };
-    let codex = CodexRpcClient::new(
-        codex_cfg,
+    let opencode = OpenCodeClient::new(
+        oc_cfg,
         None,
-        Some(Arc::clone(&transport) as Arc<dyn CodexTransport>),
+        Some(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>),
     );
-    codex.start().await.expect("start codex");
+    opencode.start().await.expect("start opencode");
 
     let fsm = DialogueFsm::new(
         DialogueConfig::default(),
         StateStore::new(false),
         Arc::new(MockMlClient::from_voice_config(&VoiceConfig::default())),
-        Arc::clone(&codex),
+        Arc::clone(&opencode),
         Arc::new(NoopStation),
         Arc::new(NoopPublisher),
         None,
@@ -1238,24 +1250,31 @@ async fn test_voice_thread_auto_compacts_on_token_threshold_and_falls_back_to_ro
         .await;
 
     let tid1 = fsm.ensure_voice_thread().await.expect("initial thread");
-    assert_eq!(tid1, "thr-new-42");
+    assert_eq!(tid1, "ses-new-42");
 
     // Simulate a background/delegated turn completing with 68k context tokens.
-    let _ = transport.tx_in.send(Some(json!({
-        "method": "thread/tokenUsage/updated",
-        "params": {
-            "threadId": tid1,
-            "turnId": "turn-1",
-            "tokenUsage": {
-                "last": { "inputTokens": 68000, "cachedInputTokens": 50000, "outputTokens": 200, "totalTokens": 68200 },
-                "total": { "inputTokens": 68000, "cachedInputTokens": 50000, "outputTokens": 200, "totalTokens": 68200 }
+    backend.emit_event(
+        "message.updated",
+        json!({
+            "type": "message.updated",
+            "properties": {
+                "sessionID": tid1,
+                "info": {
+                    "id": "turn-1",
+                    "sessionID": tid1,
+                    "role": "assistant",
+                    "tokens": { "input": 68000, "output": 200, "total": 68200, "cache": { "read": 50000 } }
+                }
             }
-        }
-    })));
-    let _ = transport.tx_in.send(Some(json!({
-        "method": "turn/completed",
-        "params": { "threadId": tid1, "turnId": "turn-1" }
-    })));
+        }),
+    );
+    backend.emit_event(
+        "session.idle",
+        json!({
+            "type": "session.idle",
+            "properties": { "sessionID": tid1 }
+        }),
+    );
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     let rec_before = fsm.voice_thread_record().await.expect("record");
@@ -1263,27 +1282,32 @@ async fn test_voice_thread_auto_compacts_on_token_threshold_and_falls_back_to_ro
     assert_eq!(rec_before.turns_since_compact, 1);
     assert_eq!(rec_before.last_input_tokens, 68_000);
 
-    // Run maintenance -> should issue thread/compact/start.
+    // Run maintenance -> should issue compact_session.
     let action = fsm.run_voice_thread_maintenance_now().await;
     assert!(matches!(action, VoiceThreadAction::Compact(_)));
 
-    // Simulate server emitting contextCompaction + thread/compacted + turn/completed for the compact turn.
-    let _ = transport.tx_in.send(Some(json!({
-        "method": "item/completed",
-        "params": {
-            "threadId": tid1,
-            "turnId": "turn-compact-1",
-            "item": { "id": "cc-1", "type": "contextCompaction" }
-        }
-    })));
-    let _ = transport.tx_in.send(Some(json!({
-        "method": "thread/compacted",
-        "params": { "threadId": tid1, "turnId": "turn-compact-1" }
-    })));
-    let _ = transport.tx_in.send(Some(json!({
-        "method": "turn/completed",
-        "params": { "threadId": tid1, "turnId": "turn-compact-1" }
-    })));
+    // Simulate server emitting duplicate session.compacted + session.idle for the compact cycle.
+    backend.emit_event(
+        "session.compacted",
+        json!({
+            "type": "session.compacted",
+            "properties": { "sessionID": tid1 }
+        }),
+    );
+    backend.emit_event(
+        "session.compacted",
+        json!({
+            "type": "session.compacted",
+            "properties": { "sessionID": tid1 }
+        }),
+    );
+    backend.emit_event(
+        "session.idle",
+        json!({
+            "type": "session.idle",
+            "properties": { "sessionID": tid1 }
+        }),
+    );
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     let rec_after = fsm.voice_thread_record().await.expect("record after compact");
@@ -1293,38 +1317,45 @@ async fn test_voice_thread_auto_compacts_on_token_threshold_and_falls_back_to_ro
     assert_eq!(rec_after.turns_since_compact, 0);
     assert_eq!(rec_after.last_input_tokens, 0);
 
-    // Now force compact RPC failure and push a fresh thread over compact_tokens -> must fall back to Rotate!
-    transport
+    // Now force compact failure and push a fresh session over compact_tokens -> must fall back to Rotate!
+    backend
         .fail_compact
         .store(true, std::sync::atomic::Ordering::SeqCst);
     fsm.reset_voice_thread().await;
     let tid2 = fsm.ensure_voice_thread().await.expect("second thread");
-    assert_eq!(tid2, "thr-new-43");
+    assert_eq!(tid2, "ses-new-43");
 
-    let _ = transport.tx_in.send(Some(json!({
-        "method": "thread/tokenUsage/updated",
-        "params": {
-            "threadId": tid2,
-            "turnId": "turn-2",
-            "tokenUsage": {
-                "last": { "inputTokens": 75000, "cachedInputTokens": 60000, "outputTokens": 100, "totalTokens": 75100 },
-                "total": { "inputTokens": 75000, "cachedInputTokens": 60000, "outputTokens": 100, "totalTokens": 75100 }
+    backend.emit_event(
+        "message.updated",
+        json!({
+            "type": "message.updated",
+            "properties": {
+                "sessionID": tid2,
+                "info": {
+                    "id": "turn-2",
+                    "sessionID": tid2,
+                    "role": "assistant",
+                    "tokens": { "input": 75000, "output": 100, "total": 75100, "cache": { "read": 60000 } }
+                }
             }
-        }
-    })));
-    let _ = transport.tx_in.send(Some(json!({
-        "method": "turn/completed",
-        "params": { "threadId": tid2, "turnId": "turn-2" }
-    })));
+        }),
+    );
+    backend.emit_event(
+        "session.idle",
+        json!({
+            "type": "session.idle",
+            "properties": { "sessionID": tid2 }
+        }),
+    );
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     let fallback_action = fsm.run_voice_thread_maintenance_now().await;
     assert!(
         matches!(fallback_action, VoiceThreadAction::Rotate(_)),
-        "failed compact RPC should fall back to rotating thread: {fallback_action:?}"
+        "failed compact should fall back to rotating thread: {fallback_action:?}"
     );
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_ne!(fsm.voice_thread_id().await.as_deref(), Some(tid2.as_str()));
 
-    codex.stop().await;
+    opencode.stop().await;
 }

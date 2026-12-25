@@ -9,7 +9,7 @@ use engram_core::cast::{
     validate_rfc1918_ipv4, BindCastDeviceInput, CastAudioOutput, CastStore, UnifiedStreamSettings,
 };
 use engram_core::config::{AppConfig, SecretString};
-use engram_core::skills::{ensure_skills_symlink, seed_skills_dir};
+use engram_core::skills::{ensure_skills_symlink, seed_skills_dir, sync_to_opencode_home};
 use engram_core::http_server::EngramHttpServer;
 use engram_core::state::StateStore;
 use serde_json::{json, Value};
@@ -304,7 +304,7 @@ async fn cast_http_endpoints_and_token_gated_public_proxy() {
 }
 
 #[test]
-fn browser_cast_skill_syncs_to_codex_home_and_user_homes() {
+fn browser_cast_skill_syncs_to_opencode_home_and_user_homes() {
     let dir = tempdir().unwrap();
     let tpl_root = dir.path().join("tpl");
     let tpl_dir = tpl_root.join("browser-cast");
@@ -314,11 +314,14 @@ fn browser_cast_skill_syncs_to_codex_home_and_user_homes() {
 
     let skills_dir = dir.path().join("skills");
     let home_dir = dir.path().join("home");
+    let opencode_home = dir.path().join("opencode");
     let report = seed_skills_dir(&[tpl_root.as_path()], &skills_dir).unwrap();
     assert!(report.seeded_files.iter().any(|f| f == "browser-cast/SKILL.md"));
     ensure_skills_symlink(Some(&home_dir), &skills_dir).unwrap();
+    sync_to_opencode_home(&opencode_home, &skills_dir).unwrap();
     assert!(skills_dir.join("browser-cast/SKILL.md").is_file());
     assert!(home_dir.join(".agents/skills/browser-cast/SKILL.md").is_file());
+    assert!(opencode_home.join("skills/browser-cast/SKILL.md").is_file());
 }
 
 #[test]

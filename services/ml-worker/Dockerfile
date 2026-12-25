@@ -10,7 +10,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     ML_WORKER_HOST=0.0.0.0 \
     ML_WORKER_PORT=8093 \
     ENGRAM_MODELS_DIR=/var/lib/engram/models \
-    HF_HOME=/var/lib/engram/models/hf
+    HF_HOME=/var/lib/engram/models/hf \
+    SUPERTONIC_CACHE_DIR=/var/lib/engram/models/supertonic3
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -22,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN groupadd --gid 1000 engram \
     && useradd --uid 1000 --gid engram --create-home --shell /bin/bash engram \
-    && mkdir -p /app /var/lib/engram/models /var/lib/engram/models/hf \
+    && mkdir -p /app /var/lib/engram/models /var/lib/engram/models/hf /var/lib/engram/models/supertonic3 \
     && chown -R engram:engram /app /var/lib/engram
 
 WORKDIR /app

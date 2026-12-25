@@ -305,10 +305,10 @@ export function CredentialsView({
                     <span className="font-semibold text-[var(--text-1)]">{checkResult.host}</span> →{" "}
                     <span className="font-semibold text-[var(--text-1)]">{checkResult.matched_domain}</span>:{" "}
                     {(checkResult.entries || []).map((x) => x.login).join(", ")}
-                    {(checkResult.entries || []).length > 1 && " (Codex спросит, какой логин использовать)"}
+                    {(checkResult.entries || []).length > 1 && " (OpenCode спросит, какой логин использовать)"}
                   </>
                 ) : (
-                  <>Для {checkResult.host} записей нет — Codex попросит войти вручную через noVNC.</>
+                  <>Для {checkResult.host} записей нет — OpenCode попросит войти вручную через noVNC.</>
                 )}
               </div>
             )}
@@ -330,7 +330,7 @@ export function CredentialsView({
               disabled={isDemoActive}
             />
             <Button type="submit" variant="secondary" size="s" icon="search" disabled={isDemoActive || !checkUrl.trim()}>
-              Какие креды подставит Codex
+              Какие креды подставит OpenCode
             </Button>
           </form>
           {checkError && <div className="pt-2 text-xs text-[var(--text-3)]">{checkError}</div>}
@@ -341,10 +341,10 @@ export function CredentialsView({
                   <span className="font-semibold text-[var(--text-1)]">{checkResult.host}</span> → запись{" "}
                   <span className="font-semibold text-[var(--text-1)]">{checkResult.matched_domain}</span>:{" "}
                   {(checkResult.entries || []).map((x) => x.login).join(", ")}
-                  {(checkResult.entries || []).length > 1 && " (Codex спросит, какой логин использовать)"}
+                  {(checkResult.entries || []).length > 1 && " (OpenCode спросит, какой логин использовать)"}
                 </>
               ) : (
-                <>Для {checkResult.host} подходящих записей нет — Codex попросит войти вручную через noVNC.</>
+                <>Для {checkResult.host} подходящих записей нет — OpenCode попросит войти вручную через noVNC.</>
               )}
             </div>
           )}
@@ -353,7 +353,7 @@ export function CredentialsView({
         <Card label="КАК ЭТО РАБОТАЕТ" variant="inset">
           <ul className="list-disc space-y-1 pl-4 text-xs text-[var(--text-3)]">
             <li>Домен покрывает все поддомены; выбирается самая точная запись (iam.example.com важнее example.com).</li>
-            <li>Codex видит только домен, логин и комментарий. Пароль вводит в поле сам браузерный мост и сразу отправляет форму.</li>
+            <li>OpenCode видит только домен, логин и комментарий. Пароль вводит в поле сам браузерный мост и сразу отправляет форму.</li>
             <li>Пароль вводится только на совпадающем домене и только в поле типа «пароль».</li>
             <li>Сохранённые пароли не показываются нигде — даже здесь. Чтобы заменить пароль, введите новый.</li>
           </ul>

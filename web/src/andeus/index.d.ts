@@ -75,7 +75,16 @@ export const Tabs: React.FC<{
 }>;
 
 export const Segmented: React.FC<{
-  options: Array<{ value: string; label: React.ReactNode; disabled?: boolean } | string>;
+  options: Array<
+    | {
+        value: string;
+        label: React.ReactNode;
+        disabled?: boolean;
+        title?: string;
+        tooltip?: React.ReactNode;
+      }
+    | string
+  >;
   value?: string;
   defaultValue?: string;
   onChange?: (val: string) => void;
@@ -109,7 +118,11 @@ export const Slider: React.FC<{
   style?: React.CSSProperties;
 }>;
 
-export const Input: React.FC<{
+export interface InputProps
+  extends Omit<
+    React.InputHTMLAttributes<HTMLInputElement>,
+    "size" | "onChange" | "value" | "defaultValue"
+  > {
   label?: React.ReactNode;
   hint?: React.ReactNode;
   error?: React.ReactNode;
@@ -118,14 +131,13 @@ export const Input: React.FC<{
   size?: "s" | "m" | "l";
   value?: string;
   defaultValue?: string;
-  placeholder?: string;
-  type?: string;
-  disabled?: boolean;
-  required?: boolean;
-  autoComplete?: string;
+  numeric?: boolean;
   onChange?: (val: string) => void;
   style?: React.CSSProperties;
-}>;
+  inputStyle?: React.CSSProperties;
+}
+
+export const Input: React.FC<InputProps>;
 
 export const Select: React.FC<{
   label?: React.ReactNode;

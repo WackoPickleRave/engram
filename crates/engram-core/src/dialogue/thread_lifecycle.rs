@@ -1,16 +1,16 @@
 use std::fmt;
 
-use crate::config::CodexConfig;
+use crate::config::OpenCodeConfig;
 use crate::memory::VoiceThreadRecord;
 
-/// Minimum cooldown between consecutive `thread/compact/start` calls on the same thread.
+/// Minimum cooldown between consecutive compaction calls on the same voice session.
 pub const VOICE_THREAD_COMPACT_COOLDOWN_SEC: i64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceThreadPolicy {
-    /// Soft token threshold for `thread/compact/start` (0 = disabled).
+    /// Soft token threshold for session compaction (0 = disabled).
     pub compact_tokens: u64,
-    /// Soft turn threshold since last compaction for `thread/compact/start` (0 = disabled).
+    /// Soft turn threshold since last compaction (0 = disabled).
     pub compact_turns: u32,
     /// Hard token ceiling that triggers full rotation to a fresh thread (0 = disabled).
     pub rotate_max_tokens: u64,
@@ -23,7 +23,7 @@ pub struct VoiceThreadPolicy {
 }
 
 impl VoiceThreadPolicy {
-    pub fn from_codex_config(cfg: &CodexConfig) -> Self {
+    pub fn from_opencode_config(cfg: &OpenCodeConfig) -> Self {
         Self {
             compact_tokens: cfg.voice_thread_compact_tokens,
             compact_turns: cfg.voice_thread_compact_turns,

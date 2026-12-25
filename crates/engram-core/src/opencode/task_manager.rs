@@ -7,8 +7,10 @@ use tokio::task::JoinHandle;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::codex::rpc_client::{describe_started_item, CodexRpcClient};
 use crate::dialogue::fsm::ResponseAudioTarget;
+use crate::opencode::client::{
+    describe_started_item, OpenCodeClient, PromptDelivery, PromptOptions,
+};
 use crate::state::{
     complete_thinking_step, iso_utc, tail_utf8_bytes, truncate_utf8_bytes, unix_ms_now,
     BackgroundTaskRecord, StateStore, TaskEventRef, ThinkingStep, ThinkingStepKind,
@@ -30,7 +32,7 @@ struct WorkerRuntime {
     prompt: String,
     cwd: Option<String>,
     audio_target: ResponseAudioTarget,
-    thread_id: Option<String>,
+    session_id: Option<String>,
     turn_id: Option<String>,
     status: String,
     output_chunks: Vec<String>,
@@ -48,30 +50,30 @@ struct WorkerRuntime {
 
 struct TaskManagerInner {
     workers: HashMap<String, WorkerRuntime>,
-    thread_to_task: HashMap<String, String>,
+    session_to_task: HashMap<String, String>,
     spawn_tasks: HashMap<String, JoinHandle<()>>,
     on_notify: Option<NotifyCallback>,
     on_notify_targeted: Option<TargetedNotifyCallback>,
 }
 
 pub struct BackgroundTaskManager {
-    codex: Arc<CodexRpcClient>,
+    opencode: Arc<OpenCodeClient>,
     state: StateStore,
     inner: Arc<Mutex<TaskManagerInner>>,
 }
 
 impl BackgroundTaskManager {
     pub async fn new(
-        codex: Arc<CodexRpcClient>,
+        opencode: Arc<OpenCodeClient>,
         state: StateStore,
         on_notify: Option<NotifyCallback>,
     ) -> Arc<Self> {
         let mgr = Arc::new(Self {
-            codex: Arc::clone(&codex),
+            opencode: Arc::clone(&opencode),
             state,
             inner: Arc::new(Mutex::new(TaskManagerInner {
                 workers: HashMap::new(),
-                thread_to_task: HashMap::new(),
+                session_to_task: HashMap::new(),
                 spawn_tasks: HashMap::new(),
                 on_notify,
                 on_notify_targeted: None,
@@ -79,91 +81,91 @@ impl BackgroundTaskManager {
         });
 
         let m1 = Arc::clone(&mgr);
-        codex
-            .on_agent_delta(Arc::new(move |tid, _turn_id, delta| {
+        opencode
+            .on_agent_delta(Arc::new(move |sid, _turn_id, delta| {
                 let m = Arc::clone(&m1);
                 Box::pin(async move {
-                    m.on_delta(&tid, &delta).await;
+                    m.on_delta(&sid, &delta).await;
                 })
             }))
             .await;
 
         let m2 = Arc::clone(&mgr);
-        codex
-            .on_tool_progress(Arc::new(move |tid, _turn_id, label| {
+        opencode
+            .on_tool_progress(Arc::new(move |sid, _turn_id, label| {
                 let m = Arc::clone(&m2);
                 Box::pin(async move {
-                    m.on_tool_progress(&tid, &label).await;
+                    m.on_tool_progress(&sid, &label).await;
                 })
             }))
             .await;
 
         let m3 = Arc::clone(&mgr);
-        codex
-            .on_turn_completed(Arc::new(move |tid, _turn_id, params| {
+        opencode
+            .on_turn_completed(Arc::new(move |sid, _turn_id, params| {
                 let m = Arc::clone(&m3);
                 Box::pin(async move {
-                    m.on_turn_completed(&tid, &params).await;
+                    m.on_turn_completed(&sid, &params).await;
                 })
             }))
             .await;
 
         let m4 = Arc::clone(&mgr);
-        codex
+        opencode
             .on_disconnected(Arc::new(move |reason| {
                 let m = Arc::clone(&m4);
                 Box::pin(async move {
-                    m.on_codex_disconnected(&reason).await;
+                    m.on_opencode_disconnected(&reason).await;
                 })
             }))
             .await;
 
         let m5 = Arc::clone(&mgr);
-        codex
-            .on_item_started(Arc::new(move |tid, _turn_id, item| {
+        opencode
+            .on_item_started(Arc::new(move |sid, _turn_id, item| {
                 let m = Arc::clone(&m5);
                 Box::pin(async move {
-                    m.on_item_started(&tid, &item).await;
+                    m.on_item_started(&sid, &item).await;
                 })
             }))
             .await;
 
         let m6 = Arc::clone(&mgr);
-        codex
-            .on_reasoning_delta(Arc::new(move |tid, _turn_id, delta| {
+        opencode
+            .on_reasoning_delta(Arc::new(move |sid, _turn_id, delta| {
                 let m = Arc::clone(&m6);
                 Box::pin(async move {
-                    m.on_reasoning_delta(&tid, &delta).await;
+                    m.on_reasoning_delta(&sid, &delta).await;
                 })
             }))
             .await;
 
         let m7 = Arc::clone(&mgr);
-        codex
-            .on_reasoning_completed(Arc::new(move |tid, _turn_id, summary| {
+        opencode
+            .on_reasoning_completed(Arc::new(move |sid, _turn_id, summary| {
                 let m = Arc::clone(&m7);
                 Box::pin(async move {
-                    m.on_reasoning_completed(&tid, &summary).await;
+                    m.on_reasoning_completed(&sid, &summary).await;
                 })
             }))
             .await;
 
         let m8 = Arc::clone(&mgr);
-        codex
-            .on_tool_completed(Arc::new(move |tid, _turn_id, name, summary| {
+        opencode
+            .on_tool_completed(Arc::new(move |sid, _turn_id, name, summary| {
                 let m = Arc::clone(&m8);
                 Box::pin(async move {
-                    m.on_tool_completed(&tid, &name, &summary).await;
+                    m.on_tool_completed(&sid, &name, &summary).await;
                 })
             }))
             .await;
 
         let m9 = Arc::clone(&mgr);
-        codex
-            .on_command_output_delta(Arc::new(move |tid, _turn_id, delta| {
+        opencode
+            .on_command_output_delta(Arc::new(move |sid, _turn_id, delta| {
                 let m = Arc::clone(&m9);
                 Box::pin(async move {
-                    m.on_command_output_delta(&tid, &delta).await;
+                    m.on_command_output_delta(&sid, &delta).await;
                 })
             }))
             .await;
@@ -226,7 +228,7 @@ impl BackgroundTaskManager {
             label,
             TaskEventRef {
                 task_id: task_id.to_string(),
-                source: "codex_task".to_string(),
+                source: "opencode_task".to_string(),
                 title: title.to_string(),
                 status: status.to_string(),
                 summary: clean_summary,
@@ -287,7 +289,7 @@ impl BackgroundTaskManager {
             prompt: prompt.to_string(),
             cwd,
             audio_target,
-            thread_id: None,
+            session_id: None,
             turn_id: None,
             status: "running".to_string(),
             output_chunks: Vec::new(),
@@ -326,29 +328,21 @@ impl BackgroundTaskManager {
     }
 
     async fn launch_worker(&self, task_id: &str) {
-        let (prompt, cwd) = {
+        let (title, prompt, cwd) = {
             let g = self.inner.lock().await;
             let Some(w) = g.workers.get(task_id) else {
                 return;
             };
-            (w.prompt.clone(), w.cwd.clone())
+            (w.title.clone(), w.prompt.clone(), w.cwd.clone())
         };
 
-        let codex_cfg = self.codex.config();
-        let working_model = (!codex_cfg.working_model.trim().is_empty())
-            .then_some(codex_cfg.working_model.as_str());
-        let thread_res = self
-            .codex
-            .start_thread_with_options(
-                WORKER_INSTRUCTIONS,
-                cwd.as_deref(),
-                working_model,
-                None,
-            )
+        let session_res = self
+            .opencode
+            .create_session(WORKER_INSTRUCTIONS, cwd.as_deref(), Some(&title))
             .await;
 
-        let thread_id = match thread_res {
-            Ok(tid) => tid,
+        let session_id = match session_res {
+            Ok(sid) => sid,
             Err(err) => {
                 self.mark_launch_failed(task_id, &err.to_string()).await;
                 return;
@@ -364,18 +358,20 @@ impl BackgroundTaskManager {
                 g.spawn_tasks.remove(task_id);
                 return;
             }
-            w.thread_id = Some(thread_id.clone());
+            w.session_id = Some(session_id.clone());
             w.progress = "Выполняется в фоне".to_string();
             self.sync_store(w);
-            g.thread_to_task
-                .insert(thread_id.clone(), task_id.to_string());
+            g.session_to_task
+                .insert(session_id.clone(), task_id.to_string());
         }
 
-        match self
-            .codex
-            .start_turn_with_options(&thread_id, &prompt, None, working_model, None)
-            .await
-        {
+        let opts = PromptOptions {
+            delivery: PromptDelivery::Queue,
+            model: Some(self.opencode.config().full_working_model_id()),
+            system: Some(WORKER_INSTRUCTIONS.to_string()),
+            ..Default::default()
+        };
+        match self.opencode.send_prompt(&session_id, &prompt, opts).await {
             Ok(turn_id) => {
                 let mut g = self.inner.lock().await;
                 if let Some(w) = g.workers.get_mut(task_id) {
@@ -411,7 +407,12 @@ impl BackgroundTaskManager {
                 w.audio_target,
             )
         };
-        self.emit_task_transcript(&notify_args.0, &notify_args.1, "failed", Some(&notify_args.2));
+        self.emit_task_transcript(
+            &notify_args.0,
+            &notify_args.1,
+            "failed",
+            Some(&notify_args.2),
+        );
         self.emit_notification(
             &notify_args.0,
             &notify_args.1,
@@ -457,7 +458,7 @@ impl BackgroundTaskManager {
     }
 
     pub async fn steer(&self, task_id: &str, instruction: &str) -> Value {
-        let (thread_id, turn_id) = {
+        let session_id = {
             let g = self.inner.lock().await;
             let Some(w) = g.workers.get(task_id) else {
                 return json!({ "ok": false, "error": "task_not_found", "task_id": task_id });
@@ -469,21 +470,17 @@ impl BackgroundTaskManager {
                     "task_id": task_id,
                 });
             }
-            let Some(tid) = w.thread_id.clone() else {
+            let Some(sid) = w.session_id.clone() else {
                 return json!({
                     "ok": false,
-                    "error": "Task thread is still initializing",
+                    "error": "Task session is still initializing",
                     "task_id": task_id,
                 });
             };
-            (tid, w.turn_id.clone())
+            sid
         };
 
-        if let Err(err) = self
-            .codex
-            .steer_turn(&thread_id, instruction, turn_id.as_deref())
-            .await
-        {
+        if let Err(err) = self.opencode.steer_session(&session_id, instruction).await {
             return json!({ "ok": false, "error": err.to_string(), "task_id": task_id });
         }
 
@@ -499,7 +496,7 @@ impl BackgroundTaskManager {
     }
 
     pub async fn cancel(&self, task_id: &str) -> Value {
-        let (thread_id, turn_id, title, summary, audio_target) = {
+        let (session_id, title, summary, audio_target) = {
             let mut g = self.inner.lock().await;
             let Some(w) = g.workers.get_mut(task_id) else {
                 return json!({ "ok": false, "error": "task_not_found", "task_id": task_id });
@@ -519,8 +516,7 @@ impl BackgroundTaskManager {
             w.summary = "Задача отменена пользователем.".to_string();
             self.sync_store(w);
             let out = (
-                w.thread_id.clone(),
-                w.turn_id.clone(),
+                w.session_id.clone(),
                 w.title.clone(),
                 w.summary.clone(),
                 w.audio_target,
@@ -531,10 +527,10 @@ impl BackgroundTaskManager {
             out
         };
 
-        if let Some(tid) = thread_id {
-            if self.codex.is_connected() {
-                if let Err(err) = self.codex.interrupt_turn(&tid, turn_id.as_deref()).await {
-                    warn!("Failed to interrupt worker thread {tid}: {err}");
+        if let Some(sid) = session_id {
+            if self.opencode.is_connected() {
+                if let Err(err) = self.opencode.interrupt_session(&sid).await {
+                    warn!("Failed to interrupt worker session {sid}: {err}");
                 }
             }
         }
@@ -547,13 +543,13 @@ impl BackgroundTaskManager {
 
     pub async fn mark_waiting_approval(
         &self,
-        thread_id: &str,
+        session_id: &str,
         action: &str,
         approval_id: Option<&str>,
     ) -> bool {
         let notify_info = {
             let mut g = self.inner.lock().await;
-            let Some(task_id) = g.thread_to_task.get(thread_id).cloned() else {
+            let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
                 return false;
             };
             let Some(w) = g.workers.get_mut(&task_id) else {
@@ -594,9 +590,9 @@ impl BackgroundTaskManager {
         true
     }
 
-    pub async fn mark_approval_resolved(&self, thread_id: &str, approved: bool) {
+    pub async fn mark_approval_resolved(&self, session_id: &str, approved: bool) {
         let mut g = self.inner.lock().await;
-        let Some(task_id) = g.thread_to_task.get(thread_id).cloned() else {
+        let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
             return;
         };
         let Some(w) = g.workers.get_mut(&task_id) else {
@@ -631,12 +627,12 @@ impl BackgroundTaskManager {
         self.sync_store(w);
     }
 
-    async fn on_item_started(&self, thread_id: &str, item: &Value) {
+    async fn on_item_started(&self, session_id: &str, item: &Value) {
         let Some(info) = describe_started_item(item) else {
             return;
         };
         let mut g = self.inner.lock().await;
-        let Some(task_id) = g.thread_to_task.get(thread_id).cloned() else {
+        let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
             return;
         };
         let Some(w) = g.workers.get_mut(&task_id) else {
@@ -674,12 +670,12 @@ impl BackgroundTaskManager {
         self.sync_store(w);
     }
 
-    async fn on_reasoning_delta(&self, thread_id: &str, delta: &str) {
+    async fn on_reasoning_delta(&self, session_id: &str, delta: &str) {
         if delta.is_empty() {
             return;
         }
         let mut g = self.inner.lock().await;
-        let Some(task_id) = g.thread_to_task.get(thread_id).cloned() else {
+        let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
             return;
         };
         let Some(w) = g.workers.get_mut(&task_id) else {
@@ -695,9 +691,9 @@ impl BackgroundTaskManager {
         self.sync_store(w);
     }
 
-    async fn on_reasoning_completed(&self, thread_id: &str, summary: &str) {
+    async fn on_reasoning_completed(&self, session_id: &str, summary: &str) {
         let mut g = self.inner.lock().await;
-        let Some(task_id) = g.thread_to_task.get(thread_id).cloned() else {
+        let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
             return;
         };
         let Some(w) = g.workers.get_mut(&task_id) else {
@@ -723,9 +719,9 @@ impl BackgroundTaskManager {
         self.sync_store(w);
     }
 
-    async fn on_tool_completed(&self, thread_id: &str, name: &str, summary: &str) {
+    async fn on_tool_completed(&self, session_id: &str, name: &str, summary: &str) {
         let mut g = self.inner.lock().await;
-        let Some(task_id) = g.thread_to_task.get(thread_id).cloned() else {
+        let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
             return;
         };
         let Some(w) = g.workers.get_mut(&task_id) else {
@@ -739,12 +735,12 @@ impl BackgroundTaskManager {
         self.sync_store(w);
     }
 
-    async fn on_command_output_delta(&self, thread_id: &str, delta: &str) {
+    async fn on_command_output_delta(&self, session_id: &str, delta: &str) {
         if delta.is_empty() {
             return;
         }
         let mut g = self.inner.lock().await;
-        let Some(task_id) = g.thread_to_task.get(thread_id).cloned() else {
+        let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
             return;
         };
         let Some(w) = g.workers.get_mut(&task_id) else {
@@ -757,9 +753,9 @@ impl BackgroundTaskManager {
         self.sync_store(w);
     }
 
-    async fn on_delta(&self, thread_id: &str, delta: &str) {
+    async fn on_delta(&self, session_id: &str, delta: &str) {
         let mut g = self.inner.lock().await;
-        let Some(task_id) = g.thread_to_task.get(thread_id).cloned() else {
+        let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
             return;
         };
         let Some(w) = g.workers.get_mut(&task_id) else {
@@ -775,9 +771,9 @@ impl BackgroundTaskManager {
         self.sync_store(w);
     }
 
-    async fn on_tool_progress(&self, thread_id: &str, label: &str) {
+    async fn on_tool_progress(&self, session_id: &str, label: &str) {
         let mut g = self.inner.lock().await;
-        let Some(task_id) = g.thread_to_task.get(thread_id).cloned() else {
+        let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
             return;
         };
         let Some(w) = g.workers.get_mut(&task_id) else {
@@ -791,10 +787,10 @@ impl BackgroundTaskManager {
         self.sync_store(w);
     }
 
-    async fn on_turn_completed(&self, thread_id: &str, params: &Value) {
+    async fn on_turn_completed(&self, session_id: &str, params: &Value) {
         let notify_args = {
             let mut g = self.inner.lock().await;
-            let Some(task_id) = g.thread_to_task.get(thread_id).cloned() else {
+            let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
                 return;
             };
             let Some(w) = g.workers.get_mut(&task_id) else {
@@ -860,7 +856,7 @@ impl BackgroundTaskManager {
         .await;
     }
 
-    async fn on_codex_disconnected(&self, reason: &str) {
+    async fn on_opencode_disconnected(&self, reason: &str) {
         let failed_notifications: Vec<(String, String, String, ResponseAudioTarget)> = {
             let mut g = self.inner.lock().await;
             for (_, h) in g.spawn_tasks.drain() {
@@ -872,8 +868,8 @@ impl BackgroundTaskManager {
                     w.status = "failed".to_string();
                     w.approval_id = None;
                     w.error = Some(reason.to_string());
-                    w.progress = "Соединение с Codex потеряно".to_string();
-                    w.current_step = Some("Соединение с Codex потеряно".to_string());
+                    w.progress = "Соединение с OpenCode потеряно".to_string();
+                    w.current_step = Some("Соединение с OpenCode потеряно".to_string());
                     w.summary = format!("Ошибка: {reason}");
                     self.sync_store(w);
                     out.push((
@@ -904,36 +900,35 @@ impl BackgroundTaskManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::CodexConfig;
+    use crate::config::OpenCodeConfig;
 
     #[tokio::test]
     async fn test_task_manager_live_fields_and_cancel() {
         let store = StateStore::new(false);
-        let codex = CodexRpcClient::new(CodexConfig::default(), Some(store.clone()), None);
-        let mgr = BackgroundTaskManager::new(codex, store.clone(), None).await;
+        let opencode = OpenCodeClient::new(OpenCodeConfig::default(), Some(store.clone()), None);
+        let mgr = BackgroundTaskManager::new(opencode, store.clone(), None).await;
 
         let spawned = mgr.spawn("Тестовая задача", "Сделай дело", None).await;
         assert_eq!(spawned["ok"], true);
         let task_id = spawned["task_id"].as_str().unwrap().to_string();
 
-        // Simulate thread attachment and live updates
         {
             let mut g = mgr.inner.lock().await;
-            g.thread_to_task
-                .insert("thr-bg-1".to_string(), task_id.clone());
+            g.session_to_task
+                .insert("ses-bg-1".to_string(), task_id.clone());
             if let Some(w) = g.workers.get_mut(&task_id) {
-                w.thread_id = Some("thr-bg-1".to_string());
+                w.session_id = Some("ses-bg-1".to_string());
             }
         }
 
         mgr.on_item_started(
-            "thr-bg-1",
+            "ses-bg-1",
             &json!({ "id": "item-1", "type": "mcpToolCall", "server": "obsidian", "tool": "search" }),
         )
         .await;
-        mgr.on_reasoning_delta("thr-bg-1", "Анализирую заметки...").await;
-        mgr.on_command_output_delta("thr-bg-1", "output line 1\n").await;
-        mgr.on_tool_completed("thr-bg-1", "obsidian/search", "completed (3 hits)")
+        mgr.on_reasoning_delta("ses-bg-1", "Анализирую заметки...").await;
+        mgr.on_command_output_delta("ses-bg-1", "output line 1\n").await;
+        mgr.on_tool_completed("ses-bg-1", "obsidian/search", "completed (3 hits)")
             .await;
 
         let rec = store.get_task(&task_id).expect("task in store");
@@ -944,7 +939,7 @@ mod tests {
         assert_eq!(rec.steps[0].status, ThinkingStepStatus::Completed);
 
         assert!(
-            mgr.mark_waiting_approval("thr-bg-1", "rm -rf /tmp/x", Some("appr-123"))
+            mgr.mark_waiting_approval("ses-bg-1", "rm -rf /tmp/x", Some("appr-123"))
                 .await
         );
         let waiting = store.get_task(&task_id).unwrap();

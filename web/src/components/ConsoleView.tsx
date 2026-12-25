@@ -48,6 +48,33 @@ function VolumeSvg({ muted = false, size = 15 }: { muted?: boolean; size?: numbe
   );
 }
 
+function SpinnerSvg({ size = 12 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2.5}
+      strokeLinecap="round"
+      className="animate-spin"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="9" opacity={0.25} />
+      <path d="M21 12a9 9 0 0 0-9-9" />
+    </svg>
+  );
+}
+
+function StopSvg({ size = 12 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <rect x="6" y="6" width="12" height="12" rx="2" />
+    </svg>
+  );
+}
+
 export function ConsoleView({
   statusSnap,
   ledPanel,
@@ -174,9 +201,10 @@ export function ConsoleView({
     isDemoActive || !ledPanel || ledPanel.source === "offline" || ledPanel.source === "demo";
   const brightnessPct = Math.round((ledPanel?.brightness ?? 0.75) * 100);
 
-  const codexNeedsLogin =
-    Boolean(statusSnap?.codex) &&
-    statusSnap?.codex?.authenticated === false &&
+  const opencodeNeedsAttention =
+    Boolean(statusSnap?.opencode) &&
+    (statusSnap?.opencode?.authenticated === false ||
+      statusSnap?.opencode?.connected === false) &&
     !isDemoActive;
 
   const visibleApprovals = useMemo(() => {
@@ -395,6 +423,7 @@ export function ConsoleView({
   const currentVolume = typeof media?.volume === "number" ? media.volume : null;
 
   const latencies = statusSnap?.dialogue?.latencies;
+  const ttsChunkMs = latencies?.tts_chunk_ms ?? latencies?.tts_first_audio_ms;
   const totalMs = latencies?.total_ms;
   const totalLabel =
     typeof totalMs === "number" ? `${(totalMs / 1000).toFixed(2)} с` : "—";
@@ -659,7 +688,7 @@ export function ConsoleView({
               />
             </div>
 
-            {codexNeedsLogin && (
+            {opencodeNeedsAttention && (
               <div
                 className="flex items-center justify-between gap-3 rounded-[6px] border p-3"
                 style={{
@@ -669,14 +698,16 @@ export function ConsoleView({
               >
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-[var(--text-1)]">
-                    Codex не авторизован
+                    {statusSnap?.opencode?.authenticated === false
+                      ? "OpenCode не авторизован"
+                      : "OpenCode не подключён"}
                   </div>
                   <div className="text-[11px] text-[var(--text-2)]">
-                    Подключите подписку ChatGPT
+                    Проверьте API-ключ и статус Qwen Omni
                   </div>
                 </div>
                 <Button variant="primary" size="s" icon="lock" onClick={onOpenAccount}>
-                  Войти
+                  Настроить
                 </Button>
               </div>
             )}
@@ -720,28 +751,28 @@ export function ConsoleView({
                 }
               />
               <Metric
-                label="TTS"
+                label="TTS (кусок)"
                 value={
-                  typeof latencies?.tts_first_audio_ms === "number"
-                    ? `${Math.round(latencies.tts_first_audio_ms)} мс`
+                  typeof ttsChunkMs === "number"
+                    ? `${Math.round(ttsChunkMs)} мс`
                     : "—"
                 }
               />
             </div>
             <div className="truncate text-[11px] text-[var(--text-3)]">
-              {statusSnap?.voice?.pipeline_mode === "codex_realtime" &&
+              {statusSnap?.voice?.pipeline_mode === "realtime" &&
               typeof latencies?.stt_ms !== "number" &&
               typeof latencies?.llm_first_token_ms !== "number" &&
-              typeof latencies?.tts_first_audio_ms !== "number" ? (
+              typeof ttsChunkMs !== "number" ? (
                 <>
-                  Codex Realtime · WebRTC: {statusSnap?.voice?.realtime_status || "inactive"}
+                  Qwen Omni Realtime · WebSocket: {statusSnap?.voice?.realtime_status || "inactive"}
                   {statusSnap?.voice?.realtime_voice
                     ? ` · голос: ${statusSnap.voice.realtime_voice}`
                     : ""}
                 </>
               ) : (
                 <>
-                  {statusSnap?.voice?.pipeline_mode === "codex_realtime" ? "Fallback · " : ""}
+                  {statusSnap?.voice?.pipeline_mode === "realtime" ? "Fallback · " : ""}
                   VAD: {statusSnap?.voice?.vad_backend || "—"} · STT:{" "}
                   {statusSnap?.voice?.stt_engine || "—"} · TTS:{" "}
                   {statusSnap?.voice?.tts_engine || "—"}
@@ -1159,32 +1190,46 @@ export function ConsoleView({
                                   Ответ прерван
                                 </span>
                               )}
-                              {!isUser && !isSystem && !isDemoActive && entry.text.trim().length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => void webVoice.speakEntryText(entry.id, entry.text)}
-                                  title={
-                                    webVoice.playingEntryId === entry.id
-                                      ? "Остановить озвучку"
-                                      : "Прослушать на этом устройстве"
-                                  }
-                                  aria-label="Прослушать на этом устройстве"
-                                  className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[10px] transition-colors hover:bg-white/10 hover:text-[var(--screen-ink)]"
-                                  style={{
-                                    color:
-                                      webVoice.playingEntryId === entry.id
-                                        ? "var(--screen-orange)"
-                                        : undefined,
-                                  }}
-                                >
-                                  <VolumeSvg size={12} />
-                                  <span>
-                                    {webVoice.playingEntryId === entry.id
-                                      ? "Стоп"
-                                      : "Озвучить"}
-                                  </span>
-                                </button>
-                              )}
+                              {!isUser && !isSystem && !isDemoActive && entry.text.trim().length > 0 && (() => {
+                                const isEntryLoading = webVoice.loadingEntryId === entry.id;
+                                const isEntryPlaying = webVoice.playingEntryId === entry.id;
+                                const label = isEntryLoading
+                                  ? "Отменить подготовку озвучки"
+                                  : isEntryPlaying
+                                    ? "Остановить озвучку"
+                                    : "Прослушать на этом устройстве";
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => void webVoice.speakEntryText(entry.id, entry.text)}
+                                    title={label}
+                                    aria-label={label}
+                                    aria-busy={isEntryLoading || undefined}
+                                    className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[10px] transition-colors hover:bg-white/10 hover:text-[var(--screen-ink)]"
+                                    style={{
+                                      color:
+                                        isEntryLoading || isEntryPlaying
+                                          ? "var(--screen-orange)"
+                                          : undefined,
+                                    }}
+                                  >
+                                    {isEntryLoading ? (
+                                      <SpinnerSvg size={12} />
+                                    ) : isEntryPlaying ? (
+                                      <StopSvg size={12} />
+                                    ) : (
+                                      <VolumeSvg size={12} />
+                                    )}
+                                    <span>
+                                      {isEntryLoading
+                                        ? "Подготовка…"
+                                        : isEntryPlaying
+                                          ? "Стоп"
+                                          : "Озвучить"}
+                                    </span>
+                                  </button>
+                                );
+                              })()}
                             </div>
                           </div>
                         </div>
@@ -1192,27 +1237,27 @@ export function ConsoleView({
                     );
                   })}
 
-                  {/* Codex-style Active Thinking & Streaming Block */}
+                  {/* OpenCode-style Active Thinking & Streaming Block */}
                   {activeTurn && (
                     <div className="flex flex-col items-start">
                       <div className="w-full max-w-[92%] rounded-[6px] border border-white/15 bg-white/[0.045] px-4 py-3.5 text-sm text-[var(--screen-ink)]">
-                        {/* Shimmering Codex Phase Header */}
+                        {/* Shimmering OpenCode Phase Header */}
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex items-center gap-2">
                             <span className="relative flex h-2.5 w-2.5">
                               <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--screen-orange)] opacity-75" />
                               <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-[var(--screen-orange)]" />
                             </span>
-                            <span className="codex-shimmer text-xs font-semibold tracking-wide">
+                            <span className="opencode-shimmer text-xs font-semibold tracking-wide">
                               {activeTurn.phase === "calling_tool"
-                                ? "Codex вызывает инструмент…"
+                                ? "OpenCode вызывает инструмент…"
                                 : activeTurn.phase === "waiting_approval"
-                                  ? "Codex ждёт подтверждения…"
+                                  ? "OpenCode ждёт подтверждения…"
                                   : activeTurn.phase === "waiting_input"
-                                    ? "Codex ждёт вашего выбора…"
+                                    ? "OpenCode ждёт вашего выбора…"
                                     : activeTurn.phase === "responding"
-                                      ? "Codex отвечает…"
-                                      : "Codex думает…"}
+                                      ? "OpenCode отвечает…"
+                                      : "OpenCode думает…"}
                             </span>
                           </div>
 
@@ -1231,7 +1276,7 @@ export function ConsoleView({
                           )}
                         </div>
 
-                        {/* Vertical Codex Steps Timeline */}
+                        {/* Vertical OpenCode Steps Timeline */}
                         {activeTurn.steps && activeTurn.steps.length > 0 && (
                           <div className="mt-2.5 ml-1 space-y-1.5 border-l border-white/15 pl-3 text-xs">
                             {activeTurn.steps.slice(-8).map((s, idx) => {
@@ -1244,7 +1289,7 @@ export function ConsoleView({
                                   <span
                                     className={`flex items-center gap-2 ${
                                       isRunning
-                                        ? "codex-shimmer font-medium"
+                                        ? "opencode-shimmer font-medium"
                                         : "text-[var(--screen-dim)]"
                                     }`}
                                   >
@@ -1284,7 +1329,7 @@ export function ConsoleView({
                     </div>
                   )}
 
-                  {/* Mid-turn Codex Interactive User Input Requests (item/tool/requestUserInput) */}
+                  {/* Mid-turn OpenCode Interactive User Input Requests (item/tool/requestUserInput) */}
                   {pendingUserInputs.map((req) => {
                     const inFlight = Boolean(userInputsInFlight[req.request_id]);
                     const drafts = userInputDrafts[req.request_id] || {};
@@ -1494,13 +1539,17 @@ export function ConsoleView({
                   onSubmit={(e) => void handleChatSubmit(e)}
                   className="flex items-stretch gap-1.5 sm:gap-2"
                 >
-                  {webVoice.playingEntryId ? (
+                  {webVoice.playingEntryId || webVoice.loadingEntryId ? (
                     <Button
                       type="button"
                       variant="secondary"
                       size="s"
                       onClick={webVoice.stopPlayback}
-                      aria-label="Остановить озвучку"
+                      aria-label={
+                        webVoice.loadingEntryId
+                          ? "Отменить подготовку озвучки"
+                          : "Остановить озвучку"
+                      }
                       style={{ height: "auto" }}
                       className="shrink-0 min-h-[38px] sm:min-h-[40px]"
                     >

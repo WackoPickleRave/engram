@@ -235,7 +235,7 @@ pub fn redact_secrets(input: &str) -> String {
             ),
             (
                 Regex::new(
-                    r#"(?i)\b(ENGRAM_ADMIN_TOKEN|MUSIC_ASSISTANT_TOKEN|CODEX_WS_BEARER_TOKEN|LISTENBRAINZ_TOKEN|LASTFM_API_KEY|OPENAI_API_KEY|api_key|admin_token|access_token|password)\s*([=:])\s*["']?([^\s"',}\]]{4,})"#,
+                    r#"(?i)\b(ENGRAM_ADMIN_TOKEN|MUSIC_ASSISTANT_TOKEN|CODEX_WS_BEARER_TOKEN|LISTENBRAINZ_TOKEN|LASTFM_API_KEY|OPENAI_API_KEY|DASHSCOPE_API_KEY|OPENCODE_API_KEY|OPENCODE_PASSWORD|OPENCODE_SERVER_PASSWORD|OPENCODE_PROVIDER_API_KEY|api_key|admin_token|access_token|password)\s*([=:])\s*["']?([^\s"',}\]]{4,})"#,
                 )
                 .expect("valid kv secret regex"),
                 "$1$2[REDACTED]",
@@ -1194,4 +1194,20 @@ pub fn demo_memory_graph() -> MemoryGraphResponse {
 
 pub fn demo_memory_note(rel_path: &str) -> Result<MemoryNoteResponse, NoteReadError> {
     crate::qdrant_memory::demo_semantic_memory_note(rel_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_secrets_masks_dashscope_and_opencode_keys() {
+        let sample = "DASHSCOPE_API_KEY=ds-secret123 OPENCODE_API_KEY=oc-secret456 \
+            OPENCODE_PASSWORD=pw7890 OPENCODE_SERVER_PASSWORD=spw9999 \
+            OPENCODE_PROVIDER_API_KEY=provkey1234";
+        let redacted = redact_secrets(sample);
+        for leaked in ["ds-secret123", "oc-secret456", "pw7890", "spw9999", "provkey1234"] {
+            assert!(!redacted.contains(leaked), "secret leaked in {redacted}");
+        }
+    }
 }

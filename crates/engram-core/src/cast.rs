@@ -10,18 +10,13 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum CastResolution {
+    #[default]
     #[serde(rename = "1080p")]
     R1080p,
     #[serde(rename = "720p")]
     R720p,
-}
-
-impl Default for CastResolution {
-    fn default() -> Self {
-        Self::R1080p
-    }
 }
 
 impl CastResolution {
@@ -48,18 +43,13 @@ impl CastResolution {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CastLatencyPreset {
+    #[default]
     UltraLow,
     Balanced,
     Compatible,
-}
-
-impl Default for CastLatencyPreset {
-    fn default() -> Self {
-        Self::UltraLow
-    }
 }
 
 impl CastLatencyPreset {
@@ -81,18 +71,13 @@ impl CastLatencyPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CastTransport {
+    #[default]
     Auto,
     Fmp4,
     Hls,
-}
-
-impl Default for CastTransport {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl CastTransport {
@@ -122,17 +107,12 @@ impl CastTransport {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CastAudioOutput {
+    #[default]
     Station,
     Cast,
-}
-
-impl Default for CastAudioOutput {
-    fn default() -> Self {
-        Self::Station
-    }
 }
 
 impl CastAudioOutput {

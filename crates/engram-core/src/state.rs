@@ -163,6 +163,8 @@ pub struct LatencyMetrics {
     pub stt_ms: Option<f64>,
     pub llm_first_token_ms: Option<f64>,
     pub tts_first_audio_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tts_chunk_ms: Option<f64>,
     pub total_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_ms: Option<f64>,
@@ -291,7 +293,7 @@ pub enum TranscriptKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TaskEventRef {
     pub task_id: String,
-    pub source: String, // "codex_task" | "t3_watch"
+    pub source: String, // "opencode_task" | "t3_watch"
     pub title: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -470,6 +472,8 @@ pub struct VoiceSubsystemState {
     pub tts_available: bool,
     pub tts_detail: String,
     pub pipeline_mode: String,
+    #[serde(default)]
+    pub realtime_configured: bool,
     pub realtime_status: String,
     pub realtime_voice: String,
     pub realtime_last_fallback_reason: Option<String>,
@@ -486,8 +490,9 @@ impl Default for VoiceSubsystemState {
             tts_available: false,
             tts_detail: "Not initialized".to_string(),
             pipeline_mode: "local".to_string(),
+            realtime_configured: false,
             realtime_status: "inactive".to_string(),
-            realtime_voice: "marin".to_string(),
+            realtime_voice: "Tina".to_string(),
             realtime_last_fallback_reason: None,
         }
     }
@@ -512,16 +517,6 @@ impl ServiceHealthItem {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodexAuthFlowState {
-    pub status: String, // idle | starting | awaiting_user | authenticated | failed | cancelled
-    pub verification_url: Option<String>,
-    pub user_code: Option<String>,
-    pub started_at: Option<String>,
-    pub updated_at: Option<String>,
-    pub error: Option<String>,
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct DialogueSnapshot {
     pub fsm_state: String,
@@ -541,13 +536,21 @@ pub struct DialogueSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct CodexSnapshot {
+pub struct OpenCodeSnapshot {
     pub transport: String,
     pub connected: bool,
     pub authenticated: bool,
+    pub opencode_api_key_set: bool,
+    pub alibaba_api_key_set: bool,
+    pub workspace_id: String,
     pub status: String,
     pub account_info: String,
-    pub auth_flow: CodexAuthFlowState,
+    pub account: String,
+    pub provider: String,
+    pub working_model: String,
+    pub realtime_model: String,
+    pub reasoning_effort: String,
+    pub tool_choice: String,
     pub tasks: Vec<BackgroundTaskRecord>,
 }
 
@@ -565,12 +568,13 @@ pub struct StatusSnapshot {
     pub approvals: Vec<ApprovalRecord>,
     pub user_inputs: Vec<UserInputRequestRecord>,
     pub media: MediaSubsystemState,
-    pub codex: CodexSnapshot,
+    pub opencode: OpenCodeSnapshot,
     pub t3_watches: Vec<T3WatchRecord>,
     pub services: Vec<ServiceHealthItem>,
     pub config: serde_json::Value,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum ActivityEvent {
@@ -580,19 +584,6 @@ pub enum ActivityEvent {
     T3Watches(Vec<T3WatchRecord>),
     Approvals(Vec<ApprovalRecord>),
     UserInputs(Vec<UserInputRequestRecord>),
-}
-
-impl Default for CodexAuthFlowState {
-    fn default() -> Self {
-        Self {
-            status: "idle".to_string(),
-            verification_url: None,
-            user_code: None,
-            started_at: None,
-            updated_at: None,
-            error: None,
-        }
-    }
 }
 
 struct StateInner {
@@ -620,12 +611,19 @@ struct StateInner {
     media: MediaSubsystemState,
     playback_settings: MediaPlaybackSettings,
     voice: VoiceSubsystemState,
-    codex_transport: String,
-    codex_connected: bool,
-    codex_authenticated: bool,
-    codex_status: String,
-    codex_account_info: String,
-    codex_auth_flow: CodexAuthFlowState,
+    opencode_transport: String,
+    opencode_connected: bool,
+    opencode_authenticated: bool,
+    opencode_api_key_set: bool,
+    alibaba_api_key_set: bool,
+    opencode_workspace_id: String,
+    opencode_status: String,
+    opencode_account_info: String,
+    opencode_provider: String,
+    opencode_working_model: String,
+    opencode_realtime_model: String,
+    opencode_reasoning_effort: String,
+    opencode_tool_choice: String,
     tasks: HashMap<String, BackgroundTaskRecord>,
     task_seq: HashMap<String, u64>,
     next_task_seq: u64,
@@ -646,7 +644,7 @@ impl StateStore {
         let initial_services = [
             ServiceHealthItem::new("engram-core", "ok", "HTTP and orchestrator running"),
             ServiceHealthItem::new("pulsar", "offline", "Not configured"),
-            ServiceHealthItem::new("codex-app-server", "offline", "Not started"),
+            ServiceHealthItem::new("opencode-server", "offline", "Not started"),
             ServiceHealthItem::new("voice-pipeline", "degraded", "Voice backends not initialized"),
             ServiceHealthItem::new("music-assistant", "offline", "Not probed yet"),
             ServiceHealthItem::new("browser-audio-bridge", "offline", "Not probed yet"),
@@ -684,12 +682,19 @@ impl StateStore {
             media: MediaSubsystemState::default(),
             playback_settings: MediaPlaybackSettings::default(),
             voice: VoiceSubsystemState::default(),
-            codex_transport: "stdio".to_string(),
-            codex_connected: false,
-            codex_authenticated: false,
-            codex_status: "stopped".to_string(),
-            codex_account_info: String::new(),
-            codex_auth_flow: CodexAuthFlowState::default(),
+            opencode_transport: "managed".to_string(),
+            opencode_connected: false,
+            opencode_authenticated: false,
+            opencode_api_key_set: false,
+            alibaba_api_key_set: false,
+            opencode_workspace_id: String::new(),
+            opencode_status: "stopped".to_string(),
+            opencode_account_info: String::new(),
+            opencode_provider: crate::config::DEFAULT_OPENCODE_PROVIDER.to_string(),
+            opencode_working_model: crate::config::DEFAULT_OPENCODE_WORKING_MODEL.to_string(),
+            opencode_realtime_model: crate::config::DEFAULT_REALTIME_MODEL.to_string(),
+            opencode_reasoning_effort: "low".to_string(),
+            opencode_tool_choice: "auto".to_string(),
             tasks: HashMap::new(),
             task_seq: HashMap::new(),
             next_task_seq: 1,
@@ -719,7 +724,7 @@ impl StateStore {
             ApprovalRecord {
                 approval_id: "demo-appr-1".to_string(),
                 action: "Перезапустить локальный сервис music-assistant".to_string(),
-                initiator: "voice_main (Codex)".to_string(),
+                initiator: "voice_main (OpenCode)".to_string(),
                 status: "pending".to_string(),
                 created_at: iso_utc(Some(now - ChronoDuration::seconds(3))),
                 expires_at: iso_utc(Some(now + ChronoDuration::seconds(120))),
@@ -742,7 +747,7 @@ impl StateStore {
         );
     }
 
-    // --- Station, Media, Voice, Codex state mutators ---
+    // --- Station, Media, Voice, OpenCode state mutators ---
 
     pub fn update_station<F: FnOnce(&mut StationState)>(&self, f: F) {
         let maybe_published = {
@@ -872,11 +877,11 @@ impl StateStore {
         f(&mut g.voice);
     }
 
-    pub fn set_codex_transport(&self, transport: impl Into<String>) {
-        self.inner.write().unwrap().codex_transport = transport.into();
+    pub fn set_opencode_transport(&self, transport: impl Into<String>) {
+        self.inner.write().unwrap().opencode_transport = transport.into();
     }
 
-    pub fn set_codex_state(
+    pub fn set_opencode_state(
         &self,
         connected: bool,
         authenticated: bool,
@@ -884,22 +889,57 @@ impl StateStore {
         account_info: impl Into<String>,
     ) {
         let mut g = self.inner.write().unwrap();
-        g.codex_connected = connected;
-        g.codex_authenticated = authenticated;
-        g.codex_status = status.into();
-        g.codex_account_info = account_info.into();
+        g.opencode_connected = connected;
+        g.opencode_authenticated = authenticated;
+        g.opencode_status = status.into();
+        g.opencode_account_info = account_info.into();
     }
 
-    pub fn set_codex_authenticated(&self, authenticated: bool) {
-        self.inner.write().unwrap().codex_authenticated = authenticated;
+    pub fn set_opencode_authenticated(&self, authenticated: bool) {
+        self.inner.write().unwrap().opencode_authenticated = authenticated;
     }
 
-    pub fn set_codex_auth_flow(&self, flow: CodexAuthFlowState) {
-        self.inner.write().unwrap().codex_auth_flow = flow;
+    pub fn set_opencode_credentials_status(
+        &self,
+        opencode_api_key_set: bool,
+        alibaba_api_key_set: bool,
+        workspace_id: impl Into<String>,
+    ) {
+        let mut g = self.inner.write().unwrap();
+        g.opencode_api_key_set = opencode_api_key_set;
+        g.alibaba_api_key_set = alibaba_api_key_set;
+        g.opencode_workspace_id = workspace_id.into();
+        g.voice.realtime_configured = alibaba_api_key_set;
     }
 
-    pub fn get_codex_auth_flow(&self) -> CodexAuthFlowState {
-        self.inner.read().unwrap().codex_auth_flow.clone()
+    pub fn is_alibaba_api_key_set(&self) -> bool {
+        self.inner.read().unwrap().alibaba_api_key_set
+    }
+
+    pub fn opencode_credentials_status(&self) -> (bool, bool, String, String) {
+        let g = self.inner.read().unwrap();
+        (
+            g.opencode_api_key_set,
+            g.alibaba_api_key_set,
+            g.opencode_workspace_id.clone(),
+            g.opencode_status.clone(),
+        )
+    }
+
+    pub fn set_opencode_metadata(
+        &self,
+        provider: impl Into<String>,
+        working_model: impl Into<String>,
+        realtime_model: impl Into<String>,
+        reasoning_effort: impl Into<String>,
+        tool_choice: impl Into<String>,
+    ) {
+        let mut g = self.inner.write().unwrap();
+        g.opencode_provider = provider.into();
+        g.opencode_working_model = working_model.into();
+        g.opencode_realtime_model = realtime_model.into();
+        g.opencode_reasoning_effort = reasoning_effort.into();
+        g.opencode_tool_choice = tool_choice.into();
     }
 
     pub fn set_service_health(
@@ -972,7 +1012,7 @@ impl StateStore {
             let full = self.build_demo_degraded_snapshot(None, false);
             return serde_json::json!({
                 "dialogue": full["dialogue"],
-                "tasks": full["codex"]["tasks"],
+                "tasks": full["opencode"]["tasks"],
                 "t3_watches": full["t3_watches"],
                 "approvals": full["approvals"],
                 "user_inputs": full["user_inputs"],
@@ -1416,25 +1456,35 @@ impl StateStore {
         g.latencies.stt_ms = stt_ms.map(round1);
         g.latencies.llm_first_token_ms = llm_first_token_ms.map(round1);
         g.latencies.tts_first_audio_ms = tts_first_audio_ms.map(round1);
+        g.latencies.tts_chunk_ms = tts_first_audio_ms.map(round1);
         g.latencies.total_ms = total_ms.map(round1);
         g.latencies.delegation_ms = None;
         g.latencies.updated_at = Some(iso_utc(None));
     }
 
-    /// Record latency for a WebRTC Realtime turn while keeping local STT/LLM/TTS
-    /// fields `None` so the UI continues displaying WebRTC status.
+    /// Record wall-clock latency for the most recent synthesized TTS chunk.
+    pub fn record_tts_chunk_latency(&self, chunk_ms: f64) {
+        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+        let mut g = self.inner.write().unwrap();
+        g.latencies.tts_chunk_ms = Some(round1(chunk_ms));
+        g.latencies.updated_at = Some(iso_utc(None));
+    }
+
+    /// Record latency for a Realtime WS turn while keeping local STT/LLM/TTS
+    /// fields `None` so the UI continues displaying Realtime status.
     pub fn set_realtime_turn_latencies(&self, total_ms: Option<f64>, delegation_ms: Option<f64>) {
         let round1 = |v: f64| (v * 10.0).round() / 10.0;
         let mut g = self.inner.write().unwrap();
         g.latencies.stt_ms = None;
         g.latencies.llm_first_token_ms = None;
         g.latencies.tts_first_audio_ms = None;
+        g.latencies.tts_chunk_ms = None;
         g.latencies.total_ms = total_ms.map(round1);
         g.latencies.delegation_ms = delegation_ms.map(round1);
         g.latencies.updated_at = Some(iso_utc(None));
     }
 
-    /// Record completed Codex delegation latency on a WebRTC Realtime turn without
+    /// Record completed OpenCode delegation latency on a Realtime WS turn without
     /// populating local STT/LLM/TTS fields.
     pub fn record_delegation_latency(&self, delegation_ms: f64) {
         let round1 = |v: f64| (v * 10.0).round() / 10.0;
@@ -1442,6 +1492,7 @@ impl StateStore {
         g.latencies.stt_ms = None;
         g.latencies.llm_first_token_ms = None;
         g.latencies.tts_first_audio_ms = None;
+        g.latencies.tts_chunk_ms = None;
         g.latencies.delegation_ms = Some(round1(delegation_ms));
         g.latencies.updated_at = Some(iso_utc(None));
     }
@@ -1776,9 +1827,9 @@ impl StateStore {
             && vad_real
             && g.voice.stt_available
             && g.voice.tts_available;
-        let codex_ready = g.codex_connected && g.codex_authenticated;
+        let opencode_ready = g.opencode_connected && g.opencode_authenticated;
         let pulsar_ready = g.station.connected;
-        let ready = core_ready && voice_ready && codex_ready && pulsar_ready;
+        let ready = core_ready && voice_ready && opencode_ready && pulsar_ready;
 
         serde_json::json!({
             "ready": ready,
@@ -1802,11 +1853,11 @@ impl StateStore {
                     "tts_detail": g.voice.tts_detail,
                     "detail": voice_svc.detail,
                 },
-                "codex": {
-                    "ready": codex_ready,
-                    "connected": g.codex_connected,
-                    "authenticated": g.codex_authenticated,
-                    "status": g.codex_status,
+                "opencode": {
+                    "ready": opencode_ready,
+                    "connected": g.opencode_connected,
+                    "authenticated": g.opencode_authenticated,
+                    "status": g.opencode_status,
                 },
                 "pulsar": {
                     "ready": pulsar_ready,
@@ -1816,8 +1867,8 @@ impl StateStore {
                 },
             },
             "station_connected": g.station.connected,
-            "codex_connected": g.codex_connected,
-            "codex_authenticated": g.codex_authenticated,
+            "opencode_connected": g.opencode_connected,
+            "opencode_authenticated": g.opencode_authenticated,
         })
     }
 
@@ -1881,13 +1932,44 @@ impl StateStore {
             approvals,
             user_inputs,
             media: g.media.clone(),
-            codex: CodexSnapshot {
-                transport: g.codex_transport.clone(),
-                connected: g.codex_connected,
-                authenticated: g.codex_authenticated,
-                status: g.codex_status.clone(),
-                account_info: g.codex_account_info.clone(),
-                auth_flow: g.codex_auth_flow.clone(),
+            opencode: OpenCodeSnapshot {
+                transport: g.opencode_transport.clone(),
+                connected: g.opencode_connected,
+                authenticated: g.opencode_authenticated,
+                opencode_api_key_set: g.opencode_api_key_set,
+                alibaba_api_key_set: g.alibaba_api_key_set,
+                workspace_id: g.opencode_workspace_id.clone(),
+                status: g.opencode_status.clone(),
+                account_info: g.opencode_account_info.clone(),
+                account: g.opencode_account_info.clone(),
+                provider: public_config
+                    .as_ref()
+                    .and_then(|c| c.pointer("/opencode/provider").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| g.opencode_provider.clone()),
+                working_model: public_config
+                    .as_ref()
+                    .and_then(|c| c.pointer("/opencode/working_model").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| g.opencode_working_model.clone()),
+                realtime_model: public_config
+                    .as_ref()
+                    .and_then(|c| c.pointer("/voice/realtime_model").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| g.opencode_realtime_model.clone()),
+                reasoning_effort: public_config
+                    .as_ref()
+                    .and_then(|c| {
+                        c.pointer("/opencode/interactive_effort")
+                            .and_then(|v| v.as_str())
+                    })
+                    .map(str::to_string)
+                    .unwrap_or_else(|| g.opencode_reasoning_effort.clone()),
+                tool_choice: public_config
+                    .as_ref()
+                    .and_then(|c| c.pointer("/opencode/tool_choice").and_then(|v| v.as_str()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| g.opencode_tool_choice.clone()),
                 tasks,
             },
             t3_watches,
@@ -1903,7 +1985,7 @@ impl StateStore {
         admin_auth_required: bool,
     ) -> serde_json::Value {
         let now = Utc::now();
-        let (uptime_sec, codex_transport, codex_account_info, codex_auth_flow, demo_approvals) = {
+        let (uptime_sec, opencode_transport, opencode_account_info, demo_approvals) = {
             let mut g = self.inner.write().unwrap();
             Self::init_demo_approvals(&mut g);
             if let Some(pending) = g.demo_approvals.get_mut("demo-appr-1") {
@@ -1920,9 +2002,8 @@ impl StateStore {
             apprs.sort_by(|a, b| a.approval_id.cmp(&b.approval_id));
             (
                 uptime,
-                g.codex_transport.clone(),
-                g.codex_account_info.clone(),
-                g.codex_auth_flow.clone(),
+                g.opencode_transport.clone(),
+                g.opencode_account_info.clone(),
                 apprs,
             )
         };
@@ -2165,16 +2246,16 @@ impl StateStore {
         let demo_services = vec![
             ServiceHealthItem::new("engram-core", "ok", "HTTP and FSM active (demo degraded mode)"),
             ServiceHealthItem::new("pulsar", "offline", "Disconnected: STATION_IP unreachable (simulated)"),
-            ServiceHealthItem::new("codex-app-server", "degraded", "Waiting for pending user approval"),
-            ServiceHealthItem::new("voice-pipeline", "ok", "Silero VAD + GigaAM ONNX + Silero TTS"),
+            ServiceHealthItem::new("opencode-server", "degraded", "Waiting for pending user approval"),
+            ServiceHealthItem::new("voice-pipeline", "ok", "Silero VAD + GigaAM ONNX + Supertonic 3 TTS"),
             ServiceHealthItem::new("music-assistant", "offline", "Bridge unreachable (simulated)"),
             ServiceHealthItem::new("browser-audio-bridge", "offline", "Stream stopped (simulated)"),
         ];
 
-        let account_str = if codex_account_info.is_empty() {
-            "Demo · Подписка ChatGPT".to_string()
+        let account_str = if opencode_account_info.is_empty() {
+            "Demo · qwen3.8-omni-flash".to_string()
         } else {
-            codex_account_info
+            opencode_account_info
         };
 
         let snapshot = StatusSnapshot {
@@ -2206,9 +2287,10 @@ impl StateStore {
                 stt_engine: "gigaam_onnx:v2_rnnt".into(),
                 stt_available: true,
                 stt_detail: "loaded (demo)".into(),
-                tts_engine: "silero:baya".into(),
+                tts_engine: "supertonic:F1".into(),
                 tts_available: true,
                 tts_detail: "loaded (demo)".into(),
+                realtime_configured: true,
                 ..VoiceSubsystemState::default()
             },
             dialogue: DialogueSnapshot {
@@ -2226,6 +2308,7 @@ impl StateStore {
                     stt_ms: Some(385.0),
                     llm_first_token_ms: Some(940.0),
                     tts_first_audio_ms: Some(260.0),
+                    tts_chunk_ms: Some(260.0),
                     total_ms: Some(2285.0),
                     delegation_ms: None,
                     updated_at: Some(iso_utc(Some(now - ChronoDuration::seconds(15)))),
@@ -2253,13 +2336,21 @@ impl StateStore {
                     .service_url()
                     .map(str::to_string),
             },
-            codex: CodexSnapshot {
-                transport: codex_transport,
+            opencode: OpenCodeSnapshot {
+                transport: opencode_transport,
                 connected: true,
                 authenticated: true,
+                opencode_api_key_set: true,
+                alibaba_api_key_set: true,
+                workspace_id: "demo-workspace".to_string(),
                 status: "waiting_approval".into(),
-                account_info: account_str,
-                auth_flow: codex_auth_flow,
+                account_info: account_str.clone(),
+                account: account_str,
+                provider: crate::config::DEFAULT_OPENCODE_PROVIDER.to_string(),
+                working_model: crate::config::DEFAULT_OPENCODE_WORKING_MODEL.to_string(),
+                realtime_model: crate::config::DEFAULT_REALTIME_MODEL.to_string(),
+                reasoning_effort: "low".to_string(),
+                tool_choice: "auto".to_string(),
                 tasks: demo_tasks,
             },
             t3_watches: Vec::new(),

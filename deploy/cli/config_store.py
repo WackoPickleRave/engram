@@ -191,7 +191,7 @@ def render_deployment_yaml_block(cfg: DeploymentConfig) -> str:
     data_dir_escaped = cfg.data_dir.replace('"', '\\"')
     return (
         "deployment:\n"
-        "  # hybrid (host-first: engram-core + codex on host, infra in Docker) | docker (full Docker stack)\n"
+        "  # hybrid (host-first: engram-core + opencode on host, infra in Docker) | docker (full Docker stack)\n"
         f'  mode: "{cfg.mode}"\n'
         "  services:\n"
         f'    core: "{cfg.core}"            # host | docker\n'
@@ -234,7 +234,7 @@ def detect_lan_ip() -> str:
 def _format_yaml_scalar(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, int):
+    if isinstance(value, (int, float)):
         return str(value)
     text = str(value).replace("\\", "\\\\").replace('"', '\\"')
     return f'"{text}"'
@@ -258,12 +258,19 @@ def _split_value_and_comment(raw: str) -> tuple[str, str]:
 
 
 def update_yaml_scalars(config_path: Path, updates: dict[tuple[str, ...], Any]) -> None:
-    """Update nested scalar values in a YAML file while preserving all comments and formatting."""
+    """Update nested scalar values in a YAML file while preserving all comments and formatting.
+
+    Missing keys whose parent mapping already exists in the file are inserted at the end of that
+    parent block so new schema fields are never silently dropped.
+    """
     if not updates:
         return
     lines = config_path.read_text(encoding="utf-8").splitlines(keepends=True)
     stack: list[tuple[int, str]] = []
     out_lines: list[str] = []
+    applied: set[tuple[str, ...]] = set()
+    parent_insert_idx: dict[tuple[str, ...], int] = {}
+    parent_child_indent: dict[tuple[str, ...], int] = {}
 
     for line in lines:
         stripped_nl = line.rstrip("\r\n")
@@ -284,23 +291,191 @@ def update_yaml_scalars(config_path: Path, updates: dict[tuple[str, ...], Any]) 
 
         while stack and indent <= stack[-1][0]:
             stack.pop()
-        path = tuple(k for _, k in stack) + (key,)
+        parent = tuple(k for _, k in stack)
+        path = parent + (key,)
 
         val_part, comment_part = _split_value_and_comment(rest)
         if not val_part.strip():
             # Nested mapping header
             stack.append((indent, key))
             out_lines.append(line)
+            parent_insert_idx[path] = len(out_lines)
+            parent_child_indent.setdefault(path, indent + 2)
+            for depth in range(1, len(parent) + 1):
+                parent_insert_idx[parent[:depth]] = len(out_lines)
             continue
 
         if path in updates:
             formatted = _format_yaml_scalar(updates[path])
             rebuilt = f"{' ' * indent}{key}: {formatted}{comment_part}{nl}"
             out_lines.append(rebuilt)
+            applied.add(path)
         else:
             out_lines.append(line)
 
+        if parent:
+            parent_child_indent[parent] = indent
+            for depth in range(1, len(parent) + 1):
+                parent_insert_idx[parent[:depth]] = len(out_lines)
+
+    pending_by_parent: dict[tuple[str, ...], list[tuple[str, Any]]] = {}
+    for path, val in updates.items():
+        if path in applied or len(path) < 2:
+            continue
+        parent = path[:-1]
+        if parent in parent_insert_idx:
+            pending_by_parent.setdefault(parent, []).append((path[-1], val))
+
+    if pending_by_parent:
+        for parent, entries in sorted(
+            pending_by_parent.items(), key=lambda item: parent_insert_idx[item[0]], reverse=True
+        ):
+            idx = parent_insert_idx[parent]
+            child_indent = parent_child_indent.get(parent, len(parent) * 2)
+            if idx > 0 and not out_lines[idx - 1].endswith("\n"):
+                out_lines[idx - 1] += "\n"
+            inserted = [
+                f"{' ' * child_indent}{leaf}: {_format_yaml_scalar(val)}\n" for leaf, val in entries
+            ]
+            out_lines[idx:idx] = inserted
+
     config_path.write_text("".join(out_lines), encoding="utf-8")
+
+
+def has_legacy_config(yaml_data: dict[str, Any]) -> bool:
+    """Return True if yaml_data contains a legacy `codex:` section or `codex_realtime` pipeline mode."""
+    if isinstance(yaml_data.get("codex"), dict):
+        return True
+    pipeline_mode = _dig(yaml_data, "voice", "pipeline_mode")
+    return isinstance(pipeline_mode, str) and pipeline_mode.strip() == "codex_realtime"
+
+
+def _render_migrated_opencode_block(legacy: dict[str, Any]) -> str:
+    """Map compatible fields from a legacy `codex:` block into canonical `opencode:` YAML."""
+    raw_transport = str(legacy.get("transport") or "").strip().lower()
+    transport = "http" if raw_transport == "http" else "managed"
+
+    raw_bin = str(legacy.get("bin") or "").strip()
+    bin_name = raw_bin if (raw_bin and Path(raw_bin).name.lower() != "codex") else "opencode"
+
+    workdir = str(legacy.get("workdir") or "/workspace").strip() or "/workspace"
+    raw_home = str(legacy.get("home") or "").strip()
+    home = "/var/lib/engram/opencode" if (not raw_home or raw_home == "/var/lib/engram/codex") else raw_home
+
+    skills_host_dir = str(legacy.get("skills_host_dir") or "./data/skills").strip() or "./data/skills"
+    skills_dir = str(legacy.get("skills_dir") or "/var/lib/engram/skills").strip() or "/var/lib/engram/skills"
+
+    raw_model = str(legacy.get("working_model") or "").strip()
+    working_model = raw_model if raw_model.lower().startswith("qwen") else "qwen3.8-omni-flash"
+
+    raw_effort = str(legacy.get("interactive_effort") or "low").strip().lower()
+    interactive_effort = raw_effort if raw_effort in {"low", "medium", "high"} else "low"
+
+    raw_reasoning = str(legacy.get("reasoning_summary") or "concise").strip().lower()
+    reasoning_summary = raw_reasoning if raw_reasoning in {"none", "concise", "auto", "detailed"} else "concise"
+
+    raw_approval = str(legacy.get("approval_policy") or "").strip().lower()
+    permission_mode = "ask" if raw_approval in {"on-request", "untrusted"} else "allow"
+
+    tool_progress = legacy.get("tool_progress_feedback_sec")
+    tool_progress_val = float(tool_progress) if isinstance(tool_progress, (int, float)) and not isinstance(tool_progress, bool) else 3.0
+    approval_timeout = legacy.get("approval_timeout_sec")
+    approval_timeout_val = float(approval_timeout) if isinstance(approval_timeout, (int, float)) and not isinstance(approval_timeout, bool) else 30.0
+
+    mock_mode = bool(legacy.get("mock_mode", False))
+    playwright_cli_enabled = bool(legacy.get("playwright_cli_enabled", True))
+
+    legacy_vt = legacy.get("voice_thread") if isinstance(legacy.get("voice_thread"), dict) else {}
+    vt_defaults: list[tuple[str, Any]] = [
+        ("compact_tokens", 35000),
+        ("compact_turns", 12),
+        ("rotate_max_tokens", 75000),
+        ("rotate_max_turns", 35),
+        ("rotate_max_age_hours", 24),
+        ("maintenance_idle_sec", 15.0),
+    ]
+    vt_lines: list[str] = []
+    seen_vt: set[str] = set()
+    for k, default_v in vt_defaults:
+        v = legacy_vt.get(k, default_v)
+        vt_lines.append(f"    {k}: {_format_yaml_scalar(default_v if v is None else v)}\n")
+        seen_vt.add(k)
+    for k, v in legacy_vt.items():
+        if k not in seen_vt and v is not None and not isinstance(v, (dict, list)):
+            vt_lines.append(f"    {k}: {_format_yaml_scalar(v)}\n")
+
+    lines = [
+        "opencode:\n",
+        f"  transport: {_format_yaml_scalar(transport)}        # managed | http\n",
+        f"  bin: {_format_yaml_scalar(bin_name)}\n",
+        "  port: 4096\n",
+        '  server_url: ""\n',
+        '  server_password: ""\n',
+        f"  workdir: {_format_yaml_scalar(workdir)}\n",
+        f"  home: {_format_yaml_scalar(home)}\n",
+        f"  skills_host_dir: {_format_yaml_scalar(skills_host_dir)}\n",
+        f"  skills_dir: {_format_yaml_scalar(skills_dir)}\n",
+        '  provider: "qwen"\n',
+        '  api_key: ""\n',
+        '  region: "ap-southeast-1"\n',
+        '  workspace_id: ""\n',
+        '  base_url: ""\n',
+        f"  working_model: {_format_yaml_scalar(working_model)}\n",
+        f"  interactive_effort: {_format_yaml_scalar(interactive_effort)}\n",
+        '  tool_choice: "auto"\n',
+        f"  reasoning_summary: {_format_yaml_scalar(reasoning_summary)} # none | concise | auto | detailed\n",
+        f"  permission_mode: {_format_yaml_scalar(permission_mode)} # allow | ask | read-only\n",
+        f"  tool_progress_feedback_sec: {_format_yaml_scalar(tool_progress_val)}\n",
+        f"  approval_timeout_sec: {_format_yaml_scalar(approval_timeout_val)}\n",
+        f"  mock_mode: {_format_yaml_scalar(mock_mode)}\n",
+        f"  playwright_cli_enabled: {_format_yaml_scalar(playwright_cli_enabled)}\n",
+        "  voice_thread:\n",
+        *vt_lines,
+    ]
+    return "".join(lines)
+
+
+def migrate_legacy_config(config_path: Path) -> bool:
+    """Migrate a legacy `codex:` section and `codex_realtime` pipeline mode to `opencode:` in-place.
+
+    Returns True if any changes were written to `config_path`, False otherwise.
+    """
+    data = load_yaml_file(config_path)
+    if not has_legacy_config(data):
+        return False
+
+    raw = config_path.read_text(encoding="utf-8")
+    working = raw if raw.endswith("\n") else f"{raw}\n"
+
+    legacy_section = data.get("codex")
+    has_opencode = isinstance(data.get("opencode"), dict)
+    if isinstance(legacy_section, dict):
+        codex_pattern = re.compile(r"(?m)^codex:[ \t]*\n(?:(?:[ \t]+[^\n]*|#[^\n]*)\n|\n(?=[ \t]))*")
+        replacement = "" if has_opencode else _render_migrated_opencode_block(legacy_section)
+        working = codex_pattern.sub(replacement, working, count=1)
+
+    working = working.replace("# local | codex_realtime", "# local | realtime")
+    config_path.write_text(working, encoding="utf-8")
+
+    scalar_updates: dict[tuple[str, ...], Any] = {}
+    if _dig(data, "voice", "pipeline_mode") == "codex_realtime":
+        scalar_updates[("voice", "pipeline_mode")] = "realtime"
+
+    rt = _dig(data, "voice", "realtime")
+    if isinstance(rt, dict):
+        if "model" not in rt or not str(rt.get("model") or "").strip():
+            scalar_updates[("voice", "realtime", "model")] = "qwen3.8-omni-flash-realtime"
+        if "ws_url" not in rt:
+            scalar_updates[("voice", "realtime", "ws_url")] = ""
+        if str(rt.get("turn_detection") or "").strip() not in {"semantic_vad", "server_vad"}:
+            scalar_updates[("voice", "realtime", "turn_detection")] = "semantic_vad"
+        if str(rt.get("voice") or "").strip() in {"", "marin"}:
+            scalar_updates[("voice", "realtime", "voice")] = "Tina"
+
+    if scalar_updates:
+        update_yaml_scalars(config_path, scalar_updates)
+
+    return True
 
 
 def sync_compose_env_file(config_path: Path, output_path: Path, allow_example: bool = False) -> Path:
@@ -358,7 +533,7 @@ def build_host_core_env(
     workspace_dir = data_dir / "workspace"
     media_cache_dir = state_dir / "media_cache"
     music_knowledge_dir = state_dir / "music_knowledge_cache"
-    codex_home = Path.home() / ".codex"
+    opencode_home = data_dir / "opencode"
 
     for p in (
         data_dir,
@@ -369,11 +544,11 @@ def build_host_core_env(
         workspace_dir,
         media_cache_dir,
         music_knowledge_dir,
-        codex_home,
+        opencode_home,
     ):
         p.mkdir(parents=True, exist_ok=True)
 
-    # Prepend compiled Rust binaries & ~/.local/bin so Codex MCP servers resolve cleanly
+    # Prepend compiled Rust binaries & ~/.local/bin so OpenCode MCP servers resolve cleanly
     extra_bins = [
         str(REPO_ROOT / "target" / "release"),
         str(Path.home() / ".local" / "bin"),
@@ -422,10 +597,10 @@ def build_host_core_env(
     env.setdefault("ENGRAM_CORE_INTERNAL_URL", f"http://127.0.0.1:{web_port}")
 
     # Remap container-only default paths (/var/lib/engram, /workspace) to writable host paths
-    if _is_container_default_path(_dig(yaml_data, "codex", "home"), ("/var/lib/engram",)):
-        env["CODEX_HOME"] = str(codex_home)
-    if _is_container_default_path(_dig(yaml_data, "codex", "workdir"), ("/workspace",)):
-        env["CODEX_WORKDIR"] = str(workspace_dir)
+    if _is_container_default_path(_dig(yaml_data, "opencode", "home"), ("/var/lib/engram",)):
+        env["OPENCODE_HOME"] = str(opencode_home)
+    if _is_container_default_path(_dig(yaml_data, "opencode", "workdir"), ("/workspace",)):
+        env["OPENCODE_WORKDIR"] = str(workspace_dir)
     if _is_container_default_path(_dig(yaml_data, "voice", "models_dir"), ("/var/lib/engram",)):
         env["ENGRAM_MODELS_DIR"] = str(models_dir)
     if _is_container_default_path(_dig(yaml_data, "memory", "obsidian_vault_path"), ("/var/lib/engram",)):
@@ -437,12 +612,15 @@ def build_host_core_env(
     if _is_container_default_path(_dig(yaml_data, "media", "discovery", "cache_dir"), ("/var/lib/engram",)):
         env["MUSIC_KNOWLEDGE_CACHE_DIR"] = str(music_knowledge_dir)
 
-    skills_cfg = _dig(yaml_data, "codex", "skills_host_dir", default="./data/skills")
+    skills_cfg = _dig(yaml_data, "opencode", "skills_host_dir", default="./data/skills")
     skills_path = Path(str(skills_cfg))
     if not skills_path.is_absolute():
         skills_path = (REPO_ROOT / skills_path).resolve()
     skills_path.mkdir(parents=True, exist_ok=True)
-    env.setdefault("ENGRAM_SKILLS_DIR", str(skills_path))
+    env.setdefault("OPENCODE_SKILLS_HOST_DIR", str(skills_path))
+    if _is_container_default_path(_dig(yaml_data, "opencode", "skills_dir"), ("/var/lib/engram",)):
+        env.setdefault("OPENCODE_SKILLS_DIR", str(skills_path))
+        env.setdefault("ENGRAM_SKILLS_DIR", str(skills_path))
     env.setdefault("HF_HOME", str(models_dir / "hf"))
     env.setdefault("XDG_CACHE_HOME", str(models_dir / "xdg"))
     env.setdefault("VOICE_SETTINGS_FILE", str(state_dir / "voice_settings.json"))
@@ -450,9 +628,9 @@ def build_host_core_env(
     env.setdefault("BROWSER_CAST_FILE", str(state_dir / "browser_cast.json"))
     env.setdefault("DIALOGUE_SETTINGS_FILE", str(state_dir / "dialogue_settings.json"))
     if not env.get("VOICE_THREAD_FILE", "").strip() and _is_container_default_path(
-        _dig(yaml_data, "codex", "voice_thread", "file"), ("/var/lib/engram",)
+        _dig(yaml_data, "opencode", "voice_thread", "file"), ("/var/lib/engram",)
     ):
-        env.setdefault("CODEX_VOICE_THREAD_FILE", str(state_dir / "voice_thread.json"))
+        env.setdefault("OPENCODE_VOICE_THREAD_FILE", str(state_dir / "voice_thread.json"))
     if not env.get("SEMANTIC_MEMORY_CACHE_FILE", "").strip() and _is_container_default_path(
         _dig(yaml_data, "memory", "semantic_cache_file"), ("/var/lib/engram",)
     ):

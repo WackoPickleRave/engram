@@ -1,7 +1,7 @@
 import React from 'react';
 import { Icon } from '../core/Icon';
 
-const { useState } = React;
+const { useId, useState } = React;
 function Input({
   label,
   hint,
@@ -17,9 +17,15 @@ function Input({
   numeric = false,
   style,
   inputStyle,
+  'aria-invalid': ariaInvalidProp,
+  'aria-describedby': ariaDescribedByProp,
   ...rest
 }) {
   const [focus, setFocus] = useState(false);
+  const autoId = useId();
+  const errorId = error ? `${autoId}-error` : undefined;
+  const describedBy = [ariaDescribedByProp, errorId].filter(Boolean).join(' ') || undefined;
+  const ariaInvalid = ariaInvalidProp ?? (error ? true : undefined);
   const h = size === 's' ? 24 : size === 'l' ? 44 : 32;
   return (
     <label
@@ -42,7 +48,9 @@ function Input({
           background: disabled ? 'var(--platinum-100)' : 'var(--surface-paper)',
           border: `1px solid ${error ? 'var(--negative)' : focus ? 'var(--border-ink)' : 'var(--border-1)'}`,
           borderRadius: 'var(--radius-2)',
-          boxShadow: focus ? '0 0 0 2px var(--accent-tint), var(--shadow-inset)' : 'var(--shadow-inset)',
+          boxShadow: focus
+            ? `0 0 0 2px ${error ? 'var(--negative-tint)' : 'var(--accent-tint)'}, var(--shadow-inset)`
+            : 'var(--shadow-inset)',
           color: 'var(--text-3)',
           transition: 'box-shadow var(--dur-quick) var(--ease-out)',
         }}
@@ -54,6 +62,8 @@ function Input({
           placeholder={placeholder}
           onChange={onChange ? (e) => onChange(e.target.value) : undefined}
           disabled={disabled}
+          aria-invalid={ariaInvalid}
+          aria-describedby={describedBy}
           onFocus={() => setFocus(true)}
           onBlur={() => setFocus(false)}
           style={{
@@ -82,7 +92,7 @@ function Input({
           </span>
         ) : null}
       </span>
-      {label || hint ? (
+      {label || hint || error ? (
         <div
           style={{
             display: 'flex',
@@ -90,17 +100,23 @@ function Input({
             gap: 8,
           }}
         >
-          <span
-            style={{
-              font: 'var(--type-label)',
-              letterSpacing: 'var(--tracking-label)',
-              color: error ? 'var(--negative)' : 'var(--text-label)',
-            }}
-          >
-            {label}
-          </span>
+          {label ? (
+            <span
+              style={{
+                font: 'var(--type-label)',
+                letterSpacing: 'var(--tracking-label)',
+                color: error ? 'var(--negative)' : 'var(--text-label)',
+              }}
+            >
+              {label}
+            </span>
+          ) : (
+            <span />
+          )}
           {hint || error ? (
             <span
+              id={error ? errorId : undefined}
+              role={error ? 'alert' : undefined}
               style={{
                 font: 'var(--type-label)',
                 color: error ? 'var(--negative)' : 'var(--text-3)',
