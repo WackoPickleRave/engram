@@ -183,17 +183,23 @@ make check-config
 | `opencode.mock_mode` | `ENGRAM_OPENCODE_MOCK` | `false` | bool | Включает mock-режим OpenCode без реального вызова `opencode serve`. |
 | `opencode.playwright_cli_enabled` | `PLAYWRIGHT_CLI_ENABLED` | `true` | bool | Разрешает агенту автоматизацию общего браузера через `playwright-cli`. |
 
-### `opencode.voice_thread` — Обслуживание голосовой сессии
+### `opencode.voice_thread` — Жизненный цикл и обслуживание макросессии (`voice_main`)
+
+Макросессия (`threads` в `engram.db`) управляется по двухконтурным порогам (мягкое сжатие, idle-ротация после тишины и жёсткие лимиты). При ротации старый тред закрывается в SQLite, для нового треда формируется zero-LLM **Soft Handoff** (`rolling_summary` + до 2 последних пар реплик, не более 1500 символов), а фоновая консолидация памяти в Qdrant/Obsidian выполняется отдельно `MemoryConsolidator` по водяным знакам `consolidated_at_ms` в `engram.db` под стабильным `episode_id` (`episode:thread:<thread_id>`).
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
-| `opencode.voice_thread.compact_tokens` | `OPENCODE_VOICE_THREAD_COMPACT_TOKENS` | `35000` | int `>= 0` | Порог токенов для компактного сжатия истории голосовой сессии. |
-| `opencode.voice_thread.compact_turns` | `OPENCODE_VOICE_THREAD_COMPACT_TURNS` | `12` | int `>= 0` | Порог числа ходов для компактного сжатия сессии. |
-| `opencode.voice_thread.rotate_max_tokens` | `OPENCODE_VOICE_THREAD_ROTATE_MAX_TOKENS` | `75000` | int `>= 0` | Порог токенов, после которого создаётся новая голосовая сессия (с сохранением памяти в Obsidian/Qdrant). |
-| `opencode.voice_thread.rotate_max_turns` | `OPENCODE_VOICE_THREAD_ROTATE_MAX_TURNS` | `35` | int `>= 0` | Максимальное число ходов в одной голосовой сессии до ротации. |
-| `opencode.voice_thread.rotate_max_age_hours` | `OPENCODE_VOICE_THREAD_ROTATE_MAX_AGE_HOURS` | `24` | int `>= 0` | Максимальный возраст голосовой сессии (часы) до ротации. |
-| `opencode.voice_thread.maintenance_idle_sec` | `OPENCODE_VOICE_THREAD_MAINTENANCE_IDLE_SEC` | `15.0` | float `0–600` | Пауза простоя после ответа перед запуском compaction/ротации, чтобы не тормозить диалог. |
-| `opencode.voice_thread.file` | `OPENCODE_VOICE_THREAD_FILE` | `"/var/lib/engram/data/voice_thread.json"` | string (path) | Файл хранения идентификатора текущей постоянной голосовой сессии OpenCode. |
+| `opencode.voice_thread.compact_tokens` | `OPENCODE_VOICE_THREAD_COMPACT_TOKENS` | `160000` | int `>= 0` | Порог эффективных токенов для компактного сжатия истории активной сессии (`0` — отключено). |
+| `opencode.voice_thread.compact_turns` | `OPENCODE_VOICE_THREAD_COMPACT_TURNS` | `40` | int `>= 0` | Порог числа ходов с момента старта/прошлого сжатия для запуска compaction (`0` — отключено). |
+| `opencode.voice_thread.rotate_max_tokens` | `OPENCODE_VOICE_THREAD_ROTATE_MAX_TOKENS` | `320000` | int `>= 0` | Жёсткий лимит эффективных токенов, при достижении которого тред закрывается и открывается новый со Soft Handoff (`0` — отключено). |
+| `opencode.voice_thread.rotate_max_turns` | `OPENCODE_VOICE_THREAD_ROTATE_MAX_TURNS` | `100` | int `>= 0` | Жёсткий лимит общего числа ходов в одном треде до ротации (`0` — отключено). |
+| `opencode.voice_thread.rotate_max_age_hours` | `OPENCODE_VOICE_THREAD_ROTATE_MAX_AGE_HOURS` | `24` | int `>= 0` | Максимальный возраст треда (часы) до ротации (`0` — отключено). |
+| `opencode.voice_thread.rotate_idle_sec` | `OPENCODE_VOICE_THREAD_ROTATE_IDLE_SEC` | `600.0` | float `>= 0` | Пауза тишины с последнего хода пользователя (сек), после которой срабатывает мягкая idle-ротация при накопленном контексте (`rotate_soft_tokens` / `rotate_soft_turns`). |
+| `opencode.voice_thread.rotate_soft_tokens` | `OPENCODE_VOICE_THREAD_ROTATE_SOFT_TOKENS` | `60000` | int `>= 0` | Мягкий порог эффективных токенов для idle-ротации после `rotate_idle_sec` (`0` — отключено). |
+| `opencode.voice_thread.rotate_soft_turns` | `OPENCODE_VOICE_THREAD_ROTATE_SOFT_TURNS` | `12` | int `>= 0` | Мягкий порог ходов для idle-ротации после `rotate_idle_sec` (`0` — отключено). |
+| `opencode.voice_thread.stale_idle_hours` | `OPENCODE_VOICE_THREAD_STALE_IDLE_HOURS` | `4` | int `>= 0` | Простой (часы), после которого закрывается даже короткий активный тред (`>= 1` хода; `0` — отключено). |
+| `opencode.voice_thread.maintenance_idle_sec` | `OPENCODE_VOICE_THREAD_MAINTENANCE_IDLE_SEC` | `15.0` | float `0–600` | Пауза простоя в `Idle` перед запуском фонового обслуживания треда (compaction/ротация), чтобы не тормозить живой разговор. |
+| `opencode.voice_thread.file` | `OPENCODE_VOICE_THREAD_FILE` | `"/var/lib/engram/data/voice_thread.json"` | string (path) | Legacy-файл метаданных голосовой сессии (используется для однократного импорта при пустой БД `engram.db` и как fallback без БД). |
 
 ---
 
@@ -265,18 +271,21 @@ make check-config
 
 ---
 
-## `memory` — Долгосрочная память (Obsidian + Qdrant)
+## `memory` — Долгосрочная память и журнал диалогов (SQLite + Obsidian + Qdrant)
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
 | `memory.obsidian_vault_path` | `OBSIDIAN_VAULT_PATH` | `"/var/lib/engram/vault"` | string (path) | Путь к vault внутри `engram-core`/контейнера. |
 | `memory.obsidian_vault_volume` | `OBSIDIAN_VAULT_VOLUME` | `"engram_vault"` | string | Имя именованного Docker-тома или путь на хосте (например, `/home/user/ObsidianVault`). |
+| `memory.db_path` | `ENGRAM_DB_PATH` | `"/var/lib/engram/data/engram.db"` | string (path) | Путь к встроенной SQLite WAL-базе истории тредов, сообщений (FTS5), вызовов инструментов, фоновых задач и водяных знаков консолидации. |
+| `memory.history_retention_days` | `MEMORY_HISTORY_RETENTION_DAYS` | `365` | int `>= 0` | Срок хранения закрытых тредов в `engram.db` в днях (`0` — хранить бессрочно). Активный тред не удаляется. |
+| `memory.obsidian_history_enabled` | `MEMORY_OBSIDIAN_HISTORY_ENABLED` | `true` | bool | Включает дополнительное зеркалирование истории в Markdown-файлы Obsidian поверх основного журнала `engram.db`. |
 | `memory.local_embedding_model` | `LOCAL_EMBEDDING_MODEL` | `"Xenova/multilingual-e5-small"` | string | Локальная модель эмбеддингов для семантического поиска памяти. |
 | `memory.hf_home` | `HF_HOME` | `"/var/lib/engram/models/hf"` | string (path) | Каталог кэша Hugging Face моделей. |
 | `memory.xdg_cache_home` | `XDG_CACHE_HOME` | `"/var/lib/engram/models/xdg"` | string (path) | XDG-кэш для моделей/рантайма. |
 | `memory.semantic_cache_file` | `MEMORY_SEMANTIC_CACHE_FILE` | `"/var/lib/engram/data/semantic_memory_cache.json"` | string (path) | Файл кэша семантической памяти (поддерживается legacy `SEMANTIC_MEMORY_CACHE_FILE`). |
-| `memory.consolidate_idle_sec` | `MEMORY_CONSOLIDATE_IDLE_SEC` | `35.0` | float `1–600` | Пауза простоя перед консолидацией свежих реплик в граф памяти. |
-| `memory.consolidate_max_turns` | `MEMORY_CONSOLIDATE_MAX_TURNS` | `8` | int `1–50` | Максимум ходов за один цикл консолидации. |
+| `memory.consolidate_idle_sec` | `MEMORY_CONSOLIDATE_IDLE_SEC` | `60.0` | float `1–600` | Пауза простоя в `Idle` перед инкрементальной консолидацией необработанных дельт из `engram.db` в Qdrant/Obsidian под `episode_id` треда. |
+| `memory.consolidate_max_turns` | `MEMORY_CONSOLIDATE_MAX_TURNS` | `12` | int `1–50` | Максимум ходов за один цикл консолидации памяти. |
 | `memory.qdrant.url` | `QDRANT_URL` | `""` / `http://engram-qdrant:6333` | string (URL) | Адрес векторной БД Qdrant. |
 | `memory.qdrant.collection` | `QDRANT_COLLECTION` | `"engram_memory"` | string | Имя коллекции Qdrant. |
 | `memory.qdrant.api_key` | `QDRANT_API_KEY` | `""` | string (secret) | Необязательный API-ключ Qdrant. |

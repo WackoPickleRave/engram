@@ -228,11 +228,15 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "compact_tokens": { "type": "integer", "minimum": 0, "default": 35000 },
-            "compact_turns": { "type": "integer", "minimum": 0, "default": 12 },
-            "rotate_max_tokens": { "type": "integer", "minimum": 0, "default": 75000 },
-            "rotate_max_turns": { "type": "integer", "minimum": 0, "default": 35 },
+            "compact_tokens": { "type": "integer", "minimum": 0, "default": 160000 },
+            "compact_turns": { "type": "integer", "minimum": 0, "default": 40 },
+            "rotate_max_tokens": { "type": "integer", "minimum": 0, "default": 320000 },
+            "rotate_max_turns": { "type": "integer", "minimum": 0, "default": 100 },
             "rotate_max_age_hours": { "type": "integer", "minimum": 0, "default": 24 },
+            "rotate_idle_sec": { "type": "number", "minimum": 0, "maximum": 86400, "default": 600.0 },
+            "rotate_soft_tokens": { "type": "integer", "minimum": 0, "default": 60000 },
+            "rotate_soft_turns": { "type": "integer", "minimum": 0, "default": 12 },
+            "stale_idle_hours": { "type": "integer", "minimum": 0, "default": 4 },
             "maintenance_idle_sec": { "type": "number", "minimum": 0, "maximum": 600, "default": 15.0 },
             "file": { "type": "string" }
           }
@@ -326,8 +330,11 @@
         "hf_home": { "type": "string" },
         "xdg_cache_home": { "type": "string" },
         "semantic_cache_file": { "type": "string" },
-        "consolidate_idle_sec": { "type": "number", "minimum": 1, "maximum": 600, "default": 35.0 },
-        "consolidate_max_turns": { "type": "integer", "minimum": 1, "maximum": 50, "default": 8 },
+        "db_path": { "type": "string", "default": "/var/lib/engram/data/engram.db" },
+        "history_retention_days": { "type": "integer", "minimum": 0, "default": 365 },
+        "obsidian_history_enabled": { "type": "boolean", "default": true },
+        "consolidate_idle_sec": { "type": "number", "minimum": 1, "maximum": 600, "default": 60.0 },
+        "consolidate_max_turns": { "type": "integer", "minimum": 1, "maximum": 50, "default": 12 },
         "qdrant": {
           "type": "object",
           "additionalProperties": false,

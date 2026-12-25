@@ -11320,3 +11320,130 @@ async fn test_realtime_ws_response_cancel_interrupts_inflight_opencode_delegatio
 
     opencode.stop().await;
 }
+
+#[tokio::test]
+async fn test_http_threads_history_search_and_dialogue_reset_e2e() {
+    use engram_core::db::{ConversationDb, NewMessage, NewThread, ThreadCounterBump};
+    use engram_core::dialogue::fsm::StationBridge;
+
+    struct NoopStation;
+    #[async_trait]
+    impl StationBridge for NoopStation {
+        async fn send_run_start(&self) {}
+        async fn send_stt_end(&self, _text: &str) {}
+        async fn send_run_end(&self) {}
+        async fn announce(&self, _u: &str, _t: &str, _sc: bool, _to: Duration) -> bool {
+            true
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let thr = db.create_thread(NewThread::new(now_ms - 10_000)).await.unwrap();
+    db.insert_message(
+        NewMessage {
+            id: "e2e-m1".into(),
+            thread_id: thr.id.clone(),
+            turn_id: Some("t-e2e".into()),
+            role: "user".into(),
+            kind: Some("message".into()),
+            channel: Some("web_text".into()),
+            content: "Расскажи про телескоп Хаббл".into(),
+            reasoning_summary: None,
+            choices_json: None,
+            task_ref_json: None,
+            interrupted: false,
+            latency_json: None,
+            created_at_ms: now_ms - 9_000,
+            consolidate_eligible: true,
+        },
+        Some(ThreadCounterBump {
+            dialogue_turns_delta: 1,
+            turns_since_compact_delta: 1,
+            transcript_chars_delta: 60,
+            last_user_turn_at_ms: Some(now_ms - 9_000),
+            fallback_title: Some("Телескоп Хаббл".into()),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.server.host = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.admin_host = "127.0.0.1".into();
+    cfg.server.admin_port = 0;
+
+    let store = StateStore::new(false);
+    let server = EngramHttpServer::new(cfg.clone(), store.clone());
+    let mut oc_cfg = cfg.opencode.clone();
+    oc_cfg.mock_mode = true;
+    let opencode = OpenCodeClient::new(oc_cfg, Some(store.clone()), None);
+    opencode.start().await.unwrap();
+
+    let fsm = DialogueFsm::new(
+        cfg.dialogue.clone(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        Arc::new(NoopStation),
+        server.clips(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+    server.set_dialogue_fsm(Arc::clone(&fsm)).await;
+    server.start().await.unwrap();
+
+    let base = format!("http://127.0.0.1:{}", server.admin_bound_port());
+    let client = reqwest::Client::new();
+
+    let threads_res: Value = client
+        .get(format!("{base}/api/threads"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(threads_res["ok"], true);
+    assert_eq!(threads_res["active_thread_id"], thr.id);
+
+    let search_res: Value = client
+        .get(format!("{base}/api/threads/search"))
+        .query(&[("q", "Хаббл")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_res["results"].as_array().unwrap().len(), 1);
+    assert_eq!(search_res["results"][0]["thread_id"], thr.id);
+
+    let not_found = client
+        .get(format!("{base}/api/threads/does-not-exist/messages"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_found.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let reset_res: Value = client
+        .post(format!("{base}/api/dialogue/reset"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset_res["ok"], true);
+    assert_ne!(reset_res["thread_id"], thr.id);
+
+    server.stop().await;
+    opencode.stop().await;
+}

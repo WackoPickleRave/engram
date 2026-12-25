@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::db::{BackgroundTaskRow, ConversationDb, NewMessage};
 use crate::dialogue::fsm::ResponseAudioTarget;
 use crate::opencode::client::{
     describe_started_item, OpenCodeClient, PromptDelivery, PromptOptions,
@@ -46,7 +48,11 @@ struct WorkerRuntime {
     approval_id: Option<String>,
     created_at: String,
     updated_at: String,
+    created_at_ms: i64,
+    last_db_sync_at: Option<Instant>,
 }
+
+const DB_STREAM_THROTTLE: Duration = Duration::from_secs(2);
 
 struct TaskManagerInner {
     workers: HashMap<String, WorkerRuntime>,
@@ -59,6 +65,8 @@ struct TaskManagerInner {
 pub struct BackgroundTaskManager {
     opencode: Arc<OpenCodeClient>,
     state: StateStore,
+    db: Arc<std::sync::RwLock<Option<Arc<ConversationDb>>>>,
+    db_tx: Arc<std::sync::RwLock<Option<mpsc::UnboundedSender<BackgroundTaskRow>>>>,
     inner: Arc<Mutex<TaskManagerInner>>,
 }
 
@@ -71,6 +79,8 @@ impl BackgroundTaskManager {
         let mgr = Arc::new(Self {
             opencode: Arc::clone(&opencode),
             state,
+            db: Arc::new(std::sync::RwLock::new(None)),
+            db_tx: Arc::new(std::sync::RwLock::new(None)),
             inner: Arc::new(Mutex::new(TaskManagerInner {
                 workers: HashMap::new(),
                 session_to_task: HashMap::new(),
@@ -173,7 +183,33 @@ impl BackgroundTaskManager {
         mgr
     }
 
+    pub fn set_db(&self, db: Arc<ConversationDb>) {
+        let (tx, mut rx) = mpsc::unbounded_channel::<BackgroundTaskRow>();
+        let db_writer = Arc::clone(&db);
+        tokio::spawn(async move {
+            while let Some(row) = rx.recv().await {
+                if let Err(err) = db_writer.upsert_background_task(row).await {
+                    warn!("Failed to persist background task snapshot to SQLite: {err}");
+                }
+            }
+        });
+        *self.db.write().unwrap() = Some(db);
+        *self.db_tx.write().unwrap() = Some(tx);
+    }
+
+    fn db(&self) -> Option<Arc<ConversationDb>> {
+        self.db.read().unwrap().clone()
+    }
+
     fn sync_store(&self, worker: &mut WorkerRuntime) {
+        self.sync_store_with_db(worker, true);
+    }
+
+    fn sync_store_throttled(&self, worker: &mut WorkerRuntime) {
+        self.sync_store_with_db(worker, false);
+    }
+
+    fn sync_store_with_db(&self, worker: &mut WorkerRuntime, immediate: bool) {
         worker.updated_at = iso_utc(None);
         if worker.reasoning_preview.len() > 600 {
             worker.reasoning_preview = tail_utf8_bytes(&worker.reasoning_preview, 600);
@@ -208,6 +244,35 @@ impl BackgroundTaskManager {
             },
             approval_id: worker.approval_id.clone(),
         });
+
+        let should_persist = immediate
+            || worker
+                .last_db_sync_at
+                .is_none_or(|t| t.elapsed() >= DB_STREAM_THROTTLE);
+        if should_persist {
+            let tx_opt = self.db_tx.read().unwrap().clone();
+            if let Some(tx) = tx_opt {
+                worker.last_db_sync_at = Some(Instant::now());
+                let steps_json = if worker.steps.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&worker.steps).ok()
+                };
+                let row = BackgroundTaskRow {
+                    task_id: worker.task_id.clone(),
+                    title: Some(worker.title.clone()),
+                    status: worker.status.clone(),
+                    summary: (!worker.summary.is_empty()).then(|| worker.summary.clone()),
+                    progress: (!worker.progress.is_empty()).then(|| worker.progress.clone()),
+                    error: worker.error.clone(),
+                    steps_json,
+                    output_tail: (!worker.output_tail.is_empty()).then(|| worker.output_tail.clone()),
+                    created_at_ms: worker.created_at_ms,
+                    updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                };
+                let _ = tx.send(row);
+            }
+        }
     }
 
     fn emit_task_transcript(&self, task_id: &str, title: &str, status: &str, summary: Option<&str>) {
@@ -223,17 +288,48 @@ impl BackgroundTaskManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| truncate_utf8_bytes(s, 300));
-        self.state.add_event_transcript(
+        let task_ref = TaskEventRef {
+            task_id: task_id.to_string(),
+            source: "opencode_task".to_string(),
+            title: title.to_string(),
+            status: status.to_string(),
+            summary: clean_summary,
+        };
+        let msg_id = crate::state::new_message_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.state.add_event_transcript_with_meta(
+            Some(msg_id.clone()),
+            Some(now_ms),
             TranscriptKind::TaskEvent,
-            label,
-            TaskEventRef {
-                task_id: task_id.to_string(),
-                source: "opencode_task".to_string(),
-                title: title.to_string(),
-                status: status.to_string(),
-                summary: clean_summary,
-            },
+            label.clone(),
+            task_ref.clone(),
         );
+        if let Some(db) = self.db() {
+            let task_ref_json = serde_json::to_string(&task_ref).ok();
+            tokio::spawn(async move {
+                if let Ok(Some(thread)) = db.get_active_thread().await {
+                    let msg = NewMessage {
+                        id: msg_id,
+                        thread_id: thread.id,
+                        turn_id: None,
+                        role: "system".to_string(),
+                        kind: Some("task_event".to_string()),
+                        channel: Some("background_task".to_string()),
+                        content: label,
+                        reasoning_summary: None,
+                        choices_json: None,
+                        task_ref_json,
+                        interrupted: false,
+                        latency_json: None,
+                        created_at_ms: now_ms,
+                        consolidate_eligible: false,
+                    };
+                    if let Err(err) = db.insert_message(msg, None).await {
+                        warn!("Failed to persist task_event message to SQLite: {err}");
+                    }
+                }
+            });
+        }
     }
 
     pub async fn set_targeted_notify(&self, cb: TargetedNotifyCallback) {
@@ -283,6 +379,7 @@ impl BackgroundTaskManager {
             title.trim().to_string()
         };
         let now = iso_utc(None);
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let mut worker = WorkerRuntime {
             task_id: task_id.clone(),
             title: clean_title.clone(),
@@ -303,6 +400,8 @@ impl BackgroundTaskManager {
             approval_id: None,
             created_at: now.clone(),
             updated_at: now,
+            created_at_ms: now_ms,
+            last_db_sync_at: None,
         };
         self.sync_store(&mut worker);
         self.emit_task_transcript(&task_id, &clean_title, "running", None);
@@ -688,7 +787,7 @@ impl BackgroundTaskManager {
         if w.current_step.is_none() {
             w.current_step = Some("Обдумывает...".to_string());
         }
-        self.sync_store(w);
+        self.sync_store_throttled(w);
     }
 
     async fn on_reasoning_completed(&self, session_id: &str, summary: &str) {
@@ -750,7 +849,7 @@ impl BackgroundTaskManager {
             return;
         }
         w.output_tail.push_str(delta);
-        self.sync_store(w);
+        self.sync_store_throttled(w);
     }
 
     async fn on_delta(&self, session_id: &str, delta: &str) {
@@ -768,7 +867,7 @@ impl BackgroundTaskManager {
         w.output_tail.push_str(delta);
         w.progress = "Генерация результата".to_string();
         w.current_step = Some("Генерация результата".to_string());
-        self.sync_store(w);
+        self.sync_store_throttled(w);
     }
 
     async fn on_tool_progress(&self, session_id: &str, label: &str) {
@@ -958,5 +1057,53 @@ mod tests {
         assert!(transcript
             .iter()
             .any(|e| e["kind"] == "task_event" && e["task_ref"]["status"] == "cancelled"));
+    }
+
+    #[tokio::test]
+    async fn test_task_manager_persists_snapshots_to_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ConversationDb::open(dir.path().join("engram.db")).unwrap());
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(OpenCodeConfig::default(), Some(store.clone()), None);
+        let mgr = BackgroundTaskManager::new(opencode, store.clone(), None).await;
+        mgr.set_db(Arc::clone(&db));
+
+        let spawned = mgr.spawn("Индексация", "Сделай отчёт", None).await;
+        let task_id = spawned["task_id"].as_str().unwrap().to_string();
+        {
+            let mut g = mgr.inner.lock().await;
+            if let Some(h) = g.spawn_tasks.remove(&task_id) {
+                h.abort();
+            }
+            g.session_to_task
+                .insert("ses-db-1".to_string(), task_id.clone());
+            if let Some(w) = g.workers.get_mut(&task_id) {
+                w.status = "running".to_string();
+                w.error = None;
+                w.session_id = Some("ses-db-1".to_string());
+            }
+        }
+        mgr.on_tool_progress("ses-db-1", "Читаю файлы").await;
+        mgr.on_delta("ses-db-1", "Отчёт готов.").await;
+        mgr.on_turn_completed("ses-db-1", &json!({})).await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let rows = db.list_background_tasks(10).await.unwrap();
+            if rows
+                .iter()
+                .any(|r| r.task_id == task_id && r.status == "completed")
+            {
+                let row = rows.into_iter().find(|r| r.task_id == task_id).unwrap();
+                assert_eq!(row.title.as_deref(), Some("Индексация"));
+                assert_eq!(row.summary.as_deref(), Some("Отчёт готов."));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for background_tasks SQLite upsert"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
     }
 }

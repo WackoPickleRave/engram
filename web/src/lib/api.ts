@@ -1,3 +1,15 @@
+import type {
+  DialogueResetResponse,
+  MemoryConsolidateResponse,
+  ThinkingStep,
+  ThreadMessageRecord,
+  ThreadMessagesResponse,
+  ThreadSearchResponse,
+  ThreadsListResponse,
+  TranscriptChoices,
+  TranscriptEntry,
+} from "@/types/engram";
+
 export const ADMIN_TOKEN_KEY = "engram_admin_token";
 
 export function getStoredToken(): string {
@@ -144,5 +156,134 @@ export async function apiFetch<T = Record<string, unknown>>(
     unauthorized: isUnauth,
     data,
     error: errorMessage,
+  };
+}
+
+export function fetchThreads(options: {
+  limit?: number;
+  offset?: number;
+  demoMode?: boolean;
+  onUnauthorized?: () => void;
+  signal?: AbortSignal;
+} = {}): Promise<ApiResult<ThreadsListResponse>> {
+  const params = new URLSearchParams();
+  if (typeof options.limit === "number") params.set("limit", String(options.limit));
+  if (typeof options.offset === "number" && options.offset > 0) {
+    params.set("offset", String(options.offset));
+  }
+  const qs = params.toString();
+  return apiFetch<ThreadsListResponse>(qs ? `/api/threads?${qs}` : "/api/threads", {
+    demoMode: options.demoMode,
+    onUnauthorized: options.onUnauthorized,
+    signal: options.signal,
+  });
+}
+
+export function fetchThreadMessages(
+  threadId: string,
+  options: {
+    beforeSeq?: number;
+    limit?: number;
+    demoMode?: boolean;
+    onUnauthorized?: () => void;
+    signal?: AbortSignal;
+  } = {}
+): Promise<ApiResult<ThreadMessagesResponse>> {
+  const params = new URLSearchParams();
+  if (typeof options.beforeSeq === "number" && options.beforeSeq > 0) {
+    params.set("before_seq", String(options.beforeSeq));
+  }
+  if (typeof options.limit === "number") params.set("limit", String(options.limit));
+  const qs = params.toString();
+  const base = `/api/threads/${encodeURIComponent(threadId)}/messages`;
+  return apiFetch<ThreadMessagesResponse>(qs ? `${base}?${qs}` : base, {
+    demoMode: options.demoMode,
+    onUnauthorized: options.onUnauthorized,
+    signal: options.signal,
+  });
+}
+
+export function searchThreads(
+  query: string,
+  options: {
+    limit?: number;
+    demoMode?: boolean;
+    onUnauthorized?: () => void;
+    signal?: AbortSignal;
+  } = {}
+): Promise<ApiResult<ThreadSearchResponse>> {
+  const params = new URLSearchParams({ q: query.trim() });
+  if (typeof options.limit === "number") params.set("limit", String(options.limit));
+  return apiFetch<ThreadSearchResponse>(`/api/threads/search?${params.toString()}`, {
+    demoMode: options.demoMode,
+    onUnauthorized: options.onUnauthorized,
+    signal: options.signal,
+  });
+}
+
+export function resetDialogueThread(options: {
+  clearHandoff?: boolean;
+  demoMode?: boolean;
+  onUnauthorized?: () => void;
+} = {}): Promise<ApiResult<DialogueResetResponse>> {
+  return apiFetch<DialogueResetResponse>("/api/dialogue/reset", {
+    method: "POST",
+    body: { clear_handoff: options.clearHandoff ?? true },
+    demoMode: options.demoMode,
+    onUnauthorized: options.onUnauthorized,
+  });
+}
+
+export function consolidateMemoryNow(options: {
+  demoMode?: boolean;
+  onUnauthorized?: () => void;
+} = {}): Promise<ApiResult<MemoryConsolidateResponse>> {
+  return apiFetch<MemoryConsolidateResponse>("/api/memory/consolidate", {
+    method: "POST",
+    demoMode: options.demoMode,
+    onUnauthorized: options.onUnauthorized,
+  });
+}
+
+function safeParseJson<T>(raw?: string | null): T | undefined {
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return undefined;
+  }
+}
+
+export function dbMessageToTranscriptEntry(row: ThreadMessageRecord): TranscriptEntry {
+  const latency = safeParseJson<{ total_ms?: number }>(row.latency_json);
+  const choices = safeParseJson<TranscriptChoices>(row.choices_json);
+  const taskRef = safeParseJson<TranscriptEntry["task_ref"]>(row.task_ref_json);
+  const thinking: ThinkingStep[] = (row.tool_calls || []).map((tc) => ({
+    id: tc.call_id || `tc-${tc.id}`,
+    kind: tc.kind || "tool",
+    label: tc.name,
+    status: tc.status,
+    duration_ms: typeof tc.duration_ms === "number" ? tc.duration_ms : undefined,
+    started_at: tc.started_at_ms,
+    finished_at: typeof tc.finished_at_ms === "number" ? tc.finished_at_ms : undefined,
+    args_json: tc.args_json ?? null,
+    result_preview: tc.result_preview ?? null,
+  }));
+
+  return {
+    id: row.id,
+    seq: row.seq,
+    role: row.role,
+    kind: row.kind && row.kind !== "message" ? row.kind : undefined,
+    channel: row.channel ?? null,
+    text: row.content,
+    timestamp: new Date(row.created_at_ms).toISOString(),
+    latency_ms: typeof latency?.total_ms === "number" ? latency.total_ms : undefined,
+    turn_id: row.turn_id ?? undefined,
+    interrupted: row.interrupted || undefined,
+    reasoning_summary: row.reasoning_summary ?? undefined,
+    thinking: thinking.length > 0 ? thinking : undefined,
+    task_ref: taskRef,
+    choices,
   };
 }

@@ -14,6 +14,10 @@ pub fn iso_utc(dt: Option<DateTime<Utc>>) -> String {
     ts.to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
+pub fn new_message_id() -> String {
+    format!("msg_{}", Uuid::new_v4().simple())
+}
+
 pub fn unix_ms_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -538,6 +542,20 @@ pub struct DialogueSnapshot {
     pub follow_up_window_sec: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_close_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_thread_id: Option<String>,
+    #[serde(default)]
+    pub thread_turns: u32,
+    #[serde(default)]
+    pub thread_effective_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_idle_sec: Option<f64>,
+    #[serde(default)]
+    pub pending_memory_turns: u32,
+    #[serde(default)]
+    pub consolidating: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_consolidated_at_ms: Option<i64>,
     pub latencies: LatencyMetrics,
     pub transcript: Vec<TranscriptEntry>,
 }
@@ -1038,6 +1056,13 @@ impl StateStore {
             continuation_score: g.dialogue_continuation_score,
             follow_up_window_sec: g.dialogue_follow_up_window_sec,
             last_close_reason: g.dialogue_last_close_reason.clone(),
+            voice_thread_id: None,
+            thread_turns: 0,
+            thread_effective_tokens: 0,
+            thread_idle_sec: None,
+            pending_memory_turns: 0,
+            consolidating: false,
+            last_consolidated_at_ms: None,
             latencies: g.latencies.clone(),
             transcript: g.transcript.iter().cloned().collect(),
         };
@@ -1334,12 +1359,22 @@ impl StateStore {
         text: impl Into<String>,
         latency_ms: Option<f64>,
     ) -> TranscriptEntry {
-        let id = Uuid::new_v4().simple().to_string()[..10].to_string();
+        self.add_transcript_with_meta(None, None, role, text, latency_ms)
+    }
+
+    pub fn add_transcript_with_meta(
+        &self,
+        id: Option<String>,
+        created_at_ms: Option<i64>,
+        role: &str,
+        text: impl Into<String>,
+        latency_ms: Option<f64>,
+    ) -> TranscriptEntry {
         let entry = TranscriptEntry {
-            id,
+            id: id.unwrap_or_else(new_message_id),
             role: role.to_string(),
             text: text.into(),
-            timestamp: iso_utc(None),
+            timestamp: iso_utc(created_at_ms.and_then(DateTime::from_timestamp_millis)),
             latency_ms: latency_ms.map(|v| (v * 10.0).round() / 10.0),
             turn_id: None,
             kind: TranscriptKind::Message,
@@ -1375,10 +1410,33 @@ impl StateStore {
         latency_ms: Option<f64>,
         turn_id: Option<String>,
         reasoning_summary: Option<String>,
+        thinking: Vec<ThinkingStep>,
+        choices: Option<TranscriptChoices>,
+    ) -> TranscriptEntry {
+        self.add_assistant_transcript_with_meta(
+            None,
+            None,
+            text,
+            latency_ms,
+            turn_id,
+            reasoning_summary,
+            thinking,
+            choices,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_assistant_transcript_with_meta(
+        &self,
+        id: Option<String>,
+        created_at_ms: Option<i64>,
+        text: impl Into<String>,
+        latency_ms: Option<f64>,
+        turn_id: Option<String>,
+        reasoning_summary: Option<String>,
         mut thinking: Vec<ThinkingStep>,
         choices: Option<TranscriptChoices>,
     ) -> TranscriptEntry {
-        let id = Uuid::new_v4().simple().to_string()[..10].to_string();
         let capped_reasoning = reasoning_summary
             .map(|s| truncate_utf8_bytes(s.trim(), 2048))
             .filter(|s| !s.is_empty());
@@ -1387,10 +1445,10 @@ impl StateStore {
             thinking.drain(0..drain_count);
         }
         let entry = TranscriptEntry {
-            id,
+            id: id.unwrap_or_else(new_message_id),
             role: "assistant".to_string(),
             text: text.into(),
-            timestamp: iso_utc(None),
+            timestamp: iso_utc(created_at_ms.and_then(DateTime::from_timestamp_millis)),
             latency_ms: latency_ms.map(|v| (v * 10.0).round() / 10.0),
             turn_id,
             kind: TranscriptKind::Message,
@@ -1408,12 +1466,22 @@ impl StateStore {
         text: impl Into<String>,
         task_ref: TaskEventRef,
     ) -> TranscriptEntry {
-        let id = Uuid::new_v4().simple().to_string()[..10].to_string();
+        self.add_event_transcript_with_meta(None, None, kind, text, task_ref)
+    }
+
+    pub fn add_event_transcript_with_meta(
+        &self,
+        id: Option<String>,
+        created_at_ms: Option<i64>,
+        kind: TranscriptKind,
+        text: impl Into<String>,
+        task_ref: TaskEventRef,
+    ) -> TranscriptEntry {
         let entry = TranscriptEntry {
-            id,
+            id: id.unwrap_or_else(new_message_id),
             role: "system".to_string(),
             text: text.into(),
-            timestamp: iso_utc(None),
+            timestamp: iso_utc(created_at_ms.and_then(DateTime::from_timestamp_millis)),
             latency_ms: None,
             turn_id: None,
             kind,
@@ -1423,6 +1491,89 @@ impl StateStore {
             choices: None,
         };
         self.push_transcript_entry(entry)
+    }
+
+    pub fn clear_transcript(&self) {
+        self.inner.write().unwrap().transcript.clear();
+    }
+
+    /// Boot-time hydration of the active thread tail (latest `max_transcript` entries,
+    /// including attached `tool_calls` mapped into `ThinkingStep`s).
+    pub fn hydrate_transcript_from_db(&self, rows: Vec<crate::db::MessageWithToolCalls>) {
+        let mut g = self.inner.write().unwrap();
+        g.transcript.clear();
+        let cap = g.max_transcript;
+        let skip = rows.len().saturating_sub(cap);
+        for item in rows.into_iter().skip(skip) {
+            let msg = item.message;
+            let kind = match msg.kind.as_deref() {
+                Some("task_event") => TranscriptKind::TaskEvent,
+                Some("t3_watch") => TranscriptKind::T3Watch,
+                Some("system_notice") => TranscriptKind::SystemNotice,
+                _ => TranscriptKind::Message,
+            };
+            let latency_ms = msg.latency_json.as_deref().and_then(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .ok()
+                    .and_then(|v| v.get("total_ms").and_then(|m| m.as_f64()))
+            });
+            let choices = msg
+                .choices_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<TranscriptChoices>(raw).ok());
+            let task_ref = msg
+                .task_ref_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<TaskEventRef>(raw).ok());
+            let thinking: Vec<ThinkingStep> = item
+                .tool_calls
+                .into_iter()
+                .take(24)
+                .map(|tc| {
+                    let step_kind = match tc.kind.as_deref() {
+                        Some("command") => ThinkingStepKind::Command,
+                        Some("reasoning") => ThinkingStepKind::Reasoning,
+                        Some("approval") => ThinkingStepKind::Approval,
+                        _ => ThinkingStepKind::Tool,
+                    };
+                    let status = match tc.status.as_str() {
+                        "running" => ThinkingStepStatus::Running,
+                        "failed" | "error" | "interrupted" => ThinkingStepStatus::Failed,
+                        _ => ThinkingStepStatus::Completed,
+                    };
+                    let detail = tc
+                        .args_json
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty() && s.trim() != "{}")
+                        .or(tc.result_preview.as_deref())
+                        .map(|s| truncate_utf8_bytes(s.trim(), 160));
+                    ThinkingStep {
+                        id: tc.call_id.unwrap_or_else(|| format!("tc-{}", tc.id)),
+                        kind: step_kind,
+                        label: tc.name,
+                        detail,
+                        status,
+                        started_at: tc.started_at_ms.max(0) as u64,
+                        finished_at: tc.finished_at_ms.map(|v| v.max(0) as u64),
+                        duration_ms: tc.duration_ms.map(|v| v.max(0) as u64),
+                    }
+                })
+                .collect();
+            let ts = DateTime::from_timestamp_millis(msg.created_at_ms);
+            g.transcript.push_back(TranscriptEntry {
+                id: msg.id,
+                role: msg.role,
+                text: msg.content,
+                timestamp: iso_utc(ts),
+                latency_ms,
+                turn_id: msg.turn_id,
+                kind,
+                reasoning_summary: msg.reasoning_summary,
+                thinking,
+                task_ref,
+                choices,
+            });
+        }
     }
 
     pub fn record_latencies(
@@ -1689,6 +1840,12 @@ impl StateStore {
             .cloned()
     }
 
+    pub fn has_pending_approval_or_user_input(&self) -> bool {
+        let g = self.inner.read().unwrap();
+        g.approvals.values().any(|r| r.status == "pending")
+            || g.user_inputs.values().any(|r| r.status == "pending")
+    }
+
     // --- Tasks ---
 
     pub fn upsert_task(&self, mut record: BackgroundTaskRecord) {
@@ -1751,6 +1908,39 @@ impl StateStore {
             .collect();
         items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         items
+    }
+
+    /// Boot-time hydration of persisted background tasks from SQLite.
+    pub fn hydrate_tasks_from_db(&self, rows: Vec<crate::db::BackgroundTaskRow>) {
+        let mut g = self.inner.write().unwrap();
+        for row in rows.into_iter().take(50) {
+            let steps: Vec<ThinkingStep> = row
+                .steps_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            let created_at = iso_utc(DateTime::from_timestamp_millis(row.created_at_ms));
+            let updated_at = iso_utc(DateTime::from_timestamp_millis(row.updated_at_ms));
+            let rec = BackgroundTaskRecord {
+                task_id: row.task_id.clone(),
+                title: row.title.unwrap_or_else(|| row.task_id.clone()),
+                status: row.status,
+                summary: row.summary.unwrap_or_default(),
+                progress: row.progress.unwrap_or_default(),
+                created_at,
+                updated_at,
+                error: row.error,
+                current_step: None,
+                reasoning_preview: None,
+                steps,
+                output_tail: row.output_tail,
+                approval_id: None,
+            };
+            let seq = g.next_task_seq;
+            g.next_task_seq = g.next_task_seq.wrapping_add(1);
+            g.task_seq.insert(rec.task_id.clone(), seq);
+            g.tasks.insert(rec.task_id.clone(), rec);
+        }
     }
 
     // --- T3 Watches ---
@@ -1933,6 +2123,13 @@ impl StateStore {
                 continuation_score: g.dialogue_continuation_score,
                 follow_up_window_sec: g.dialogue_follow_up_window_sec,
                 last_close_reason: g.dialogue_last_close_reason.clone(),
+                voice_thread_id: None,
+                thread_turns: 0,
+                thread_effective_tokens: 0,
+                thread_idle_sec: None,
+                pending_memory_turns: 0,
+                consolidating: false,
+                last_consolidated_at_ms: None,
                 latencies: g.latencies.clone(),
                 transcript: g.transcript.iter().cloned().collect(),
             },
@@ -2311,6 +2508,13 @@ impl StateStore {
                 continuation_score: 0.92,
                 follow_up_window_sec: 8.5,
                 last_close_reason: None,
+                voice_thread_id: Some("demo-thread-1".into()),
+                thread_turns: 3,
+                thread_effective_tokens: 4200,
+                thread_idle_sec: Some(55.0),
+                pending_memory_turns: 2,
+                consolidating: false,
+                last_consolidated_at_ms: Some((now - ChronoDuration::minutes(12)).timestamp_millis()),
                 latencies: LatencyMetrics {
                     stt_ms: Some(385.0),
                     llm_first_token_ms: Some(940.0),

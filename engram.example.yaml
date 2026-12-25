@@ -135,11 +135,15 @@ opencode:
   mock_mode: false
   playwright_cli_enabled: true
   voice_thread:
-    compact_tokens: 35000
-    compact_turns: 12
-    rotate_max_tokens: 75000
-    rotate_max_turns: 35
+    compact_tokens: 160000
+    compact_turns: 40
+    rotate_max_tokens: 320000
+    rotate_max_turns: 100
     rotate_max_age_hours: 24
+    rotate_idle_sec: 600.0
+    rotate_soft_tokens: 60000
+    rotate_soft_turns: 12
+    stale_idle_hours: 4
     maintenance_idle_sec: 15.0
 
 dialogue:
@@ -190,8 +194,11 @@ memory:
   obsidian_vault_path: "/var/lib/engram/vault"
   # Docker named volume ("engram_vault") or host directory path (e.g. /home/user/ObsidianVault)
   obsidian_vault_volume: "engram_vault"
-  consolidate_idle_sec: 35.0
-  consolidate_max_turns: 8
+  db_path: "/var/lib/engram/data/engram.db"
+  history_retention_days: 365 # 0 = keep forever
+  obsidian_history_enabled: true
+  consolidate_idle_sec: 60.0
+  consolidate_max_turns: 12
   qdrant:
     url: ""                 # empty = compose topology default
     collection: "engram_memory"

@@ -145,6 +145,7 @@ class DeploymentTopologyTests(unittest.TestCase):
             state_dir = data_dir.resolve() / "data"
             self.assertEqual(env["OPENCODE_VOICE_THREAD_FILE"], str(state_dir / "voice_thread.json"))
             self.assertEqual(env["MEMORY_SEMANTIC_CACHE_FILE"], str(state_dir / "semantic_memory_cache.json"))
+            self.assertEqual(env["ENGRAM_DB_PATH"], str(state_dir / "engram.db"))
             self.assertNotIn("VOICE_THREAD_FILE", env)
             self.assertNotIn("SEMANTIC_MEMORY_CACHE_FILE", env)
 
@@ -158,12 +159,21 @@ class DeploymentTopologyTests(unittest.TestCase):
             # Custom host paths in engram.yaml must NOT be shadowed by default env vars.
             custom_yaml = {
                 "opencode": {"voice_thread": {"file": "/custom/host/voice_thread.json"}},
-                "memory": {"semantic_cache_file": "/custom/host/semantic_cache.json"},
+                "memory": {
+                    "semantic_cache_file": "/custom/host/semantic_cache.json",
+                    "db_path": "/custom/host/engram.db",
+                },
             }
             with patch.dict(os.environ, {}, clear=True):
                 env_custom = build_host_core_env(cfg_path, custom_yaml, dep)
             self.assertNotIn("OPENCODE_VOICE_THREAD_FILE", env_custom)
             self.assertNotIn("MEMORY_SEMANTIC_CACHE_FILE", env_custom)
+            self.assertNotIn("ENGRAM_DB_PATH", env_custom)
+
+            # Explicit ENGRAM_DB_PATH env var must NOT be overwritten.
+            with patch.dict(os.environ, {"ENGRAM_DB_PATH": "/override/engram.db"}, clear=True):
+                env_override = build_host_core_env(cfg_path, {}, dep)
+            self.assertEqual(env_override["ENGRAM_DB_PATH"], "/override/engram.db")
 
             # Legacy env vars must NOT be shadowed by canonical defaults.
             legacy_env = {

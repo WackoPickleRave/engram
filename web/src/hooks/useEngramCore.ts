@@ -4,6 +4,7 @@ import {
   buildApiUrl,
   getStoredToken,
   isInitialDemoFromUrl,
+  resetDialogueThread,
   setStoredToken,
   syncDemoToUrl,
 } from "@/lib/api";
@@ -15,6 +16,7 @@ import type {
   MediaState,
   T3Watch,
   StatusSnapshot,
+  ThinkingStep,
   TranscriptEntry,
   UserInputRequest,
 } from "@/types/engram";
@@ -71,35 +73,182 @@ export function shouldApplyLedPanel(
   return false;
 }
 
+function mergeThinkingSteps(
+  existing?: ThinkingStep[],
+  incoming?: ThinkingStep[]
+): ThinkingStep[] | undefined {
+  if (!incoming || incoming.length === 0) return existing;
+  if (!existing || existing.length === 0) return incoming;
+  const byId = new Map<string, ThinkingStep>();
+  for (const step of existing) {
+    if (step.id) byId.set(step.id, step);
+  }
+  return incoming.map((step, idx) => {
+    const prev = (step.id ? byId.get(step.id) : undefined) ?? existing[idx];
+    if (!prev) return step;
+    return {
+      ...prev,
+      ...step,
+      args_json: step.args_json ?? prev.args_json,
+      result_preview: step.result_preview ?? prev.result_preview,
+      detail: step.detail ?? prev.detail,
+    };
+  });
+}
+
+function timestampsClose(a?: string, b?: string, maxDiffMs = 2000): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const pa = Date.parse(a);
+  const pb = Date.parse(b);
+  return Number.isFinite(pa) && Number.isFinite(pb) && Math.abs(pa - pb) <= maxDiffMs;
+}
+
+function isSameTranscriptEntry(a: TranscriptEntry, b: TranscriptEntry): boolean {
+  if (a.id === b.id) return true;
+  return (
+    a.role === b.role &&
+    a.text.trim() === b.text.trim() &&
+    timestampsClose(a.timestamp, b.timestamp)
+  );
+}
+
+function mergeTranscriptPair(prev: TranscriptEntry, incoming: TranscriptEntry): TranscriptEntry {
+  return {
+    ...prev,
+    ...incoming,
+    seq: incoming.seq ?? prev.seq,
+    channel: incoming.channel ?? prev.channel,
+    thinking: mergeThinkingSteps(prev.thinking, incoming.thinking),
+  };
+}
+
+function isSupersededInterrupted(item: TranscriptEntry, finalized: TranscriptEntry): boolean {
+  if (!item.interrupted || finalized.role !== "assistant") return false;
+  if (finalized.turn_id && item.turn_id && item.turn_id === finalized.turn_id) {
+    return true;
+  }
+  const normItem = (item.text || "").trim();
+  const normEntry = (finalized.text || "").trim();
+  return Boolean(normItem && (normEntry === normItem || normEntry.startsWith(normItem)));
+}
+
 export function upsertTranscriptEntry(
   prev: TranscriptEntry[],
-  entry: TranscriptEntry
+  entry: TranscriptEntry,
+  maxCap: number = MAX_TRANSCRIPT
 ): TranscriptEntry[] {
   let list = [...prev];
   if (entry.role === "assistant") {
-    list = list.filter((item) => {
-      if (!item.interrupted) return true;
-      if (entry.turn_id && item.turn_id && item.turn_id === entry.turn_id) {
-        return false;
-      }
-      const normItem = (item.text || "").trim();
-      const normEntry = (entry.text || "").trim();
-      if (normItem && (normEntry === normItem || normEntry.startsWith(normItem))) {
-        return false;
-      }
-      return true;
-    });
+    list = list.filter((item) => !isSupersededInterrupted(item, entry));
   }
   const idx = list.findIndex((x) => x.id === entry.id);
   if (idx >= 0) {
-    list[idx] = entry;
+    list[idx] = mergeTranscriptPair(list[idx], entry);
   } else {
     list.push(entry);
   }
-  while (list.length > MAX_TRANSCRIPT) {
+  while (Number.isFinite(maxCap) && list.length > maxCap) {
     list.shift();
   }
   return list;
+}
+
+/**
+ * Reconciles an incoming active-thread snapshot (from /api/status or SSE reconnect)
+ * without wiping older paginated pages or transiently blanking the transcript across
+ * server restarts/reconnects. Replaces cleanly only when `threadChanged` is true.
+ */
+export function mergeLiveTranscript(
+  prev: TranscriptEntry[],
+  incoming: TranscriptEntry[],
+  opts: { threadChanged?: boolean; keepOlderLoaded?: boolean } = {}
+): TranscriptEntry[] {
+  const { threadChanged = false, keepOlderLoaded = false } = opts;
+  if (threadChanged) {
+    return incoming.slice(-MAX_TRANSCRIPT);
+  }
+  if (incoming.length === 0) {
+    return prev;
+  }
+  if (prev.length === 0) {
+    return incoming.slice(-MAX_TRANSCRIPT);
+  }
+
+  const incomingById = new Map<string, TranscriptEntry>();
+  for (const entry of incoming) {
+    incomingById.set(entry.id, entry);
+  }
+  const incomingAssistants = incoming.filter((e) => e.role === "assistant");
+
+  const merged: TranscriptEntry[] = [];
+  const seenIds = new Set<string>();
+
+  for (const old of prev) {
+    const updated = incomingById.get(old.id);
+    if (updated) {
+      merged.push(mergeTranscriptPair(old, updated));
+      seenIds.add(old.id);
+    } else if (
+      old.interrupted &&
+      incomingAssistants.some((fin) => isSupersededInterrupted(old, fin))
+    ) {
+      continue;
+    } else {
+      merged.push(old);
+      seenIds.add(old.id);
+    }
+  }
+
+  for (const inc of incoming) {
+    if (seenIds.has(inc.id)) continue;
+    const dupIdx = merged.findIndex((m) => isSameTranscriptEntry(m, inc));
+    if (dupIdx >= 0) {
+      merged[dupIdx] = mergeTranscriptPair(merged[dupIdx], inc);
+      seenIds.add(inc.id);
+    } else {
+      merged.push(inc);
+      seenIds.add(inc.id);
+    }
+  }
+
+  if (!keepOlderLoaded && merged.length > MAX_TRANSCRIPT) {
+    return merged.slice(-MAX_TRANSCRIPT);
+  }
+  return merged;
+}
+
+/**
+ * Merges a page of SQLite-backed entries into the live transcript without duplicating
+ * messages that already arrived via SSE/status (matching by ID first, then role+text+timestamp<=2s).
+ */
+export function enrichLiveTranscriptEntries(
+  cur: TranscriptEntry[],
+  dbEntries: TranscriptEntry[]
+): TranscriptEntry[] {
+  if (dbEntries.length === 0) return cur;
+  if (cur.length === 0) return dbEntries;
+
+  const dbById = new Map(dbEntries.map((e) => [e.id, e]));
+  const matchedDbIds = new Set<string>();
+
+  const enrichedExisting = cur.map((entry) => {
+    let dbMatch = dbById.get(entry.id);
+    if (!dbMatch) {
+      dbMatch = dbEntries.find(
+        (d) => !matchedDbIds.has(d.id) && isSameTranscriptEntry(entry, d)
+      );
+    }
+    if (dbMatch) {
+      matchedDbIds.add(dbMatch.id);
+      return mergeTranscriptPair(entry, dbMatch);
+    }
+    return entry;
+  });
+
+  const missingPrefix = dbEntries.filter((e) => !matchedDbIds.has(e.id));
+  if (missingPrefix.length === 0) return enrichedExisting;
+  return [...missingPrefix, ...enrichedExisting];
 }
 
 export function useEngramCore(options: {
@@ -112,6 +261,7 @@ export function useEngramCore(options: {
   const [authFeedback, setAuthFeedback] = useState("");
 
   const [statusSnap, setStatusSnap] = useState<StatusSnapshot | null>(null);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [ledPanel, setLedPanel] = useState<LedPanel | null>(null);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [activeTurn, setActiveTurn] = useState<ActiveTurn | null>(null);
@@ -142,6 +292,8 @@ export function useEngramCore(options: {
   activeTurnRef.current = activeTurn;
   const transcriptRef = useRef<TranscriptEntry[]>([]);
   transcriptRef.current = transcript;
+  const activeThreadIdRef = useRef<string | null>(null);
+  const hasOlderLoadedRef = useRef(false);
 
   const lastSuccessAtRef = useRef(0);
   const consecutiveFailuresRef = useRef(0);
@@ -176,6 +328,28 @@ export function useEngramCore(options: {
     rendererRef.current?.setState(next);
   }, []);
 
+  const applyIncomingTranscript = useCallback(
+    (incoming: TranscriptEntry[], incomingThreadId?: string | null) => {
+      const normalizedTid = incomingThreadId?.trim() || null;
+      const prevTid = activeThreadIdRef.current;
+      const threadChanged = Boolean(prevTid && normalizedTid && prevTid !== normalizedTid);
+      if (normalizedTid && normalizedTid !== prevTid) {
+        activeThreadIdRef.current = normalizedTid;
+        setActiveThreadId(normalizedTid);
+      }
+      if (threadChanged) {
+        hasOlderLoadedRef.current = false;
+      }
+      setTranscript((cur) =>
+        mergeLiveTranscript(cur, incoming, {
+          threadChanged,
+          keepOlderLoaded: hasOlderLoadedRef.current,
+        })
+      );
+    },
+    []
+  );
+
   const fetchStatus = useCallback(
     async (opts?: { forceActivity?: boolean }) => {
       const seqBefore = activitySseSeqRef.current;
@@ -197,6 +371,14 @@ export function useEngramCore(options: {
         }
 
         setStatusSnap(snap);
+        const snapThreadId = snap.dialogue?.voice_thread_id?.trim() || null;
+        const threadChanged = Boolean(
+          activeThreadIdRef.current && snapThreadId && activeThreadIdRef.current !== snapThreadId
+        );
+        if (snapThreadId && snapThreadId !== activeThreadIdRef.current) {
+          activeThreadIdRef.current = snapThreadId;
+          setActiveThreadId(snapThreadId);
+        }
         if (snap.admin_auth_required && !getStoredToken()) {
           setAuthRequiredBanner(true);
         }
@@ -217,6 +399,7 @@ export function useEngramCore(options: {
         const sseAdvanced = activitySseSeqRef.current !== seqBefore;
         const shouldApplyActivity =
           opts?.forceActivity ||
+          threadChanged ||
           (!sseAdvanced && (!activitySseConnectedRef.current || activitySseSeqRef.current === 0));
 
         if (shouldApplyActivity) {
@@ -226,7 +409,15 @@ export function useEngramCore(options: {
             setActiveTurn(snap.dialogue.active_turn ?? null);
           }
           if (Array.isArray(snap.dialogue?.transcript)) {
-            setTranscript(snap.dialogue.transcript.slice(-MAX_TRANSCRIPT));
+            if (threadChanged) {
+              hasOlderLoadedRef.current = false;
+            }
+            setTranscript((cur) =>
+              mergeLiveTranscript(cur, snap.dialogue!.transcript!, {
+                threadChanged,
+                keepOlderLoaded: hasOlderLoadedRef.current,
+              })
+            );
           }
           const nextTasks = snap.opencode?.tasks ?? snap.tasks;
           if (Array.isArray(nextTasks)) {
@@ -293,7 +484,10 @@ export function useEngramCore(options: {
               setActiveTurn(data.dialogue.active_turn ?? null);
             }
             if (Array.isArray(data.dialogue.transcript)) {
-              setTranscript(data.dialogue.transcript.slice(-MAX_TRANSCRIPT));
+              applyIncomingTranscript(
+                data.dialogue.transcript,
+                data.dialogue.voice_thread_id
+              );
             }
           }
           if (Array.isArray(data.approvals)) setApprovals(data.approvals);
@@ -329,7 +523,13 @@ export function useEngramCore(options: {
                 thinking: prevTurn.steps,
                 reasoning_summary: prevTurn.reasoning_text,
               };
-              setTranscript((cur) => upsertTranscriptEntry(cur, interruptedEntry));
+              setTranscript((cur) =>
+                upsertTranscriptEntry(
+                  cur,
+                  interruptedEntry,
+                  hasOlderLoadedRef.current ? Infinity : MAX_TRANSCRIPT
+                )
+              );
             }
           }
           setActiveTurn(nextTurn);
@@ -343,7 +543,13 @@ export function useEngramCore(options: {
         backoff = 1000;
         try {
           const entry = JSON.parse((ev as MessageEvent).data) as TranscriptEntry;
-          setTranscript((cur) => upsertTranscriptEntry(cur, entry));
+          setTranscript((cur) =>
+            upsertTranscriptEntry(
+              cur,
+              entry,
+              hasOlderLoadedRef.current ? Infinity : MAX_TRANSCRIPT
+            )
+          );
           if (entry.role === "assistant") {
             const curTurn = activeTurnRef.current;
             if (
@@ -428,7 +634,7 @@ export function useEngramCore(options: {
       if (timer !== null) window.clearTimeout(timer);
       es?.close();
     };
-  }, [demoMode, sseEpoch, fetchStatus]);
+  }, [demoMode, sseEpoch, fetchStatus, applyIncomingTranscript]);
 
   // /api/led/stream SSE (pauses when tab hidden)
   useEffect(() => {
@@ -544,6 +750,10 @@ export function useEngramCore(options: {
     ledPanelRef.current = null;
     setLedPanel(null);
     setStatusSnap(null);
+    activeThreadIdRef.current = null;
+    setActiveThreadId(null);
+    hasOlderLoadedRef.current = false;
+    setTranscript([]);
     consecutiveFailuresRef.current = 0;
     wasStaleRef.current = false;
     setStale(false);
@@ -797,6 +1007,65 @@ export function useEngramCore(options: {
     [isDemoActive, handleUnauthorized, fetchStatus]
   );
 
+  const prependOlderTranscript = useCallback((older: TranscriptEntry[]) => {
+    if (older.length === 0) return;
+    hasOlderLoadedRef.current = true;
+    setTranscript((cur) => {
+      const existingById = new Map(cur.map((e) => [e.id, e]));
+      const prefix: TranscriptEntry[] = [];
+      const seen = new Set<string>();
+      for (const item of older) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        const existing = existingById.get(item.id);
+        if (!existing) {
+          prefix.push(item);
+        }
+      }
+      const updatedCur = cur.map((item) => {
+        const match = older.find((o) => o.id === item.id);
+        return match ? mergeTranscriptPair(item, match) : item;
+      });
+      return [...prefix, ...updatedCur];
+    });
+  }, []);
+
+  const enrichLiveTranscript = useCallback((dbEntries: TranscriptEntry[]) => {
+    if (dbEntries.length === 0) return;
+    setTranscript((cur) => enrichLiveTranscriptEntries(cur, dbEntries));
+  }, []);
+
+  const resetDialogue = useCallback(
+    async (clearHandoff = true): Promise<{ ok: boolean; threadId?: string; error?: string }> => {
+      if (isDemoActive) {
+        hasOlderLoadedRef.current = false;
+        setTranscript([]);
+        setActiveTurn(null);
+        return { ok: true };
+      }
+      const res = await resetDialogueThread({
+        clearHandoff,
+        demoMode: demoModeRef.current,
+        onUnauthorized: handleUnauthorized,
+      });
+      if (!res.ok || !res.data?.ok) {
+        const err = res.error || res.data?.error || "Не удалось начать новый диалог";
+        setChatError(err);
+        return { ok: false, error: err };
+      }
+      const nextTid = res.data.thread_id || null;
+      activeThreadIdRef.current = nextTid;
+      setActiveThreadId(nextTid);
+      hasOlderLoadedRef.current = false;
+      setTranscript([]);
+      setActiveTurn(null);
+      setChatError("");
+      void fetchStatus({ forceActivity: true });
+      return { ok: true, threadId: nextTid ?? undefined };
+    },
+    [isDemoActive, handleUnauthorized, fetchStatus]
+  );
+
   const registerRenderer = useCallback((instance: EngramLedRendererInstance | null) => {
     rendererRef.current = instance;
     if (instance && ledPanelRef.current) {
@@ -814,6 +1083,7 @@ export function useEngramCore(options: {
     authFeedback,
     handleUnauthorized,
     statusSnap,
+    activeThreadId,
     ledPanel,
     transcript,
     activeTurn,
@@ -837,6 +1107,9 @@ export function useEngramCore(options: {
     sendChatMessage,
     respondUserInput,
     sendLedPatch,
+    prependOlderTranscript,
+    enrichLiveTranscript,
+    resetDialogue,
     registerRenderer,
     rendererRef,
   };

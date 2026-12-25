@@ -851,6 +851,44 @@ impl QdrantMemoryStore {
         }
     }
 
+    /// Verifies that every node ID in `ids` was durably synced to Qdrant (retrying dirty IDs once).
+    /// Returns `Err` if Qdrant is unreachable or rejected the upsert so callers can avoid advancing
+    /// consolidation watermarks prematurely.
+    pub async fn verify_nodes_synced(&self, ids: &[String]) -> anyhow::Result<()> {
+        if self.config.qdrant_mock || ids.is_empty() {
+            return Ok(());
+        }
+        let dirty_subset: Vec<String> = {
+            let dirty = self.dirty_ids.lock().await;
+            ids.iter()
+                .filter(|id| dirty.contains(id.as_str()))
+                .cloned()
+                .collect()
+        };
+        if dirty_subset.is_empty() {
+            return Ok(());
+        }
+        let batch: Vec<SemanticMemoryNode> = {
+            let guard = self.nodes.read().await;
+            dirty_subset
+                .iter()
+                .filter_map(|id| guard.get(id).cloned())
+                .collect()
+        };
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.push_nodes_to_qdrant(&batch).await?;
+        {
+            let mut dirty = self.dirty_ids.lock().await;
+            for id in &dirty_subset {
+                dirty.remove(id);
+            }
+        }
+        self.persist_cache().await;
+        Ok(())
+    }
+
     async fn persist_cache(&self) {
         let nodes: Vec<SemanticMemoryNode> = self.nodes.read().await.values().cloned().collect();
         let dirty_ids: Vec<String> = self.dirty_ids.lock().await.iter().cloned().collect();
@@ -1113,6 +1151,12 @@ impl QdrantMemoryStore {
     pub async fn get_node(&self, id: &str) -> Option<SemanticMemoryNode> {
         let resolved = normalize_existing_or_slug(id, &self.nodes).await;
         self.nodes.read().await.get(&resolved).cloned()
+    }
+
+    /// Normalizes a raw node ID / title using the same resolution logic as `upsert_node`
+    /// and `link_nodes` so callers track the exact canonical key used in `dirty_ids`.
+    pub async fn resolve_node_id(&self, raw: &str) -> String {
+        normalize_existing_or_slug(raw, &self.nodes).await
     }
 
     pub async fn node_count(&self) -> usize {

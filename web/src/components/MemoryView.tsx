@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import "@/lib/memory-graph.js";
 import { Badge, Button, Card, IconButton, Input, Screen, Switch, Tag } from "@/andeus";
-import { apiFetch } from "@/lib/api";
+import { apiFetch, consolidateMemoryNow } from "@/lib/api";
 import type { MemoryGraphData } from "@/types/engram";
 
 interface MemoryNode {
@@ -51,9 +51,15 @@ const FILTER_GROUPS = [
 export function MemoryView({
   demoMode,
   onUnauthorized,
+  pendingMemoryTurns = 0,
+  consolidating = false,
+  onRefreshStatus,
 }: {
   demoMode: boolean;
   onUnauthorized: () => void;
+  pendingMemoryTurns?: number;
+  consolidating?: boolean;
+  onRefreshStatus?: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const graphRef = useRef<EngramMemoryGraphInstance | null>(null);
@@ -73,6 +79,11 @@ export function MemoryView({
   const [emptyHint, setEmptyHint] = useState("");
   const [selectedNode, setSelectedNode] = useState<MemoryNode | null>(null);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+  const [consolidatingLocal, setConsolidatingLocal] = useState(false);
+  const [consolidateFeedback, setConsolidateFeedback] = useState<{
+    kind: "ok" | "error";
+    text: string;
+  } | null>(null);
   const [noteState, setNoteState] = useState<{
     loading: boolean;
     html: string;
@@ -188,6 +199,54 @@ export function MemoryView({
       graphRef.current = null;
     };
   }, [loadGraph, loadNote]);
+
+  const isConsolidating = Boolean(consolidating || consolidatingLocal);
+
+  const handleConsolidateNow = async () => {
+    if (demoMode || isConsolidating) return;
+    setConsolidatingLocal(true);
+    setConsolidateFeedback(null);
+    try {
+      const res = await consolidateMemoryNow({ demoMode, onUnauthorized });
+      if (!res.ok || !res.data?.ok) {
+        setConsolidateFeedback({
+          kind: "error",
+          text: res.error || "Не удалось выполнить консолидацию памяти.",
+        });
+        return;
+      }
+      const s = res.data.summary;
+      const addedNodes =
+        (s?.topics_upserted ?? 0) +
+        (s?.facts_upserted ?? 0) +
+        (s?.edges_created ?? 0);
+      if (!s || (s.skipped && addedNodes === 0 && !s.episode_id)) {
+        setConsolidateFeedback({
+          kind: "ok",
+          text: "Нет новых значимых реплик для консолидации.",
+        });
+      } else if (addedNodes === 0 && !s.episode_id) {
+        setConsolidateFeedback({
+          kind: "ok",
+          text: "Очередь консолидации пуста — память актуальна.",
+        });
+      } else {
+        setConsolidateFeedback({
+          kind: "ok",
+          text: `Консолидация завершена: тем ${s.topics_upserted}, фактов ${s.facts_upserted}, связей ${s.edges_created}.`,
+        });
+        void loadGraph();
+      }
+      onRefreshStatus?.();
+    } catch {
+      setConsolidateFeedback({
+        kind: "error",
+        text: "Ошибка сети при запуске консолидации.",
+      });
+    } finally {
+      setConsolidatingLocal(false);
+    }
+  };
 
   const toggleGroup = (groupId: string) => {
     setVisibleGroups((prev) => {
@@ -350,15 +409,65 @@ export function MemoryView({
             })}
           </div>
 
-          <Switch
-            label="Теги как узлы"
-            checked={showTags}
-            onChange={(v) => {
-              setShowTags(v);
-              graphRef.current?.setShowTagsAsNodes(v);
-            }}
-          />
+          <div className="flex flex-wrap items-center gap-3">
+            <Switch
+              label="Теги как узлы"
+              checked={showTags}
+              onChange={(v) => {
+                setShowTags(v);
+                graphRef.current?.setShowTagsAsNodes(v);
+              }}
+            />
+            <Button
+              variant={pendingMemoryTurns > 0 ? "primary" : "secondary"}
+              size="s"
+              icon="zap"
+              disabled={demoMode || isConsolidating}
+              onClick={() => void handleConsolidateNow()}
+              title={
+                demoMode
+                  ? "Недоступно в демо-режиме"
+                  : "Запустить фоновую консолидацию накопленных диалогов в граф памяти"
+              }
+            >
+              {isConsolidating
+                ? "Консолидация…"
+                : pendingMemoryTurns > 0
+                  ? `Консолидировать сейчас (${pendingMemoryTurns})`
+                  : "Консолидировать сейчас"}
+            </Button>
+          </div>
         </div>
+
+        {consolidateFeedback && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex items-center justify-between gap-2 rounded-[5px] border px-2.5 py-1.5 text-xs"
+            style={
+              consolidateFeedback.kind === "error"
+                ? {
+                    background: "var(--negative-tint)",
+                    borderColor: "var(--negative)",
+                    color: "var(--negative)",
+                  }
+                : {
+                    background: "var(--surface-panel)",
+                    borderColor: "var(--border-ink)",
+                    color: "var(--text-1)",
+                  }
+            }
+          >
+            <span>{consolidateFeedback.text}</span>
+            <button
+              type="button"
+              onClick={() => setConsolidateFeedback(null)}
+              className="cursor-pointer text-[11px] opacity-70 hover:opacity-100"
+            >
+              Скрыть
+            </button>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-3)]">
           <span className="tabular">{statsText}</span>

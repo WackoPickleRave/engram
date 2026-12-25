@@ -21,8 +21,25 @@ ENGRAM поддерживает естественный многоходовы�
   - **Tier 3 (Fast-Path Closing)**: мгновенное закрытие по стоп-словам или вежливому прощанию (с учётом Adjacency-Pair Guardrail: *«хорошо»/«ок»* после вопроса не закрывает диалог).
 - **Закрытие (`FollowUp -> Idle`)**: Вызывает `send_run_end()`, сбрасывает счётчик ходов `turn_count`, но **сохраняет** долгосрочную сессию OpenCode и память Obsidian/Qdrant.
 
+## Три уровня сессий и единый `Idle`-координатор (`engram.db`)
+
+В ENGRAM жизненный цикл диалога разделён на три независимых слоя, чтобы обрывы аудио или паузы не ломали контекст и память:
+
+1. **Микросессия (`FollowUp`, секунды):** окно открытого микрофона между соседними репликами. Управляется `DialogueContinuationPolicy` и 3-уровневой защитой DDSD; закрывается переходом в `Idle` без сброса контекста беседы.
+2. **Макросессия (`voice_main` / тред в `engram.db`, минуты–часы):** логический диалог и связанная сессия OpenCode. Живёт до мягкой idle-ротации (`60k` эффективных токенов или `12` ходов после `600s` тишины; либо `4h` простоя для любого непустого треда) или жёстких потолков (`320k` токенов / `100` ходов / `24h`), с промежуточным сжатием на `160k` токенов / `40` ходов. При ротации старый тред закрывается, а новый получает компактный zero-LLM **Soft Handoff** (`rolling_summary` + до 2 последних пар реплик, ≤ 1500 символов).
+3. **Транспортная Realtime WS-сессия (`qwen3.8-omni-flash-realtime`):** потоковый голосовой канал, отвязанный от истории треда. При простое (`realtime.idle_timeout_sec`) или сетевом сбое WebSocket пересоздаётся без потери истории макросессии, а сложные действия и доступ к инструментам делегируются в OpenCode (`ask_engram_agent`).
+
+### Единый `Idle`-координатор и журнал `engram.db`
+
+- **Хранилище `engram.db` (SQLite WAL + FTS5):** единый источник истины для тредов (`threads`), дословных сообщений (`messages` + полнотекстовый индекс `messages_fts`), вызовов инструментов (`tool_calls` с редактированием секретов и обрезкой payload), фоновых задач (`background_tasks`) и водяных знаков консолидации (`consolidated_at_ms`).
+- **Упорядоченное обслуживание в `Idle`:** при каждом возврате FSM в `Idle` запускается единый координатор:
+  - через `maintenance_idle_sec` (`15s`) — оценивает необходимость compaction/ротации активного треда;
+  - через `consolidate_idle_sec` (`60s`) — `MemoryConsolidator` забирает неконсолидированные дельты из `engram.db`, обновляет граф памяти Qdrant/Obsidian под единым `episode_id` треда (`episode:thread:<thread_id>`) и только после подтверждения записи коммитит водяной знак `consolidated_at_ms` и `rolling_summary`;
+  - по расписанию — удаляет закрытые треды старше `history_retention_days` (если `> 0`).
+
 ## Настройка и API
 
 - Runtime-настройки хранятся атомарно в `dialogue_settings.json` (fallback на `DialogueConfig` из `.env`).
 - `GET /api/dialogue/settings` / `POST /api/dialogue/settings` — чтение и горячее обновление режима (`continuous` | `question_only` | `off`), окна ожидания и стиля закрытия (`brief` | `silent`).
-- `StatusSnapshot.dialogue` включает `mode`, `turn_count`, `continuation_score`, `follow_up_window_sec`, `last_close_reason`.
+- `GET /api/threads`, `GET /api/threads/{id}/messages`, `GET /api/threads/search`, `POST /api/dialogue/reset`, `POST /api/memory/consolidate` — история тредов с курсорной пагинацией, FTS5-поиск, ручной сброс диалога и ручной запуск консолидации памяти.
+- `StatusSnapshot.dialogue` включает `mode`, `turn_count`, `continuation_score`, `follow_up_window_sec`, `last_close_reason`, а также телеметрию макросессии и памяти (`voice_thread_id`, `thread_turns`, `thread_effective_tokens`, `thread_idle_sec`, `pending_memory_turns`, `consolidating`, `last_consolidated_at_ms`).

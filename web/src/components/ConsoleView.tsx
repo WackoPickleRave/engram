@@ -4,8 +4,14 @@ import { SimpleMarkdown } from "@/components/ui/markdown";
 import { LedPreviewCanvas } from "@/components/LedBackground";
 import { BackgroundTasksPanel } from "@/components/BackgroundTasksPanel";
 import { LightSettingsDialog } from "@/components/LightSettingsDialog";
+import {
+  ThreadHistoryDialog,
+  formatCloseReason,
+  formatCompactTokens,
+} from "@/components/ThreadHistoryDialog";
 import { VoiceCallPanel } from "@/components/VoiceCallPanel";
 import { useWebVoiceChat } from "@/hooks/useWebVoiceChat";
+import { dbMessageToTranscriptEntry, fetchThreadMessages } from "@/lib/api";
 import type {
   ApprovalFeedbackItem,
   EngramLedRendererInstance,
@@ -25,9 +31,28 @@ import type {
   MediaState,
   T3Watch,
   StatusSnapshot,
+  ThreadSearchHit,
+  ThreadSummary,
   TranscriptEntry,
   UserInputRequest,
 } from "@/types/engram";
+
+function formatToolPayload(raw?: string | null): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      return JSON.stringify(JSON.parse(trimmed), null, 2);
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
 
 function VolumeSvg({ muted = false, size = 15 }: { muted?: boolean; size?: number }) {
   return (
@@ -103,6 +128,10 @@ export function ConsoleView({
   onCancelTask,
   onUnauthorized,
   onVoiceCompleted,
+  activeThreadId,
+  onPrependOlderTranscript,
+  onEnrichLiveTranscript,
+  onResetDialogue,
   mobileTab: controlledMobileTab,
   onMobileTabChange,
 }: {
@@ -140,6 +169,12 @@ export function ConsoleView({
   onCancelTask: (taskId: string) => void;
   onUnauthorized?: () => void;
   onVoiceCompleted?: () => void;
+  activeThreadId?: string | null;
+  onPrependOlderTranscript?: (older: TranscriptEntry[]) => void;
+  onEnrichLiveTranscript?: (dbEntries: TranscriptEntry[]) => void;
+  onResetDialogue?: (
+    clearHandoff?: boolean
+  ) => Promise<{ ok: boolean; threadId?: string; error?: string }>;
   mobileTab?: "chat" | "media";
   onMobileTabChange?: (tab: "chat" | "media") => void;
 }) {
@@ -150,10 +185,24 @@ export function ConsoleView({
     onMobileTabChange?.(next);
   };
   const [lightDialogOpen, setLightDialogOpen] = useState(false);
+  const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
+  const [resettingDialogue, setResettingDialogue] = useState(false);
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
+  const [expandedToolSteps, setExpandedToolSteps] = useState<Record<string, boolean>>({});
   const [showActiveReasoning, setShowActiveReasoning] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
+  const [highlightedSeq, setHighlightedSeq] = useState<number | null>(null);
+  const [liveHasMore, setLiveHasMore] = useState(false);
+  const [liveNextBeforeSeq, setLiveNextBeforeSeq] = useState<number | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [viewedThread, setViewedThread] = useState<{
+    thread: ThreadSummary;
+    messages: TranscriptEntry[];
+    hasMore: boolean;
+    nextBeforeSeq: number | null;
+  } | null>(null);
+  const [archiveError, setArchiveError] = useState("");
   const [chatDraft, setChatDraft] = useState("");
   const [customChoiceDrafts, setCustomChoiceDrafts] = useState<Record<string, string>>({});
   const [answeredEntryChoices, setAnsweredEntryChoices] = useState<Record<string, string>>({});
@@ -173,6 +222,176 @@ export function ConsoleView({
   const lastMessageIdRef = useRef<string | null>(null);
   const isNearBottomRef = useRef(true);
   const isSmoothScrollingRef = useRef(false);
+  const pendingScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(
+    null
+  );
+
+  const resolvedActiveThreadId =
+    activeThreadId ?? statusSnap?.dialogue?.voice_thread_id ?? null;
+  const isViewingArchive = Boolean(viewedThread);
+  const displayedTranscript = viewedThread ? viewedThread.messages : transcript;
+  const displayedHasMore = viewedThread ? viewedThread.hasMore : liveHasMore;
+  const displayedNextBeforeSeq = viewedThread
+    ? viewedThread.nextBeforeSeq
+    : liveNextBeforeSeq;
+
+  // Hydrate active thread pagination & full tool call payloads from SQLite once per active thread ID.
+  useEffect(() => {
+    if (isDemoActive || !resolvedActiveThreadId) {
+      setLiveHasMore(false);
+      setLiveNextBeforeSeq(null);
+      return;
+    }
+    const ac = new AbortController();
+    void (async () => {
+      try {
+        const res = await fetchThreadMessages(resolvedActiveThreadId, {
+          limit: 40,
+          demoMode: isDemoActive,
+          onUnauthorized,
+          signal: ac.signal,
+        });
+        if (ac.signal.aborted || !res.ok || !res.data?.ok) return;
+        setLiveHasMore(Boolean(res.data.has_more));
+        setLiveNextBeforeSeq(res.data.next_before_seq ?? null);
+        if (res.data.messages.length > 0) {
+          onEnrichLiveTranscript?.(
+            res.data.messages.map(dbMessageToTranscriptEntry)
+          );
+        }
+      } catch {
+        // ignore abort/network error; live SSE still operates normally
+      }
+    })();
+    return () => ac.abort();
+  }, [resolvedActiveThreadId, isDemoActive, onUnauthorized, onEnrichLiveTranscript]);
+
+  const scrollToMessageSeq = (seq: number) => {
+    setHighlightedSeq(seq);
+    window.setTimeout(() => {
+      const el = feedRef.current?.querySelector(
+        `[data-msg-seq="${seq}"]`
+      ) as HTMLElement | null;
+      if (el && typeof el.scrollIntoView === "function") {
+        isNearBottomRef.current = false;
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, 60);
+    window.setTimeout(() => {
+      setHighlightedSeq((cur) => (cur === seq ? null : cur));
+    }, 2800);
+  };
+
+  const openThreadById = async (threadId: string, focusSeq?: number) => {
+    setArchiveError("");
+    if (
+      resolvedActiveThreadId &&
+      threadId === resolvedActiveThreadId &&
+      (!focusSeq || transcript.some((m) => m.seq === focusSeq))
+    ) {
+      setViewedThread(null);
+      if (focusSeq) scrollToMessageSeq(focusSeq);
+      return;
+    }
+    const res = await fetchThreadMessages(threadId, {
+      limit: 40,
+      demoMode: isDemoActive,
+      onUnauthorized,
+    });
+    if (!res.ok || !res.data?.ok) {
+      setArchiveError(res.error || "Не удалось загрузить выбранный тред.");
+      return;
+    }
+    let page = res.data;
+    // shortcut: single centered window jump for deep FTS hits; upgrade to bi-directional after_seq pagination if users frequently browse forward from mid-archive hits
+    if (focusSeq && !page.messages.some((m) => m.seq === focusSeq)) {
+      const focusedRes = await fetchThreadMessages(threadId, {
+        beforeSeq: focusSeq + 15,
+        limit: 40,
+        demoMode: isDemoActive,
+        onUnauthorized,
+      });
+      if (focusedRes.ok && focusedRes.data?.ok && focusedRes.data.messages.length > 0) {
+        page = focusedRes.data;
+      }
+    }
+    const mapped = page.messages.map(dbMessageToTranscriptEntry);
+    setViewedThread({
+      thread: page.thread,
+      messages: mapped,
+      hasMore: Boolean(page.has_more),
+      nextBeforeSeq: page.next_before_seq ?? null,
+    });
+    if (focusSeq) {
+      scrollToMessageSeq(focusSeq);
+    } else {
+      isNearBottomRef.current = true;
+    }
+  };
+
+  const handleLoadOlderMessages = async () => {
+    const targetThreadId = viewedThread
+      ? viewedThread.thread.id
+      : resolvedActiveThreadId;
+    if (!targetThreadId || !displayedNextBeforeSeq || loadingOlder) return;
+    const feedEl = feedRef.current;
+    if (feedEl) {
+      pendingScrollRestoreRef.current = {
+        scrollHeight: feedEl.scrollHeight,
+        scrollTop: feedEl.scrollTop,
+      };
+    }
+    setLoadingOlder(true);
+    try {
+      const res = await fetchThreadMessages(targetThreadId, {
+        beforeSeq: displayedNextBeforeSeq,
+        limit: 40,
+        demoMode: isDemoActive,
+        onUnauthorized,
+      });
+      if (!res.ok || !res.data?.ok) {
+        pendingScrollRestoreRef.current = null;
+        return;
+      }
+      const older = res.data.messages.map(dbMessageToTranscriptEntry);
+      if (viewedThread) {
+        setViewedThread((cur) => {
+          if (!cur || cur.thread.id !== targetThreadId) return cur;
+          const seen = new Set(cur.messages.map((m) => m.id));
+          const prefix = older.filter((m) => !seen.has(m.id));
+          return {
+            ...cur,
+            messages: [...prefix, ...cur.messages],
+            hasMore: Boolean(res.data!.has_more),
+            nextBeforeSeq: res.data!.next_before_seq ?? null,
+          };
+        });
+      } else {
+        setLiveHasMore(Boolean(res.data.has_more));
+        setLiveNextBeforeSeq(res.data.next_before_seq ?? null);
+        onPrependOlderTranscript?.(older);
+      }
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
+
+  const handleResetDialogue = async () => {
+    if (!onResetDialogue || resettingDialogue || isDemoActive) return;
+    setResettingDialogue(true);
+    setArchiveError("");
+    try {
+      const res = await onResetDialogue(true);
+      if (res.ok) {
+        setViewedThread(null);
+        setLiveHasMore(false);
+        setLiveNextBeforeSeq(null);
+        isNearBottomRef.current = true;
+      }
+    } finally {
+      setResettingDialogue(false);
+    }
+  };
 
   const voiceState = useMemo(() => {
     if (ledPanel) {
@@ -304,10 +523,27 @@ export function ConsoleView({
   useLayoutEffect(() => {
     const el = feedRef.current;
     if (!el) return;
-    const latestId = transcript.length > 0 ? transcript[transcript.length - 1].id : null;
-    const isInitial = lastTranscriptLenRef.current === 0 && transcript.length > 0;
+
+    if (pendingScrollRestoreRef.current) {
+      const prev = pendingScrollRestoreRef.current;
+      pendingScrollRestoreRef.current = null;
+      el.scrollTop = prev.scrollTop + (el.scrollHeight - prev.scrollHeight);
+      lastTranscriptLenRef.current = displayedTranscript.length;
+      lastMessageIdRef.current =
+        displayedTranscript.length > 0
+          ? displayedTranscript[displayedTranscript.length - 1].id
+          : null;
+      return;
+    }
+
+    const latestId =
+      displayedTranscript.length > 0
+        ? displayedTranscript[displayedTranscript.length - 1].id
+        : null;
+    const isInitial =
+      lastTranscriptLenRef.current === 0 && displayedTranscript.length > 0;
     const hasNewMessage =
-      transcript.length > lastTranscriptLenRef.current ||
+      displayedTranscript.length > lastTranscriptLenRef.current ||
       (latestId !== null && latestId !== lastMessageIdRef.current);
 
     if (isInitial || isNearBottomRef.current) {
@@ -318,9 +554,9 @@ export function ConsoleView({
       setShowScrollBottom(true);
     }
 
-    lastTranscriptLenRef.current = transcript.length;
+    lastTranscriptLenRef.current = displayedTranscript.length;
     lastMessageIdRef.current = latestId;
-  }, [transcript, activeTurn, pendingUserInputs.length]);
+  }, [displayedTranscript, activeTurn, pendingUserInputs.length]);
 
   useLayoutEffect(() => {
     if (mobileTab !== "chat") return;
@@ -792,12 +1028,131 @@ export function ConsoleView({
           <Card
             title="Диалог"
             style={{ flex: 1, minHeight: 0, height: "100%", overflow: "hidden" }}
-            action={
-              <Badge tone={isDemoActive ? "accent" : "positive"} led>
-                {isDemoActive ? "Demo" : "Live"}
-              </Badge>
-            }
+            action={(() => {
+              const dlg = statusSnap?.dialogue;
+              const turns = dlg?.thread_turns ?? 0;
+              const effTokens = dlg?.thread_effective_tokens ?? 0;
+              const pendingMem = dlg?.pending_memory_turns ?? 0;
+              const isConsol = Boolean(dlg?.consolidating);
+              const showTelemetry = Boolean(resolvedActiveThreadId) && !isViewingArchive;
+              const telemetryTooltip = [
+                resolvedActiveThreadId ? `Тред: ${resolvedActiveThreadId}` : null,
+                `Ходов: ${turns} · Контекст: ${formatCompactTokens(effTokens)}`,
+                typeof dlg?.thread_idle_sec === "number"
+                  ? `Простой: ${fmtDuration(dlg.thread_idle_sec)}`
+                  : null,
+                pendingMem > 0
+                  ? `В очереди памяти: ${pendingMem} ход.`
+                  : "Память синхронизирована",
+                isConsol ? "Идёт консолидация памяти…" : null,
+                typeof dlg?.last_consolidated_at_ms === "number"
+                  ? `Последняя консолидация: ${formatClock(
+                      new Date(dlg.last_consolidated_at_ms).toISOString()
+                    )}`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join("\n");
+
+              return (
+                <div className="flex flex-wrap items-center justify-end gap-1.5">
+                  {showTelemetry && (
+                    <span
+                      title={telemetryTooltip}
+                      className="hidden items-center gap-1.5 rounded-[5px] border border-[var(--border-hair)] bg-[var(--surface-panel)] px-2 py-0.5 text-[11px] text-[var(--text-2)] sm:inline-flex"
+                    >
+                      <span className="tabular">
+                        {turns} ход.
+                        {effTokens > 0 ? ` · ${formatCompactTokens(effTokens)}` : ""}
+                      </span>
+                      {(pendingMem > 0 || isConsol) && (
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${isConsol ? "animate-pulse" : ""}`}
+                          style={{ background: "var(--signal-orange)" }}
+                          aria-label={
+                            isConsol
+                              ? "Идёт консолидация памяти"
+                              : `В очереди памяти: ${pendingMem}`
+                          }
+                        />
+                      )}
+                    </span>
+                  )}
+                  <Button
+                    variant="secondary"
+                    size="s"
+                    icon="search"
+                    disabled={isDemoActive}
+                    onClick={() => setHistoryDialogOpen(true)}
+                  >
+                    История / Поиск
+                  </Button>
+                  {onResetDialogue && (
+                    <Button
+                      variant="secondary"
+                      size="s"
+                      icon="plus"
+                      disabled={isDemoActive || resettingDialogue}
+                      onClick={() => void handleResetDialogue()}
+                      title="Закрыть текущий тред и начать новый диалог"
+                    >
+                      {resettingDialogue ? "Сброс…" : "Новый диалог"}
+                    </Button>
+                  )}
+                  <Badge
+                    tone={
+                      isViewingArchive
+                        ? "neutral"
+                        : isDemoActive
+                          ? "accent"
+                          : "positive"
+                    }
+                    led={!isViewingArchive}
+                  >
+                    {isViewingArchive ? "Архив" : isDemoActive ? "Demo" : "Live"}
+                  </Badge>
+                </div>
+              );
+            })()}
           >
+            {isViewingArchive && viewedThread && (
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-3 py-2 text-xs"
+                style={{
+                  background: "var(--surface-panel)",
+                  borderColor: "var(--border-ink)",
+                }}
+              >
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <Badge tone="neutral">
+                    {formatCloseReason(viewedThread.thread.close_reason)}
+                  </Badge>
+                  <span className="truncate font-semibold text-[var(--text-1)]">
+                    {viewedThread.thread.title?.trim() || "Архивный диалог"}
+                  </span>
+                  <span className="tabular text-[11px] text-[var(--text-3)]">
+                    {viewedThread.thread.dialogue_turns} ход.
+                  </span>
+                </div>
+                <Button
+                  variant="primary"
+                  size="s"
+                  icon="arrow-right"
+                  onClick={() => {
+                    setViewedThread(null);
+                    isNearBottomRef.current = true;
+                  }}
+                >
+                  К текущему треду
+                </Button>
+              </div>
+            )}
+
+            {archiveError && (
+              <div className="rounded-[5px] border border-[var(--negative)] bg-[var(--negative-tint)] px-3 py-1.5 text-xs text-[var(--negative)]">
+                {archiveError}
+              </div>
+            )}
 
             {/* Urgent Approvals Bar */}
             {visibleApprovals.length > 0 && (
@@ -920,13 +1275,31 @@ export function ConsoleView({
                   className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain p-2 sm:p-5"
                 >
                   <div ref={feedContentRef} className="flex flex-1 flex-col gap-2.5 sm:gap-3.5">
-                  {transcript.length === 0 && !activeTurn && pendingUserInputs.length === 0 && (
-                    <div className="m-auto max-w-sm text-center text-sm text-[var(--screen-dim)]">
-                      Диалог пока пуст. Скажите слово активации на Станции 2 или напишите сообщение ниже.
+                  {displayedHasMore && displayedNextBeforeSeq && (
+                    <div className="flex justify-center pb-1">
+                      <Button
+                        variant="secondary"
+                        size="s"
+                        icon="arrow-up"
+                        disabled={loadingOlder}
+                        onClick={() => void handleLoadOlderMessages()}
+                      >
+                        {loadingOlder ? "Загрузка…" : "Загрузить ранние сообщения"}
+                      </Button>
                     </div>
                   )}
 
-                  {transcript.map((entry, entryIdx) => {
+                  {displayedTranscript.length === 0 &&
+                    (!activeTurn || isViewingArchive) &&
+                    (pendingUserInputs.length === 0 || isViewingArchive) && (
+                    <div className="m-auto max-w-sm text-center text-sm text-[var(--screen-dim)]">
+                      {isViewingArchive
+                        ? "В этом треде нет сохранённых сообщений."
+                        : "Диалог пока пуст. Скажите слово активации на Станции 2 или напишите сообщение ниже."}
+                    </div>
+                  )}
+
+                  {displayedTranscript.map((entry, entryIdx) => {
                     if (entry.kind === "task_event" || entry.kind === "t3_watch") {
                       const st = entry.task_ref?.status || "";
                       return (
@@ -967,21 +1340,26 @@ export function ConsoleView({
                       Boolean(entry.reasoning_summary) ||
                       (Array.isArray(entry.thinking) && entry.thinking.length > 0);
                     const defaultExpanded =
-                      isDemoActive && entryIdx === transcript.length - 1 && hasThinking;
+                      isDemoActive && entryIdx === displayedTranscript.length - 1 && hasThinking;
                     const thinkingOpen =
                       expandedThinking[entry.id] !== undefined
                         ? Boolean(expandedThinking[entry.id])
                         : defaultExpanded;
+                    const isSeqHighlighted =
+                      highlightedSeq !== null && entry.seq === highlightedSeq;
 
                     return (
                       <div
                         key={entry.id}
+                        data-msg-seq={entry.seq}
                         className={`flex flex-col ${
                           isUser ? "items-end" : isSystem ? "items-center" : "items-start"
                         }`}
                       >
                         <div
-                          className="max-w-[95%] rounded-[5px] border px-2.5 py-1.5 text-[13px] leading-relaxed sm:max-w-[90%] sm:px-3.5 sm:py-2.5 sm:text-sm"
+                          className={`max-w-[95%] rounded-[5px] border px-2.5 py-1.5 text-[13px] leading-relaxed transition-shadow sm:max-w-[90%] sm:px-3.5 sm:py-2.5 sm:text-sm ${
+                            isSeqHighlighted ? "ring-2 ring-[var(--screen-orange)]" : ""
+                          }`}
                           style={
                             isUser
                               ? {
@@ -1032,34 +1410,123 @@ export function ConsoleView({
 
                               {thinkingOpen && (
                                 <div className="mt-2.5 ml-1.5 space-y-2 border-l border-white/15 pl-3 text-xs text-[var(--screen-dim)]">
-                                  {entry.thinking?.map((step, idx) => (
-                                    <div
-                                      key={step.id || idx}
-                                      className="flex items-start justify-between gap-2"
-                                    >
-                                      <span className="flex items-center gap-1.5 text-[var(--screen-ink)]/85">
-                                        <Icon
-                                          name={
-                                            step.status === "failed"
-                                              ? "alert"
-                                              : "check"
-                                          }
-                                          size={12}
-                                          color={
-                                            step.status === "failed"
-                                              ? "var(--screen-red)"
-                                              : "var(--screen-green)"
-                                          }
-                                        />
-                                        <span>{step.label}</span>
-                                      </span>
-                                      {typeof step.duration_ms === "number" && (
-                                        <span className="tabular shrink-0 text-[10px] opacity-70">
-                                          {step.duration_ms} мс
-                                        </span>
-                                      )}
-                                    </div>
-                                  ))}
+                                  {entry.thinking?.map((step, idx) => {
+                                    const stepKey = `${entry.id}:${step.id || idx}`;
+                                    const formattedArgs = formatToolPayload(step.args_json);
+                                    const formattedRes = formatToolPayload(step.result_preview);
+                                    const fallbackDetail =
+                                      !formattedArgs && !formattedRes
+                                        ? (step.detail || "").trim()
+                                        : "";
+                                    const hasPayload = Boolean(
+                                      formattedArgs || formattedRes || fallbackDetail
+                                    );
+                                    const stepOpen = Boolean(expandedToolSteps[stepKey]);
+                                    const isFailed =
+                                      step.status === "failed" ||
+                                      step.status === "error" ||
+                                      step.status === "interrupted";
+
+                                    return (
+                                      <div key={step.id || idx} className="space-y-1.5">
+                                        {hasPayload ? (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setExpandedToolSteps((prev) => ({
+                                                ...prev,
+                                                [stepKey]: !stepOpen,
+                                              }))
+                                            }
+                                            className="flex w-full cursor-pointer items-start justify-between gap-2 rounded-[4px] px-1 py-0.5 text-left transition-colors hover:bg-white/[0.05]"
+                                          >
+                                            <span className="flex min-w-0 items-center gap-1.5 text-[var(--screen-ink)]/90">
+                                              <Icon
+                                                name={
+                                                  stepOpen ? "chevron-down" : "chevron-right"
+                                                }
+                                                size={11}
+                                              />
+                                              <Icon
+                                                name={isFailed ? "alert" : "check"}
+                                                size={12}
+                                                color={
+                                                  isFailed
+                                                    ? "var(--screen-red)"
+                                                    : "var(--screen-green)"
+                                                }
+                                              />
+                                              <span className="truncate font-mono text-[11px]">
+                                                {step.label}
+                                              </span>
+                                            </span>
+                                            <span className="flex shrink-0 items-center gap-1.5 text-[10px] opacity-75">
+                                              {isFailed && (
+                                                <span className="text-[var(--screen-red)]">
+                                                  {step.status}
+                                                </span>
+                                              )}
+                                              {typeof step.duration_ms === "number" && (
+                                                <span className="tabular">
+                                                  {step.duration_ms} мс
+                                                </span>
+                                              )}
+                                            </span>
+                                          </button>
+                                        ) : (
+                                          <div className="flex items-start justify-between gap-2 px-1">
+                                            <span className="flex items-center gap-1.5 text-[var(--screen-ink)]/85">
+                                              <Icon
+                                                name={isFailed ? "alert" : "check"}
+                                                size={12}
+                                                color={
+                                                  isFailed
+                                                    ? "var(--screen-red)"
+                                                    : "var(--screen-green)"
+                                                }
+                                              />
+                                              <span>{step.label}</span>
+                                            </span>
+                                            {typeof step.duration_ms === "number" && (
+                                              <span className="tabular shrink-0 text-[10px] opacity-70">
+                                                {step.duration_ms} мс
+                                              </span>
+                                            )}
+                                          </div>
+                                        )}
+
+                                        {hasPayload && stepOpen && (
+                                          <div className="ml-4 space-y-1.5 rounded-[4px] border border-white/10 bg-black/40 p-2 text-[11px]">
+                                            {formattedArgs && (
+                                              <div>
+                                                <div className="mb-0.5 text-[10px] font-semibold tracking-wider text-[var(--screen-dim)] uppercase">
+                                                  Аргументы
+                                                </div>
+                                                <pre className="max-h-48 overflow-auto rounded bg-black/40 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-[var(--screen-ink)]/90">
+                                                  {formattedArgs}
+                                                </pre>
+                                              </div>
+                                            )}
+                                            {formattedRes && (
+                                              <div>
+                                                <div className="mb-0.5 text-[10px] font-semibold tracking-wider text-[var(--screen-dim)] uppercase">
+                                                  Результат
+                                                </div>
+                                                <pre className="max-h-56 overflow-auto rounded bg-black/40 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-[var(--screen-ink)]/85">
+                                                  {formattedRes}
+                                                </pre>
+                                              </div>
+                                            )}
+                                            {fallbackDetail && (
+                                              <pre className="max-h-48 overflow-auto rounded bg-black/40 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-[var(--screen-ink)]/85">
+                                                {fallbackDetail}
+                                              </pre>
+                                            )}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
                                   {entry.reasoning_summary && (
                                     <p className="rounded-[4px] bg-white/[0.03] px-2.5 py-2 text-[11px] leading-relaxed italic text-[var(--screen-dim)]">
                                       {entry.reasoning_summary}
@@ -1077,12 +1544,12 @@ export function ConsoleView({
                             !isSystem &&
                             entry.choices &&
                             entry.choices.options.length > 0 && (() => {
-                              const nextUserMsg = transcript
+                              const nextUserMsg = displayedTranscript
                                 .slice(entryIdx + 1)
                                 .find((e) => e.role === "user");
                               const chosenText =
                                 answeredEntryChoices[entry.id] || nextUserMsg?.text?.trim() || "";
-                              const isInteractive = !chosenText && !activeTurn;
+                              const isInteractive = !isViewingArchive && !chosenText && !activeTurn;
                               const customDraft = customChoiceDrafts[entry.id] || "";
 
                               return (
@@ -1239,7 +1706,7 @@ export function ConsoleView({
                   })}
 
                   {/* OpenCode-style Active Thinking & Streaming Block */}
-                  {activeTurn && (
+                  {!isViewingArchive && activeTurn && (
                     <div className="flex flex-col items-start">
                       <div className="w-full max-w-[92%] rounded-[6px] border border-white/15 bg-white/[0.045] px-4 py-3.5 text-sm text-[var(--screen-ink)]">
                         {/* Shimmering OpenCode Phase Header */}
@@ -1331,7 +1798,7 @@ export function ConsoleView({
                   )}
 
                   {/* Mid-turn OpenCode Interactive User Input Requests (item/tool/requestUserInput) */}
-                  {pendingUserInputs.map((req) => {
+                  {!isViewingArchive && pendingUserInputs.map((req) => {
                     const inFlight = Boolean(userInputsInFlight[req.request_id]);
                     const drafts = userInputDrafts[req.request_id] || {};
                     const isSingle = req.questions.length === 1;
@@ -1504,6 +1971,22 @@ export function ConsoleView({
             </div>
 
             {/* Text & Push-to-Talk Voice Chat Composer */}
+            {isViewingArchive ? (
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] px-3 py-2 text-xs text-[var(--text-2)]">
+                <span>Просмотр архивного диалога (только чтение).</span>
+                <Button
+                  variant="secondary"
+                  size="s"
+                  icon="arrow-right"
+                  onClick={() => {
+                    setViewedThread(null);
+                    isNearBottomRef.current = true;
+                  }}
+                >
+                  Вернуться к текущему треду
+                </Button>
+              </div>
+            ) : (
             <div className="shrink-0 space-y-1.5">
               {(chatError || (!webVoice.isCallOpen && webVoice.error)) && (
                 <div className="flex items-center justify-between gap-2 text-xs font-medium text-[var(--negative)]">
@@ -1600,9 +2083,26 @@ export function ConsoleView({
                 </form>
               )}
             </div>
+            )}
           </Card>
         </div>
       </div>
+
+      {/* Thread History & FTS5 Search Dialog */}
+      <ThreadHistoryDialog
+        open={historyDialogOpen}
+        onClose={() => setHistoryDialogOpen(false)}
+        demoMode={isDemoActive}
+        activeThreadId={resolvedActiveThreadId}
+        viewingThreadId={viewedThread?.thread.id ?? null}
+        onSelectThread={(thr) => void openThreadById(thr.id)}
+        onSelectSearchHit={(hit) => void openThreadById(hit.thread_id, hit.seq)}
+        onReturnToLive={() => {
+          setViewedThread(null);
+          isNearBottomRef.current = true;
+        }}
+        onUnauthorized={onUnauthorized}
+      />
 
       {/* Full 88-LED Light Settings Dialog */}
       <LightSettingsDialog

@@ -337,12 +337,20 @@ pub struct OpenCodeConfig {
     pub voice_thread_compact_tokens: u64,
     /// Trigger session compaction after N turns since session start/last compact (0 = disabled).
     pub voice_thread_compact_turns: u32,
-    /// Rotate to a fresh voice session when last turn input tokens >= threshold (0 = disabled).
+    /// Rotate to a fresh voice session when effective tokens >= threshold (0 = disabled).
     pub voice_thread_rotate_max_tokens: u64,
     /// Rotate to a fresh voice session after N total turns (0 = disabled).
     pub voice_thread_rotate_max_turns: u32,
     /// Rotate to a fresh voice session once session age reaches N hours (0 = disabled).
     pub voice_thread_rotate_max_age_hours: u64,
+    /// Dialogue idle duration (seconds) before soft idle rotation is eligible (0 = disabled).
+    pub voice_thread_rotate_idle_sec: f64,
+    /// Soft effective-token threshold for idle-only rotation (0 = disabled).
+    pub voice_thread_rotate_soft_tokens: u64,
+    /// Soft dialogue-turn threshold for idle-only rotation (0 = disabled).
+    pub voice_thread_rotate_soft_turns: u32,
+    /// Idle hours before closing a small active thread (>= 1 turn; 0 = disabled).
+    pub voice_thread_stale_idle_hours: u64,
     /// Idle delay (seconds) after returning to Idle before running background session maintenance.
     pub voice_thread_maintenance_idle_sec: f64,
 }
@@ -371,11 +379,15 @@ impl Default for OpenCodeConfig {
             tool_progress_feedback_sec: 3.0,
             approval_timeout_sec: 30.0,
             mock_mode: false,
-            voice_thread_compact_tokens: 35_000,
-            voice_thread_compact_turns: 12,
-            voice_thread_rotate_max_tokens: 75_000,
-            voice_thread_rotate_max_turns: 35,
+            voice_thread_compact_tokens: 160_000,
+            voice_thread_compact_turns: 40,
+            voice_thread_rotate_max_tokens: 320_000,
+            voice_thread_rotate_max_turns: 100,
             voice_thread_rotate_max_age_hours: 24,
+            voice_thread_rotate_idle_sec: 600.0,
+            voice_thread_rotate_soft_tokens: 60_000,
+            voice_thread_rotate_soft_turns: 12,
+            voice_thread_stale_idle_hours: 4,
             voice_thread_maintenance_idle_sec: 15.0,
         }
     }
@@ -1320,6 +1332,9 @@ pub struct MemoryConfig {
     pub hf_home: PathBuf,
     pub xdg_cache_home: PathBuf,
     pub voice_thread_file: PathBuf,
+    pub db_path: PathBuf,
+    pub history_retention_days: u32,
+    pub obsidian_history_enabled: bool,
     pub qdrant_url: String,
     pub qdrant_collection: String,
     pub qdrant_api_key: SecretString,
@@ -1337,12 +1352,15 @@ impl Default for MemoryConfig {
             hf_home: PathBuf::from("/var/lib/engram/models/hf"),
             xdg_cache_home: PathBuf::from("/var/lib/engram/models/xdg"),
             voice_thread_file: PathBuf::from("/var/lib/engram/data/voice_thread.json"),
+            db_path: PathBuf::from("/var/lib/engram/data/engram.db"),
+            history_retention_days: 365,
+            obsidian_history_enabled: true,
             qdrant_url: "http://engram-qdrant:6333".to_string(),
             qdrant_collection: "engram_memory".to_string(),
             qdrant_api_key: SecretString::secret(""),
             qdrant_mock: false,
-            consolidate_idle_sec: 35.0,
-            consolidate_max_turns: 8,
+            consolidate_idle_sec: 60.0,
+            consolidate_max_turns: 12,
             semantic_cache_file: PathBuf::from("/var/lib/engram/data/semantic_memory_cache.json"),
         }
     }
@@ -1531,16 +1549,32 @@ impl AppConfig {
                 tool_progress_feedback_sec: get_f64("OPENCODE_TOOL_PROGRESS_SEC", 3.0),
                 approval_timeout_sec: get_f64("OPENCODE_APPROVAL_TIMEOUT_SEC", 30.0),
                 mock_mode: get_bool("ENGRAM_OPENCODE_MOCK", false),
-                voice_thread_compact_tokens: get_u64("OPENCODE_VOICE_THREAD_COMPACT_TOKENS", 35_000),
-                voice_thread_compact_turns: get_u32("OPENCODE_VOICE_THREAD_COMPACT_TURNS", 12),
+                voice_thread_compact_tokens: get_u64("OPENCODE_VOICE_THREAD_COMPACT_TOKENS", 160_000),
+                voice_thread_compact_turns: get_u32("OPENCODE_VOICE_THREAD_COMPACT_TURNS", 40),
                 voice_thread_rotate_max_tokens: get_u64(
                     "OPENCODE_VOICE_THREAD_ROTATE_MAX_TOKENS",
-                    75_000,
+                    320_000,
                 ),
-                voice_thread_rotate_max_turns: get_u32("OPENCODE_VOICE_THREAD_ROTATE_MAX_TURNS", 35),
+                voice_thread_rotate_max_turns: get_u32("OPENCODE_VOICE_THREAD_ROTATE_MAX_TURNS", 100),
                 voice_thread_rotate_max_age_hours: get_u64(
                     "OPENCODE_VOICE_THREAD_ROTATE_MAX_AGE_HOURS",
                     24,
+                ),
+                voice_thread_rotate_idle_sec: {
+                    let v = get_f64("OPENCODE_VOICE_THREAD_ROTATE_IDLE_SEC", 600.0);
+                    if v.is_finite() { v.clamp(0.0, 86_400.0) } else { 600.0 }
+                },
+                voice_thread_rotate_soft_tokens: get_u64(
+                    "OPENCODE_VOICE_THREAD_ROTATE_SOFT_TOKENS",
+                    60_000,
+                ),
+                voice_thread_rotate_soft_turns: get_u32(
+                    "OPENCODE_VOICE_THREAD_ROTATE_SOFT_TURNS",
+                    12,
+                ),
+                voice_thread_stale_idle_hours: get_u64(
+                    "OPENCODE_VOICE_THREAD_STALE_IDLE_HOURS",
+                    4,
                 ),
                 voice_thread_maintenance_idle_sec: get_f64(
                     "OPENCODE_VOICE_THREAD_MAINTENANCE_IDLE_SEC",
@@ -1745,12 +1779,18 @@ impl AppConfig {
                         .or_else(|| get("VOICE_THREAD_FILE"))
                         .unwrap_or("/var/lib/engram/data/voice_thread.json"),
                 ),
+                db_path: PathBuf::from(get_str(
+                    "ENGRAM_DB_PATH",
+                    "/var/lib/engram/data/engram.db",
+                )),
+                history_retention_days: get_u32("MEMORY_HISTORY_RETENTION_DAYS", 365),
+                obsidian_history_enabled: get_bool("MEMORY_OBSIDIAN_HISTORY_ENABLED", true),
                 qdrant_url: get_str("QDRANT_URL", "http://engram-qdrant:6333"),
                 qdrant_collection: get_str("QDRANT_COLLECTION", "engram_memory"),
                 qdrant_api_key: SecretString::secret(get_str("QDRANT_API_KEY", "")),
                 qdrant_mock: get_bool("QDRANT_MOCK", false),
-                consolidate_idle_sec: get_f64("MEMORY_CONSOLIDATE_IDLE_SEC", 35.0).clamp(1.0, 600.0),
-                consolidate_max_turns: get_usize("MEMORY_CONSOLIDATE_MAX_TURNS", 8).clamp(1, 50),
+                consolidate_idle_sec: get_f64("MEMORY_CONSOLIDATE_IDLE_SEC", 60.0).clamp(1.0, 600.0),
+                consolidate_max_turns: get_usize("MEMORY_CONSOLIDATE_MAX_TURNS", 12).clamp(1, 50),
                 semantic_cache_file: PathBuf::from(
                     get("MEMORY_SEMANTIC_CACHE_FILE")
                         .or_else(|| get("SEMANTIC_MEMORY_CACHE_FILE"))

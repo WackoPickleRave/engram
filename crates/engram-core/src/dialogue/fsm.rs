@@ -13,9 +13,14 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::db::{
+    ConversationDb, NewMessage, NewThread, NewToolCallStart, ThreadCounterBump, ThreadRow,
+    ToolCallFinish,
+};
+use crate::memory_consolidator::{MemoryConsolidator, MAX_CONSOLIDATION_ATTEMPTS};
 use crate::opencode::client::{
     describe_started_item, ApprovalDecision, OpenCodeApprovalRequest, OpenCodeClient,
-    OpenCodeUserInputRequest, PromptOptions, ThreadTokenUsage,
+    OpenCodeUserInputRequest, PromptOptions, ThreadTokenUsage, ToolCallEvent,
 };
 use crate::opencode::realtime_ws::{
     apply_soft_gain, normalize_local_tts_pcm16_in_place, RealtimeEvent, RealtimeWsConfig,
@@ -36,7 +41,8 @@ use crate::dialogue::policy::{
     DialogueDirectiveFilter, DialogueMode, DialogueSessionState, LlmDirective, UserDialogueAct,
 };
 use crate::dialogue::thread_lifecycle::{
-    evaluate_voice_thread_action, VoiceThreadAction, VoiceThreadPolicy,
+    evaluate_voice_thread_action, PreviousSessionHandoff, VoiceThreadAction,
+    VoiceThreadLifecycleState, VoiceThreadPolicy,
 };
 use crate::memory::{
     clear_voice_thread_id, load_profile_instructions, load_voice_thread_record,
@@ -621,18 +627,75 @@ struct VoiceThreadSettings {
     reasoning_summary: String,
 }
 
+#[derive(Debug, Clone)]
+struct PendingDelegationTurn {
+    user_text: String,
+    turn_id: String,
+    user_created_at_ms: i64,
+    user_msg_id: Option<String>,
+}
+
+fn make_thread_title_preview(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.chars().count() <= 64 {
+        Some(collapsed)
+    } else {
+        let mut s: String = collapsed.chars().take(63).collect();
+        s.push('…');
+        Some(s)
+    }
+}
+
+fn thread_row_to_voice_record(row: &ThreadRow) -> Option<VoiceThreadRecord> {
+    let sid = row.opencode_session_id.as_deref()?.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    Some(VoiceThreadRecord {
+        thread_id: sid.to_string(),
+        created_at_epoch_sec: Some(row.created_at_ms / 1000),
+        turn_count: row.dialogue_turns,
+        turns_since_compact: row.turns_since_compact,
+        last_input_tokens: row.last_input_tokens,
+        compaction_count: row.compaction_count,
+        last_compacted_at_epoch_sec: row.last_compacted_at_ms.map(|ms| ms / 1000),
+    })
+}
+
+fn handoff_block_from_thread(thread: &ThreadRow) -> Option<String> {
+    let raw = thread.handoff_json.as_deref()?;
+    let handoff: PreviousSessionHandoff = serde_json::from_str(raw).ok()?;
+    let block = handoff.render_prompt_block();
+    if block.trim().is_empty() {
+        None
+    } else {
+        Some(block)
+    }
+}
+
 struct FsmInner {
     state: FsmState,
     idle_since: Instant,
     turn_seq: u64,
     session_id: Uuid,
+    active_thread: Option<ThreadRow>,
     voice_thread_id: Option<String>,
     voice_thread_meta: Option<VoiceThreadRecord>,
     voice_thread_settings: Option<VoiceThreadSettings>,
     voice_thread_compacting: bool,
     voice_thread_compact_turn_pending: bool,
     voice_thread_compact_started_at: Option<Instant>,
-    voice_thread_maintenance_task: Option<JoinHandle<()>>,
+    idle_coordinator_task: Option<JoinHandle<()>>,
+    idle_coordinator_gen: u64,
+    realtime_idle_anchor: Instant,
+    current_turn_channel: &'static str,
+    pending_user_msg: Option<(String, i64)>,
+    pending_delegation_user: Option<PendingDelegationTurn>,
+    realtime_user_ts_ms: Option<i64>,
+    realtime_user_msg_id: Option<String>,
     active_turn_id: Option<String>,
     active_clip_id: Option<String>,
     active_approval_id: Option<String>,
@@ -664,7 +727,6 @@ struct FsmInner {
     bg_approval_resolved: Option<BgApprovalResolvedCallback>,
     realtime_session: Option<Arc<RealtimeWsSession>>,
     realtime_event_task: Option<JoinHandle<()>>,
-    realtime_idle_task: Option<JoinHandle<()>>,
     realtime_connect_task: Option<JoinHandle<()>>,
     realtime_reconnect_task: Option<JoinHandle<()>>,
     realtime_connecting: bool,
@@ -731,6 +793,8 @@ pub struct DialogueFsm {
     dialogue_settings: Arc<std::sync::RwLock<DialogueRuntimeSettings>>,
     voice_config: Arc<Mutex<VoiceConfig>>,
     memory_config: Arc<Mutex<Option<MemoryConfig>>>,
+    db: Arc<std::sync::RwLock<Option<Arc<ConversationDb>>>>,
+    memory_consolidator: Arc<std::sync::RwLock<Option<Arc<MemoryConsolidator>>>>,
     skills_dir: Arc<std::sync::RwLock<PathBuf>>,
     history_archiver: Arc<std::sync::RwLock<HistoryArchiver>>,
     phone_notifier: Arc<std::sync::RwLock<Option<Arc<dyn crate::notify::PhoneNotifier>>>>,
@@ -749,6 +813,8 @@ pub struct DialogueFsm {
     turn_seq_mirror: Arc<AtomicU64>,
     wake_lock: Mutex<()>,
     thread_init_lock: Mutex<()>,
+    db_thread_lock: Mutex<()>,
+    last_retention_prune: Arc<Mutex<Option<Instant>>>,
     self_ref: std::sync::OnceLock<std::sync::Weak<DialogueFsm>>,
 }
 
@@ -774,6 +840,8 @@ impl DialogueFsm {
             dialogue_settings: Arc::new(std::sync::RwLock::new(initial_settings)),
             voice_config: Arc::new(Mutex::new(VoiceConfig::default())),
             memory_config: Arc::new(Mutex::new(None)),
+            db: Arc::new(std::sync::RwLock::new(None)),
+            memory_consolidator: Arc::new(std::sync::RwLock::new(None)),
             skills_dir: Arc::new(std::sync::RwLock::new(PathBuf::from("/var/lib/engram/skills"))),
             history_archiver: Arc::new(std::sync::RwLock::new(HistoryArchiver::noop())),
             phone_notifier: Arc::new(std::sync::RwLock::new(None)),
@@ -792,13 +860,21 @@ impl DialogueFsm {
                 idle_since: now,
                 turn_seq: 0,
                 session_id: Uuid::new_v4(),
+                active_thread: None,
                 voice_thread_id: None,
                 voice_thread_meta: None,
                 voice_thread_settings: None,
                 voice_thread_compacting: false,
                 voice_thread_compact_turn_pending: false,
                 voice_thread_compact_started_at: None,
-                voice_thread_maintenance_task: None,
+                idle_coordinator_task: None,
+                idle_coordinator_gen: 0,
+                realtime_idle_anchor: now,
+                current_turn_channel: "voice_local",
+                pending_user_msg: None,
+                pending_delegation_user: None,
+                realtime_user_ts_ms: None,
+                realtime_user_msg_id: None,
                 active_turn_id: None,
                 active_clip_id: None,
                 active_approval_id: None,
@@ -830,7 +906,6 @@ impl DialogueFsm {
                 bg_approval_resolved: None,
                 realtime_session: None,
                 realtime_event_task: None,
-                realtime_idle_task: None,
                 realtime_connect_task: None,
                 realtime_reconnect_task: None,
                 realtime_connecting: false,
@@ -894,6 +969,8 @@ impl DialogueFsm {
             turn_seq_mirror: Arc::new(AtomicU64::new(0)),
             wake_lock: Mutex::new(()),
             thread_init_lock: Mutex::new(()),
+            db_thread_lock: Mutex::new(()),
+            last_retention_prune: Arc::new(Mutex::new(None)),
             self_ref: std::sync::OnceLock::new(),
         });
         let _ = fsm.self_ref.set(Arc::downgrade(&fsm));
@@ -1055,6 +1132,17 @@ impl DialogueFsm {
             }))
             .await;
 
+        let f13 = Arc::clone(&fsm);
+        opencode
+            .on_tool_call_event(Arc::new(move |tid, turn_id, ev| {
+                let f = Arc::clone(&f13);
+                Box::pin(async move {
+                    f.on_opencode_tool_call_event(&tid, turn_id.as_deref(), ev)
+                        .await;
+                })
+            }))
+            .await;
+
         fsm
     }
 
@@ -1190,6 +1278,154 @@ impl DialogueFsm {
     pub async fn configure_memory(&self, memory_cfg: MemoryConfig, archiver: HistoryArchiver) {
         *self.memory_config.lock().await = Some(memory_cfg);
         *self.history_archiver.write().unwrap() = archiver;
+    }
+
+    pub async fn configure_db(&self, db: Arc<ConversationDb>) {
+        *self.db.write().unwrap() = Some(Arc::clone(&db));
+        if let Ok(Some(row)) = db.get_active_thread().await {
+            let mut g = self.inner.lock().await;
+            g.active_thread = Some(row.clone());
+            if g.voice_thread_meta.is_none() {
+                g.voice_thread_meta = thread_row_to_voice_record(&row);
+            }
+        }
+    }
+
+    pub fn configure_memory_consolidator(&self, consolidator: Arc<MemoryConsolidator>) {
+        *self.memory_consolidator.write().unwrap() = Some(consolidator);
+    }
+
+    pub fn db(&self) -> Option<Arc<ConversationDb>> {
+        self.db.read().unwrap().clone()
+    }
+
+    pub async fn active_thread_row(&self) -> Option<ThreadRow> {
+        if let Some(db) = self.db() {
+            if let Ok(Some(row)) = db.get_active_thread().await {
+                self.inner.lock().await.active_thread = Some(row.clone());
+                return Some(row);
+            }
+        }
+        self.inner.lock().await.active_thread.clone()
+    }
+
+    async fn ensure_active_db_thread(&self) -> Option<ThreadRow> {
+        let db = self.db()?;
+        if let Some(cached) = self.inner.lock().await.active_thread.clone() {
+            if cached.status == "active" {
+                return Some(cached);
+            }
+        }
+        let _lock = self.db_thread_lock.lock().await;
+        if let Some(cached) = self.inner.lock().await.active_thread.clone() {
+            if cached.status == "active" {
+                return Some(cached);
+            }
+        }
+        match db.get_active_thread().await {
+            Ok(Some(row)) => {
+                self.inner.lock().await.active_thread = Some(row.clone());
+                Some(row)
+            }
+            Ok(None) => {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                match db.create_thread(NewThread::new(now_ms)).await {
+                    Ok(row) => {
+                        self.inner.lock().await.active_thread = Some(row.clone());
+                        Some(row)
+                    }
+                    Err(err) => {
+                        warn!("Failed to create active SQLite dialogue thread: {err}");
+                        None
+                    }
+                }
+            }
+            Err(err) => {
+                warn!("Failed to query active SQLite dialogue thread: {err}");
+                None
+            }
+        }
+    }
+
+    /// Persists a non-dialogue message (local command, Tier 2/3 closing ack, approval prompt,
+    /// background notification) with `consolidate_eligible = false` and without updating
+    /// `dialogue_turns` or `last_user_turn_at_ms`.
+    pub async fn record_non_dialogue_message(
+        &self,
+        role: &str,
+        kind: &str,
+        channel: &str,
+        content: &str,
+        task_ref_json: Option<String>,
+    ) {
+        self.record_non_dialogue_message_with_meta(
+            None,
+            None,
+            role,
+            kind,
+            channel,
+            content,
+            task_ref_json,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_non_dialogue_message_with_meta(
+        &self,
+        id: Option<String>,
+        created_at_ms: Option<i64>,
+        role: &str,
+        kind: &str,
+        channel: &str,
+        content: &str,
+        task_ref_json: Option<String>,
+    ) {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(db) = self.db() else {
+            return;
+        };
+        let Some(thread) = self.ensure_active_db_thread().await else {
+            return;
+        };
+        let msg = NewMessage {
+            id: id.unwrap_or_else(crate::state::new_message_id),
+            thread_id: thread.id,
+            turn_id: None,
+            role: role.to_string(),
+            kind: Some(kind.to_string()),
+            channel: Some(channel.to_string()),
+            content: trimmed.to_string(),
+            reasoning_summary: None,
+            choices_json: None,
+            task_ref_json,
+            interrupted: false,
+            latency_json: None,
+            created_at_ms: created_at_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+            consolidate_eligible: false,
+        };
+        if let Err(err) = db.insert_message(msg, None).await {
+            warn!("Failed to persist non-dialogue message ({kind}): {err}");
+        }
+    }
+
+    async fn archive_turn_if_enabled(&self, entry: HistoryTurnEntry) {
+        let enabled = self
+            .memory_config
+            .lock()
+            .await
+            .as_ref()
+            .is_none_or(|c| c.obsidian_history_enabled);
+        if !enabled {
+            return;
+        }
+        let archiver = self.history_archiver.read().unwrap().clone();
+        if archiver.is_enabled() {
+            archiver.record_turn(entry);
+        }
     }
 
     pub fn configure_skills_dir(&self, skills_dir: PathBuf) {
@@ -1442,16 +1678,15 @@ impl DialogueFsm {
         g.realtime_proactive_allowed_until = None;
         g.realtime_filler_turn = false;
         g.current_turn_delegation_ms = None;
+        g.pending_delegation_user = None;
+        g.realtime_user_ts_ms = None;
+        g.realtime_user_msg_id = None;
         let event_task = g.realtime_event_task.take();
         let session = g.realtime_session.take();
+        let _ = abort_idle_task;
         DetachedRealtimeHandles {
             session,
             event_task: if abort_event_task { event_task } else { None },
-            idle_task: if abort_idle_task {
-                g.realtime_idle_task.take()
-            } else {
-                None
-            },
             connect_task: g.realtime_connect_task.take(),
             reconnect_task: g.realtime_reconnect_task.take(),
             watchdog_task: g.realtime_watchdog_task.take(),
@@ -1468,7 +1703,7 @@ impl DialogueFsm {
             .await;
         if self.state() == FsmState::Idle {
             if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
-                this.schedule_voice_thread_maintenance().await;
+                this.schedule_idle_coordinator().await;
             }
         }
     }
@@ -1480,7 +1715,6 @@ impl DialogueFsm {
         clear_active_turn: bool,
     ) {
         abort_join_handle_if_not_current(detached.watchdog_task);
-        abort_join_handle_if_not_current(detached.idle_task);
         abort_and_await_if_not_current(detached.connect_task).await;
         abort_and_await_if_not_current(detached.reconnect_task).await;
         abort_and_await_if_not_current(detached.event_task).await;
@@ -1580,9 +1814,10 @@ impl DialogueFsm {
     #[doc(hidden)]
     pub async fn is_realtime_idle_teardown_scheduled_for_test(&self) -> bool {
         let g = self.inner.lock().await;
-        g.realtime_idle_task
-            .as_ref()
-            .is_some_and(|h| !h.is_finished())
+        Self::has_active_realtime_locked(&g)
+            && g.idle_coordinator_task
+                .as_ref()
+                .is_some_and(|h| !h.is_finished())
     }
 
     #[doc(hidden)]
@@ -1661,6 +1896,9 @@ impl DialogueFsm {
             g.realtime_delegation_completed_at = None;
             g.realtime_proactive_allowed_until = None;
             g.realtime_filler_turn = false;
+            g.pending_delegation_user = None;
+            g.realtime_user_ts_ms = None;
+            g.realtime_user_msg_id = None;
             g.current_turn_delegation_ms = None;
             g.assistant_full_text.clear();
             g.first_audio_seen = false;
@@ -1703,8 +1941,13 @@ impl DialogueFsm {
         VoiceThreadPolicy::from_opencode_config(self.opencode.config())
     }
 
+    fn cancel_idle_coordinator_locked(g: &mut FsmInner) {
+        g.idle_coordinator_gen = g.idle_coordinator_gen.wrapping_add(1);
+        abort_join_handle_if_not_current(g.idle_coordinator_task.take());
+    }
+
     fn cancel_voice_thread_maintenance_locked(g: &mut FsmInner) {
-        abort_join_handle_if_not_current(g.voice_thread_maintenance_task.take());
+        Self::cancel_idle_coordinator_locked(g);
     }
 
     fn clear_stale_compacting_locked(g: &mut FsmInner) {
@@ -1723,6 +1966,11 @@ impl DialogueFsm {
     }
 
     async fn persist_voice_thread_record(&self, record: &VoiceThreadRecord) {
+        // When ConversationDb is configured, SQLite is the single source of truth;
+        // keep legacy voice_thread.json writes only for DB-less unit tests.
+        if self.db().is_some() {
+            return;
+        }
         let memory_cfg = self.memory_config.lock().await.clone();
         if let Some(cfg) = memory_cfg.as_ref() {
             if let Err(err) = save_voice_thread_record(&cfg.voice_thread_file, record) {
@@ -1734,22 +1982,173 @@ impl DialogueFsm {
         }
     }
 
-    pub async fn reset_voice_thread(&self) {
-        {
+    fn spawn_delete_opencode_session(&self, session_id: String) {
+        if session_id.trim().is_empty() || !self.opencode.is_connected() {
+            return;
+        }
+        let oc = Arc::clone(&self.opencode);
+        tokio::spawn(async move {
+            if let Err(err) = oc.delete_session(&session_id).await {
+                debug!(
+                    session_id = %session_id,
+                    "Failed to delete rotated OpenCode session: {err}"
+                );
+            }
+        });
+    }
+
+    async fn rotate_dialogue_thread_inner(
+        &self,
+        close_reason: &str,
+        clear_handoff: bool,
+        trigger_consolidation: bool,
+        clear_ui_transcript: bool,
+    ) -> anyhow::Result<Option<ThreadRow>> {
+        let (old_in_mem_sid, detached_rt) = {
             let mut g = self.inner.lock().await;
-            Self::cancel_voice_thread_maintenance_locked(&mut g);
-            g.voice_thread_id = None;
+            Self::cancel_idle_coordinator_locked(&mut g);
+            let old_sid = g.voice_thread_id.take();
             g.voice_thread_meta = None;
             g.voice_thread_settings = None;
             g.voice_thread_compacting = false;
             g.voice_thread_compact_turn_pending = false;
             g.voice_thread_compact_started_at = None;
+            g.pending_delegation_user = None;
+            g.realtime_user_ts_ms = None;
+            g.realtime_user_msg_id = None;
+            let has_rt = Self::has_active_realtime_locked(&g)
+                || g.realtime_session.is_some()
+                || g.realtime_event_task.is_some();
+            let detached = if has_rt {
+                Some(Self::detach_realtime_locked(&mut g, true, true))
+            } else {
+                None
+            };
+            (old_sid, detached)
+        };
+
+        if let Some(detached) = detached_rt {
+            self.finish_detached_realtime_shutdown_core(detached, None, false)
+                .await;
         }
-        if let Some(cfg) = self.memory_config.lock().await.as_ref() {
-            if let Err(err) = clear_voice_thread_id(&cfg.voice_thread_file) {
-                warn!("Failed to clear persisted voice thread ID: {err}");
+
+        let mut old_sid_to_delete = old_in_mem_sid;
+        let created_row = if let Some(db) = self.db() {
+            let _db_guard = self.db_thread_lock.lock().await;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let old_thread_opt = db.get_active_thread().await?;
+            let handoff_json = if let Some(ref old_thread) = old_thread_opt {
+                if old_sid_to_delete.is_none() {
+                    old_sid_to_delete = old_thread.opencode_session_id.clone();
+                }
+                let hj = if clear_handoff {
+                    None
+                } else {
+                    let recent_pairs = db
+                        .get_last_turn_pairs(&old_thread.id, 2)
+                        .await
+                        .unwrap_or_default();
+                    PreviousSessionHandoff::build(old_thread, close_reason, recent_pairs, now_ms)
+                        .and_then(|h| serde_json::to_string(&h).ok())
+                };
+                db.close_thread(&old_thread.id, close_reason, hj.as_deref(), now_ms)
+                    .await?;
+                hj
+            } else {
+                None
+            };
+
+            let mut new_thread = NewThread::new(now_ms);
+            new_thread.handoff_json = if clear_handoff { None } else { handoff_json };
+            let fresh = db.create_thread(new_thread).await?;
+            self.inner.lock().await.active_thread = Some(fresh.clone());
+            Some(fresh)
+        } else {
+            if let Some(cfg) = self.memory_config.lock().await.as_ref() {
+                if let Err(err) = clear_voice_thread_id(&cfg.voice_thread_file) {
+                    warn!("Failed to clear persisted voice thread ID: {err}");
+                }
+            }
+            None
+        };
+
+        if clear_ui_transcript {
+            self.state_store.clear_transcript();
+        }
+
+        if let Some(old_sid) = old_sid_to_delete {
+            self.spawn_delete_opencode_session(old_sid);
+        }
+
+        if trigger_consolidation {
+            let consolidator_opt = self.memory_consolidator.read().unwrap().clone();
+            if let Some(consolidator) = consolidator_opt {
+                tokio::spawn(async move {
+                    if let Err(err) = consolidator.flush_now().await {
+                        warn!("Post-rotation memory consolidation failed: {err}");
+                    }
+                });
             }
         }
+
+        if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+            this.spawn_warmup_voice_thread();
+            if self.state() == FsmState::Idle {
+                this.schedule_idle_coordinator().await;
+            }
+        }
+
+        Ok(created_row)
+    }
+
+    /// Manually resets the active dialogue thread: closes the current SQLite thread, tears down
+    /// Realtime WS, deletes the old OpenCode session asynchronously, kicks off async memory
+    /// consolidation for the closed thread, and creates a fresh active thread (omitting
+    /// `PreviousSessionHandoff` when `clear_handoff == true`).
+    pub async fn reset_dialogue_thread(
+        &self,
+        reason: &str,
+        clear_handoff: bool,
+    ) -> anyhow::Result<ThreadRow> {
+        let Some(_) = self.db() else {
+            anyhow::bail!("conversation_db_not_configured");
+        };
+        let (need_abort, pending_approval_id) = {
+            let mut g = self.inner.lock().await;
+            let need = matches!(
+                g.state,
+                FsmState::Listening
+                    | FsmState::Thinking
+                    | FsmState::Speaking
+                    | FsmState::FollowUp
+                    | FsmState::AwaitingApproval
+            );
+            let aid = g.active_approval_id.take();
+            if need {
+                g.audio_buffer.clear();
+                g.utterance_finalized = true;
+            }
+            (need, aid)
+        };
+        if let Some(aid) = pending_approval_id {
+            self.state_store
+                .resolve_approval(&aid, false, "dialogue_reset", true);
+        }
+        if need_abort {
+            self.abort_active_response(true, true).await;
+            self.return_to_idle().await;
+        }
+        let created = self
+            .rotate_dialogue_thread_inner(reason, clear_handoff, true, true)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("conversation_db_not_configured"))?;
+        Ok(created)
+    }
+
+    pub async fn reset_voice_thread(&self) {
+        let _ = self
+            .rotate_dialogue_thread_inner("manual_reset", false, false, false)
+            .await;
     }
 
     async fn current_voice_thread_settings(&self) -> VoiceThreadSettings {
@@ -1769,9 +2168,30 @@ impl DialogueFsm {
         let current_settings = self.current_voice_thread_settings().await;
         let policy = self.voice_thread_policy();
         let now_sec = chrono::Utc::now().timestamp();
-        {
+        let db_opt = self.db();
+
+        if let Some(ref db) = db_opt {
+            if let Ok(Some(fresh_row)) = db.get_active_thread().await {
+                let mut g = self.inner.lock().await;
+                g.active_thread = Some(fresh_row.clone());
+                if let Some(tid) = g.voice_thread_id.clone() {
+                    Self::clear_stale_compacting_locked(&mut g);
+                    let needs_rotate = matches!(
+                        evaluate_voice_thread_action(&fresh_row, policy, now_sec),
+                        VoiceThreadAction::Rotate(_)
+                    );
+                    if fresh_row.opencode_session_id.as_deref() == Some(tid.as_str())
+                        && g.voice_thread_settings.as_ref() == Some(&current_settings)
+                        && !g.voice_thread_compacting
+                        && !needs_rotate
+                    {
+                        return Ok(tid);
+                    }
+                }
+            }
+        } else {
             let mut g = self.inner.lock().await;
-            Self::cancel_voice_thread_maintenance_locked(&mut g);
+            Self::cancel_idle_coordinator_locked(&mut g);
             Self::clear_stale_compacting_locked(&mut g);
             if let Some(tid) = g.voice_thread_id.clone() {
                 let needs_rotate = g.voice_thread_meta.as_ref().is_some_and(|m| {
@@ -1788,40 +2208,142 @@ impl DialogueFsm {
                 }
             }
         }
+
         let _guard = self.thread_init_lock.lock().await;
-        let now_sec = chrono::Utc::now().timestamp();
-        let had_in_memory_thread = {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_sec = now_ms / 1000;
+
+        let fresh_db_row = if let Some(ref db) = db_opt {
+            db.get_active_thread().await.ok().flatten()
+        } else {
+            None
+        };
+
+        let (had_in_memory_thread, rotated_old_sid, rotated_reason, detached_rt) = {
             let mut g = self.inner.lock().await;
-            Self::cancel_voice_thread_maintenance_locked(&mut g);
+            Self::cancel_idle_coordinator_locked(&mut g);
             Self::clear_stale_compacting_locked(&mut g);
-            if let Some(tid) = g.voice_thread_id.clone() {
-                let rotate_reason = g.voice_thread_meta.as_ref().and_then(|m| {
+            if let Some(ref row) = fresh_db_row {
+                g.active_thread = Some(row.clone());
+            }
+
+            let rotate_reason = if let Some(ref row) = fresh_db_row {
+                match evaluate_voice_thread_action(row, policy, now_sec) {
+                    VoiceThreadAction::Rotate(reason) => Some(reason),
+                    _ => None,
+                }
+            } else {
+                g.voice_thread_meta.as_ref().and_then(|m| {
                     match evaluate_voice_thread_action(m, policy, now_sec) {
                         VoiceThreadAction::Rotate(reason) => Some(reason),
                         _ => None,
                     }
-                });
-                if g.voice_thread_settings.as_ref() == Some(&current_settings)
+                })
+            };
+
+            if let Some(tid) = g.voice_thread_id.clone() {
+                let db_sid_matches = fresh_db_row
+                    .as_ref()
+                    .is_none_or(|r| r.opencode_session_id.as_deref() == Some(tid.as_str()));
+                if db_sid_matches
+                    && g.voice_thread_settings.as_ref() == Some(&current_settings)
                     && !g.voice_thread_compacting
                     && rotate_reason.is_none()
                 {
                     return Ok(tid);
                 }
-                if let Some(reason) = rotate_reason {
+                let reason_str = if let Some(reason) = rotate_reason {
                     info!("Rotating in-memory OpenCode voice session {tid} ({reason})");
+                    Some(reason.close_reason())
                 } else if g.voice_thread_compacting {
                     info!("Rotating OpenCode voice session {tid} (voice wake arrived while compaction was in flight)");
-                }
+                    Some("compaction_interrupted".to_string())
+                } else {
+                    None
+                };
                 g.voice_thread_id = None;
                 g.voice_thread_meta = None;
                 g.voice_thread_settings = None;
                 g.voice_thread_compacting = false;
                 g.voice_thread_compact_turn_pending = false;
                 g.voice_thread_compact_started_at = None;
-                true
+                let has_rt = Self::has_active_realtime_locked(&g)
+                    || g.realtime_session.is_some()
+                    || g.realtime_event_task.is_some();
+                let detached = if has_rt {
+                    Some(Self::detach_realtime_locked(&mut g, true, true))
+                } else {
+                    None
+                };
+                (true, Some(tid), reason_str, detached)
+            } else if let Some(reason) = rotate_reason {
+                let old_sid = fresh_db_row
+                    .as_ref()
+                    .and_then(|r| r.opencode_session_id.clone());
+                (false, old_sid, Some(reason.close_reason()), None)
             } else {
-                false
+                (false, None, None, None)
             }
+        };
+
+        // Bug T3: tear down any stale Realtime WS session pointing at the rotated voice_main session.
+        if let Some(detached) = detached_rt {
+            info!("Tearing down stale Realtime WS session after voice_main rotation");
+            self.finish_detached_realtime_shutdown_core(detached, None, false)
+                .await;
+        }
+        // Bug T4: delete the superseded OpenCode session asynchronously.
+        if let Some(old_sid) = rotated_old_sid {
+            self.spawn_delete_opencode_session(old_sid);
+        }
+
+        // If SQLite is active and rotation triggered, close the old thread with a zero-LLM handoff
+        // and open a fresh active thread row.
+        let mut active_db_thread = if let Some(ref db) = db_opt {
+            if let Some(ref reason_str) = rotated_reason {
+                let _db_guard = self.db_thread_lock.lock().await;
+                let handoff_json = if let Some(ref old_row) = fresh_db_row {
+                    let recent_pairs = db
+                        .get_last_turn_pairs(&old_row.id, 2)
+                        .await
+                        .unwrap_or_default();
+                    let hj = PreviousSessionHandoff::build(old_row, reason_str, recent_pairs, now_ms)
+                        .and_then(|h| serde_json::to_string(&h).ok());
+                    if let Err(err) = db
+                        .close_thread(&old_row.id, reason_str, hj.as_deref(), now_ms)
+                        .await
+                    {
+                        warn!("Failed to close rotated thread {}: {err}", old_row.id);
+                    }
+                    hj
+                } else {
+                    None
+                };
+                let mut new_thr = NewThread::new(now_ms);
+                new_thr.handoff_json = handoff_json;
+                match db.create_thread(new_thr).await {
+                    Ok(created) => {
+                        self.inner.lock().await.active_thread = Some(created.clone());
+                        let consolidator_opt = self.memory_consolidator.read().unwrap().clone();
+                        if let Some(c) = consolidator_opt {
+                            tokio::spawn(async move {
+                                if let Err(err) = c.flush_idle().await {
+                                    warn!("Post-rotation memory consolidation failed: {err}");
+                                }
+                            });
+                        }
+                        Some(created)
+                    }
+                    Err(err) => {
+                        warn!("Failed to create fresh rotated SQLite thread: {err}");
+                        None
+                    }
+                }
+            } else {
+                self.ensure_active_db_thread().await
+            }
+        } else {
+            None
         };
 
         let memory_cfg = self.memory_config.lock().await.clone();
@@ -1829,95 +2351,235 @@ impl DialogueFsm {
             .as_ref()
             .and_then(|cfg| load_profile_instructions(&cfg.obsidian_vault_path));
         let skills_dir = self.skills_dir.read().unwrap().clone();
-        let instructions = build_voice_instructions_for_mode(
+        let base_instructions = build_voice_instructions_for_mode(
             current_settings.playback,
             profile_opt.as_deref(),
             &skills_dir,
             current_settings.pipeline_mode,
         );
 
-        if !had_in_memory_thread {
-            if let Some(cfg) = memory_cfg.as_ref() {
-                if let Some(mut saved_rec) = load_voice_thread_record(&cfg.voice_thread_file) {
-                    if let VoiceThreadAction::Rotate(reason) =
-                        evaluate_voice_thread_action(&saved_rec, policy, now_sec)
-                    {
-                        info!(
-                            "Persisted OpenCode voice session {} requires rotation ({reason}); starting a fresh session",
-                            saved_rec.thread_id
-                        );
-                        if let Err(err) = clear_voice_thread_id(&cfg.voice_thread_file) {
-                            warn!("Failed to clear expired persisted voice thread ID: {err}");
-                        }
-                    } else {
-                        let saved_id = saved_rec.thread_id.clone();
-                        let resume_started = Instant::now();
-                        match self
-                            .opencode
-                            .resume_session(&saved_id, &instructions)
-                            .await
+        for attempt in 0..2 {
+            let mut instructions = base_instructions.clone();
+            if let Some(handoff_block) = active_db_thread.as_ref().and_then(handoff_block_from_thread) {
+                instructions.push_str("\n\n");
+                instructions.push_str(&handoff_block);
+            }
+
+            if let Some(ref db) = db_opt {
+                if attempt == 0 && !had_in_memory_thread && rotated_reason.is_none() {
+                    if let Some(ref row) = active_db_thread {
+                        if let Some(saved_id) = row
+                            .opencode_session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                         {
-                            Ok(resumed_id) => {
-                                let resume_ms = resume_started.elapsed().as_millis() as u64;
-                                info!(
-                                    thread_id = %resumed_id,
-                                    resume_ms,
-                                    "Resumed persisted OpenCode voice session"
-                                );
-                                saved_rec.thread_id = resumed_id.clone();
-                                if saved_rec.created_at_epoch_sec.is_none() {
-                                    saved_rec.created_at_epoch_sec = Some(now_sec);
+                            let resume_started = Instant::now();
+                            match self.opencode.resume_session(saved_id, &instructions).await {
+                                Ok(resumed_id) => {
+                                    let resume_ms = resume_started.elapsed().as_millis() as u64;
+                                    let _db_guard = self.db_thread_lock.lock().await;
+                                    let latest_active = db.get_active_thread().await.ok().flatten();
+                                    if latest_active.as_ref().map(|r| r.id.as_str())
+                                        != Some(row.id.as_str())
+                                    {
+                                        warn!(
+                                            stale_thread_id = %row.id,
+                                            new_thread_id = ?latest_active.as_ref().map(|r| r.id.as_str()),
+                                            "Active thread rotated during OpenCode resume_session; retrying on fresh thread"
+                                        );
+                                        if resumed_id != saved_id {
+                                            self.spawn_delete_opencode_session(resumed_id);
+                                        }
+                                        let mut g = self.inner.lock().await;
+                                        g.active_thread = latest_active.clone();
+                                        if let Some(existing) = g.voice_thread_id.clone() {
+                                            if latest_active.as_ref().is_some_and(|r| {
+                                                r.opencode_session_id.as_deref()
+                                                    == Some(existing.as_str())
+                                            }) {
+                                                return Ok(existing);
+                                            }
+                                        }
+                                        drop(g);
+                                        active_db_thread = latest_active;
+                                        continue;
+                                    }
+                                    info!(
+                                        thread_id = %resumed_id,
+                                        db_thread_id = %row.id,
+                                        resume_ms,
+                                        "Resumed persisted OpenCode voice session from SQLite"
+                                    );
+                                    if resumed_id != saved_id {
+                                        let _ = db
+                                            .update_thread_opencode_session(&row.id, Some(&resumed_id))
+                                            .await;
+                                    }
+                                    let mut updated_row = latest_active.unwrap_or_else(|| row.clone());
+                                    updated_row.opencode_session_id = Some(resumed_id.clone());
+                                    let rec = thread_row_to_voice_record(&updated_row)
+                                        .unwrap_or_else(|| VoiceThreadRecord::new(&resumed_id, now_sec));
+                                    let mut g = self.inner.lock().await;
+                                    g.active_thread = Some(updated_row);
+                                    g.voice_thread_id = Some(resumed_id.clone());
+                                    g.voice_thread_meta = Some(rec);
+                                    g.voice_thread_settings = Some(current_settings);
+                                    g.voice_thread_compacting = false;
+                                    g.voice_thread_compact_turn_pending = false;
+                                    g.voice_thread_compact_started_at = None;
+                                    return Ok(resumed_id);
                                 }
-                                if let Err(err) =
-                                    save_voice_thread_record(&cfg.voice_thread_file, &saved_rec)
-                                {
-                                    warn!("Failed to update persisted voice thread record: {err}");
+                                Err(err) => {
+                                    warn!(
+                                        "Failed to resume SQLite-persisted voice session {saved_id}; starting a new session: {err}"
+                                    );
                                 }
-                                let mut g = self.inner.lock().await;
-                                g.voice_thread_id = Some(resumed_id.clone());
-                                g.voice_thread_meta = Some(saved_rec);
-                                g.voice_thread_settings = Some(current_settings);
-                                g.voice_thread_compacting = false;
-                                g.voice_thread_compact_turn_pending = false;
-                                g.voice_thread_compact_started_at = None;
-                                return Ok(resumed_id);
                             }
-                            Err(err) => {
-                                warn!(
-                                    "Failed to resume persisted voice session {saved_id}; starting a new session: {err}"
-                                );
+                        }
+                    }
+                }
+            } else if attempt == 0 && !had_in_memory_thread {
+                if let Some(cfg) = memory_cfg.as_ref() {
+                    if let Some(mut saved_rec) = load_voice_thread_record(&cfg.voice_thread_file) {
+                        if let VoiceThreadAction::Rotate(reason) =
+                            evaluate_voice_thread_action(&saved_rec, policy, now_sec)
+                        {
+                            info!(
+                                "Persisted OpenCode voice session {} requires rotation ({reason}); starting a fresh session",
+                                saved_rec.thread_id
+                            );
+                            self.spawn_delete_opencode_session(saved_rec.thread_id.clone());
+                            if let Err(err) = clear_voice_thread_id(&cfg.voice_thread_file) {
+                                warn!("Failed to clear expired persisted voice thread ID: {err}");
+                            }
+                        } else {
+                            let saved_id = saved_rec.thread_id.clone();
+                            let resume_started = Instant::now();
+                            match self
+                                .opencode
+                                .resume_session(&saved_id, &instructions)
+                                .await
+                            {
+                                Ok(resumed_id) => {
+                                    let resume_ms = resume_started.elapsed().as_millis() as u64;
+                                    info!(
+                                        thread_id = %resumed_id,
+                                        resume_ms,
+                                        "Resumed persisted OpenCode voice session"
+                                    );
+                                    saved_rec.thread_id = resumed_id.clone();
+                                    if saved_rec.created_at_epoch_sec.is_none() {
+                                        saved_rec.created_at_epoch_sec = Some(now_sec);
+                                    }
+                                    if let Err(err) =
+                                        save_voice_thread_record(&cfg.voice_thread_file, &saved_rec)
+                                    {
+                                        warn!("Failed to update persisted voice thread record: {err}");
+                                    }
+                                    let mut g = self.inner.lock().await;
+                                    g.voice_thread_id = Some(resumed_id.clone());
+                                    g.voice_thread_meta = Some(saved_rec);
+                                    g.voice_thread_settings = Some(current_settings);
+                                    g.voice_thread_compacting = false;
+                                    g.voice_thread_compact_turn_pending = false;
+                                    g.voice_thread_compact_started_at = None;
+                                    return Ok(resumed_id);
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        "Failed to resume persisted voice session {saved_id}; starting a new session: {err}"
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
+
+            let tid = self
+                .opencode
+                .create_session(&instructions, None, Some("voice_main"))
+                .await?;
+
+            if let (Some(ref db), Some(ref row)) = (&db_opt, &active_db_thread) {
+                // Guard against concurrent rotate_dialogue_thread_inner closing `row` while
+                // `create_session` was awaiting network I/O.
+                let _db_guard = self.db_thread_lock.lock().await;
+                let latest_active = db.get_active_thread().await.ok().flatten();
+                if latest_active.as_ref().map(|r| r.id.as_str()) != Some(row.id.as_str()) {
+                    warn!(
+                        stale_thread_id = %row.id,
+                        new_thread_id = ?latest_active.as_ref().map(|r| r.id.as_str()),
+                        orphaned_session = %tid,
+                        "Active thread rotated during OpenCode create_session; discarding orphaned session"
+                    );
+                    self.spawn_delete_opencode_session(tid);
+                    let mut g = self.inner.lock().await;
+                    g.active_thread = latest_active.clone();
+                    if let Some(existing) = g.voice_thread_id.clone() {
+                        if latest_active.as_ref().is_some_and(|r| {
+                            r.opencode_session_id.as_deref() == Some(existing.as_str())
+                        }) {
+                            return Ok(existing);
+                        }
+                    }
+                    drop(g);
+                    active_db_thread = latest_active;
+                    continue;
+                }
+                if let Err(err) = db.update_thread_opencode_session(&row.id, Some(&tid)).await {
+                    warn!("Failed to persist opencode_session_id {tid} on thread {}: {err}", row.id);
+                }
+                let mut updated_row = latest_active.unwrap_or_else(|| row.clone());
+                updated_row.opencode_session_id = Some(tid.clone());
+                let new_rec = thread_row_to_voice_record(&updated_row)
+                    .unwrap_or_else(|| VoiceThreadRecord::new(&tid, now_sec));
+
+                let mut g = self.inner.lock().await;
+                if let Some(existing) = g.voice_thread_id.clone() {
+                    if g.voice_thread_settings.as_ref() == Some(&current_settings)
+                        && !g.voice_thread_compacting
+                        && updated_row.opencode_session_id.as_deref() == Some(existing.as_str())
+                    {
+                        return Ok(existing);
+                    }
+                }
+                g.active_thread = Some(updated_row);
+                g.voice_thread_id = Some(tid.clone());
+                g.voice_thread_meta = Some(new_rec);
+                g.voice_thread_settings = Some(current_settings);
+                g.voice_thread_compacting = false;
+                g.voice_thread_compact_turn_pending = false;
+                g.voice_thread_compact_started_at = None;
+                return Ok(tid);
+            }
+
+            let new_rec = VoiceThreadRecord::new(&tid, chrono::Utc::now().timestamp());
+            if let Some(cfg) = memory_cfg.as_ref() {
+                if let Err(err) = save_voice_thread_record(&cfg.voice_thread_file, &new_rec) {
+                    warn!("Failed to persist voice thread record {tid}: {err}");
+                }
+            }
+
+            let mut g = self.inner.lock().await;
+            if let Some(existing) = g.voice_thread_id.clone() {
+                if g.voice_thread_settings.as_ref() == Some(&current_settings)
+                    && !g.voice_thread_compacting
+                {
+                    return Ok(existing);
+                }
+            }
+            g.voice_thread_id = Some(tid.clone());
+            g.voice_thread_meta = Some(new_rec);
+            g.voice_thread_settings = Some(current_settings);
+            g.voice_thread_compacting = false;
+            g.voice_thread_compact_turn_pending = false;
+            g.voice_thread_compact_started_at = None;
+            return Ok(tid);
         }
 
-        let tid = self
-            .opencode
-            .create_session(&instructions, None, Some("voice_main"))
-            .await?;
-        let new_rec = VoiceThreadRecord::new(&tid, chrono::Utc::now().timestamp());
-        if let Some(cfg) = memory_cfg.as_ref() {
-            if let Err(err) = save_voice_thread_record(&cfg.voice_thread_file, &new_rec) {
-                warn!("Failed to persist voice thread record {tid}: {err}");
-            }
-        }
-        let mut g = self.inner.lock().await;
-        if let Some(existing) = g.voice_thread_id.clone() {
-            if g.voice_thread_settings.as_ref() == Some(&current_settings)
-                && !g.voice_thread_compacting
-            {
-                return Ok(existing);
-            }
-        }
-        g.voice_thread_id = Some(tid.clone());
-        g.voice_thread_meta = Some(new_rec);
-        g.voice_thread_settings = Some(current_settings);
-        g.voice_thread_compacting = false;
-        g.voice_thread_compact_turn_pending = false;
-        g.voice_thread_compact_started_at = None;
-        Ok(tid)
+        anyhow::bail!("active_thread_rotated_mid_flight")
     }
 
     fn can_run_voice_thread_maintenance_locked(g: &FsmInner, now: Instant) -> bool {
@@ -1930,68 +2592,417 @@ impl DialogueFsm {
             && g.realtime_proactive_allowed_until.is_none_or(|t| now >= t)
     }
 
-    pub async fn schedule_voice_thread_maintenance(self: &Arc<Self>) {
-        let policy = self.voice_thread_policy();
-        let now_sec = chrono::Utc::now().timestamp();
-        let should_schedule = {
+    /// Unified `FsmState::Idle` Lifecycle Coordinator: wakes strictly at the earliest due
+    /// deadline (no busy-polling) to coordinate memory consolidation, automatic thread rotation,
+    /// mid-session compaction, idle Realtime WS teardown, and daily SQLite retention sweeps.
+    pub async fn schedule_idle_coordinator(self: &Arc<Self>) {
+        let my_gen = {
             let mut g = self.inner.lock().await;
             Self::clear_stale_compacting_locked(&mut g);
-            if !Self::can_run_voice_thread_maintenance_locked(&g, Instant::now()) {
-                false
+            if g.state != FsmState::Idle {
+                return;
+            }
+            g.idle_coordinator_gen = g.idle_coordinator_gen.wrapping_add(1);
+            g.idle_coordinator_gen
+        };
+        let this = Arc::clone(self);
+        let handle = tokio::spawn(this.run_idle_coordinator_loop(my_gen));
+        let prev = {
+            let mut g = self.inner.lock().await;
+            if g.idle_coordinator_gen == my_gen && g.state == FsmState::Idle {
+                g.idle_coordinator_task.replace(handle)
             } else {
-                g.voice_thread_meta.as_ref().is_some_and(|meta| {
-                    !matches!(
-                        evaluate_voice_thread_action(meta, policy, now_sec),
-                        VoiceThreadAction::None
-                    )
-                })
+                handle.abort();
+                None
             }
         };
-        if !should_schedule {
-            return;
-        }
-        let delay_sec = self
-            .opencode
-            .config()
-            .voice_thread_maintenance_idle_sec
-            .clamp(0.0, 600.0);
-        let this = Arc::clone(self);
-        let handle = tokio::spawn(async move {
-            if delay_sec > 0.0 {
-                tokio::time::sleep(Duration::from_secs_f64(delay_sec)).await;
-            }
-            let _ = this.run_voice_thread_maintenance_now().await;
-        });
-        let prev = self
-            .inner
-            .lock()
-            .await
-            .voice_thread_maintenance_task
-            .replace(handle);
         abort_join_handle_if_not_current(prev);
     }
 
-    pub async fn run_voice_thread_maintenance_now(self: &Arc<Self>) -> VoiceThreadAction {
-        if !self.opencode.is_connected() || !self.opencode.is_authenticated() {
-            return VoiceThreadAction::None;
+    pub async fn schedule_voice_thread_maintenance(self: &Arc<Self>) {
+        self.schedule_idle_coordinator().await;
+    }
+
+    fn run_idle_coordinator_loop(
+        self: Arc<Self>,
+        coordinator_gen: u64,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+        let mut consolidation_dispatched = false;
+        loop {
+            let now = Instant::now();
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let now_sec = now_ms / 1000;
+
+            let (
+                veto_sleep,
+                has_rt,
+                rt_idle_anchor,
+                idle_since,
+                _in_mem_sid,
+                in_mem_meta,
+            ) = {
+                let mut g = self.inner.lock().await;
+                Self::clear_stale_compacting_locked(&mut g);
+                if g.state != FsmState::Idle || g.idle_coordinator_gen != coordinator_gen {
+                    return;
+                }
+                if g.realtime_delegation_in_flight
+                    && g.realtime_delegation_started_at
+                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(180))
+                {
+                    g.realtime_delegation_in_flight = false;
+                    g.realtime_active_delegation_ids.clear();
+                    g.realtime_delegation_started_at = None;
+                }
+                if g.realtime_delegation_in_flight {
+                    let rem = g
+                        .realtime_delegation_started_at
+                        .map(|t| Duration::from_secs(180).saturating_sub(t.elapsed()))
+                        .unwrap_or(Duration::from_secs(5))
+                        .max(Duration::from_millis(50));
+                    (
+                        Some(rem),
+                        false,
+                        g.realtime_idle_anchor,
+                        g.idle_since,
+                        None,
+                        None,
+                    )
+                } else if let Some(until) = g.realtime_proactive_allowed_until {
+                    if now < until {
+                        (
+                            Some(until.saturating_duration_since(now).max(Duration::from_millis(20))),
+                            false,
+                            g.realtime_idle_anchor,
+                            g.idle_since,
+                            None,
+                            None,
+                        )
+                    } else {
+                        g.realtime_proactive_allowed_until = None;
+                        (
+                            None,
+                            Self::has_active_realtime_locked(&g),
+                            g.realtime_idle_anchor,
+                            g.idle_since,
+                            g.voice_thread_id.clone(),
+                            g.voice_thread_meta.clone(),
+                        )
+                    }
+                } else if g.realtime_connecting
+                    || g.realtime_turn_active
+                    || g.active_turn_id.is_some()
+                    || g.voice_thread_compacting
+                {
+                    return;
+                } else {
+                    (
+                        None,
+                        Self::has_active_realtime_locked(&g),
+                        g.realtime_idle_anchor,
+                        g.idle_since,
+                        g.voice_thread_id.clone(),
+                        g.voice_thread_meta.clone(),
+                    )
+                }
+            };
+
+            if let Some(wait) = veto_sleep {
+                tokio::time::sleep(wait).await;
+                continue;
+            }
+
+            if self.state_store.has_pending_approval_or_user_input() {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+
+            let policy = self.voice_thread_policy();
+            let maint_idle_sec = self
+                .opencode
+                .config()
+                .voice_thread_maintenance_idle_sec
+                .clamp(0.0, 600.0);
+            let rt_timeout_sec = self
+                .voice_config
+                .lock()
+                .await
+                .realtime_idle_timeout_sec
+                .clamp(0.01, 1800.0);
+            let mem_cfg = self.memory_config.lock().await.clone();
+            let consolidate_idle_sec = mem_cfg
+                .as_ref()
+                .map(|c| c.consolidate_idle_sec.clamp(0.0, 3600.0))
+                .unwrap_or(60.0);
+            let retention_days = mem_cfg
+                .as_ref()
+                .map(|c| c.history_retention_days)
+                .unwrap_or(365);
+
+            let db_opt = self.db();
+            let active_thread = if let Some(ref db) = db_opt {
+                db.get_active_thread().await.ok().flatten()
+            } else {
+                None
+            };
+            if let Some(ref row) = active_thread {
+                self.inner.lock().await.active_thread = Some(row.clone());
+            }
+
+            let mut next_deadline: Option<Duration> = None;
+            let mut push_deadline = |d: Duration| {
+                next_deadline = Some(match next_deadline {
+                    Some(prev) => prev.min(d),
+                    None => d,
+                });
+            };
+
+            // Check 1: SQLite-driven Memory Consolidation (runs asynchronously in its own temp session).
+            let consolidator_opt = self.memory_consolidator.read().unwrap().clone();
+            if let (Some(ref db), Some(consolidator)) = (&db_opt, consolidator_opt) {
+                let pending_count = db
+                    .count_pending_memory_messages(MAX_CONSOLIDATION_ATTEMPTS)
+                    .await
+                    .unwrap_or(0);
+                if pending_count > 0 && !consolidation_dispatched && !consolidator.is_running() {
+                    let user_idle_sec = active_thread
+                        .as_ref()
+                        .and_then(|t| t.last_user_turn_at_ms)
+                        .map(|ts| (now_ms.saturating_sub(ts).max(0) as f64) / 1000.0)
+                        .unwrap_or_else(|| idle_since.elapsed().as_secs_f64());
+                    let backoff = consolidator.next_backoff_delay().await;
+                    if user_idle_sec >= consolidate_idle_sec && backoff.is_none() {
+                        consolidation_dispatched = true;
+                        let this = Arc::clone(&self);
+                        tokio::spawn(async move {
+                            if let Err(err) = consolidator.flush_idle().await {
+                                warn!("Idle memory consolidation failed: {err}");
+                            }
+                            if this.state() == FsmState::Idle {
+                                this.schedule_idle_coordinator().await;
+                            }
+                        });
+                    } else {
+                        let idle_rem = Duration::from_secs_f64(
+                            (consolidate_idle_sec - user_idle_sec).max(0.0),
+                        );
+                        let due = match backoff {
+                            Some(b) => idle_rem.max(b),
+                            None => idle_rem,
+                        };
+                        push_deadline(due.max(Duration::from_millis(20)));
+                    }
+                } else if pending_count > 0 && !consolidation_dispatched && consolidator.is_running()
+                {
+                    // Another consolidation pass (e.g. post-rotation flush_now) is in progress;
+                    // re-check shortly so any remaining delta or backoff retry is picked up.
+                    push_deadline(Duration::from_secs(5));
+                }
+            }
+
+            // Check 2 & Check 3: Thread Rotation & Mid-Session Compaction.
+            let lifecycle_state: Option<VoiceThreadLifecycleState> =
+                if let Some(ref row) = active_thread {
+                    Some(VoiceThreadLifecycleState::from(row))
+                } else {
+                    in_mem_meta.as_ref().map(VoiceThreadLifecycleState::from)
+                };
+            let opencode_ready =
+                self.opencode.is_connected() && self.opencode.is_authenticated();
+
+            if let Some(ref state_snap) = lifecycle_state {
+                let action = evaluate_voice_thread_action(state_snap, policy, now_sec);
+                match action {
+                    VoiceThreadAction::Rotate(
+                        crate::dialogue::thread_lifecycle::VoiceThreadMaintenanceReason::IdleAccumulated { .. }
+                        | crate::dialogue::thread_lifecycle::VoiceThreadMaintenanceReason::StaleIdle { .. },
+                    ) => {
+                        // Soft idle / stale idle rotation is already anchored to last_user_turn_at_ms.
+                        let executed = self.run_voice_thread_maintenance_now().await;
+                        if !matches!(executed, VoiceThreadAction::None) {
+                            continue;
+                        }
+                    }
+                    VoiceThreadAction::Rotate(_) | VoiceThreadAction::Compact(_) => {
+                        if opencode_ready || db_opt.is_some() {
+                            let idle_elapsed = idle_since.elapsed().as_secs_f64();
+                            if idle_elapsed >= maint_idle_sec {
+                                let executed = self.run_voice_thread_maintenance_now().await;
+                                if !matches!(executed, VoiceThreadAction::None) {
+                                    continue;
+                                }
+                            } else {
+                                push_deadline(Duration::from_secs_f64(
+                                    (maint_idle_sec - idle_elapsed).max(0.01),
+                                ));
+                            }
+                        }
+                    }
+                    VoiceThreadAction::None => {
+                        // Compute exact future wall-clock deadlines for idle/age rotation rules.
+                        if let Some(last_sec) = state_snap.last_user_turn_at_epoch_sec {
+                            let eff_tokens = state_snap.effective_tokens();
+                            let soft_accumulated = (policy.rotate_soft_turns > 0
+                                && state_snap.dialogue_turns >= policy.rotate_soft_turns)
+                                || (policy.rotate_soft_tokens > 0
+                                    && eff_tokens >= policy.rotate_soft_tokens);
+                            if policy.rotate_idle_sec > 0 && soft_accumulated {
+                                let due_sec = last_sec
+                                    .saturating_add(policy.rotate_idle_sec as i64)
+                                    .saturating_sub(now_sec)
+                                    .max(1) as u64;
+                                push_deadline(Duration::from_secs(due_sec));
+                            }
+                            if policy.stale_idle_hours > 0 && state_snap.dialogue_turns >= 1 {
+                                let due_sec = last_sec
+                                    .saturating_add((policy.stale_idle_hours as i64).saturating_mul(3600))
+                                    .saturating_sub(now_sec)
+                                    .max(1) as u64;
+                                push_deadline(Duration::from_secs(due_sec));
+                            }
+                        }
+                        if policy.rotate_max_age_hours > 0 && state_snap.has_activity() {
+                            if let Some(created_sec) = state_snap.created_at_epoch_sec {
+                                let due_sec = created_sec
+                                    .saturating_add(
+                                        (policy.rotate_max_age_hours as i64).saturating_mul(3600),
+                                    )
+                                    .saturating_sub(now_sec)
+                                    .max(1) as u64;
+                                push_deadline(Duration::from_secs(due_sec));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Check 4: Idle Realtime WS teardown when session stays open.
+            if has_rt {
+                let rt_elapsed = rt_idle_anchor.elapsed().as_secs_f64();
+                if rt_elapsed >= rt_timeout_sec {
+                    let detached = {
+                        let mut g = self.inner.lock().await;
+                        if g.state == FsmState::Idle
+                            && Self::has_active_realtime_locked(&g)
+                            && !g.realtime_delegation_in_flight
+                            && g.realtime_proactive_allowed_until
+                                .is_none_or(|until| Instant::now() >= until)
+                        {
+                            Some(Self::detach_realtime_locked(&mut g, true, false))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(detached) = detached {
+                        info!("Realtime WS idle timeout ({rt_timeout_sec}s); closing session.");
+                        self.finish_detached_realtime_shutdown_core(detached, None, true)
+                            .await;
+                        continue;
+                    }
+                } else {
+                    push_deadline(Duration::from_secs_f64(
+                        (rt_timeout_sec - rt_elapsed).max(0.005),
+                    ));
+                }
+            }
+
+            // Check 5: Daily SQLite retention sweep for closed threads.
+            if let Some(ref db) = db_opt {
+                if retention_days > 0 {
+                    let daily = Duration::from_secs(86_400);
+                    let due_retention = {
+                        let last = self.last_retention_prune.lock().await;
+                        match *last {
+                            None => None,
+                            Some(ts) => {
+                                let el = ts.elapsed();
+                                if el >= daily {
+                                    None
+                                } else {
+                                    Some(daily.saturating_sub(el))
+                                }
+                            }
+                        }
+                    };
+                    if let Some(rem) = due_retention {
+                        push_deadline(rem);
+                    } else {
+                        *self.last_retention_prune.lock().await = Some(Instant::now());
+                        match db.prune_expired_threads(retention_days, now_ms).await {
+                            Ok(deleted) if deleted > 0 => {
+                                info!(
+                                    deleted,
+                                    retention_days,
+                                    "Pruned expired closed dialogue threads during Idle sweep"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                warn!("Idle SQLite thread retention sweep failed: {err}");
+                            }
+                        }
+                        push_deadline(daily);
+                    }
+                }
+            }
+
+            let Some(wait) = next_deadline else {
+                return;
+            };
+            tokio::time::sleep(wait.max(Duration::from_millis(10))).await;
         }
+        })
+    }
+
+    pub async fn run_voice_thread_maintenance_now(self: &Arc<Self>) -> VoiceThreadAction {
+        let db_opt = self.db();
+        let fresh_db_row = if let Some(ref db) = db_opt {
+            db.get_active_thread().await.ok().flatten()
+        } else {
+            None
+        };
         let policy = self.voice_thread_policy();
         let now_sec = chrono::Utc::now().timestamp();
-        let (tid, action, detached_rt) = {
+        let (tid_opt, action, detached_rt) = {
             let mut g = self.inner.lock().await;
             Self::clear_stale_compacting_locked(&mut g);
-            if !Self::can_run_voice_thread_maintenance_locked(&g, Instant::now()) {
+            if !Self::can_run_voice_thread_maintenance_locked(&g, Instant::now())
+                || self.state_store.has_pending_approval_or_user_input()
+            {
                 return VoiceThreadAction::None;
             }
-            let (Some(tid), Some(meta)) =
-                (g.voice_thread_id.clone(), g.voice_thread_meta.as_ref())
-            else {
+            if let Some(ref row) = fresh_db_row {
+                g.active_thread = Some(row.clone());
+            }
+            let action = if let Some(ref row) = fresh_db_row {
+                evaluate_voice_thread_action(row, policy, now_sec)
+            } else if let Some(meta) = g.voice_thread_meta.as_ref() {
+                evaluate_voice_thread_action(meta, policy, now_sec)
+            } else {
                 return VoiceThreadAction::None;
             };
-            let action = evaluate_voice_thread_action(meta, policy, now_sec);
             if matches!(action, VoiceThreadAction::None) {
                 return VoiceThreadAction::None;
             }
+            let tid_opt = g
+                .voice_thread_id
+                .clone()
+                .or_else(|| fresh_db_row.as_ref().and_then(|r| r.opencode_session_id.clone()));
+
+            if matches!(action, VoiceThreadAction::Compact(_)) {
+                if tid_opt.is_none()
+                    || !self.opencode.is_connected()
+                    || !self.opencode.is_authenticated()
+                {
+                    return VoiceThreadAction::None;
+                }
+            } else if db_opt.is_none()
+                && (!self.opencode.is_connected() || !self.opencode.is_authenticated())
+            {
+                return VoiceThreadAction::None;
+            }
+
             let has_rt = Self::has_active_realtime_locked(&g)
                 || g.realtime_session.is_some()
                 || g.realtime_event_task.is_some();
@@ -2005,12 +3016,12 @@ impl DialogueFsm {
                 }
                 None
             };
-            (tid, action, detached)
+            (tid_opt, action, detached)
         };
 
         if let Some(detached) = detached_rt {
             info!(
-                thread_id = %tid,
+                thread_id = ?tid_opt,
                 "Tearing down idle Realtime WS session before voice session maintenance"
             );
             self.finish_detached_realtime_shutdown_core(detached, None, false)
@@ -2022,7 +3033,9 @@ impl DialogueFsm {
                     && !Self::has_active_realtime_locked(&g)
                     && g.realtime_session.is_none()
                     && g.realtime_event_task.is_none()
-                    && g.voice_thread_id.as_deref() == Some(tid.as_str());
+                    && (tid_opt.is_none()
+                        || g.voice_thread_id.as_deref() == tid_opt.as_deref()
+                        || fresh_db_row.is_some());
                 if ok && matches!(action, VoiceThreadAction::Compact(_)) {
                     g.voice_thread_compacting = true;
                     g.voice_thread_compact_turn_pending = true;
@@ -2038,12 +3051,23 @@ impl DialogueFsm {
         match action {
             VoiceThreadAction::None => VoiceThreadAction::None,
             VoiceThreadAction::Rotate(reason) => {
-                info!("Auto-rotating idle OpenCode voice session {tid} ({reason})");
-                self.reset_voice_thread().await;
-                self.spawn_warmup_voice_thread();
+                let reason_str = reason.close_reason();
+                info!(
+                    thread_id = ?tid_opt,
+                    "Auto-rotating idle dialogue thread ({reason_str})"
+                );
+                if let Err(err) = self
+                    .rotate_dialogue_thread_inner(&reason_str, false, true, false)
+                    .await
+                {
+                    warn!("Auto-rotation failed: {err}");
+                }
                 action
             }
             VoiceThreadAction::Compact(reason) => {
+                let Some(tid) = tid_opt else {
+                    return VoiceThreadAction::None;
+                };
                 info!("Auto-compacting idle OpenCode voice session {tid} ({reason})");
                 let compact_started = Instant::now();
                 match self.opencode.compact_session(&tid).await {
@@ -2063,8 +3087,10 @@ impl DialogueFsm {
                         warn!(
                             "Auto-compaction failed for OpenCode voice session {tid} ({err}); rotating to a fresh session instead"
                         );
-                        self.reset_voice_thread().await;
-                        self.spawn_warmup_voice_thread();
+                        let reason_str = format!("compact_failed: {}", reason.close_reason());
+                        let _ = self
+                            .rotate_dialogue_thread_inner(&reason_str, false, true, false)
+                            .await;
                         VoiceThreadAction::Rotate(reason)
                     }
                 }
@@ -2073,13 +3099,15 @@ impl DialogueFsm {
     }
 
     async fn record_voice_thread_compacted(&self, thread_id: &str) {
-        let now_sec = chrono::Utc::now().timestamp();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_sec = now_ms / 1000;
         let is_mock = self.opencode.is_mock_mode();
-        let rec_to_save = {
+        let (rec_to_save, db_thread_id, was_compacting) = {
             let mut g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
                 return;
             }
+            let was_comp = g.voice_thread_compacting;
             g.voice_thread_compacting = false;
             if is_mock {
                 g.voice_thread_compact_turn_pending = false;
@@ -2102,24 +3130,43 @@ impl DialogueFsm {
                 meta.turns_since_compact = 0;
                 meta.last_input_tokens = 0;
                 meta.last_compacted_at_epoch_sec = Some(now_sec);
+                let rec = meta.clone();
+                let db_tid = g.active_thread.as_mut().map(|row| {
+                    row.compaction_count = row.compaction_count.saturating_add(1);
+                    row.turns_since_compact = 0;
+                    row.last_input_tokens = 0;
+                    row.last_compacted_at_ms = Some(now_ms);
+                    row.id.clone()
+                });
                 info!(
                     thread_id = %thread_id,
                     compact_ms = ?compact_ms,
-                    compaction_count = meta.compaction_count,
-                    total_turns = meta.turn_count,
+                    compaction_count = rec.compaction_count,
+                    total_turns = rec.turn_count,
                     "OpenCode voice session compacted"
                 );
-                Some(meta.clone())
+                (Some(rec), db_tid, was_comp)
             } else {
-                None
+                (None, None, was_comp)
             }
         };
+        if let (Some(db), Some(db_tid)) = (self.db(), db_thread_id) {
+            if let Err(err) = db.record_thread_compaction(&db_tid, now_ms).await {
+                warn!("Failed to record compaction in SQLite for {db_tid}: {err}");
+            }
+        }
+        let saved_record = rec_to_save.is_some();
         if let Some(rec) = rec_to_save {
             self.persist_voice_thread_record(&rec).await;
             if self.state() == FsmState::Idle {
                 if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
                     this.spawn_warmup_voice_thread();
                 }
+            }
+        }
+        if (was_compacting || saved_record) && self.state() == FsmState::Idle {
+            if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+                this.schedule_idle_coordinator().await;
             }
         }
     }
@@ -2129,7 +3176,7 @@ impl DialogueFsm {
             return;
         }
         let now_sec = chrono::Utc::now().timestamp();
-        let rec_to_save = {
+        let (rec_to_save, db_thread_id) = {
             let mut g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
                 return;
@@ -2137,12 +3184,27 @@ impl DialogueFsm {
             if g.voice_thread_compacting || g.voice_thread_compact_turn_pending {
                 return;
             }
-            let meta = g
-                .voice_thread_meta
-                .get_or_insert_with(|| VoiceThreadRecord::new(thread_id, now_sec));
-            meta.last_input_tokens = usage.last_input_tokens;
-            Some(meta.clone())
+            let rec = {
+                let meta = g
+                    .voice_thread_meta
+                    .get_or_insert_with(|| VoiceThreadRecord::new(thread_id, now_sec));
+                meta.last_input_tokens = usage.last_input_tokens;
+                meta.clone()
+            };
+            let db_tid = g.active_thread.as_mut().map(|row| {
+                row.last_input_tokens = usage.last_input_tokens;
+                row.id.clone()
+            });
+            (Some(rec), db_tid)
         };
+        if let (Some(db), Some(db_tid)) = (self.db(), db_thread_id) {
+            if let Err(err) = db
+                .update_thread_input_tokens(&db_tid, usage.last_input_tokens)
+                .await
+            {
+                warn!("Failed to update SQLite input tokens for {db_tid}: {err}");
+            }
+        }
         if let Some(rec) = rec_to_save {
             self.persist_voice_thread_record(&rec).await;
         }
@@ -2199,8 +3261,11 @@ impl DialogueFsm {
         if new_state == FsmState::Idle {
             g.idle_since = Instant::now();
             g.active_turn_id = None;
-        } else if let Some(tid) = turn_id {
-            g.active_turn_id = Some(tid);
+        } else {
+            Self::cancel_idle_coordinator_locked(g);
+            if let Some(tid) = turn_id {
+                g.active_turn_id = Some(tid);
+            }
         }
         {
             let mut mirror = self.state_mirror.write().unwrap();
@@ -2376,7 +3441,7 @@ impl DialogueFsm {
     }
 
     fn cancel_realtime_idle_locked(g: &mut FsmInner) {
-        abort_join_handle_if_not_current(g.realtime_idle_task.take());
+        Self::cancel_idle_coordinator_locked(g);
     }
 
     async fn set_ducking(&self, active: bool) {
@@ -2548,13 +3613,17 @@ impl DialogueFsm {
             }
             self.sync_dialogue_metrics_locked(&g);
             self.transition_locked(&mut g, FsmState::Idle, None);
-            let need_rt = Self::has_active_realtime_locked(&g)
+            if Self::has_active_realtime_locked(&g)
                 && !g
-                    .realtime_idle_task
+                    .idle_coordinator_task
                     .as_ref()
-                    .is_some_and(|h| !h.is_finished());
-            (need_rt, g.web_live_tx.is_some())
+                    .is_some_and(|h| !h.is_finished())
+            {
+                g.realtime_idle_anchor = Instant::now();
+            }
+            (false, g.web_live_tx.is_some())
         };
+        let _ = need_rt_idle_teardown;
         self.state_store.clear_active_turn();
         if !is_web_live {
             self.set_ducking(false).await;
@@ -2563,10 +3632,7 @@ impl DialogueFsm {
         }
         if self.state() == FsmState::Idle {
             if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
-                if need_rt_idle_teardown {
-                    this.schedule_realtime_idle_teardown().await;
-                }
-                this.schedule_voice_thread_maintenance().await;
+                this.schedule_idle_coordinator().await;
             }
         }
     }
@@ -2694,6 +3760,9 @@ impl DialogueFsm {
                 g.realtime_turn_delegated = false;
                 g.realtime_proactive_allowed_until = None;
                 g.realtime_filler_turn = false;
+                g.pending_delegation_user = None;
+                g.realtime_user_ts_ms = None;
+                g.realtime_user_msg_id = None;
                 g.current_turn_delegation_ms = None;
                 g.realtime_turn_active = false;
                 g.realtime_local_fallback_active = false;
@@ -2817,6 +3886,9 @@ impl DialogueFsm {
             g.realtime_delegation_completed_at = None;
             g.realtime_proactive_allowed_until = None;
             g.realtime_filler_turn = false;
+            g.pending_delegation_user = None;
+            g.realtime_user_ts_ms = None;
+            g.realtime_user_msg_id = None;
             g.current_turn_delegation_ms = None;
             g.assistant_full_text.clear();
             g.first_audio_seen = false;
@@ -2973,17 +4045,16 @@ impl DialogueFsm {
                         g.session_state.consecutive_rejected = 0;
                         self.sync_dialogue_metrics_locked(&g);
                         self.transition_locked(&mut g, FsmState::Idle, None);
-                        Self::has_active_realtime_locked(&g)
-                            && !g
-                                .realtime_idle_task
-                                .as_ref()
-                                .is_some_and(|h| !h.is_finished())
+                        if Self::has_active_realtime_locked(&g) {
+                            g.realtime_idle_anchor = Instant::now();
+                        }
+                        true
                     };
                     if interrupt_opencode {
                         self.state_store.clear_active_turn();
                     }
                     if need_rt_idle && self.state() == FsmState::Idle {
-                        self.schedule_realtime_idle_teardown().await;
+                        self.schedule_idle_coordinator().await;
                     }
                 }
                 self.after_return_to_idle_realtime().await;
@@ -3793,7 +4864,25 @@ impl DialogueFsm {
             }
         };
         if let Some(aid) = approval_id {
-            self.state_store.add_transcript("user", cleaned, None);
+            let msg_id = crate::state::new_message_id();
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            self.state_store.add_transcript_with_meta(
+                Some(msg_id.clone()),
+                Some(now_ms),
+                "user",
+                cleaned,
+                None,
+            );
+            self.record_non_dialogue_message_with_meta(
+                Some(msg_id),
+                Some(now_ms),
+                "user",
+                "approval",
+                "voice_local",
+                cleaned,
+                None,
+            )
+            .await;
             match classify_approval_utterance(cleaned) {
                 Some(approved) => {
                     self.state_store
@@ -3843,7 +4932,15 @@ impl DialogueFsm {
             return;
         }
 
-        self.state_store.add_transcript("user", cleaned, None);
+        let user_msg_id = crate::state::new_message_id();
+        let user_now_ms = chrono::Utc::now().timestamp_millis();
+        self.state_store.add_transcript_with_meta(
+            Some(user_msg_id.clone()),
+            Some(user_now_ms),
+            "user",
+            cleaned,
+            None,
+        );
 
         // Tier 3: Fast-Path Closing Intent Engine before OpenCode
         if classification.is_closing {
@@ -3852,6 +4949,16 @@ impl DialogueFsm {
             } else {
                 CloseReason::SoftClosing
             };
+            self.record_non_dialogue_message_with_meta(
+                Some(user_msg_id),
+                Some(user_now_ms),
+                "user",
+                "closing",
+                "voice_local",
+                cleaned,
+                None,
+            )
+            .await;
             Self::clear_realtime_pending_audio_locked(&*self.inner.lock().await);
             if classification.is_immediate_stop || closing_ack_mode == ClosingAckMode::Silent {
                 info!("Tier 3 silent close on '{cleaned}'");
@@ -3864,6 +4971,8 @@ impl DialogueFsm {
                 .as_deref()
                 .unwrap_or("Пожалуйста!");
             info!("Tier 3 brief closing ack '{ack}' on '{cleaned}'");
+            self.record_non_dialogue_message("assistant", "closing_ack", "voice_local", ack, None)
+                .await;
             let ack_target = self.inner.lock().await.turn_audio_target;
             let _ = self.speak_one_shot_for_target(ack, false, ack_target).await;
             self.return_to_idle_with_reason(Some(close_reason)).await;
@@ -3877,17 +4986,42 @@ impl DialogueFsm {
                 "Intercepted local media command: {} ({:?})",
                 local_cmd.action, local_cmd.value
             );
+            self.record_non_dialogue_message_with_meta(
+                Some(user_msg_id),
+                Some(user_now_ms),
+                "user",
+                "local_command",
+                "voice_local",
+                cleaned,
+                None,
+            )
+            .await;
             if let Some(cb) = &self.on_local_media_command {
                 let _ = cb(local_cmd.clone()).await;
             }
             if let Some(earcon_cb) = &self.on_earcon {
                 earcon_cb(local_cmd.earcon.clone()).await;
             }
-            self.state_store.add_transcript(
+            let sys_note = format!("Локальная команда медиа: {}", local_cmd.action);
+            let sys_id = crate::state::new_message_id();
+            let sys_ms = chrono::Utc::now().timestamp_millis();
+            self.state_store.add_transcript_with_meta(
+                Some(sys_id.clone()),
+                Some(sys_ms),
                 "system",
-                format!("Локальная команда медиа: {}", local_cmd.action),
+                sys_note.clone(),
                 None,
             );
+            self.record_non_dialogue_message_with_meta(
+                Some(sys_id),
+                Some(sys_ms),
+                "system",
+                "local_command",
+                "voice_local",
+                &sys_note,
+                None,
+            )
+            .await;
             let recycle_stale = {
                 let mut g = self.inner.lock().await;
                 Self::clear_realtime_pending_audio_locked(&g);
@@ -3982,6 +5116,8 @@ impl DialogueFsm {
 
         {
             let mut g = self.inner.lock().await;
+            g.current_turn_channel = "voice_local";
+            g.pending_user_msg = Some((user_msg_id, user_now_ms));
             g.session_state.turn_count += 1;
             g.session_state.consecutive_rejected = 0;
             g.session_state.last_user_act = Some(classification.act);
@@ -4003,6 +5139,16 @@ impl DialogueFsm {
         text: &str,
         speak: bool,
     ) -> Result<(), String> {
+        self.handle_text_message_with_channel(text, speak, "web_chat")
+            .await
+    }
+
+    async fn handle_text_message_with_channel(
+        self: &Arc<Self>,
+        text: &str,
+        speak: bool,
+        channel: &'static str,
+    ) -> Result<(), String> {
         let cleaned = text.trim();
         if cleaned.is_empty() {
             return Err("empty_message".to_string());
@@ -4017,7 +5163,15 @@ impl DialogueFsm {
             self.abort_active_response(true, true).await;
         }
 
-        self.state_store.add_transcript("user", cleaned, None);
+        let user_msg_id = crate::state::new_message_id();
+        let user_now_ms = chrono::Utc::now().timestamp_millis();
+        self.state_store.add_transcript_with_meta(
+            Some(user_msg_id.clone()),
+            Some(user_now_ms),
+            "user",
+            cleaned,
+            None,
+        );
 
         // Support quick local media commands typed in chat too (e.g. "пауза", "тише")
         if let Some(local_cmd) = match_local_command(cleaned) {
@@ -4025,14 +5179,39 @@ impl DialogueFsm {
                 "Intercepted local media command from text chat: {} ({:?})",
                 local_cmd.action, local_cmd.value
             );
+            self.record_non_dialogue_message_with_meta(
+                Some(user_msg_id),
+                Some(user_now_ms),
+                "user",
+                "local_command",
+                channel,
+                cleaned,
+                None,
+            )
+            .await;
             if let Some(cb) = &self.on_local_media_command {
                 let _ = cb(local_cmd.clone()).await;
             }
-            self.state_store.add_transcript(
+            let sys_note = format!("Локальная команда медиа: {}", local_cmd.action);
+            let sys_id = crate::state::new_message_id();
+            let sys_ms = chrono::Utc::now().timestamp_millis();
+            self.state_store.add_transcript_with_meta(
+                Some(sys_id.clone()),
+                Some(sys_ms),
                 "system",
-                format!("Локальная команда медиа: {}", local_cmd.action),
+                sys_note.clone(),
                 None,
             );
+            self.record_non_dialogue_message_with_meta(
+                Some(sys_id),
+                Some(sys_ms),
+                "system",
+                "local_command",
+                channel,
+                &sys_note,
+                None,
+            )
+            .await;
             return Ok(());
         }
 
@@ -4043,6 +5222,9 @@ impl DialogueFsm {
             } else {
                 ResponseAudioTarget::None
             };
+            g.current_turn_channel = channel;
+            g.pending_user_msg = Some((user_msg_id, user_now_ms));
+            g.pending_delegation_user = None;
             g.turn_audio_target = target;
             g.last_user_audio_target = target;
             g.session_state.turn_count += 1;
@@ -4111,7 +5293,8 @@ impl DialogueFsm {
 
         // Handle quick local media commands immediately without waiting on OpenCode.
         if match_local_command(cleaned).is_some() {
-            self.handle_text_message(cleaned, false).await?;
+            self.handle_text_message_with_channel(cleaned, false, "web_ptt")
+                .await?;
             return Ok("Выполнено.".to_string());
         }
 
@@ -4134,7 +5317,10 @@ impl DialogueFsm {
             g.web_reply_waiter = Some(tx);
         }
 
-        if let Err(err) = self.handle_text_message(cleaned, false).await {
+        if let Err(err) = self
+            .handle_text_message_with_channel(cleaned, false, "web_ptt")
+            .await
+        {
             let mut g = self.inner.lock().await;
             g.web_reply_waiter = None;
             return Err(err);
@@ -4218,6 +5404,47 @@ impl DialogueFsm {
                 return;
             }
         };
+
+        // Persist user message before send_prompt so SQLite `seq` strictly precedes the assistant reply.
+        let pending_user_msg = self.inner.lock().await.pending_user_msg.take();
+        if let Some(db) = self.db() {
+            if let Some(db_thread) = self.ensure_active_db_thread().await {
+                let channel = self.inner.lock().await.current_turn_channel;
+                let (user_msg_id, now_ms) = pending_user_msg.unwrap_or_else(|| {
+                    (
+                        crate::state::new_message_id(),
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                });
+                let user_chars = user_text.chars().count() as u64;
+                let msg = NewMessage {
+                    id: user_msg_id,
+                    thread_id: db_thread.id.clone(),
+                    turn_id: Some(format!("turn-{epoch}")),
+                    role: "user".to_string(),
+                    kind: Some("chat".to_string()),
+                    channel: Some(channel.to_string()),
+                    content: user_text.to_string(),
+                    reasoning_summary: None,
+                    choices_json: None,
+                    task_ref_json: None,
+                    interrupted: false,
+                    latency_json: None,
+                    created_at_ms: now_ms,
+                    consolidate_eligible: true,
+                };
+                let bump = ThreadCounterBump {
+                    dialogue_turns_delta: 0,
+                    turns_since_compact_delta: 0,
+                    transcript_chars_delta: user_chars,
+                    last_user_turn_at_ms: Some(now_ms),
+                    fallback_title: make_thread_title_preview(user_text),
+                };
+                if let Err(err) = db.insert_message(msg, Some(bump)).await {
+                    warn!("Failed to persist OpenCode user message to SQLite: {err}");
+                }
+            }
+        }
 
         if let Some(phrase_rx) = phrase_rx {
             let this = Arc::clone(self);
@@ -4506,6 +5733,17 @@ impl DialogueFsm {
             if g.realtime_response_started || g.state == FsmState::Speaking {
                 g.realtime_filler_turn = true;
             }
+            if g.pending_delegation_user.is_none() && !g.realtime_user_transcript.trim().is_empty()
+            {
+                g.pending_delegation_user = Some(PendingDelegationTurn {
+                    user_text: g.realtime_user_transcript.trim().to_string(),
+                    turn_id: format!("rt-turn-{}", g.turn_seq),
+                    user_created_at_ms: g
+                        .realtime_user_ts_ms
+                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+                    user_msg_id: g.realtime_user_msg_id.clone(),
+                });
+            }
             g.realtime_delegation_started_at
                 .get_or_insert_with(Instant::now);
             g.realtime_turn_delegated = true;
@@ -4700,6 +5938,18 @@ impl DialogueFsm {
                 if g.realtime_response_started || g.state == FsmState::Speaking {
                     g.realtime_filler_turn = true;
                 }
+                if g.pending_delegation_user.is_none()
+                    && !g.realtime_user_transcript.trim().is_empty()
+                {
+                    g.pending_delegation_user = Some(PendingDelegationTurn {
+                        user_text: g.realtime_user_transcript.trim().to_string(),
+                        turn_id: format!("rt-turn-{}", g.turn_seq),
+                        user_created_at_ms: g
+                            .realtime_user_ts_ms
+                            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+                        user_msg_id: g.realtime_user_msg_id.clone(),
+                    });
+                }
                 g.realtime_delegation_started_at
                     .get_or_insert_with(Instant::now);
                 g.realtime_turn_delegated = true;
@@ -4823,9 +6073,120 @@ impl DialogueFsm {
         });
     }
 
+    async fn on_opencode_tool_call_event(
+        &self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        ev: ToolCallEvent,
+    ) {
+        let Some(db) = self.db() else {
+            return;
+        };
+        let resolved_turn_id = {
+            let mut g = self.inner.lock().await;
+            if g.voice_thread_id.as_deref() != Some(thread_id) {
+                return;
+            }
+            if Self::is_realtime_handling_opencode_locked(&g) {
+                g.realtime_turn_delegated = true;
+                if g.pending_delegation_user.is_none()
+                    && !g.realtime_user_transcript.trim().is_empty()
+                {
+                    g.pending_delegation_user = Some(PendingDelegationTurn {
+                        user_text: g.realtime_user_transcript.trim().to_string(),
+                        turn_id: format!("rt-turn-{}", g.turn_seq),
+                        user_created_at_ms: g
+                            .realtime_user_ts_ms
+                            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+                        user_msg_id: g.realtime_user_msg_id.clone(),
+                    });
+                }
+                g.pending_delegation_user
+                    .as_ref()
+                    .map(|p| p.turn_id.clone())
+                    .unwrap_or_else(|| format!("rt-turn-{}", g.turn_seq))
+            } else {
+                if !matches!(
+                    g.state,
+                    FsmState::Thinking | FsmState::Speaking | FsmState::AwaitingApproval
+                ) {
+                    return;
+                }
+                if let (Some(incoming), Some(active)) = (turn_id, g.active_turn_id.as_deref()) {
+                    if incoming != active {
+                        return;
+                    }
+                }
+                turn_id
+                    .map(str::to_string)
+                    .or_else(|| g.active_turn_id.clone())
+                    .unwrap_or_else(|| format!("turn-{}", g.turn_seq))
+            }
+        };
+
+        let Some(db_thread) = self.ensure_active_db_thread().await else {
+            return;
+        };
+        let call_id_opt = (!ev.call_id.trim().is_empty()).then_some(ev.call_id.clone());
+        let is_finished = ev.finished_at_ms.is_some() || ev.status != "running";
+
+        if !is_finished {
+            let start = NewToolCallStart {
+                thread_id: db_thread.id,
+                turn_id: Some(resolved_turn_id),
+                message_seq: None,
+                call_id: call_id_opt,
+                kind: Some(ev.kind),
+                name: ev.name,
+                args_json: ev.args_json,
+                status: ev.status,
+                started_at_ms: ev.started_at_ms,
+            };
+            if let Err(err) = db.upsert_tool_call_start(start).await {
+                warn!("Failed to persist tool call start to SQLite: {err}");
+            }
+        } else {
+            let finished_at = ev.finished_at_ms.unwrap_or(ev.started_at_ms);
+            let finish = ToolCallFinish {
+                thread_id: db_thread.id.clone(),
+                turn_id: Some(resolved_turn_id.clone()),
+                call_id: call_id_opt.clone(),
+                name: Some(ev.name.clone()),
+                args_json: ev.args_json.clone(),
+                result_preview: ev.result_preview.clone(),
+                status: ev.status.clone(),
+                finished_at_ms: finished_at,
+                duration_ms: ev.duration_ms,
+            };
+            match db.finish_tool_call(finish.clone()).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let start = NewToolCallStart {
+                        thread_id: db_thread.id,
+                        turn_id: Some(resolved_turn_id),
+                        message_seq: None,
+                        call_id: call_id_opt,
+                        kind: Some(ev.kind),
+                        name: ev.name,
+                        args_json: ev.args_json,
+                        status: "running".to_string(),
+                        started_at_ms: ev.started_at_ms,
+                    };
+                    if db.upsert_tool_call_start(start).await.is_ok() {
+                        let _ = db.finish_tool_call(finish).await;
+                    }
+                }
+                Err(err) => {
+                    warn!("Failed to persist tool call finish to SQLite: {err}");
+                }
+            }
+        }
+    }
+
     async fn on_opencode_turn_completed(&self, thread_id: &str, turn_id: Option<&str>, _params: &Value) {
         let now_sec = chrono::Utc::now().timestamp();
         let norm_mode = self.tts_normalization_mode().await;
+        let has_db = self.db().is_some();
         let (transcript_info, rec_to_save, schedule_maintenance) = {
             let mut g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
@@ -4841,6 +6202,10 @@ impl DialogueFsm {
                 drop(g);
                 if was_compacting {
                     self.record_voice_thread_compacted(thread_id).await;
+                } else if self.state() == FsmState::Idle {
+                    if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+                        this.schedule_idle_coordinator().await;
+                    }
                 }
                 return;
             }
@@ -4858,12 +6223,18 @@ impl DialogueFsm {
                     Instant::now()
                         + Duration::from_secs(REALTIME_PROACTIVE_POST_DELEGATION_WINDOW_SEC),
                 );
-                let meta = g
-                    .voice_thread_meta
-                    .get_or_insert_with(|| VoiceThreadRecord::new(thread_id, now_sec));
-                meta.turn_count = meta.turn_count.saturating_add(1);
-                meta.turns_since_compact = meta.turns_since_compact.saturating_add(1);
-                let rec = meta.clone();
+                // Bug M4: when SQLite is enabled, delegated turns are counted ONCE when Realtime's
+                // final post-delegation AssistantTurnDone persists the coherent Q&A pair.
+                let rec = if !has_db {
+                    let meta = g
+                        .voice_thread_meta
+                        .get_or_insert_with(|| VoiceThreadRecord::new(thread_id, now_sec));
+                    meta.turn_count = meta.turn_count.saturating_add(1);
+                    meta.turns_since_compact = meta.turns_since_compact.saturating_add(1);
+                    Some(meta.clone())
+                } else {
+                    None
+                };
                 drop(g);
                 if let Some(dms) = delegation_ms {
                     info!(
@@ -4873,7 +6244,9 @@ impl DialogueFsm {
                     );
                     self.state_store.record_delegation_latency(dms);
                 }
-                self.persist_voice_thread_record(&rec).await;
+                if let Some(rec) = rec {
+                    self.persist_voice_thread_record(&rec).await;
+                }
                 self.state_store.update_active_turn(|t| {
                     let now = unix_ms_now();
                     for step in &mut t.steps {
@@ -4900,7 +6273,7 @@ impl DialogueFsm {
                 drop(g);
                 self.persist_voice_thread_record(&rec).await;
                 if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
-                    this.schedule_voice_thread_maintenance().await;
+                    this.schedule_idle_coordinator().await;
                 }
                 return;
             }
@@ -4909,6 +6282,8 @@ impl DialogueFsm {
                     return;
                 }
             }
+            let turn_channel = g.current_turn_channel;
+            let turn_epoch = g.turn_seq;
             g.turn_completed = true;
             g.active_turn_id = None;
             self.state_store.set_fsm_state(g.state.as_str(), Some(None));
@@ -4966,7 +6341,16 @@ impl DialogueFsm {
             let info_opt = if full.is_empty() && choices.is_none() {
                 None
             } else {
-                Some((full, total_ms, user_text, reasoning, tools, choices))
+                Some((
+                    full,
+                    total_ms,
+                    user_text,
+                    reasoning,
+                    tools,
+                    choices,
+                    turn_channel,
+                    turn_epoch,
+                ))
             };
             (info_opt, Some(rec), g.state == FsmState::Idle)
         };
@@ -4974,17 +6358,21 @@ impl DialogueFsm {
         if let Some(rec) = rec_to_save {
             self.persist_voice_thread_record(&rec).await;
         }
-        if schedule_maintenance {
-            if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
-                this.schedule_voice_thread_maintenance().await;
-                this.after_return_to_idle_realtime().await;
-            }
-        }
 
         let active_turn_opt = self.state_store.active_turn_snapshot();
         self.state_store.clear_active_turn();
 
-        if let Some((full_text, total_ms, user_text, reasoning, tools, choices)) = transcript_info {
+        if let Some((
+            full_text,
+            total_ms,
+            user_text,
+            reasoning,
+            tools,
+            choices,
+            turn_channel,
+            turn_epoch,
+        )) = transcript_info
+        {
             let now = unix_ms_now();
             let mut thinking: Vec<ThinkingStep> = active_turn_opt
                 .as_ref()
@@ -5013,7 +6401,72 @@ impl DialogueFsm {
                     ch.options.iter().map(|o| o.label.clone()).collect();
                 self.notify_choice_to_phone(ch.question.as_deref(), opt_labels);
             }
-            self.state_store.add_assistant_transcript_with_choices(
+
+            let asst_msg_id = crate::state::new_message_id();
+            let asst_now_ms = chrono::Utc::now().timestamp_millis();
+
+            if let Some(db) = self.db() {
+                if let Some(db_thread) = self.ensure_active_db_thread().await {
+                    let db_turn_key = resolved_turn_id
+                        .clone()
+                        .unwrap_or_else(|| format!("turn-{turn_epoch}"));
+                    let choices_json = choices
+                        .as_ref()
+                        .and_then(|c| serde_json::to_string(c).ok());
+                    let latency_json = total_ms
+                        .map(|ms| serde_json::json!({ "total_ms": (ms * 10.0).round() / 10.0 }).to_string());
+                    let msg = NewMessage {
+                        id: asst_msg_id.clone(),
+                        thread_id: db_thread.id.clone(),
+                        turn_id: Some(db_turn_key.clone()),
+                        role: "assistant".to_string(),
+                        kind: Some("chat".to_string()),
+                        channel: Some(turn_channel.to_string()),
+                        content: full_text.clone(),
+                        reasoning_summary: reasoning_summary.clone(),
+                        choices_json,
+                        task_ref_json: None,
+                        interrupted: false,
+                        latency_json,
+                        created_at_ms: asst_now_ms,
+                        consolidate_eligible: true,
+                    };
+                    let bump = ThreadCounterBump {
+                        dialogue_turns_delta: 1,
+                        turns_since_compact_delta: 1,
+                        transcript_chars_delta: full_text.chars().count() as u64,
+                        last_user_turn_at_ms: Some(asst_now_ms),
+                        fallback_title: None,
+                    };
+                    match db.insert_message(msg, Some(bump)).await {
+                        Ok(seq) => {
+                            let _ = db
+                                .attach_turn_tool_calls_to_message(&db_thread.id, &db_turn_key, seq)
+                                .await;
+                            let fallback_key = format!("turn-{turn_epoch}");
+                            if fallback_key != db_turn_key {
+                                let _ = db
+                                    .attach_turn_tool_calls_to_message(
+                                        &db_thread.id,
+                                        &fallback_key,
+                                        seq,
+                                    )
+                                    .await;
+                            }
+                            if let Ok(Some(fresh)) = db.get_thread(&db_thread.id).await {
+                                self.inner.lock().await.active_thread = Some(fresh);
+                            }
+                        }
+                        Err(err) => {
+                            warn!("Failed to persist OpenCode assistant message to SQLite: {err}");
+                        }
+                    }
+                }
+            }
+
+            self.state_store.add_assistant_transcript_with_meta(
+                Some(asst_msg_id),
+                Some(asst_now_ms),
                 &full_text,
                 total_ms,
                 resolved_turn_id,
@@ -5021,13 +6474,22 @@ impl DialogueFsm {
                 thinking,
                 choices,
             );
-            let archiver = self.history_archiver.read().unwrap().clone();
-            archiver.record_turn(HistoryTurnEntry::now(
+            self.archive_turn_if_enabled(HistoryTurnEntry::now(
                 user_text,
                 reasoning,
                 tools,
                 full_text,
-            ));
+            ))
+            .await;
+        }
+
+        // Schedule Idle coordinator AFTER SQLite persist + counter bump + active_thread refresh
+        // so Iteration 1 always evaluates the up-to-date dialogue_turns / last_user_turn_at_ms.
+        if schedule_maintenance && self.state() == FsmState::Idle {
+            if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+                this.schedule_idle_coordinator().await;
+                this.after_return_to_idle_realtime().await;
+            }
         }
     }
 
@@ -5970,17 +7432,12 @@ impl DialogueFsm {
         }
 
         // Clean up any stale/dead session without disturbing an active turn or connect task.
-        let (old_session, old_event_task, old_idle_task) = {
+        let (old_session, old_event_task) = {
             let mut g = self.inner.lock().await;
             g.realtime_session_gen = g.realtime_session_gen.wrapping_add(1);
             g.realtime_connected = false;
-            (
-                g.realtime_session.take(),
-                g.realtime_event_task.take(),
-                g.realtime_idle_task.take(),
-            )
+            (g.realtime_session.take(), g.realtime_event_task.take())
         };
-        abort_join_handle_if_not_current(old_idle_task);
         abort_join_handle_if_not_current(old_event_task);
         if let Some(s) = old_session {
             s.shutdown().await;
@@ -6016,7 +7473,18 @@ impl DialogueFsm {
         }
 
         let settings = self.state_store.media_playback_settings();
-        let prompt = build_realtime_voice_prompt(&voice_cfg.realtime_prompt, settings);
+        let mut prompt = build_realtime_voice_prompt(&voice_cfg.realtime_prompt, settings);
+        let handoff_block = self
+            .inner
+            .lock()
+            .await
+            .active_thread
+            .as_ref()
+            .and_then(handoff_block_from_thread);
+        if let Some(block) = handoff_block {
+            prompt.push_str("\n\n");
+            prompt.push_str(&block);
+        }
         let oc_cfg = self.opencode.effective_config();
         let rt_cfg = RealtimeWsConfig {
             ws_url: oc_cfg.resolved_realtime_ws_url(voice_cfg),
@@ -6045,6 +7513,7 @@ impl DialogueFsm {
                     session.set_bypass_agc(true);
                 }
                 g.realtime_session_gen = g.realtime_session_gen.wrapping_add(1);
+                g.realtime_idle_anchor = Instant::now();
                 let session_gen = g.realtime_session_gen;
                 let this = Arc::clone(self);
                 let sess_for_task = Arc::clone(&session);
@@ -6109,7 +7578,14 @@ impl DialogueFsm {
                     this.schedule_realtime_idle_teardown().await;
                 }
             } else {
-                let (fallback_seq, session_id_for_vad, has_enough_audio, should_fallback, should_idle) = {
+                let (
+                    fallback_seq,
+                    session_id_for_vad,
+                    has_enough_audio,
+                    should_fallback,
+                    should_idle,
+                    should_schedule_idle_coord,
+                ) = {
                     let mut g = this.inner.lock().await;
                     g.realtime_connecting = false;
                     g.realtime_connect_task = None;
@@ -6124,14 +7600,21 @@ impl DialogueFsm {
                             Self::cancel_realtime_watchdog_locked(&mut g);
                             g.realtime_turn_active = false;
                         }
-                        (g.turn_seq, Some(g.session_id), enough, true, false)
+                        (g.turn_seq, Some(g.session_id), enough, true, false, false)
                     } else if active {
                         g.realtime_turn_active = false;
                         g.utterance_finalized = true;
                         g.audio_buffer.clear();
-                        (g.turn_seq, None, false, false, true)
+                        (g.turn_seq, None, false, false, true, false)
                     } else {
-                        (g.turn_seq, None, false, false, false)
+                        (
+                            g.turn_seq,
+                            None,
+                            false,
+                            false,
+                            false,
+                            g.state == FsmState::Idle,
+                        )
                     }
                 };
                 if should_fallback && has_enough_audio {
@@ -6188,6 +7671,9 @@ impl DialogueFsm {
                     this.return_to_idle().await;
                     this.maybe_schedule_realtime_reconnect().await;
                 } else {
+                    if should_schedule_idle_coord {
+                        this.schedule_idle_coordinator().await;
+                    }
                     this.maybe_schedule_realtime_reconnect().await;
                 }
             }
@@ -6431,6 +7917,8 @@ impl DialogueFsm {
                                         g.realtime_turn_delegated = false;
                                         g.realtime_proactive_allowed_until = None;
                                         g.realtime_filler_turn = false;
+                                        g.pending_delegation_user = None;
+                                        g.realtime_user_ts_ms = None;
                                         g.realtime_transcript_activity_at = None;
                                         g.realtime_user_transcript_done = false;
                                         g.current_turn_delegation_ms = None;
@@ -6467,11 +7955,33 @@ impl DialogueFsm {
                         if let Some(cid) = cid {
                             self.publish_stream_abort(&cid).await;
                         }
-                        self.state_store.add_transcript(
+                        let cmd_msg_id = crate::state::new_message_id();
+                        let cmd_now_ms = chrono::Utc::now().timestamp_millis();
+                        self.state_store.add_transcript_with_meta(
+                            Some(cmd_msg_id.clone()),
+                            Some(cmd_now_ms),
                             "user",
                             format!("Локальная команда медиа: {trimmed}"),
                             None,
                         );
+                        self.record_non_dialogue_message_with_meta(
+                            Some(cmd_msg_id),
+                            Some(cmd_now_ms),
+                            "user",
+                            "local_command",
+                            "voice_realtime",
+                            &trimmed,
+                            None,
+                        )
+                        .await;
+                        self.record_non_dialogue_message(
+                            "system",
+                            "local_command",
+                            "voice_realtime",
+                            &format!("Локальная команда медиа: {action_name}"),
+                            None,
+                        )
+                        .await;
                         if let Some(cb) = &self.on_local_media_command {
                             let _ = cb(cmd).await;
                         }
@@ -6554,7 +8064,7 @@ impl DialogueFsm {
                     let (stale_session2, should_record, rt_turn_id, rt_tier_action) = {
                         let mut g = self.inner.lock().await;
                         if g.realtime_session_gen != session_gen {
-                            (true, false, None, None)
+                            (true, None, None, None)
                         } else if g.realtime_turn_active
                             && !g.realtime_local_fallback_active
                             && !trimmed.is_empty()
@@ -6591,7 +8101,7 @@ impl DialogueFsm {
                                             "Realtime follow-up window timed out after Tier 2 retry",
                                         );
                                     }
-                                    (false, false, None, Some((true, 0u64, None, None, None, None)))
+                                    (false, None, None, Some((true, 0u64, None, None, None, None)))
                                 } else {
                                     Self::clear_realtime_pending_audio_locked(&g);
                                     g.realtime_turn_active = false;
@@ -6620,7 +8130,7 @@ impl DialogueFsm {
                                     let ann = g.announce_task.take();
                                     (
                                         false,
-                                        false,
+                                        None,
                                         None,
                                         Some((
                                             false,
@@ -6658,6 +8168,9 @@ impl DialogueFsm {
                                 g.realtime_speech_gate.reset();
                                 g.realtime_user_transcript.clear();
                                 g.realtime_user_recorded = false;
+                                g.pending_delegation_user = None;
+                                g.realtime_user_ts_ms = None;
+                                g.realtime_user_msg_id = None;
                                 g.utterance_finalized = true;
                                 g.audio_buffer.clear();
                                 Self::cancel_followup_locked(&mut g);
@@ -6675,7 +8188,7 @@ impl DialogueFsm {
                                 let ann = g.announce_task.take();
                                 (
                                     false,
-                                    false,
+                                    None,
                                     None,
                                     Some((false, close_epoch, Some(reason), ack, cid, ann)),
                                 )
@@ -6687,17 +8200,35 @@ impl DialogueFsm {
                                 g.current_is_local_command = false;
                                 g.came_from_followup = false;
                                 g.realtime_user_transcript = trimmed.clone();
+                                let now_ms = chrono::Utc::now().timestamp_millis();
+                                g.realtime_user_ts_ms = Some(now_ms);
+                                let uid = g
+                                    .realtime_user_msg_id
+                                    .get_or_insert_with(crate::state::new_message_id)
+                                    .clone();
+                                if let Some(ref mut pending) = g.pending_delegation_user {
+                                    if pending.user_text.is_empty() {
+                                        pending.user_text = trimmed.clone();
+                                    }
+                                    if pending.user_msg_id.is_none() {
+                                        pending.user_msg_id = Some(uid.clone());
+                                    }
+                                }
                                 let was_recorded = g.realtime_user_recorded;
                                 g.realtime_user_recorded = true;
                                 (
                                     false,
-                                    !was_recorded,
+                                    if !was_recorded {
+                                        Some((uid, now_ms))
+                                    } else {
+                                        None
+                                    },
                                     Some(format!("rt-turn-{}", g.turn_seq)),
                                     None,
                                 )
                             }
                         } else {
-                            (false, false, None, None)
+                            (false, None, None, None)
                         }
                     };
                     if stale_session2 {
@@ -6707,11 +8238,32 @@ impl DialogueFsm {
                         rt_tier_action
                     {
                         if !stay_followup {
+                            if matches!(
+                                close_reason,
+                                Some(CloseReason::ExplicitClosing | CloseReason::SoftClosing)
+                            ) {
+                                self.record_non_dialogue_message(
+                                    "user",
+                                    "closing",
+                                    "voice_realtime",
+                                    &trimmed,
+                                    None,
+                                )
+                                .await;
+                            }
                             abort_and_await_if_not_current(ann).await;
                             if let Some(cid) = cid {
                                 self.publish_stream_abort(&cid).await;
                             }
                             if let Some(ack) = ack_phrase {
+                                self.record_non_dialogue_message(
+                                    "assistant",
+                                    "closing_ack",
+                                    "voice_realtime",
+                                    &ack,
+                                    None,
+                                )
+                                .await;
                                 let ack_target = self.inner.lock().await.turn_audio_target;
                                 let _ = self
                                     .speak_one_shot_for_target(&ack, false, ack_target)
@@ -6724,8 +8276,14 @@ impl DialogueFsm {
                         }
                         continue;
                     }
-                    if should_record {
-                        self.state_store.add_transcript("user", &trimmed, None);
+                    if let Some((uid, uts)) = should_record {
+                        self.state_store.add_transcript_with_meta(
+                            Some(uid),
+                            Some(uts),
+                            "user",
+                            &trimmed,
+                            None,
+                        );
                     }
                     if let Some(tid) = rt_turn_id {
                         self.state_store.ensure_active_turn(&tid, "thinking");
@@ -6819,7 +8377,7 @@ impl DialogueFsm {
                         Skip,
                         StartStream {
                             epoch: u64,
-                            user_text_to_record: Option<String>,
+                            user_text_to_record: Option<(String, String, i64)>,
                             expect_follow_up: bool,
                             proactive_from_idle: bool,
                             target: ResponseAudioTarget,
@@ -6930,7 +8488,14 @@ impl DialogueFsm {
                                     && !g.realtime_user_transcript.trim().is_empty()
                                 {
                                     g.realtime_user_recorded = true;
-                                    Some(g.realtime_user_transcript.trim().to_string())
+                                    let uid = g
+                                        .realtime_user_msg_id
+                                        .get_or_insert_with(crate::state::new_message_id)
+                                        .clone();
+                                    let uts = *g
+                                        .realtime_user_ts_ms
+                                        .get_or_insert_with(|| chrono::Utc::now().timestamp_millis());
+                                    Some((g.realtime_user_transcript.trim().to_string(), uid, uts))
                                 } else {
                                     None
                                 };
@@ -6978,11 +8543,20 @@ impl DialogueFsm {
                                     self.set_ducking(true).await;
                                 }
                             } else {
-                                if let Some(ut) = &user_text_to_record {
-                                    self.state_store.add_transcript("user", ut, None);
+                                if let Some((ut, uid, uts)) = &user_text_to_record {
+                                    self.state_store.add_transcript_with_meta(
+                                        Some(uid.clone()),
+                                        Some(*uts),
+                                        "user",
+                                        ut,
+                                        None,
+                                    );
                                 }
                                 self.send_station_stt_end(
-                                    user_text_to_record.as_deref().unwrap_or(""),
+                                    user_text_to_record
+                                        .as_ref()
+                                        .map(|(ut, _, _)| ut.as_str())
+                                        .unwrap_or(""),
                                 )
                                 .await;
                             }
@@ -7057,6 +8631,17 @@ impl DialogueFsm {
                                 if g.realtime_response_started || g.state == FsmState::Speaking {
                                     g.realtime_filler_turn = true;
                                 }
+                                let turn_id = format!("rt-turn-{}", g.turn_seq);
+                                if g.pending_delegation_user.is_none() {
+                                    g.pending_delegation_user = Some(PendingDelegationTurn {
+                                        user_text: g.realtime_user_transcript.trim().to_string(),
+                                        turn_id: turn_id.clone(),
+                                        user_created_at_ms: g
+                                            .realtime_user_ts_ms
+                                            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis()),
+                                        user_msg_id: g.realtime_user_msg_id.clone(),
+                                    });
+                                }
                                 g.voice_thread_compact_turn_pending = false;
                                 g.realtime_consecutive_no_response = 0;
                                 g.realtime_delegation_target = g.turn_audio_target;
@@ -7068,7 +8653,7 @@ impl DialogueFsm {
                                         REALTIME_PROACTIVE_POST_DELEGATION_WINDOW_SEC,
                                     ),
                                 );
-                                (false, Some(format!("rt-turn-{}", g.turn_seq)))
+                                (false, Some(turn_id))
                             }
                         }
                     };
@@ -7312,26 +8897,101 @@ impl DialogueFsm {
                                 let rt_user = std::mem::take(&mut g.realtime_user_transcript)
                                     .trim()
                                     .to_string();
+                                let rt_user_ts = g.realtime_user_ts_ms.take();
+                                let rt_user_msg_id = g.realtime_user_msg_id.take();
                                 g.completed_realtime_turn = Some(CompletedTurnContext {
                                     user_transcript: rt_user.clone(),
                                     assistant_transcript: txt.clone(),
                                     turn_epoch: g.turn_seq,
                                 });
-                                let rt_reasoning = std::mem::take(&mut g.current_turn_reasoning);
-                                let rt_tools = std::mem::take(&mut g.current_turn_tools);
+                                let is_filler_turn = g.realtime_filler_turn
+                                    || (g.realtime_turn_active && g.realtime_delegation_in_flight);
+                                let rt_turn_id = format!("rt-turn-{}", g.turn_seq);
+
+                                // Bug M4: buffer pre-delegation user transcript during filler turns
+                                // and keep accumulated reasoning/tool summaries until the final answer.
+                                let (
+                                    effective_user_text,
+                                    effective_user_ts_ms,
+                                    effective_user_msg_id,
+                                    effective_turn_id,
+                                    rt_reasoning,
+                                    rt_tools,
+                                ) = if is_filler_turn {
+                                    let ts = rt_user_ts
+                                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                                    match g.pending_delegation_user.as_mut() {
+                                        Some(pending) => {
+                                            if pending.user_text.is_empty() && !rt_user.is_empty() {
+                                                pending.user_text = rt_user.clone();
+                                                pending.user_created_at_ms = ts;
+                                            }
+                                            if pending.user_msg_id.is_none() {
+                                                pending.user_msg_id = rt_user_msg_id.clone();
+                                            }
+                                        }
+                                        None => {
+                                            g.pending_delegation_user = Some(PendingDelegationTurn {
+                                                user_text: rt_user.clone(),
+                                                turn_id: rt_turn_id.clone(),
+                                                user_created_at_ms: ts,
+                                                user_msg_id: rt_user_msg_id.clone(),
+                                            });
+                                        }
+                                    }
+                                    (
+                                        rt_user.clone(),
+                                        ts,
+                                        rt_user_msg_id,
+                                        rt_turn_id.clone(),
+                                        Vec::new(),
+                                        Vec::new(),
+                                    )
+                                } else {
+                                    let buffered = g.pending_delegation_user.take();
+                                    let user_txt = if !rt_user.is_empty() {
+                                        rt_user.clone()
+                                    } else {
+                                        buffered
+                                            .as_ref()
+                                            .map(|b| b.user_text.clone())
+                                            .unwrap_or_default()
+                                    };
+                                    let user_ts = buffered
+                                        .as_ref()
+                                        .map(|b| b.user_created_at_ms)
+                                        .or(rt_user_ts)
+                                        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+                                    let user_mid = buffered
+                                        .as_ref()
+                                        .and_then(|b| b.user_msg_id.clone())
+                                        .or(rt_user_msg_id);
+                                    let turn_key = buffered
+                                        .map(|b| b.turn_id)
+                                        .unwrap_or_else(|| rt_turn_id.clone());
+                                    (
+                                        user_txt,
+                                        user_ts,
+                                        user_mid,
+                                        turn_key,
+                                        std::mem::take(&mut g.current_turn_reasoning),
+                                        std::mem::take(&mut g.current_turn_tools),
+                                    )
+                                };
+
                                 let total_ms = g
                                     .realtime_last_speech_at
                                     .or(g.utterance_started_at)
                                     .or(g.response_started_at)
                                     .map(|t| t.elapsed().as_secs_f64() * 1000.0);
-                                let rt_turn_id = format!("rt-turn-{}", g.turn_seq);
                                 let fallback_local_cmd = if !g.realtime_local_cmd_handled
+                                    && !is_filler_turn
                                     && rt_tools.is_empty()
                                     && !g.realtime_delegation_in_flight
                                     && !g.realtime_turn_delegated
-                                    && !rt_user.is_empty()
+                                    && !effective_user_text.is_empty()
                                 {
-                                    if let Some(cmd) = match_local_command(&rt_user) {
+                                    if let Some(cmd) = match_local_command(&effective_user_text) {
                                         g.realtime_local_cmd_handled = true;
                                         Some(cmd)
                                     } else {
@@ -7340,6 +9000,15 @@ impl DialogueFsm {
                                 } else {
                                     None
                                 };
+                                let is_local_cmd_turn =
+                                    fallback_local_cmd.is_some() || g.realtime_local_cmd_handled;
+                                if !is_filler_turn && !is_local_cmd_turn && !txt.is_empty() {
+                                    if let Some(meta) = g.voice_thread_meta.as_mut() {
+                                        meta.turn_count = meta.turn_count.saturating_add(1);
+                                        meta.turns_since_compact =
+                                            meta.turns_since_compact.saturating_add(1);
+                                    }
+                                }
                                 g.realtime_turn_active = false;
                                 g.realtime_response_started = false;
                                 g.realtime_speech_detected = false;
@@ -7359,12 +9028,16 @@ impl DialogueFsm {
                                         active_clip_id.take().or(g_cid),
                                         g.announce_task.take(),
                                         txt,
-                                        rt_user,
+                                        effective_user_text,
+                                        effective_user_ts_ms,
+                                        effective_user_msg_id,
                                         rt_reasoning,
                                         rt_tools,
                                         total_ms,
-                                        rt_turn_id,
+                                        effective_turn_id,
                                         fallback_local_cmd,
+                                        is_filler_turn,
+                                        is_local_cmd_turn,
                                     )),
                                 )
                             }
@@ -7378,23 +9051,29 @@ impl DialogueFsm {
                         ann_task,
                         transcript_to_log,
                         rt_user,
+                        rt_user_ts_ms,
+                        rt_user_msg_id,
                         rt_reasoning,
                         rt_tools,
                         total_ms,
                         rt_turn_id,
                         fallback_local_cmd,
+                        is_filler_turn,
+                        is_local_cmd_turn,
                     )) = finalize
                     else {
                         continue;
                     };
                     let active_turn_opt = self.state_store.active_turn_snapshot();
-                    self.state_store.clear_active_turn();
+                    if !is_filler_turn {
+                        self.state_store.clear_active_turn();
+                    }
                     if let Some(cmd) = fallback_local_cmd {
                         if let Some(cb) = &self.on_local_media_command {
                             let _ = cb(cmd).await;
                         }
                     }
-                    if !transcript_to_log.is_empty() {
+                    if !transcript_to_log.is_empty() && !is_filler_turn {
                         let now = unix_ms_now();
                         let mut thinking: Vec<ThinkingStep> = active_turn_opt
                             .as_ref()
@@ -7415,23 +9094,116 @@ impl DialogueFsm {
                                 .map(|t| t.reasoning_text.trim().to_string())
                                 .filter(|s| !s.is_empty())
                         };
-                        let resolved_turn_id = active_turn_opt
-                            .map(|t| t.turn_id)
-                            .or(Some(rt_turn_id));
-                        self.state_store.add_assistant_transcript(
+                        let resolved_turn_id = Some(rt_turn_id.clone());
+
+                        let asst_msg_id = crate::state::new_message_id();
+                        let asst_now_ms = chrono::Utc::now().timestamp_millis();
+
+                        // Bug T1 + Bug M4: persist both pure and delegated Realtime turns to SQLite
+                        // as one coherent Q&A pair and bump dialogue_turns / transcript_chars / last_user_turn_at_ms.
+                        if let Some(db) = self.db() {
+                            if let Some(db_thread) = self.ensure_active_db_thread().await {
+                                let consolidate_eligible = !is_local_cmd_turn;
+                                let msg_kind = if is_local_cmd_turn {
+                                    "local_command"
+                                } else {
+                                    "chat"
+                                };
+                                let mut total_chars = transcript_to_log.chars().count() as u64;
+                                if !rt_user.is_empty() {
+                                    total_chars += rt_user.chars().count() as u64;
+                                    let user_msg = NewMessage {
+                                        id: rt_user_msg_id
+                                            .unwrap_or_else(crate::state::new_message_id),
+                                        thread_id: db_thread.id.clone(),
+                                        turn_id: Some(rt_turn_id.clone()),
+                                        role: "user".to_string(),
+                                        kind: Some(msg_kind.to_string()),
+                                        channel: Some("voice_realtime".to_string()),
+                                        content: rt_user.clone(),
+                                        reasoning_summary: None,
+                                        choices_json: None,
+                                        task_ref_json: None,
+                                        interrupted: false,
+                                        latency_json: None,
+                                        created_at_ms: rt_user_ts_ms.min(asst_now_ms),
+                                        consolidate_eligible,
+                                    };
+                                    if let Err(err) = db.insert_message(user_msg, None).await {
+                                        warn!("Failed to persist Realtime user message to SQLite: {err}");
+                                    }
+                                }
+                                let latency_json = total_ms.map(|ms| {
+                                    serde_json::json!({ "total_ms": (ms * 10.0).round() / 10.0 })
+                                        .to_string()
+                                });
+                                let asst_msg = NewMessage {
+                                    id: asst_msg_id.clone(),
+                                    thread_id: db_thread.id.clone(),
+                                    turn_id: Some(rt_turn_id.clone()),
+                                    role: "assistant".to_string(),
+                                    kind: Some(msg_kind.to_string()),
+                                    channel: Some("voice_realtime".to_string()),
+                                    content: transcript_to_log.clone(),
+                                    reasoning_summary: reasoning_summary.clone(),
+                                    choices_json: None,
+                                    task_ref_json: None,
+                                    interrupted: false,
+                                    latency_json,
+                                    created_at_ms: asst_now_ms,
+                                    consolidate_eligible,
+                                };
+                                let bump = if consolidate_eligible {
+                                    Some(ThreadCounterBump {
+                                        dialogue_turns_delta: 1,
+                                        turns_since_compact_delta: 1,
+                                        transcript_chars_delta: total_chars,
+                                        last_user_turn_at_ms: Some(asst_now_ms),
+                                        fallback_title: make_thread_title_preview(&rt_user),
+                                    })
+                                } else {
+                                    None
+                                };
+                                match db.insert_message(asst_msg, bump).await {
+                                    Ok(seq) => {
+                                        let _ = db
+                                            .attach_turn_tool_calls_to_message(
+                                                &db_thread.id,
+                                                &rt_turn_id,
+                                                seq,
+                                            )
+                                            .await;
+                                        if let Ok(Some(fresh)) = db.get_thread(&db_thread.id).await
+                                        {
+                                            self.inner.lock().await.active_thread = Some(fresh);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!("Failed to persist Realtime assistant message to SQLite: {err}");
+                                    }
+                                }
+                            }
+                        }
+
+                        self.state_store.add_assistant_transcript_with_meta(
+                            Some(asst_msg_id),
+                            Some(asst_now_ms),
                             &transcript_to_log,
                             total_ms,
                             resolved_turn_id,
                             reasoning_summary,
                             thinking,
+                            None,
                         );
-                        let archiver = self.history_archiver.read().unwrap().clone();
-                        archiver.record_turn(HistoryTurnEntry::now(
-                            rt_user,
-                            rt_reasoning,
-                            rt_tools,
-                            &transcript_to_log,
-                        ));
+                        if !is_local_cmd_turn {
+                            self.archive_turn_if_enabled(HistoryTurnEntry::now(
+                                rt_user,
+                                rt_reasoning,
+                                rt_tools,
+                                &transcript_to_log,
+                            ))
+                            .await;
+                        }
                     }
                     if cid_to_finish.is_none() && ann_task.is_none() {
                         if self.inner.lock().await.state != FsmState::Idle {
@@ -7819,50 +9591,8 @@ impl DialogueFsm {
     }
 
     async fn schedule_realtime_idle_teardown(self: &Arc<Self>) {
-        let timeout_sec = self
-            .voice_config
-            .lock()
-            .await
-            .realtime_idle_timeout_sec
-            .clamp(0.01, 1800.0);
-        let this = Arc::clone(self);
-        let handle = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs_f64(timeout_sec)).await;
-                let mut g = this.inner.lock().await;
-                if g.state != FsmState::Idle || !Self::has_active_realtime_locked(&g) {
-                    return;
-                }
-                if g.realtime_delegation_in_flight {
-                    let expired = g
-                        .realtime_delegation_started_at
-                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(180));
-                    if !expired {
-                        tracing::debug!(
-                            "Realtime WS idle timeout ({timeout_sec}s) deferred: delegation in flight."
-                        );
-                        continue;
-                    }
-                    g.realtime_delegation_in_flight = false;
-                    g.realtime_active_delegation_ids.clear();
-                    g.realtime_delegation_started_at = None;
-                }
-                if g.realtime_proactive_allowed_until
-                    .is_some_and(|until| Instant::now() < until)
-                {
-                    tracing::debug!(
-                        "Realtime WS idle timeout ({timeout_sec}s) deferred: post-delegation proactive window active."
-                    );
-                    continue;
-                }
-                drop(g);
-                info!("Realtime WS idle timeout ({timeout_sec}s); closing session.");
-                this.shutdown_realtime_inner(None, true, false, true).await;
-                return;
-            }
-        });
-        let prev = self.inner.lock().await.realtime_idle_task.replace(handle);
-        abort_join_handle_if_not_current(prev);
+        self.inner.lock().await.realtime_idle_anchor = Instant::now();
+        self.schedule_idle_coordinator().await;
     }
 
     async fn probe_silero_vad(
@@ -8387,7 +10117,6 @@ impl DialogueFsm {
 struct DetachedRealtimeHandles {
     session: Option<Arc<RealtimeWsSession>>,
     event_task: Option<JoinHandle<()>>,
-    idle_task: Option<JoinHandle<()>>,
     connect_task: Option<JoinHandle<()>>,
     reconnect_task: Option<JoinHandle<()>>,
     watchdog_task: Option<JoinHandle<()>>,
@@ -8849,5 +10578,173 @@ mod tests {
         assert!(peak_of(&web_loud.pcm16) > peak_of(&web_unity.pcm16) * 2);
         assert!(peak_of(&web_loud.pcm16) < 32_767);
         assert_eq!(peak_of(&web_loud.pcm16), peak_of(&stream_loud.pcm16));
+    }
+
+    #[tokio::test]
+    async fn reset_dialogue_thread_aborts_listening_and_awaiting_approval_and_compaction_reschedules_idle() {
+        struct NoopStation;
+        #[async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(
+                &self,
+                _media_url: &str,
+                _text: &str,
+                _start_conversation: bool,
+                _timeout: Duration,
+            ) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Arc::new(ConversationDb::open(dir.path().join("engram.db")).unwrap());
+        let initial_thr = db
+            .create_thread(NewThread::new(chrono::Utc::now().timestamp_millis()))
+            .await
+            .unwrap();
+
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                voice_thread_maintenance_idle_sec: 0.0,
+                voice_thread_rotate_max_turns: 1,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        opencode.start().await.unwrap();
+        let srv = crate::http_server::EngramHttpServer::new(
+            crate::config::AppConfig::default(),
+            store.clone(),
+        );
+        let fsm = DialogueFsm::new(
+            DialogueConfig::default(),
+            store.clone(),
+            Arc::new(crate::ml_client::MockMlClient::from_voice_config(
+                &crate::config::VoiceConfig::default(),
+            )),
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        fsm.configure_db(Arc::clone(&db)).await;
+
+        // 1. Reset while Listening must return to Idle and rotate cleanly.
+        {
+            let mut g = fsm.inner.lock().await;
+            fsm.transition_locked(&mut g, FsmState::Listening, None);
+            g.audio_buffer.extend_from_slice(&[1, 2, 3, 4]);
+        }
+        let thr_after_listen = fsm
+            .reset_dialogue_thread("manual_web_reset", true)
+            .await
+            .unwrap();
+        assert_eq!(fsm.state(), FsmState::Idle);
+        assert_ne!(thr_after_listen.id, initial_thr.id);
+        assert!(fsm.inner.lock().await.audio_buffer.is_empty());
+
+        // 2. Reset while AwaitingApproval must resolve pending approval, return to Idle, and rotate.
+        let (approval_rec, mut approval_rx) =
+            store.create_approval("run_cmd", "rm -rf /tmp/test", 30.0, None);
+        {
+            let mut g = fsm.inner.lock().await;
+            g.active_approval_id = Some(approval_rec.approval_id.clone());
+            fsm.transition_locked(&mut g, FsmState::AwaitingApproval, None);
+        }
+        let thr_after_appr = fsm
+            .reset_dialogue_thread("manual_web_reset", true)
+            .await
+            .unwrap();
+        assert_eq!(fsm.state(), FsmState::Idle);
+        assert_ne!(thr_after_appr.id, thr_after_listen.id);
+        assert!(fsm.inner.lock().await.active_approval_id.is_none());
+        assert_eq!(approval_rx.try_recv().ok(), Some(false));
+
+        // 3. Clearing compaction in record_voice_thread_compacted reschedules the Idle coordinator.
+        {
+            let mut g = fsm.inner.lock().await;
+            g.voice_thread_id = Some("ses-compact".to_string());
+            g.voice_thread_meta = Some(VoiceThreadRecord::new(
+                "ses-compact",
+                chrono::Utc::now().timestamp() - 60,
+            ));
+            g.voice_thread_compacting = true;
+            g.voice_thread_compact_turn_pending = true;
+            DialogueFsm::cancel_idle_coordinator_locked(&mut g);
+        }
+        let gen_before = fsm.inner.lock().await.idle_coordinator_gen;
+        fsm.record_voice_thread_compacted("ses-compact").await;
+        let gen_after = fsm.inner.lock().await.idle_coordinator_gen;
+        assert!(
+            gen_after > gen_before,
+            "record_voice_thread_compacted must reschedule Idle coordinator (gen {gen_before} -> {gen_after})"
+        );
+
+        // 4. Silent web-chat turn shares exact msg_* IDs between StateStore and SQLite AND
+        //    schedules Idle coordinator AFTER DB persist so rotate_max_turns=1 triggers immediately.
+        let active_before_turn = db.get_active_thread().await.unwrap().unwrap();
+        fsm.handle_text_message("Проверь статус датчиков", false)
+            .await
+            .unwrap();
+
+        // Wait for mock turn completion + immediate post-persist auto-rotation (rotate_max_turns=1).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut rotated = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(closed)) = db.get_thread(&active_before_turn.id).await {
+                if closed.status == "closed" {
+                    assert!(
+                        closed
+                            .close_reason
+                            .as_deref()
+                            .unwrap_or("")
+                            .starts_with("max_turns: "),
+                        "expected max_turns machine-code prefix, got {:?}",
+                        closed.close_reason
+                    );
+                    rotated = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            rotated,
+            "on_opencode_turn_completed must schedule Idle coordinator AFTER SQLite persist so rotate_max_turns=1 fires immediately"
+        );
+
+        // Verify shared msg_* IDs between StateStore transcript and SQLite messages for that turn.
+        let db_msgs = db
+            .list_thread_messages(&active_before_turn.id, None, 20)
+            .await
+            .unwrap()
+            .messages;
+        let db_ids: Vec<String> = db_msgs.iter().map(|m| m.message.id.clone()).collect();
+        assert_eq!(db_ids.len(), 2, "expected user + assistant rows in SQLite");
+        let snap = store.snapshot(None, None, false);
+        let live_ids: Vec<String> = snap["dialogue"]["transcript"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str().map(str::to_string))
+            .collect();
+        for id in &db_ids {
+            assert!(
+                live_ids.contains(id),
+                "StateStore transcript IDs {live_ids:?} must share exact SQLite message ID {id}"
+            );
+        }
+
+        opencode.stop().await;
     }
 }

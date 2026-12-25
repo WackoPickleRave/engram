@@ -89,6 +89,8 @@ pub type ReasoningCompletedCallback =
     Arc<dyn Fn(String, Option<String>, String) -> BoxFuture<()> + Send + Sync>;
 pub type ToolCompletedCallback =
     Arc<dyn Fn(String, Option<String>, String, String) -> BoxFuture<()> + Send + Sync>;
+pub type ToolCallEventCallback =
+    Arc<dyn Fn(String, Option<String>, ToolCallEvent) -> BoxFuture<()> + Send + Sync>;
 pub type TokenUsageCallback =
     Arc<dyn Fn(String, Option<String>, ThreadTokenUsage) -> BoxFuture<()> + Send + Sync>;
 pub type SessionCompactedCallback =
@@ -116,6 +118,20 @@ pub struct StartedItemInfo {
     pub kind: ThinkingStepKind,
     pub label: String,
     pub detail: Option<String>,
+}
+
+/// Structured tool-call telemetry emitted on start and completion for durable persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallEvent {
+    pub call_id: String,
+    pub name: String,
+    pub kind: String, // "tool" | "command" | "web_search"
+    pub args_json: Option<String>,
+    pub result_preview: Option<String>,
+    pub status: String, // "running" | "completed" | "failed"
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1245,6 +1261,8 @@ struct ActiveSessionTurn {
     text_by_part: HashMap<String, String>,
     reasoning_by_part: HashMap<String, String>,
     tool_names: HashMap<String, String>,
+    tool_started_at: HashMap<String, i64>,
+    tool_args: HashMap<String, String>,
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
     choice_filter: ChoiceBlockFilter,
@@ -1264,6 +1282,8 @@ impl ActiveSessionTurn {
             text_by_part: HashMap::new(),
             reasoning_by_part: HashMap::new(),
             tool_names: HashMap::new(),
+            tool_started_at: HashMap::new(),
+            tool_args: HashMap::new(),
             started_tools: HashSet::new(),
             completed_tools: HashSet::new(),
             choice_filter: ChoiceBlockFilter::new(),
@@ -1306,6 +1326,7 @@ pub struct OpenCodeClient {
     tool_progress_callbacks: Arc<Mutex<Vec<ToolProgressCallback>>>,
     reasoning_completed_callbacks: Arc<Mutex<Vec<ReasoningCompletedCallback>>>,
     tool_completed_callbacks: Arc<Mutex<Vec<ToolCompletedCallback>>>,
+    tool_call_event_callbacks: Arc<Mutex<Vec<ToolCallEventCallback>>>,
     token_usage_callbacks: Arc<Mutex<Vec<TokenUsageCallback>>>,
     session_compacted_callbacks: Arc<Mutex<Vec<SessionCompactedCallback>>>,
     disconnect_callbacks: Arc<Mutex<Vec<DisconnectedCallback>>>,
@@ -1352,6 +1373,7 @@ impl OpenCodeClient {
             tool_progress_callbacks: Arc::new(Mutex::new(Vec::new())),
             reasoning_completed_callbacks: Arc::new(Mutex::new(Vec::new())),
             tool_completed_callbacks: Arc::new(Mutex::new(Vec::new())),
+            tool_call_event_callbacks: Arc::new(Mutex::new(Vec::new())),
             token_usage_callbacks: Arc::new(Mutex::new(Vec::new())),
             session_compacted_callbacks: Arc::new(Mutex::new(Vec::new())),
             disconnect_callbacks: Arc::new(Mutex::new(Vec::new())),
@@ -1443,6 +1465,10 @@ impl OpenCodeClient {
 
     pub async fn on_tool_completed(&self, cb: ToolCompletedCallback) {
         self.tool_completed_callbacks.lock().await.push(cb);
+    }
+
+    pub async fn on_tool_call_event(&self, cb: ToolCallEventCallback) {
+        self.tool_call_event_callbacks.lock().await.push(cb);
     }
 
     pub async fn on_token_usage(&self, cb: TokenUsageCallback) {
@@ -2213,13 +2239,16 @@ impl OpenCodeClient {
             }
             "session.tool.called" => {
                 if let Some(call_id) = props.get("id").and_then(|v| v.as_str()) {
-                    let tool_name = {
-                        let turns = self.active_turns.lock().await;
-                        turns
-                            .get(&session_id)
-                            .and_then(|t| t.tool_names.get(call_id))
-                            .cloned()
-                            .unwrap_or_else(|| "tool".to_string())
+                    let tool_name = match props.get("name").and_then(|v| v.as_str()) {
+                        Some(n) if !n.trim().is_empty() => n.to_string(),
+                        _ => {
+                            let turns = self.active_turns.lock().await;
+                            turns
+                                .get(&session_id)
+                                .and_then(|t| t.tool_names.get(call_id))
+                                .cloned()
+                                .unwrap_or_else(|| "tool".to_string())
+                        }
                     };
                     let part = json!({
                         "id": call_id,
@@ -2248,24 +2277,34 @@ impl OpenCodeClient {
             }
             "session.tool.success" | "session.tool.failed" => {
                 if let Some(call_id) = props.get("id").and_then(|v| v.as_str()) {
-                    let tool_name = {
-                        let turns = self.active_turns.lock().await;
-                        turns
-                            .get(&session_id)
-                            .and_then(|t| t.tool_names.get(call_id))
-                            .cloned()
-                            .unwrap_or_else(|| "tool".to_string())
+                    let tool_name = match props.get("name").and_then(|v| v.as_str()) {
+                        Some(n) if !n.trim().is_empty() => n.to_string(),
+                        _ => {
+                            let turns = self.active_turns.lock().await;
+                            turns
+                                .get(&session_id)
+                                .and_then(|t| t.tool_names.get(call_id))
+                                .cloned()
+                                .unwrap_or_else(|| "tool".to_string())
+                        }
                     };
                     let status = if ev_type == "session.tool.failed" {
                         "error"
                     } else {
                         "completed"
                     };
+                    let mut state_map = serde_json::Map::new();
+                    state_map.insert("status".to_string(), Value::String(status.to_string()));
+                    for key in ["input", "output", "result", "content", "error", "metadata", "time"] {
+                        if let Some(v) = props.get(key).filter(|v| !v.is_null()) {
+                            state_map.insert(key.to_string(), v.clone());
+                        }
+                    }
                     let part = json!({
                         "id": call_id,
                         "callID": call_id,
                         "tool": tool_name,
-                        "state": { "status": status }
+                        "state": Value::Object(state_map),
                     });
                     self.handle_tool_part(&session_id, turn_id, call_id, &part)
                         .await;
@@ -2631,15 +2670,54 @@ impl OpenCodeClient {
             .unwrap_or(part_id);
         let input_val = state_obj.get("input").or_else(|| part.get("arguments"));
         let normalized_item = normalize_tool_part_to_item(call_id, tool_name, status, input_val);
+        let lower_name = tool_name.to_ascii_lowercase();
+        let is_shell = matches!(
+            lower_name.as_str(),
+            "bash" | "shell" | "command" | "commandexecution"
+        );
+        let tool_kind = if is_shell {
+            "command"
+        } else if lower_name.contains("websearch")
+            || lower_name.contains("web_search")
+            || lower_name == "webfetch"
+        {
+            "web_search"
+        } else {
+            "tool"
+        };
+        let args_json = input_val
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::to_string(v).ok())
+            .filter(|s| !s.is_empty() && s != "null");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let part_start_ms = state_obj
+            .pointer("/time/start")
+            .or_else(|| part.pointer("/time/start"))
+            .and_then(|v| v.as_i64());
+        let part_end_ms = state_obj
+            .pointer("/time/end")
+            .or_else(|| part.pointer("/time/end"))
+            .and_then(|v| v.as_i64());
 
-        let is_shell = matches!(tool_name, "bash" | "shell" | "command" | "commandExecution");
         if matches!(status, "pending" | "running") {
-            let is_new = {
+            let (is_new, started_at_ms, stored_args) = {
                 let mut turns = self.active_turns.lock().await;
                 let turn = turns
                     .entry(session_id.to_string())
                     .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
-                turn.started_tools.insert(call_id.to_string())
+                let started_ms = *turn
+                    .tool_started_at
+                    .entry(call_id.to_string())
+                    .or_insert_with(|| part_start_ms.unwrap_or(now_ms));
+                if let Some(ref a) = args_json {
+                    turn.tool_args.insert(call_id.to_string(), a.clone());
+                }
+                let a = turn
+                    .tool_args
+                    .get(call_id)
+                    .cloned()
+                    .or_else(|| args_json.clone());
+                (turn.started_tools.insert(call_id.to_string()), started_ms, a)
             };
             if is_new {
                 let cbs = self.item_started_callbacks.lock().await.clone();
@@ -2650,6 +2728,21 @@ impl OpenCodeClient {
                         normalized_item.clone(),
                     )
                     .await;
+                }
+                let tc_ev = ToolCallEvent {
+                    call_id: call_id.to_string(),
+                    name: tool_name.to_string(),
+                    kind: tool_kind.to_string(),
+                    args_json: stored_args,
+                    result_preview: None,
+                    status: "running".to_string(),
+                    started_at_ms,
+                    finished_at_ms: None,
+                    duration_ms: None,
+                };
+                let tc_cbs = self.tool_call_event_callbacks.lock().await.clone();
+                for cb in tc_cbs {
+                    cb(session_id.to_string(), turn_id.clone(), tc_ev.clone()).await;
                 }
 
                 // Schedule tool progress feedback timer if the tool runs longer than threshold.
@@ -2695,12 +2788,22 @@ impl OpenCodeClient {
             if let Some(h) = self.tool_timers.lock().await.remove(&call_key) {
                 h.abort();
             }
-            let first_complete = {
+            let (first_complete, started_at_ms, stored_args) = {
                 let mut turns = self.active_turns.lock().await;
                 let turn = turns
                     .entry(session_id.to_string())
                     .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
-                turn.completed_tools.insert(call_id.to_string())
+                let started_ms = turn
+                    .tool_started_at
+                    .remove(call_id)
+                    .or(part_start_ms)
+                    .unwrap_or(now_ms);
+                let prev_args = turn.tool_args.remove(call_id);
+                (
+                    turn.completed_tools.insert(call_id.to_string()),
+                    started_ms,
+                    args_json.or(prev_args),
+                )
             };
             if first_complete {
                 let (name, summary) = extract_tool_call_summary(&normalized_item)
@@ -2714,6 +2817,29 @@ impl OpenCodeClient {
                         summary.clone(),
                     )
                     .await;
+                }
+                let finished_at_ms = part_end_ms.unwrap_or(now_ms);
+                let norm_status = if matches!(status, "error" | "failed") {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                let result_preview =
+                    extract_tool_output_preview(state_obj, part, norm_status == "failed");
+                let tc_ev = ToolCallEvent {
+                    call_id: call_id.to_string(),
+                    name,
+                    kind: tool_kind.to_string(),
+                    args_json: stored_args,
+                    result_preview,
+                    status: norm_status.to_string(),
+                    started_at_ms,
+                    finished_at_ms: Some(finished_at_ms),
+                    duration_ms: Some(finished_at_ms.saturating_sub(started_at_ms).max(0)),
+                };
+                let tc_cbs = self.tool_call_event_callbacks.lock().await.clone();
+                for cb in tc_cbs {
+                    cb(session_id.to_string(), turn_id.clone(), tc_ev.clone()).await;
                 }
             }
         }
@@ -3087,6 +3213,95 @@ fn extract_message_text(msg: &Value) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string()
+}
+
+fn value_to_preview_string(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return None;
+            }
+            let text_blocks: Vec<&str> = arr
+                .iter()
+                .filter_map(|item| {
+                    item.as_str().or_else(|| {
+                        item.get("text")
+                            .or_else(|| item.get("output"))
+                            .and_then(|t| t.as_str())
+                    })
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !text_blocks.is_empty() {
+                Some(text_blocks.join("\n"))
+            } else {
+                serde_json::to_string(v).ok().filter(|s| s != "[]")
+            }
+        }
+        Value::Object(map) => {
+            if map.is_empty() {
+                return None;
+            }
+            if let Some(msg) = map
+                .get("message")
+                .or_else(|| map.get("text"))
+                .or_else(|| map.get("output"))
+                .and_then(|t| t.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(msg.to_string());
+            }
+            serde_json::to_string(v).ok().filter(|s| s != "{}")
+        }
+        other => Some(other.to_string()),
+    }
+}
+
+fn extract_tool_output_preview(
+    state_obj: &Value,
+    part: &Value,
+    is_failed: bool,
+) -> Option<String> {
+    let candidates: Vec<Option<&Value>> = if is_failed {
+        vec![
+            state_obj.get("error"),
+            part.get("error"),
+            state_obj.get("output"),
+            part.get("output"),
+            state_obj.get("result"),
+            part.get("result"),
+            state_obj.get("content"),
+            part.get("content"),
+            state_obj.pointer("/metadata/output"),
+            part.pointer("/metadata/output"),
+        ]
+    } else {
+        vec![
+            state_obj.get("output"),
+            part.get("output"),
+            state_obj.get("result"),
+            part.get("result"),
+            state_obj.get("content"),
+            part.get("content"),
+            state_obj.pointer("/metadata/output"),
+            part.pointer("/metadata/output"),
+            state_obj.get("error"),
+            part.get("error"),
+        ]
+    };
+    for cand in candidates.into_iter().flatten() {
+        if let Some(text) = value_to_preview_string(cand) {
+            return Some(text);
+        }
+    }
+    None
 }
 
 fn normalize_tool_part_to_item(
@@ -4461,5 +4676,86 @@ mod tests {
         }
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn tool_call_event_callback_preserves_structured_args_result_and_duration() {
+        let mock = InMemoryMockOpenCodeBackend::new(true);
+        let client = OpenCodeClient::new(
+            OpenCodeConfig::default(),
+            None,
+            Some(Arc::clone(&mock) as Arc<dyn OpenCodeBackend>),
+        );
+        client.start().await.unwrap();
+
+        let captured: Arc<Mutex<Vec<ToolCallEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_clone = Arc::clone(&captured);
+        client
+            .on_tool_call_event(Arc::new(move |_sid, _tid, ev| {
+                let cap = Arc::clone(&cap_clone);
+                Box::pin(async move {
+                    cap.lock().await.push(ev);
+                })
+            }))
+            .await;
+
+        let sid = client.create_session("sys", None, Some("voice_main")).await.unwrap();
+        mock.emit_event(OpenCodeSseEvent {
+            event: Some("session.tool.called".to_string()),
+            id: None,
+            data: json!({
+                "type": "session.tool.called",
+                "properties": {
+                    "sessionID": sid,
+                    "assistantMessageID": "turn-42",
+                    "id": "call-7",
+                    "name": "bash",
+                    "input": { "command": "uname -a" }
+                }
+            }),
+        })
+        .await;
+        mock.emit_event(OpenCodeSseEvent {
+            event: Some("session.tool.success".to_string()),
+            id: None,
+            data: json!({
+                "type": "session.tool.success",
+                "properties": {
+                    "sessionID": sid,
+                    "assistantMessageID": "turn-42",
+                    "id": "call-7",
+                    "name": "bash",
+                    "output": "Linux engram 6.8.0"
+                }
+            }),
+        })
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if captured.lock().await.len() >= 2 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for ToolCallEvents");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let events = captured.lock().await.clone();
+        assert_eq!(events.len(), 2);
+        assert!(events[0].finished_at_ms.is_none());
+        assert_eq!(events[0].call_id, "call-7");
+        assert_eq!(events[0].name, "bash");
+        assert_eq!(events[0].kind, "command");
+        assert!(events[0].args_json.as_deref().unwrap_or("").contains("uname -a"));
+        assert_eq!(events[0].status, "running");
+
+        assert!(events[1].finished_at_ms.is_some());
+        assert_eq!(events[1].call_id, "call-7");
+        assert_eq!(events[1].status, "completed");
+        assert!(events[1].args_json.as_deref().unwrap_or("").contains("uname -a"));
+        assert_eq!(events[1].result_preview.as_deref(), Some("Linux engram 6.8.0"));
+        assert!(events[1].duration_ms.is_some());
+
+        client.stop().await;
     }
 }

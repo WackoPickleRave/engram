@@ -8,6 +8,7 @@ use engram_core::config::{
     render_opencode_config_json, render_playwright_cli_config, AppConfig, DialogueRuntimeSettings,
     MediaPlaybackSettings, VoicePipelineMode, VoiceSettings,
 };
+use engram_core::db::ConversationDb;
 use engram_core::dialogue::fsm::DialogueFsm;
 use engram_core::dialogue::notifications::GentleNotificationQueue;
 use engram_core::http_server::EngramHttpServer;
@@ -270,6 +271,59 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let conversation_db = Arc::new(
+        ConversationDb::open_async(config.memory.db_path.clone()).await?,
+    );
+    match conversation_db
+        .import_legacy_voice_thread_if_needed(&config.memory.voice_thread_file)
+        .await
+    {
+        Ok(Some(imported)) => {
+            info!(
+                thread_id = %imported.id,
+                opencode_session_id = ?imported.opencode_session_id,
+                "Imported legacy voice_thread.json into engram.db"
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!("Failed to import legacy voice_thread.json into engram.db: {err}");
+        }
+    }
+    match conversation_db.recover_inflight_on_startup().await {
+        Ok(rep) => {
+            if rep.tool_calls_interrupted > 0 || rep.background_tasks_interrupted > 0 {
+                info!(
+                    tool_calls_interrupted = rep.tool_calls_interrupted,
+                    background_tasks_interrupted = rep.background_tasks_interrupted,
+                    "Recovered interrupted in-flight work from engram.db on startup"
+                );
+            }
+        }
+        Err(err) => {
+            warn!("Failed to recover in-flight SQLite records on startup: {err}");
+        }
+    }
+    match conversation_db
+        .prune_expired_threads(
+            config.memory.history_retention_days,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+    {
+        Ok(deleted) if deleted > 0 => {
+            info!(
+                deleted,
+                retention_days = config.memory.history_retention_days,
+                "Pruned expired closed dialogue threads on startup"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!("Failed to prune expired SQLite dialogue threads on startup: {err}");
+        }
+    }
+
     let state_store = StateStore::new(config.server.demo_mode);
     state_store.set_opencode_metadata(
         &config.opencode.provider,
@@ -371,17 +425,16 @@ async fn main() -> anyhow::Result<()> {
     let memory_consolidator = engram_core::memory_consolidator::MemoryConsolidator::new(
         Arc::clone(&memory_store),
         Arc::clone(&opencode),
-        config.memory.consolidate_idle_sec,
+        Arc::clone(&conversation_db),
         config.memory.consolidate_max_turns,
     )
     .await;
     http_server
         .set_memory_consolidator(Arc::clone(&memory_consolidator))
         .await;
-    let history_archiver = HistoryArchiver::with_consolidator(
-        config.memory.obsidian_vault_path.clone(),
-        Some(memory_consolidator),
-    );
+    let history_archiver = HistoryArchiver::for_config(&config.memory);
+    fsm.configure_db(Arc::clone(&conversation_db)).await;
+    fsm.configure_memory_consolidator(Arc::clone(&memory_consolidator));
     fsm.configure_memory(config.memory.clone(), history_archiver)
         .await;
 
@@ -406,7 +459,25 @@ async fn main() -> anyhow::Result<()> {
             let f = Arc::clone(&fsm_for_speak);
             let st = store_for_speak.clone();
             Box::pin(async move {
-                st.add_transcript("assistant", &phrase, None);
+                let msg_id = engram_core::state::new_message_id();
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                st.add_transcript_with_meta(
+                    Some(msg_id.clone()),
+                    Some(now_ms),
+                    "assistant",
+                    &phrase,
+                    None,
+                );
+                f.record_non_dialogue_message_with_meta(
+                    Some(msg_id),
+                    Some(now_ms),
+                    "assistant",
+                    "system_notice",
+                    "notification",
+                    &phrase,
+                    None,
+                )
+                .await;
                 f.speak_one_shot_for_target(&phrase, false, target).await
             })
         }),
@@ -450,6 +521,7 @@ async fn main() -> anyhow::Result<()> {
         None,
     )
     .await;
+    task_manager.set_db(Arc::clone(&conversation_db));
     task_manager
         .set_targeted_notify(Arc::new(move |tid, title, status, summary, target| {
             notif_for_tasks.enqueue_with_target(tid, title, status, summary, target);
@@ -521,6 +593,51 @@ async fn main() -> anyhow::Result<()> {
         .set_media_client(Arc::clone(&media_client))
         .await;
 
+    // Hydrate StateStore active thread tail + background tasks from engram.db before serving UI/SSE.
+    match conversation_db.get_active_thread().await {
+        Ok(Some(active_thread)) => {
+            match conversation_db
+                .get_recent_messages_for_thread(&active_thread.id, 60)
+                .await
+            {
+                Ok(rows) if !rows.is_empty() => {
+                    let count = rows.len();
+                    state_store.hydrate_transcript_from_db(rows);
+                    info!(
+                        thread_id = %active_thread.id,
+                        messages = count,
+                        "Hydrated StateStore transcript tail from engram.db"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        thread_id = %active_thread.id,
+                        "Failed to hydrate transcript from engram.db: {err}"
+                    );
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!("Failed to read active thread from engram.db for hydration: {err}");
+        }
+    }
+    match conversation_db.list_background_tasks(50).await {
+        Ok(rows) if !rows.is_empty() => {
+            let count = rows.len();
+            state_store.hydrate_tasks_from_db(rows);
+            info!(
+                tasks = count,
+                "Hydrated StateStore background tasks from engram.db"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!("Failed to hydrate background tasks from engram.db: {err}");
+        }
+    }
+
     // Initial voice health probe
     poll_ml_worker_once(&ml, &state_store).await;
 
@@ -535,6 +652,7 @@ async fn main() -> anyhow::Result<()> {
         );
     } else {
         fsm.spawn_warmup_voice_thread();
+        fsm.schedule_idle_coordinator().await;
     }
     notifications.start().await;
 
@@ -636,6 +754,9 @@ async fn main() -> anyhow::Result<()> {
     pulsar.stop().await;
     opencode.stop().await;
     http_server.stop().await;
+    if let Err(err) = conversation_db.checkpoint_and_optimize().await {
+        warn!("Failed to checkpoint and optimize engram.db on shutdown: {err}");
+    }
     info!("ENGRAM Core shutdown complete.");
     Ok(())
 }

@@ -387,10 +387,10 @@ def _render_migrated_opencode_block(legacy: dict[str, Any]) -> str:
 
     legacy_vt = legacy.get("voice_thread") if isinstance(legacy.get("voice_thread"), dict) else {}
     vt_defaults: list[tuple[str, Any]] = [
-        ("compact_tokens", 35000),
-        ("compact_turns", 12),
-        ("rotate_max_tokens", 75000),
-        ("rotate_max_turns", 35),
+        ("compact_tokens", 160000),
+        ("compact_turns", 40),
+        ("rotate_max_tokens", 320000),
+        ("rotate_max_turns", 100),
         ("rotate_max_age_hours", 24),
         ("maintenance_idle_sec", 15.0),
     ]
@@ -635,6 +635,10 @@ def build_host_core_env(
         _dig(yaml_data, "memory", "semantic_cache_file"), ("/var/lib/engram",)
     ):
         env.setdefault("MEMORY_SEMANTIC_CACHE_FILE", str(state_dir / "semantic_memory_cache.json"))
+    if not env.get("ENGRAM_DB_PATH", "").strip() and _is_container_default_path(
+        _dig(yaml_data, "memory", "db_path"), ("/var/lib/engram",)
+    ):
+        env["ENGRAM_DB_PATH"] = str(state_dir / "engram.db")
 
     return env
 

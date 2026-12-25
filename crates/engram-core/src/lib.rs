@@ -1,6 +1,7 @@
 pub mod cast;
 pub mod opencode;
 pub mod config;
+pub mod db;
 pub mod dialogue;
 pub mod http_server;
 pub mod led_frame_hub;

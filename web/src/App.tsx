@@ -404,6 +404,10 @@ export function App() {
               onCancelTask={(id) => void handleCancelTaskFromPanel(id)}
               onUnauthorized={core.handleUnauthorized}
               onVoiceCompleted={() => void core.fetchStatus({ forceActivity: true })}
+              activeThreadId={core.activeThreadId}
+              onPrependOlderTranscript={core.prependOlderTranscript}
+              onEnrichLiveTranscript={core.enrichLiveTranscript}
+              onResetDialogue={core.resetDialogue}
               mobileTab={consoleMobileTab}
               onMobileTabChange={(tab) => {
                 setConsoleMobileTab(tab);
@@ -426,6 +430,9 @@ export function App() {
             <MemoryView
               demoMode={core.demoMode}
               onUnauthorized={core.handleUnauthorized}
+              pendingMemoryTurns={core.statusSnap?.dialogue?.pending_memory_turns ?? 0}
+              consolidating={Boolean(core.statusSnap?.dialogue?.consolidating)}
+              onRefreshStatus={() => void core.fetchStatus({ forceActivity: true })}
             />
           )}
 

@@ -39,12 +39,15 @@ export interface LedPanel {
 
 export interface ThinkingStep {
   id?: string;
-  status: "running" | "completed" | "failed" | "waiting_approval" | string;
+  kind?: string;
+  status: "running" | "completed" | "failed" | "interrupted" | "waiting_approval" | string;
   label: string;
   detail?: string;
+  args_json?: string | null;
+  result_preview?: string | null;
   duration_ms?: number;
-  started_at?: string;
-  finished_at?: string;
+  started_at?: string | number;
+  finished_at?: string | number;
 }
 
 export interface ActiveTurn {
@@ -89,8 +92,10 @@ export interface UserInputRequest {
 
 export interface TranscriptEntry {
   id: string;
+  seq?: number;
   role?: "user" | "assistant" | "system" | string;
   kind?: "task_event" | "t3_watch" | string;
+  channel?: string | null;
   text: string;
   timestamp?: string;
   latency_ms?: number;
@@ -192,6 +197,13 @@ export interface StatusSnapshot {
     turn_count?: number;
     follow_up_window_sec?: number;
     last_close_reason?: string | null;
+    voice_thread_id?: string | null;
+    thread_turns?: number;
+    thread_effective_tokens?: number;
+    thread_idle_sec?: number | null;
+    pending_memory_turns?: number;
+    consolidating?: boolean;
+    last_consolidated_at_ms?: number | null;
     active_turn?: ActiveTurn | null;
     transcript?: TranscriptEntry[];
     latencies?: {
@@ -447,4 +459,116 @@ export interface LogSnapshotPayload {
   total_buffered?: number;
   latest_seq?: number;
   entries: LogEntry[];
+}
+
+export interface ThreadSummary {
+  id: string;
+  title?: string | null;
+  status: "active" | "closed" | string;
+  close_reason?: string | null;
+  episode_id: string;
+  created_at_ms: number;
+  last_user_turn_at_ms?: number | null;
+  closed_at_ms?: number | null;
+  dialogue_turns: number;
+  turns_since_compact: number;
+  compaction_count: number;
+  last_compacted_at_ms?: number | null;
+  transcript_chars: number;
+  last_input_tokens: number;
+  effective_tokens: number;
+  rolling_summary?: string | null;
+}
+
+export interface ThreadsListResponse {
+  ok: boolean;
+  active_thread_id?: string | null;
+  has_more: boolean;
+  threads: ThreadSummary[];
+  error?: string;
+}
+
+export interface ToolCallRecord {
+  id: number;
+  thread_id: string;
+  turn_id?: string | null;
+  message_seq?: number | null;
+  call_id?: string | null;
+  kind?: string | null;
+  name: string;
+  args_json?: string | null;
+  result_preview?: string | null;
+  status: string;
+  started_at_ms: number;
+  finished_at_ms?: number | null;
+  duration_ms?: number | null;
+}
+
+export interface ThreadMessageRecord {
+  seq: number;
+  id: string;
+  thread_id: string;
+  turn_id?: string | null;
+  role: string;
+  kind?: string | null;
+  channel?: string | null;
+  content: string;
+  reasoning_summary?: string | null;
+  choices_json?: string | null;
+  task_ref_json?: string | null;
+  interrupted: boolean;
+  latency_json?: string | null;
+  created_at_ms: number;
+  tool_calls: ToolCallRecord[];
+}
+
+export interface ThreadMessagesResponse {
+  ok: boolean;
+  thread: ThreadSummary;
+  messages: ThreadMessageRecord[];
+  has_more: boolean;
+  next_before_seq?: number | null;
+  error?: string;
+}
+
+export interface ThreadSearchHit {
+  seq: number;
+  message_id: string;
+  thread_id: string;
+  thread_title?: string | null;
+  thread_status: string;
+  role: string;
+  channel?: string | null;
+  content: string;
+  snippet: string;
+  created_at_ms: number;
+}
+
+export interface ThreadSearchResponse {
+  ok: boolean;
+  query: string;
+  results: ThreadSearchHit[];
+  error?: string;
+}
+
+export interface DialogueResetResponse {
+  ok: boolean;
+  thread_id?: string;
+  episode_id?: string;
+  created_at_ms?: number;
+  error?: string;
+}
+
+export interface MemoryConsolidateSummary {
+  skipped: boolean;
+  episode_id?: string | null;
+  topics_upserted: number;
+  facts_upserted: number;
+  edges_created: number;
+}
+
+export interface MemoryConsolidateResponse {
+  ok: boolean;
+  summary?: MemoryConsolidateSummary;
+  error?: string;
 }

@@ -48,7 +48,10 @@ use crate::config::{
     DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, VoiceLocalSettings,
     VoicePipelineMode, VoiceSettings,
 };
+use crate::db::ThreadRow;
 use crate::dialogue::fsm::{AudioClipPublisher, DialogueFsm, FsmState, WebVoiceOutEvent};
+use crate::dialogue::thread_lifecycle::VoiceThreadLifecycleState;
+use crate::memory_consolidator::MAX_CONSOLIDATION_ATTEMPTS;
 use crate::led_frame_hub::{LedFrameHub, LedFrameSubscription, LED_FRAME_BYTES};
 use crate::log_buffer::{
     demo_log_entries, filter_log_entries, LogBuffer, LogQueryFilter, LogSeverity,
@@ -604,6 +607,10 @@ impl EngramHttpServer {
                 get(handle_dialogue_settings_get).post(handle_dialogue_settings_post),
             )
             .route("/api/dialogue/send", post(handle_dialogue_send))
+            .route("/api/dialogue/reset", post(handle_dialogue_reset))
+            .route("/api/threads", get(handle_threads_list))
+            .route("/api/threads/search", get(handle_threads_search))
+            .route("/api/threads/{id}/messages", get(handle_thread_messages))
             .route(
                 "/api/dialogue/voice",
                 post(handle_dialogue_voice)
@@ -1044,15 +1051,59 @@ fn public_config_value(state: &ServerAppState) -> Value {
     val
 }
 
+async fn enrich_dialogue_telemetry(
+    state: &ServerAppState,
+    dialogue_obj: &mut serde_json::Map<String, Value>,
+) {
+    let consolidator = state.memory_consolidator.read().await.clone();
+    let consolidating = consolidator.as_ref().is_some_and(|c| c.is_running());
+    dialogue_obj.insert("consolidating".into(), json!(consolidating));
+
+    let fsm = state.dialogue_fsm.read().await.clone();
+    if let Some(fsm) = fsm {
+        if let Some(row) = fsm.active_thread_row().await {
+            let effective_tokens = VoiceThreadLifecycleState::from(&row).effective_tokens();
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let idle_sec = row.last_user_turn_at_ms.map(|last| {
+                ((now_ms.saturating_sub(last).max(0) as f64) / 100.0).round() / 10.0
+            });
+            dialogue_obj.insert("voice_thread_id".into(), json!(row.id));
+            dialogue_obj.insert("thread_turns".into(), json!(row.dialogue_turns));
+            dialogue_obj.insert("thread_effective_tokens".into(), json!(effective_tokens));
+            if let Some(idle) = idle_sec {
+                dialogue_obj.insert("thread_idle_sec".into(), json!(idle));
+            }
+        }
+        if let Some(db) = fsm.db() {
+            if let Ok(pending_msgs) = db
+                .count_pending_memory_messages(MAX_CONSOLIDATION_ATTEMPTS)
+                .await
+            {
+                let pending_turns = pending_msgs.div_ceil(2).min(u32::MAX as usize) as u32;
+                dialogue_obj.insert("pending_memory_turns".into(), json!(pending_turns));
+            }
+            if let Ok(Some(last_ms)) = db.last_consolidated_at_ms().await {
+                dialogue_obj.insert("last_consolidated_at_ms".into(), json!(last_ms));
+            }
+        }
+    }
+}
+
 async fn handle_status(
     State(state): State<ServerAppState>,
     Query(q): Query<StatusQuery>,
 ) -> Response {
-    let payload = state.state_store.snapshot(
+    let mut payload = state.state_store.snapshot(
         q.demo.as_deref(),
         Some(public_config_value(&state)),
         !state.config.server.admin_token.is_empty(),
     );
+    let is_demo = q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode;
+    if !is_demo {
+        if let Some(dialogue_obj) = payload.get_mut("dialogue").and_then(Value::as_object_mut) {
+            enrich_dialogue_telemetry(&state, dialogue_obj).await;
+        }
+    }
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -1318,7 +1369,12 @@ async fn handle_activity_stream(
     Query(q): Query<StatusQuery>,
 ) -> Response {
     let is_demo = q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode;
-    let initial = state.state_store.activity_snapshot(q.demo.as_deref());
+    let mut initial = state.state_store.activity_snapshot(q.demo.as_deref());
+    if !is_demo {
+        if let Some(dialogue_obj) = initial.get_mut("dialogue").and_then(Value::as_object_mut) {
+            enrich_dialogue_telemetry(&state, dialogue_obj).await;
+        }
+    }
     if is_demo {
         let initial_stream = stream::once(async move {
             Ok::<Event, Infallible>(activity_sse_event("snapshot", &initial))
@@ -2552,6 +2608,298 @@ async fn handle_dialogue_send(
         }
     });
     Json(json!({ "ok": true })).into_response()
+}
+
+fn serialize_thread_summary(row: &ThreadRow) -> Value {
+    let effective_tokens = VoiceThreadLifecycleState::from(row).effective_tokens();
+    json!({
+        "id": row.id,
+        "title": row.title,
+        "status": row.status,
+        "close_reason": row.close_reason,
+        "episode_id": row.episode_id,
+        "created_at_ms": row.created_at_ms,
+        "last_user_turn_at_ms": row.last_user_turn_at_ms,
+        "closed_at_ms": row.closed_at_ms,
+        "dialogue_turns": row.dialogue_turns,
+        "turns_since_compact": row.turns_since_compact,
+        "compaction_count": row.compaction_count,
+        "last_compacted_at_ms": row.last_compacted_at_ms,
+        "transcript_chars": row.transcript_chars,
+        "last_input_tokens": row.last_input_tokens,
+        "effective_tokens": effective_tokens,
+        "rolling_summary": row.rolling_summary,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ThreadsListQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+async fn handle_threads_list(
+    State(state): State<ServerAppState>,
+    Query(q): Query<ThreadsListQuery>,
+) -> Response {
+    let fsm_opt = state.dialogue_fsm.read().await.clone();
+    let Some(fsm) = fsm_opt else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "conversation_db_unavailable" })),
+        )
+            .into_response();
+    };
+    let Some(db) = fsm.db() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "conversation_db_unavailable" })),
+        )
+            .into_response();
+    };
+
+    let limit = q.limit.unwrap_or(30).clamp(1, 100) as usize;
+    let offset = q.offset.unwrap_or(0).max(0) as usize;
+
+    let mut rows = match db.list_threads(limit + 1, offset).await {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.truncate(limit);
+    }
+    let active_thread_id = fsm.active_thread_row().await.map(|r| r.id);
+    let threads: Vec<Value> = rows.iter().map(serialize_thread_summary).collect();
+
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "ok": true,
+            "active_thread_id": active_thread_id,
+            "has_more": has_more,
+            "threads": threads,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ThreadMessagesQuery {
+    before_seq: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn handle_thread_messages(
+    State(state): State<ServerAppState>,
+    AxumPath(thread_id): AxumPath<String>,
+    Query(q): Query<ThreadMessagesQuery>,
+) -> Response {
+    let thread_id = thread_id.trim();
+    if thread_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "empty_thread_id" })),
+        )
+            .into_response();
+    }
+    if let Some(before) = q.before_seq {
+        if before <= 0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "invalid_before_seq" })),
+            )
+                .into_response();
+        }
+    }
+
+    let fsm_opt = state.dialogue_fsm.read().await.clone();
+    let Some(db) = fsm_opt.as_ref().and_then(|f| f.db()) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "conversation_db_unavailable" })),
+        )
+            .into_response();
+    };
+
+    let thread = match db.get_thread(thread_id).await {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "thread_not_found" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let limit = q.limit.unwrap_or(40).clamp(1, 100) as usize;
+    let page = match db.list_thread_messages(thread_id, q.before_seq, limit).await {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    let next_before_seq = if page.has_more {
+        page.messages.first().map(|m| m.message.seq)
+    } else {
+        None
+    };
+
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({
+            "ok": true,
+            "thread": serialize_thread_summary(&thread),
+            "messages": page.messages,
+            "has_more": page.has_more,
+            "next_before_seq": next_before_seq,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ThreadSearchQuery {
+    q: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn handle_threads_search(
+    State(state): State<ServerAppState>,
+    Query(q): Query<ThreadSearchQuery>,
+) -> Response {
+    let query = q.q.as_deref().map(str::trim).unwrap_or("");
+    if query.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "empty_query" })),
+        )
+            .into_response();
+    }
+
+    let fsm_opt = state.dialogue_fsm.read().await.clone();
+    let Some(db) = fsm_opt.as_ref().and_then(|f| f.db()) else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "conversation_db_unavailable" })),
+        )
+            .into_response();
+    };
+
+    let limit = q.limit.unwrap_or(20).clamp(1, 50) as usize;
+    match db.search_messages_fts(query, limit).await {
+        Ok(results) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({
+                "ok": true,
+                "query": query,
+                "results": results,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct DialogueResetRequest {
+    #[serde(default = "default_true")]
+    clear_handoff: bool,
+}
+
+async fn handle_dialogue_reset(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+    body: Bytes,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    let clear_handoff = if body.is_empty() {
+        true
+    } else {
+        match serde_json::from_slice::<DialogueResetRequest>(&body) {
+            Ok(req) => req.clear_handoff,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": format!("invalid_json: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let fsm_opt = state.dialogue_fsm.read().await.clone();
+    let Some(fsm) = fsm_opt else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "dialogue_fsm_unavailable" })),
+        )
+            .into_response();
+    };
+    if fsm.db().is_none() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "conversation_db_unavailable" })),
+        )
+            .into_response();
+    }
+
+    match fsm
+        .reset_dialogue_thread("manual_web_reset", clear_handoff)
+        .await
+    {
+        Ok(created) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({
+                "ok": true,
+                "thread_id": created.id,
+                "episode_id": created.episode_id,
+                "created_at_ms": created.created_at_ms,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 fn build_wav_from_pcm16(pcm16: &[u8], sample_rate: u32) -> Vec<u8> {
@@ -9390,5 +9738,349 @@ voice:
 
         let deleted = send(Method::DELETE, &format!("/api/messengers/{id}"), None, true).await;
         assert_eq!(deleted.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn threads_history_search_reset_and_status_telemetry_routes() {
+        use crate::db::{
+            ConversationDb, NewMessage, NewThread, NewToolCallStart, ThreadCounterBump,
+            ToolCallFinish,
+        };
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        struct NoopStation;
+        #[async_trait]
+        impl crate::dialogue::fsm::StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(
+                &self,
+                _media_url: &str,
+                _text: &str,
+                _start_conv: bool,
+                _t: Duration,
+            ) -> bool {
+                true
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_token = crate::config::SecretString::secret("thr-secret");
+        let store = StateStore::new(false);
+        let srv = EngramHttpServer::new(cfg.clone(), store.clone());
+
+        // Without FSM/DB configured, threads endpoints return 503 (and enforce auth).
+        let unauth_router = srv.build_admin_router();
+        let unauth = unauth_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/threads")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let no_db = unauth_router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/threads")
+                    .header(header::AUTHORIZATION, "Bearer thr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_db.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Seed 2 threads (1 closed, 1 active) with messages + tool call.
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let closed_thr = db.create_thread(NewThread::new(now_ms - 120_000)).await.unwrap();
+        let seq_c1 = db
+            .insert_message(
+                NewMessage {
+                    id: "m-closed-1".into(),
+                    thread_id: closed_thr.id.clone(),
+                    turn_id: Some("turn-c1".into()),
+                    role: "user".into(),
+                    kind: Some("message".into()),
+                    channel: Some("voice_local".into()),
+                    content: "Подскажи рецепт борща".into(),
+                    reasoning_summary: None,
+                    choices_json: None,
+                    task_ref_json: None,
+                    interrupted: false,
+                    latency_json: None,
+                    created_at_ms: now_ms - 110_000,
+                    consolidate_eligible: true,
+                },
+                Some(ThreadCounterBump {
+                    dialogue_turns_delta: 1,
+                    turns_since_compact_delta: 1,
+                    transcript_chars_delta: 40,
+                    last_user_turn_at_ms: Some(now_ms - 110_000),
+                    fallback_title: Some("Рецепт борща".into()),
+                }),
+            )
+            .await
+            .unwrap();
+        db.mark_messages_consolidated(&[seq_c1], now_ms - 90_000, &closed_thr.id, Some("Обсудили борщ"))
+            .await
+            .unwrap();
+        db.close_thread(&closed_thr.id, "idle_accumulated", None, now_ms - 80_000)
+            .await
+            .unwrap();
+
+        let active_thr = db.create_thread(NewThread::new(now_ms - 60_000)).await.unwrap();
+        let seq_a1 = db
+            .insert_message(
+                NewMessage {
+                    id: "m-act-1".into(),
+                    thread_id: active_thr.id.clone(),
+                    turn_id: Some("turn-a1".into()),
+                    role: "user".into(),
+                    kind: Some("message".into()),
+                    channel: Some("web_text".into()),
+                    content: "Включи утренний джаз".into(),
+                    reasoning_summary: None,
+                    choices_json: None,
+                    task_ref_json: None,
+                    interrupted: false,
+                    latency_json: None,
+                    created_at_ms: now_ms - 30_000,
+                    consolidate_eligible: true,
+                },
+                Some(ThreadCounterBump {
+                    dialogue_turns_delta: 1,
+                    turns_since_compact_delta: 1,
+                    transcript_chars_delta: 120,
+                    last_user_turn_at_ms: Some(now_ms - 30_000),
+                    fallback_title: Some("Утренний джаз".into()),
+                }),
+            )
+            .await
+            .unwrap();
+        db.upsert_tool_call_start(NewToolCallStart {
+            thread_id: active_thr.id.clone(),
+            turn_id: Some("turn-a1".into()),
+            message_seq: None,
+            call_id: Some("call-jazz-1".into()),
+            kind: Some("tool".into()),
+            name: "media_search_and_play".into(),
+            args_json: Some(r#"{"query":"morning jazz"}"#.into()),
+            status: "running".into(),
+            started_at_ms: now_ms - 29_500,
+        })
+        .await
+        .unwrap();
+        db.finish_tool_call(ToolCallFinish {
+            thread_id: active_thr.id.clone(),
+            turn_id: Some("turn-a1".into()),
+            call_id: Some("call-jazz-1".into()),
+            name: None,
+            args_json: None,
+            result_preview: Some(r#"{"playing":"Miles Davis"}"#.into()),
+            status: "completed".into(),
+            finished_at_ms: now_ms - 29_200,
+            duration_ms: Some(300),
+        })
+        .await
+        .unwrap();
+        let seq_a2 = db
+            .insert_message(
+                NewMessage {
+                    id: "m-act-2".into(),
+                    thread_id: active_thr.id.clone(),
+                    turn_id: Some("turn-a1".into()),
+                    role: "assistant".into(),
+                    kind: Some("message".into()),
+                    channel: Some("web_text".into()),
+                    content: "Включил утренний джаз на Станции.".into(),
+                    reasoning_summary: Some("Запускаю музыку через Music Assistant.".into()),
+                    choices_json: None,
+                    task_ref_json: None,
+                    interrupted: false,
+                    latency_json: None,
+                    created_at_ms: now_ms - 29_000,
+                    consolidate_eligible: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        db.attach_turn_tool_calls_to_message(&active_thr.id, "turn-a1", seq_a2)
+            .await
+            .unwrap();
+        db.update_thread_input_tokens(&active_thr.id, 12_500).await.unwrap();
+
+        let ml: Arc<dyn crate::ml_client::MlBackend> =
+            Arc::new(crate::ml_client::MockMlClient::from_voice_config(&cfg.voice));
+        let mut oc_cfg = cfg.opencode.clone();
+        oc_cfg.mock_mode = true;
+        let opencode = OpenCodeClient::new(oc_cfg, Some(store.clone()), None);
+        opencode.start().await.unwrap();
+        let fsm = crate::dialogue::fsm::DialogueFsm::new(
+            cfg.dialogue.clone(),
+            store.clone(),
+            ml,
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        fsm.configure_db(Arc::clone(&db)).await;
+        srv.set_dialogue_fsm(Arc::clone(&fsm)).await;
+
+        let router = srv.build_admin_router();
+        let send = |method: Method, uri: &str, body: Option<Value>| {
+            let r = router.clone();
+            let uri = uri.to_string();
+            async move {
+                let mut req = Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(header::AUTHORIZATION, "Bearer thr-secret");
+                let body = if let Some(v) = body {
+                    req = req.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(v.to_string())
+                } else {
+                    Body::empty()
+                };
+                r.oneshot(req.body(body).unwrap()).await.unwrap()
+            }
+        };
+
+        // 1. Enriched /api/status telemetry
+        let status_resp = send(Method::GET, "/api/status", None).await;
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: Value =
+            serde_json::from_slice(&to_bytes(status_resp.into_body(), 65_536).await.unwrap())
+                .unwrap();
+        assert_eq!(status_json["dialogue"]["voice_thread_id"], active_thr.id);
+        assert_eq!(status_json["dialogue"]["thread_turns"], 1);
+        assert_eq!(status_json["dialogue"]["thread_effective_tokens"], 12_500);
+        assert!(status_json["dialogue"]["thread_idle_sec"].as_f64().is_some());
+        assert_eq!(status_json["dialogue"]["pending_memory_turns"], 1);
+        assert_eq!(status_json["dialogue"]["consolidating"], false);
+        assert_eq!(status_json["dialogue"]["last_consolidated_at_ms"], now_ms - 90_000);
+
+        // 2. Paginated GET /api/threads?limit=1&offset=0
+        let list_resp = send(Method::GET, "/api/threads?limit=1&offset=0", None).await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json: Value =
+            serde_json::from_slice(&to_bytes(list_resp.into_body(), 65_536).await.unwrap())
+                .unwrap();
+        assert_eq!(list_json["ok"], true);
+        assert_eq!(list_json["active_thread_id"], active_thr.id);
+        assert_eq!(list_json["has_more"], true);
+        assert_eq!(list_json["threads"].as_array().unwrap().len(), 1);
+        assert_eq!(list_json["threads"][0]["id"], active_thr.id);
+
+        // 3. GET /api/threads/{id}/messages with cursor pagination + joined tool_calls
+        let msg_resp = send(
+            Method::GET,
+            &format!("/api/threads/{}/messages?limit=1", active_thr.id),
+            None,
+        )
+        .await;
+        assert_eq!(msg_resp.status(), StatusCode::OK);
+        let msg_json: Value =
+            serde_json::from_slice(&to_bytes(msg_resp.into_body(), 65_536).await.unwrap())
+                .unwrap();
+        assert_eq!(msg_json["has_more"], true);
+        assert_eq!(msg_json["next_before_seq"], seq_a2);
+        assert_eq!(msg_json["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(msg_json["messages"][0]["id"], "m-act-2");
+        assert_eq!(msg_json["messages"][0]["tool_calls"][0]["name"], "media_search_and_play");
+        assert_eq!(
+            msg_json["messages"][0]["tool_calls"][0]["args_json"],
+            r#"{"query":"morning jazz"}"#
+        );
+        assert_eq!(
+            msg_json["messages"][0]["tool_calls"][0]["result_preview"],
+            r#"{"playing":"Miles Davis"}"#
+        );
+        assert_eq!(msg_json["messages"][0]["tool_calls"][0]["duration_ms"], 300);
+
+        let older_resp = send(
+            Method::GET,
+            &format!(
+                "/api/threads/{}/messages?before_seq={}&limit=10",
+                active_thr.id, seq_a2
+            ),
+            None,
+        )
+        .await;
+        assert_eq!(older_resp.status(), StatusCode::OK);
+        let older_json: Value =
+            serde_json::from_slice(&to_bytes(older_resp.into_body(), 65_536).await.unwrap())
+                .unwrap();
+        assert_eq!(older_json["has_more"], false);
+        assert_eq!(older_json["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(older_json["messages"][0]["seq"], seq_a1);
+
+        // 404 for unknown thread and 400 for invalid before_seq
+        let not_found = send(Method::GET, "/api/threads/thr_missing/messages", None).await;
+        assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+        let bad_seq = send(
+            Method::GET,
+            &format!("/api/threads/{}/messages?before_seq=0", active_thr.id),
+            None,
+        )
+        .await;
+        assert_eq!(bad_seq.status(), StatusCode::BAD_REQUEST);
+
+        // 4. GET /api/threads/search (no collision with /api/threads/{id}/messages + 400 on empty)
+        let empty_q = send(Method::GET, "/api/threads/search?q=%20%20", None).await;
+        assert_eq!(empty_q.status(), StatusCode::BAD_REQUEST);
+
+        let search_resp = send(
+            Method::GET,
+            "/api/threads/search?q=%D0%B1%D0%BE%D1%80%D1%89%D0%B0&limit=10",
+            None,
+        )
+        .await;
+        assert_eq!(search_resp.status(), StatusCode::OK);
+        let search_json: Value =
+            serde_json::from_slice(&to_bytes(search_resp.into_body(), 65_536).await.unwrap())
+                .unwrap();
+        assert_eq!(search_json["ok"], true);
+        let hits = search_json["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["thread_id"], closed_thr.id);
+        assert_eq!(hits[0]["thread_title"], "Рецепт борща");
+
+        // 5. POST /api/dialogue/reset creates fresh active thread & closes previous one
+        let reset_resp = send(
+            Method::POST,
+            "/api/dialogue/reset",
+            Some(json!({ "clear_handoff": true })),
+        )
+        .await;
+        assert_eq!(reset_resp.status(), StatusCode::OK);
+        let reset_json: Value =
+            serde_json::from_slice(&to_bytes(reset_resp.into_body(), 65_536).await.unwrap())
+                .unwrap();
+        let new_tid = reset_json["thread_id"].as_str().unwrap();
+        assert_ne!(new_tid, active_thr.id);
+        let old_after = db.get_thread(&active_thr.id).await.unwrap().unwrap();
+        assert_eq!(old_after.status, "closed");
+        assert_eq!(old_after.close_reason.as_deref(), Some("manual_web_reset"));
+
+        opencode.stop().await;
     }
 }

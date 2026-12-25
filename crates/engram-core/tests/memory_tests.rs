@@ -1053,22 +1053,77 @@ async fn test_background_gpt_consolidator_with_qdrant_wire_protocol_and_supersed
     );
     opencode.start().await.unwrap();
 
-    let consolidator =
-        MemoryConsolidator::new(Arc::clone(&store), Arc::clone(&opencode), 30.0, 8).await;
-    consolidator.enqueue_turn(HistoryTurnEntry::now(
-        "Я больше не пью латте по утрам, перешёл на чистый фильтр-кофе.",
-        vec![],
-        vec![],
-        "Запомнил! Теперь утром ориентируюсь на фильтр-кофе.",
-    ));
-    // enqueue_turn buffers asynchronously; let it land before forcing a flush.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let db = Arc::new(
+        engram_core::db::ConversationDb::open(tmp.path().join("engram.db")).unwrap(),
+    );
+    let thr = db
+        .create_thread(engram_core::db::NewThread::new(1_700_000_000_000))
+        .await
+        .unwrap();
+    db.insert_message(
+        engram_core::db::NewMessage {
+            id: "msg-u1".to_string(),
+            thread_id: thr.id.clone(),
+            turn_id: Some("turn-1".to_string()),
+            role: "user".to_string(),
+            kind: Some("chat".to_string()),
+            channel: Some("voice_local".to_string()),
+            content: "Я больше не пью латте по утрам, перешёл на чистый фильтр-кофе.".to_string(),
+            reasoning_summary: None,
+            choices_json: None,
+            task_ref_json: None,
+            interrupted: false,
+            latency_json: None,
+            created_at_ms: 1_700_000_001_000,
+            consolidate_eligible: true,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    db.insert_message(
+        engram_core::db::NewMessage {
+            id: "msg-a1".to_string(),
+            thread_id: thr.id.clone(),
+            turn_id: Some("turn-1".to_string()),
+            role: "assistant".to_string(),
+            kind: Some("chat".to_string()),
+            channel: Some("voice_local".to_string()),
+            content: "Запомнил! Теперь утром ориентируюсь на фильтр-кофе.".to_string(),
+            reasoning_summary: None,
+            choices_json: None,
+            task_ref_json: None,
+            interrupted: false,
+            latency_json: None,
+            created_at_ms: 1_700_000_002_000,
+            consolidate_eligible: true,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let consolidator = MemoryConsolidator::new(
+        Arc::clone(&store),
+        Arc::clone(&opencode),
+        Arc::clone(&db),
+        8,
+    )
+    .await;
 
     let res = consolidator.flush_now().await.unwrap();
     assert!(!res.skipped);
     assert!(res.episode_id.as_deref().unwrap().starts_with("episode:"));
     assert_eq!(res.topics_upserted, 1);
     assert_eq!(res.facts_upserted, 1);
+    assert_eq!(
+        db.count_pending_memory_messages(
+            engram_core::memory_consolidator::MAX_CONSOLIDATION_ATTEMPTS
+        )
+        .await
+        .unwrap(),
+        0
+    );
 
     // Old fact is marked superseded with decayed importance, and Qdrant received all 4 points!
     let old = store.get_node("memory:old-latte").await.unwrap();
@@ -1146,9 +1201,10 @@ async fn test_voice_thread_auto_rotates_expired_persisted_thread_on_ensure() {
     bootstrap_obsidian_vault(&vault, None).unwrap();
     let thread_file = dir.path().join("voice_thread.json");
 
-    // Persist a 48-hour-old thread record (exceeds default 24h max age).
+    // Persist a 48-hour-old thread record with prior dialogue activity (exceeds default 24h max age).
     let old_created = chrono::Utc::now().timestamp() - 48 * 3600;
-    let old_rec = VoiceThreadRecord::new("thr-stale-48h", old_created);
+    let mut old_rec = VoiceThreadRecord::new("thr-stale-48h", old_created);
+    old_rec.turn_count = 1;
     save_voice_thread_record(&thread_file, &old_rec).unwrap();
 
     let backend = MockMemoryOpenCodeBackend::new(false);
@@ -1357,5 +1413,1048 @@ async fn test_voice_thread_auto_compacts_on_token_threshold_and_falls_back_to_ro
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_ne!(fsm.voice_thread_id().await.as_deref(), Some(tid2.as_str()));
 
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_phase2_sqlite_realtime_bug_t1_m4_notifications_and_reset_handoff() {
+    use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
+    use engram_core::db::ConversationDb;
+    use engram_core::dialogue::policy::DialogueMode;
+    use engram_core::opencode::realtime_ws::{RealtimeEvent, REALTIME_STREAM_SAMPLE_RATE};
+    use tokio::sync::mpsc;
+
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("vault");
+    let db = Arc::new(ConversationDb::open(dir.path().join("engram.db")).unwrap());
+    let store = StateStore::new(false);
+    let mock = InMemoryMockOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&mock) as Arc<dyn OpenCodeBackend>),
+    );
+    opencode.start().await.unwrap();
+
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        Arc::new(MockMlClient::from_voice_config(&VoiceConfig::default())),
+        Arc::clone(&opencode),
+        Arc::new(NoopStation),
+        Arc::new(NoopPublisher),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+    fsm.configure_voice(VoiceConfig {
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 60.0,
+        ..VoiceConfig::default()
+    })
+    .await;
+    fsm.set_dialogue_settings(DialogueRuntimeSettings {
+        mode: DialogueMode::Off,
+        ..DialogueRuntimeSettings::default()
+    })
+    .await;
+    let mem_cfg = MemoryConfig {
+        obsidian_vault_path: vault.clone(),
+        obsidian_history_enabled: false,
+        ..MemoryConfig::default()
+    };
+    fsm.configure_memory(mem_cfg, HistoryArchiver::new(vault.clone()))
+        .await;
+
+    let oc_sid = fsm.ensure_voice_thread().await.unwrap();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    fsm.attach_realtime_event_stream_for_test(ev_rx).await;
+    ev_tx.send(RealtimeEvent::Connected).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // 1. Pure Realtime turn (Bug T1): increments dialogue_turns, transcript_chars, last_user_turn_at_ms.
+    fsm.begin_realtime_turn_for_test(&[0u8; 640]).await;
+    ev_tx
+        .send(RealtimeEvent::UserTranscriptDone(
+            "Расскажи факт про спутники Юпитера".to_string(),
+        ))
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "У Юпитера больше девяноста спутников, крупнейший — Ганимед.".to_string(),
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let t1 = fsm.active_thread_row().await.expect("active thread");
+    assert_eq!(t1.dialogue_turns, 1, "Bug T1: pure Realtime turn must bump dialogue_turns");
+    assert!(t1.transcript_chars > 40);
+    let ts_after_t1 = t1.last_user_turn_at_ms.expect("last_user_turn_at_ms set");
+
+    // Obsidian history disabled -> no History/*.md written.
+    assert!(
+        !vault.join("ENGRAM").join("History").exists(),
+        "obsidian_history_enabled=false must suppress passive Obsidian History files"
+    );
+
+    // 2. Non-dialogue notification must NOT update last_user_turn_at_ms or dialogue_turns.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    fsm.record_non_dialogue_message(
+        "assistant",
+        "system_notice",
+        "notification",
+        "Фоновая сборка завершена.",
+        None,
+    )
+    .await;
+    let t_after_notice = fsm.active_thread_row().await.unwrap();
+    assert_eq!(t_after_notice.dialogue_turns, 1);
+    assert_eq!(
+        t_after_notice.last_user_turn_at_ms,
+        Some(ts_after_t1),
+        "non-dialogue notification must NOT update last_user_turn_at_ms"
+    );
+
+    // 3. Delegated Realtime turn with filler (Bug M4): filler buffered, tools attached to final answer, counted ONCE.
+    fsm.begin_realtime_turn_for_test(&[0u8; 640]).await;
+    ev_tx
+        .send(RealtimeEvent::UserTranscriptDone(
+            "Проверь температуру сервера".to_string(),
+        ))
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::DelegationStarted {
+            step_id: "del-1".to_string(),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Filler turn while delegation is in flight -> must NOT persist or increment dialogue_turns.
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "Секунду, сейчас проверю.".to_string(),
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        fsm.active_thread_row().await.unwrap().dialogue_turns,
+        1,
+        "Bug M4: filler turn must not increment dialogue_turns"
+    );
+
+    // Tool call runs on OpenCode during delegation.
+    mock.emit_event(engram_core::opencode::client::OpenCodeSseEvent {
+        event: Some("session.tool.called".to_string()),
+        id: None,
+        data: json!({
+            "type": "session.tool.called",
+            "properties": {
+                "sessionID": oc_sid,
+                "assistantMessageID": "oc-msg-1",
+                "id": "call-temp-1",
+                "name": "bash",
+                "input": { "command": "sensors" }
+            }
+        }),
+    })
+    .await;
+    mock.emit_event(engram_core::opencode::client::OpenCodeSseEvent {
+        event: Some("session.tool.success".to_string()),
+        id: None,
+        data: json!({
+            "type": "session.tool.success",
+            "properties": {
+                "sessionID": oc_sid,
+                "assistantMessageID": "oc-msg-1",
+                "id": "call-temp-1",
+                "name": "bash",
+                "output": "CPU: 48C"
+            }
+        }),
+    })
+    .await;
+    mock.emit_event(engram_core::opencode::client::OpenCodeSseEvent {
+        event: Some("session.idle".to_string()),
+        id: None,
+        data: json!({
+            "type": "session.idle",
+            "properties": { "sessionID": oc_sid }
+        }),
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Proactive post-delegation final answer arrives from Idle.
+    ev_tx
+        .send(RealtimeEvent::AssistantAudioChunk {
+            pcm16_24k: vec![2u8; (REALTIME_STREAM_SAMPLE_RATE / 50) as usize * 2],
+            peak: 2000,
+        })
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "Температура процессора 48 градусов.".to_string(),
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let t2 = fsm.active_thread_row().await.unwrap();
+    assert_eq!(
+        t2.dialogue_turns, 2,
+        "Bug M4: delegated Realtime turn must count as exactly 1 dialogue turn"
+    );
+    let page = db.list_thread_messages(&t2.id, None, 20).await.unwrap();
+    assert!(
+        !page
+            .messages
+            .iter()
+            .any(|m| m.message.content.contains("Секунду, сейчас проверю")),
+        "filler transcript must not be persisted to SQLite"
+    );
+    let final_asst = page
+        .messages
+        .iter()
+        .find(|m| m.message.content.contains("48 градусов"))
+        .expect("final post-delegation answer persisted");
+    assert_eq!(
+        final_asst.tool_calls.len(),
+        1,
+        "delegated tool call must attach to final assistant message_seq"
+    );
+    assert_eq!(final_asst.tool_calls[0].name, "bash");
+    assert_eq!(
+        final_asst.tool_calls[0].result_preview.as_deref(),
+        Some("CPU: 48C")
+    );
+
+    // 4. Startup hydration into a fresh StateStore reconstructs messages & tool steps.
+    let hydrated_store = StateStore::new(false);
+    hydrated_store.hydrate_transcript_from_db(page.messages.clone());
+    let snap = hydrated_store.snapshot(None, None, false);
+    let transcript = snap["dialogue"]["transcript"].as_array().unwrap();
+    let hydrated_final = transcript
+        .iter()
+        .find(|e| e["text"].as_str().unwrap_or("").contains("48 градусов"))
+        .expect("hydrated final answer");
+    assert_eq!(hydrated_final["thinking"].as_array().unwrap().len(), 1);
+
+    // 5. Manual reset with clear_handoff=false carries PreviousSessionHandoff and tears down Realtime WS.
+    db.update_thread_summary(&t2.id, "Обсуждали Юпитер и температуру CPU.", None)
+        .await
+        .unwrap();
+    let rotated = fsm
+        .reset_dialogue_thread("manual_soft", false)
+        .await
+        .unwrap();
+    assert_ne!(rotated.id, t2.id);
+    assert!(
+        rotated
+            .handoff_json
+            .as_deref()
+            .unwrap_or("")
+            .contains("Обсуждали Юпитер"),
+        "soft reset should attach PreviousSessionHandoff"
+    );
+    assert!(ev_tx.is_closed(), "Bug T3: reset must tear down Realtime WS");
+
+    // 6. Manual reset with clear_handoff=true omits handoff completely.
+    let clean = fsm
+        .reset_dialogue_thread("manual_hard", true)
+        .await
+        .unwrap();
+    assert_ne!(clean.id, rotated.id);
+    assert!(clean.handoff_json.is_none());
+
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_acceptance_restart_persistence_recovery_hydration_and_cyrillic_fts() {
+    use engram_core::db::{
+        BackgroundTaskRow, ConversationDb, NewMessage, NewThread, NewToolCallStart,
+        ThreadCounterBump, ToolCallFinish,
+    };
+    use engram_core::memory::{
+        HEAD_TAIL_TRUNCATED_SEP, TOOL_ARGS_MAX_BYTES, TOOL_RESULT_HEAD_BYTES,
+        TOOL_RESULT_TAIL_BYTES,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("engram.db");
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    // Session 1: write active thread, Cyrillic messages, redacted/truncated tool calls,
+    // an in-flight tool call, and running + completed background tasks; then close DB cleanly.
+    let thread_id = {
+        let db = ConversationDb::open(&db_path).unwrap();
+        let thr = db.create_thread(NewThread::new(now_ms - 60_000)).await.unwrap();
+
+        db.insert_message(
+            NewMessage {
+                id: "restart-u1".into(),
+                thread_id: thr.id.clone(),
+                turn_id: Some("turn-r1".into()),
+                role: "user".into(),
+                kind: Some("chat".into()),
+                channel: Some("voice_local".into()),
+                content: "Проверь датчики влажности в теплице".into(),
+                reasoning_summary: None,
+                choices_json: None,
+                task_ref_json: None,
+                interrupted: false,
+                latency_json: None,
+                created_at_ms: now_ms - 50_000,
+                consolidate_eligible: true,
+            },
+            Some(ThreadCounterBump {
+                dialogue_turns_delta: 0,
+                turns_since_compact_delta: 0,
+                transcript_chars_delta: 36,
+                last_user_turn_at_ms: Some(now_ms - 50_000),
+                fallback_title: Some("Датчики влажности".into()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let oversized_args = format!(
+            "{{\"endpoint\":\"https://admin:s3cr3tPass@sensor.local/v1\",\"DASHSCOPE_API_KEY\":\"ds-leak-99\",\"pad\":\"{}\"}}",
+            "я".repeat(9_000)
+        );
+        let oversized_result = format!(
+            "HEAD: REALTIME_API_KEY=rt-leak-88 {} TAIL: humidity=64%",
+            "Ж".repeat(20_000)
+        );
+        db.upsert_tool_call_start(NewToolCallStart {
+            thread_id: thr.id.clone(),
+            turn_id: Some("turn-r1".into()),
+            message_seq: None,
+            call_id: Some("call-done".into()),
+            kind: Some("tool".into()),
+            name: "sensors_read".into(),
+            args_json: Some(oversized_args),
+            status: "running".into(),
+            started_at_ms: now_ms - 49_500,
+        })
+        .await
+        .unwrap();
+        db.finish_tool_call(ToolCallFinish {
+            thread_id: thr.id.clone(),
+            turn_id: Some("turn-r1".into()),
+            call_id: Some("call-done".into()),
+            name: None,
+            args_json: None,
+            result_preview: Some(oversized_result),
+            status: "completed".into(),
+            finished_at_ms: now_ms - 49_100,
+            duration_ms: None,
+        })
+        .await
+        .unwrap();
+
+        let asst_seq = db
+            .insert_message(
+                NewMessage {
+                    id: "restart-a1".into(),
+                    thread_id: thr.id.clone(),
+                    turn_id: Some("turn-r1".into()),
+                    role: "assistant".into(),
+                    kind: Some("chat".into()),
+                    channel: Some("voice_local".into()),
+                    content: "Влажность в теплице 64 процента, всё в норме.".into(),
+                    reasoning_summary: Some("Опросил датчик влажности.".into()),
+                    choices_json: None,
+                    task_ref_json: None,
+                    interrupted: false,
+                    latency_json: Some(r#"{"total_ms":640.0}"#.into()),
+                    created_at_ms: now_ms - 49_000,
+                    consolidate_eligible: true,
+                },
+                Some(ThreadCounterBump {
+                    dialogue_turns_delta: 1,
+                    turns_since_compact_delta: 1,
+                    transcript_chars_delta: 47,
+                    last_user_turn_at_ms: Some(now_ms - 49_000),
+                    fallback_title: None,
+                }),
+            )
+            .await
+            .unwrap();
+        db.attach_turn_tool_calls_to_message(&thr.id, "turn-r1", asst_seq)
+            .await
+            .unwrap();
+
+        // Simulate crash mid-flight for a second tool call and a running background task.
+        db.upsert_tool_call_start(NewToolCallStart {
+            thread_id: thr.id.clone(),
+            turn_id: Some("turn-crash".into()),
+            message_seq: None,
+            call_id: Some("call-inflight".into()),
+            kind: Some("command".into()),
+            name: "bash".into(),
+            args_json: Some(r#"{"command":"sleep 30"}"#.into()),
+            status: "running".into(),
+            started_at_ms: now_ms - 5_000,
+        })
+        .await
+        .unwrap();
+        db.upsert_background_task(BackgroundTaskRow {
+            task_id: "worker_running_1".into(),
+            title: Some("Анализ логов".into()),
+            status: "running".into(),
+            summary: None,
+            progress: Some("Сканирую".into()),
+            error: None,
+            steps_json: None,
+            output_tail: Some("Bearer supersecret_tail_token".into()),
+            created_at_ms: now_ms - 10_000,
+            updated_at_ms: now_ms - 2_000,
+        })
+        .await
+        .unwrap();
+        db.upsert_background_task(BackgroundTaskRow {
+            task_id: "worker_done_1".into(),
+            title: Some("Сводка погоды".into()),
+            status: "completed".into(),
+            summary: Some("Ясно, +18".into()),
+            progress: Some("Готово".into()),
+            error: None,
+            steps_json: None,
+            output_tail: None,
+            created_at_ms: now_ms - 20_000,
+            updated_at_ms: now_ms - 15_000,
+        })
+        .await
+        .unwrap();
+
+        db.checkpoint_and_optimize().await.unwrap();
+        thr.id
+    };
+
+    // Session 2: reopen from disk, run startup recovery, hydrate StateStore, run Cyrillic FTS5.
+    let reopened = ConversationDb::open(&db_path).unwrap();
+    let recovery = reopened.recover_inflight_on_startup().await.unwrap();
+    assert_eq!(recovery.tool_calls_interrupted, 1);
+    assert_eq!(recovery.background_tasks_interrupted, 1);
+
+    let active = reopened
+        .get_active_thread()
+        .await
+        .unwrap()
+        .expect("active thread survives restart");
+    assert_eq!(active.id, thread_id);
+    assert_eq!(active.dialogue_turns, 1);
+    assert_eq!(active.title.as_deref(), Some("Датчики влажности"));
+
+    let recent = reopened
+        .get_recent_messages_for_thread(&active.id, 60)
+        .await
+        .unwrap();
+    assert_eq!(recent.len(), 2);
+    let tc = &recent[1].tool_calls[0];
+    assert_eq!(tc.name, "sensors_read");
+    assert_eq!(tc.duration_ms, Some(400));
+    let args = tc.args_json.as_deref().unwrap();
+    assert!(args.len() <= TOOL_ARGS_MAX_BYTES);
+    assert!(!args.contains("s3cr3tPass"));
+    assert!(!args.contains("ds-leak-99"));
+    let res = tc.result_preview.as_deref().unwrap();
+    assert!(res.len() <= TOOL_RESULT_HEAD_BYTES + TOOL_RESULT_TAIL_BYTES);
+    assert!(!res.contains("rt-leak-88"));
+    assert!(res.contains(HEAD_TAIL_TRUNCATED_SEP));
+    assert!(res.ends_with("TAIL: humidity=64%"));
+
+    let tasks = reopened.list_background_tasks(50).await.unwrap();
+    let recovered_task = tasks
+        .iter()
+        .find(|t| t.task_id == "worker_running_1")
+        .expect("running task survives restart");
+    assert_eq!(recovered_task.status, "interrupted");
+    assert!(
+        !recovered_task
+            .output_tail
+            .as_deref()
+            .unwrap_or("")
+            .contains("supersecret_tail_token"),
+        "background task output_tail must be redacted"
+    );
+
+    let store = StateStore::new(false);
+    store.hydrate_transcript_from_db(recent);
+    store.hydrate_tasks_from_db(tasks);
+    let snap = store.snapshot(None, None, false);
+    assert_eq!(snap["dialogue"]["transcript"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        snap["dialogue"]["transcript"][1]["thinking"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let hydrated_tasks = snap["opencode"]["tasks"].as_array().unwrap();
+    assert!(hydrated_tasks
+        .iter()
+        .any(|t| t["task_id"] == "worker_running_1" && t["status"] == "interrupted"));
+
+    // Cyrillic FTS5 search survives close + reopen.
+    let hits = reopened
+        .search_messages_fts("ВЛАЖНОСТИ теплице", 10)
+        .await
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].thread_id, thread_id);
+}
+
+#[tokio::test]
+async fn test_acceptance_incremental_idle_consolidation_qdrant_watermark_and_backoff() {
+    use axum::{
+        extract::State as AxumState,
+        http::StatusCode as AxumStatus,
+        routing::{get, post, put},
+        Json as AxumJson, Router as AxumRouter,
+    };
+    use engram_core::db::{ConversationDb, NewMessage, NewThread};
+    use engram_core::memory_consolidator::{MemoryConsolidator, MAX_CONSOLIDATION_ATTEMPTS};
+    use engram_core::qdrant_memory::QdrantMemoryStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone)]
+    struct MockQdrantState {
+        fail_writes: Arc<AtomicBool>,
+        upserted_ids: Arc<Mutex<Vec<String>>>,
+    }
+
+    let qstate = MockQdrantState {
+        fail_writes: Arc::new(AtomicBool::new(false)),
+        upserted_ids: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let qrouter = AxumRouter::new()
+        .route(
+            "/collections/{name}",
+            get(|AxumState(st): AxumState<MockQdrantState>| async move {
+                if st.fail_writes.load(Ordering::SeqCst) {
+                    (AxumStatus::SERVICE_UNAVAILABLE, AxumJson(json!({ "status": "error" })))
+                } else {
+                    (AxumStatus::OK, AxumJson(json!({ "result": { "status": "green" } })))
+                }
+            })
+            .put(|| async { (AxumStatus::OK, AxumJson(json!({ "result": true }))) }),
+        )
+        .route(
+            "/collections/{name}/points/scroll",
+            post(|| async {
+                (
+                    AxumStatus::OK,
+                    AxumJson(json!({ "result": { "points": [], "next_page_offset": null } })),
+                )
+            }),
+        )
+        .route(
+            "/collections/{name}/points/query",
+            post(|| async {
+                (
+                    AxumStatus::OK,
+                    AxumJson(json!({ "result": { "points": [] } })),
+                )
+            }),
+        )
+        .route(
+            "/collections/{name}/points",
+            put(
+                |AxumState(st): AxumState<MockQdrantState>, AxumJson(body): AxumJson<Value>| async move {
+                    if st.fail_writes.load(Ordering::SeqCst) {
+                        return (
+                            AxumStatus::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({ "status": "unavailable" })),
+                        );
+                    }
+                    if let Some(points) = body.get("points").and_then(|v| v.as_array()) {
+                        let mut guard = st.upserted_ids.lock().await;
+                        for pt in points {
+                            if let Some(id) = pt.pointer("/payload/id").and_then(|v| v.as_str()) {
+                                guard.push(id.to_string());
+                            }
+                        }
+                    }
+                    (AxumStatus::OK, AxumJson(json!({ "status": "ok" })))
+                },
+            ),
+        )
+        .with_state(qstate.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let qaddr = listener.local_addr().unwrap();
+    let qhandle = tokio::spawn(async move {
+        let _ = axum::serve(listener, qrouter).await;
+    });
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(dir.path().join("engram.db")).unwrap());
+    let mem_cfg = MemoryConfig {
+        obsidian_vault_path: dir.path().join("vault"),
+        semantic_cache_file: dir.path().join("cache.json"),
+        qdrant_url: format!("http://{qaddr}"),
+        qdrant_collection: "engram_test".into(),
+        qdrant_mock: false,
+        ..MemoryConfig::default()
+    };
+    let store = QdrantMemoryStore::new(mem_cfg, None);
+    store.initialize().await;
+
+    let mock = InMemoryMockOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        None,
+        Some(Arc::clone(&mock) as Arc<dyn OpenCodeBackend>),
+    );
+    opencode.start().await.unwrap();
+
+    let consolidator =
+        MemoryConsolidator::new(Arc::clone(&store), Arc::clone(&opencode), Arc::clone(&db), 8)
+            .await;
+
+    let thr = db.create_thread(NewThread::new(1_700_000_000_000)).await.unwrap();
+    let mk = |id: &str, role: &str, content: &str, ts: i64| NewMessage {
+        id: id.into(),
+        thread_id: thr.id.clone(),
+        turn_id: Some("turn-1".into()),
+        role: role.into(),
+        kind: Some("chat".into()),
+        channel: Some("voice_local".into()),
+        content: content.into(),
+        reasoning_summary: None,
+        choices_json: None,
+        task_ref_json: None,
+        interrupted: false,
+        latency_json: None,
+        created_at_ms: ts,
+        consolidate_eligible: true,
+    };
+
+    // Idle Pass 1 (Qdrant healthy): commits watermark and writes stable episode_id.
+    db.insert_message(mk("p1-u", "user", "Собираю домашний NAS на ZFS", 10_000), None)
+        .await
+        .unwrap();
+    db.insert_message(
+        mk("p1-a", "assistant", "Отличный выбор для надёжного хранения данных.", 10_500),
+        None,
+    )
+    .await
+    .unwrap();
+    mock.set_next_reply(
+        r#"{
+            "skip": false,
+            "episode": {"title": "Сборка домашнего NAS", "summary": "Владелец собирает домашний NAS на ZFS.", "importance": 0.8, "tags": ["nas"], "concepts": {"zfs": 0.95}},
+            "topics": [{"id": "topic:homelab", "title": "Домашний сервер", "summary": "Инфраструктура дома", "importance": 0.88, "tags": ["сервер"], "concepts": {"сервер": 0.9}}],
+            "facts": [],
+            "edges": [{"source": "episode", "target": "topic:homelab", "weight": 0.9, "relation": "обсуждалась тема"}]
+        }"#,
+    )
+    .await;
+    let pass1 = consolidator.flush_idle().await.unwrap();
+    let ep_id = pass1.episode_id.clone().expect("episode_id created");
+    assert_eq!(
+        db.count_pending_memory_messages(MAX_CONSOLIDATION_ATTEMPTS)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(qstate.upserted_ids.lock().await.contains(&ep_id));
+
+    // Idle Pass 2 (Qdrant unavailable -> 503): watermark MUST NOT advance, backoff armed.
+    db.insert_message(
+        mk("p2-u", "user", "Добавил два диска по 16 ТБ в зеркало", 20_000),
+        None,
+    )
+    .await
+    .unwrap();
+    db.insert_message(
+        mk("p2-a", "assistant", "Зеркало из двух дисков по 16 ТБ обеспечит отказоустойчивость.", 20_500),
+        None,
+    )
+    .await
+    .unwrap();
+    let pass2_reply = r#"{
+        "skip": false,
+        "episode": {"title": "Сборка домашнего NAS", "summary": "Владелец собирает NAS на ZFS с зеркалом 2x16 ТБ.", "importance": 0.85, "tags": ["nas", "zfs"], "concepts": {"зеркало": 0.9}},
+        "topics": [],
+        "facts": [],
+        "edges": []
+    }"#;
+    mock.set_next_reply(pass2_reply).await;
+    qstate.fail_writes.store(true, Ordering::SeqCst);
+
+    let failed = consolidator.flush_idle().await;
+    assert!(failed.is_err(), "Qdrant 503 must fail consolidation before watermark commit");
+    assert_eq!(
+        db.count_pending_memory_messages(MAX_CONSOLIDATION_ATTEMPTS)
+            .await
+            .unwrap(),
+        2,
+        "messages must stay unconsolidated when Qdrant sync fails"
+    );
+    let pending_after_fail = db
+        .fetch_unconsolidated_messages(&thr.id, MAX_CONSOLIDATION_ATTEMPTS, 10)
+        .await
+        .unwrap();
+    assert_eq!(pending_after_fail.len(), 2);
+    assert_eq!(pending_after_fail[0].consolidation_attempts, 1);
+    assert!(pending_after_fail[0].consolidated_at_ms.is_none());
+    assert!(consolidator.next_backoff_delay().await.is_some());
+
+    // Immediate flush_idle respects per-thread backoff and does not invoke LLM again.
+    let prompts_before_backoff = mock.recorded_prompts().await.len();
+    let _ = consolidator.flush_idle().await.unwrap();
+    assert_eq!(mock.recorded_prompts().await.len(), prompts_before_backoff);
+
+    // Recovery: Qdrant comes back up; retry updates the SAME episode_id carrying rolling_summary and commits watermark.
+    qstate.fail_writes.store(false, Ordering::SeqCst);
+    mock.set_next_reply(pass2_reply).await;
+    let recovered = consolidator.flush_now().await.unwrap();
+    assert_eq!(recovered.episode_id.as_deref(), Some(ep_id.as_str()));
+    assert_eq!(
+        db.count_pending_memory_messages(MAX_CONSOLIDATION_ATTEMPTS)
+            .await
+            .unwrap(),
+        0
+    );
+    let thr_after = db.get_thread(&thr.id).await.unwrap().unwrap();
+    assert_eq!(
+        thr_after.rolling_summary.as_deref(),
+        Some("Владелец собирает NAS на ZFS с зеркалом 2x16 ТБ.")
+    );
+    // Retrying after Qdrant 503 must NOT append the same delta transcript twice into episode.body.
+    let ep_node = store.get_node(&ep_id).await.expect("episode node exists");
+    assert_eq!(
+        ep_node
+            .body
+            .matches("Добавил два диска по 16 ТБ в зеркало")
+            .count(),
+        1,
+        "episode.body must remain idempotent on retry after Qdrant 503: {}",
+        ep_node.body
+    );
+    let prompts = mock.recorded_prompts().await;
+    assert!(
+        prompts
+            .last()
+            .unwrap()
+            .text
+            .contains("Владелец собирает домашний NAS на ZFS."),
+        "second pass must carry rolling_summary from pass 1"
+    );
+
+    opencode.stop().await;
+    qhandle.abort();
+}
+
+#[tokio::test]
+async fn test_acceptance_idle_coordinator_soft_rotation_handoff_delete_and_non_dialogue_tts() {
+    use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
+    use engram_core::db::ConversationDb;
+    use engram_core::dialogue::fsm::ResponseAudioTarget;
+    use engram_core::dialogue::policy::DialogueMode;
+    use engram_core::opencode::realtime_ws::RealtimeEvent;
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(dir.path().join("engram.db")).unwrap());
+    let store = StateStore::new(false);
+    let backend = MockMemoryOpenCodeBackend::new(false);
+    let oc_cfg = OpenCodeConfig {
+        voice_thread_rotate_idle_sec: 1.0,
+        voice_thread_rotate_soft_turns: 2,
+        voice_thread_rotate_soft_tokens: 0,
+        voice_thread_maintenance_idle_sec: 0.05,
+        ..OpenCodeConfig::default()
+    };
+    let opencode = OpenCodeClient::new(
+        oc_cfg,
+        Some(store.clone()),
+        Some(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>),
+    );
+    opencode.start().await.unwrap();
+
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        Arc::new(MockMlClient::from_voice_config(&VoiceConfig::default())),
+        Arc::clone(&opencode),
+        Arc::new(NoopStation),
+        Arc::new(NoopPublisher),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+    fsm.configure_voice(VoiceConfig {
+        pipeline_mode: VoicePipelineMode::Realtime,
+        realtime_idle_timeout_sec: 60.0,
+        ..VoiceConfig::default()
+    })
+    .await;
+    fsm.set_dialogue_settings(DialogueRuntimeSettings {
+        mode: DialogueMode::Off,
+        ..DialogueRuntimeSettings::default()
+    })
+    .await;
+
+    let initial_oc_sid = fsm.ensure_voice_thread().await.unwrap();
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    fsm.attach_realtime_event_stream_for_test(ev_rx).await;
+    ev_tx.send(RealtimeEvent::Connected).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Turn 1: OpenCode silent text turn.
+    fsm.handle_text_message("Сколько планет в Солнечной системе?", false)
+        .await
+        .unwrap();
+    backend.emit_event(
+        "message.part.updated",
+        json!({
+            "type": "message.part.updated",
+            "properties": {
+                "sessionID": initial_oc_sid,
+                "part": {
+                    "id": "part-1",
+                    "sessionID": initial_oc_sid,
+                    "messageID": "turn-1",
+                    "type": "text",
+                    "text": "В Солнечной системе восемь планет."
+                }
+            }
+        }),
+    );
+    backend.emit_event(
+        "session.idle",
+        json!({
+            "type": "session.idle",
+            "properties": { "sessionID": initial_oc_sid }
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Turn 2: pure Realtime turn -> reaches S_soft (2 turns).
+    fsm.begin_realtime_turn_for_test(&[0u8; 640]).await;
+    ev_tx
+        .send(RealtimeEvent::UserTranscriptDone(
+            "А какая из них самая большая?".to_string(),
+        ))
+        .unwrap();
+    ev_tx
+        .send(RealtimeEvent::AssistantTurnDone(
+            "Самая большая планета — Юпитер.".to_string(),
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let before_tts = fsm.active_thread_row().await.expect("active thread");
+    assert_eq!(before_tts.dialogue_turns, 2);
+    let last_user_ts = before_tts
+        .last_user_turn_at_ms
+        .expect("last_user_turn_at_ms must be set");
+
+    // Background one-shot TTS notification must NOT reset last_user_turn_at_ms.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    fsm.record_non_dialogue_message(
+        "assistant",
+        "system_notice",
+        "notification",
+        "Таймер завершён.",
+        None,
+    )
+    .await;
+    let _ = fsm
+        .speak_one_shot_for_target("Таймер завершён.", false, ResponseAudioTarget::Station)
+        .await;
+    let after_tts = fsm.active_thread_row().await.unwrap();
+    assert_eq!(after_tts.dialogue_turns, 2);
+    assert_eq!(
+        after_tts.last_user_turn_at_ms,
+        Some(last_user_ts),
+        "one-shot TTS notification must not reset last_user_turn_at_ms"
+    );
+
+    // Unified Idle coordinator must rotate automatically after T_rotate_idle (1s) + S_soft (2 turns).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let rotated_row = loop {
+        if let Some(cur) = fsm.active_thread_row().await {
+            if cur.id != before_tts.id {
+                break cur;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for unified Idle coordinator soft rotation"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    let closed_old = db.get_thread(&before_tts.id).await.unwrap().unwrap();
+    assert_eq!(closed_old.status, "closed");
+    let handoff = rotated_row
+        .handoff_json
+        .as_deref()
+        .expect("rotated thread must carry PreviousSessionHandoff");
+    assert!(handoff.contains("Юпитер"));
+    assert!(ev_tx.is_closed(), "soft rotation must tear down Realtime WS");
+
+    // Async session/delete must be issued for the superseded OpenCode session (Bug T4).
+    let del_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let deleted = backend
+            .sent_requests
+            .lock()
+            .await
+            .iter()
+            .any(|(m, p)| m == "session/delete" && p["sessionID"] == initial_oc_sid);
+        if deleted {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < del_deadline,
+            "expected async session/delete for rotated OpenCode session"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_acceptance_http_threads_fts_special_chars_and_reset_validation() {
+    use engram_core::db::{ConversationDb, NewMessage, NewThread};
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(dir.path().join("engram.db")).unwrap());
+    let thr = db
+        .create_thread(NewThread::new(chrono::Utc::now().timestamp_millis()))
+        .await
+        .unwrap();
+    db.insert_message(
+        NewMessage {
+            id: "http-fts-1".into(),
+            thread_id: thr.id.clone(),
+            turn_id: Some("t-1".into()),
+            role: "user".into(),
+            kind: Some("chat".into()),
+            channel: Some("web_chat".into()),
+            content: "Настрой маршрут foo:bar и проверь порт 8099".into(),
+            reasoning_summary: None,
+            choices_json: None,
+            task_ref_json: None,
+            interrupted: false,
+            latency_json: None,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+            consolidate_eligible: true,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.server.host = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.admin_host = "127.0.0.1".into();
+    cfg.server.admin_port = 0;
+    cfg.server.admin_token = engram_core::config::SecretString::secret("acc-tok");
+    cfg.opencode.mock_mode = true;
+
+    let store = StateStore::new(false);
+    let server = EngramHttpServer::new(cfg.clone(), store.clone());
+    let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(store.clone()), None);
+    opencode.start().await.unwrap();
+    let fsm = DialogueFsm::new(
+        cfg.dialogue.clone(),
+        store.clone(),
+        Arc::new(MockMlClient::from_voice_config(&cfg.voice)),
+        Arc::clone(&opencode),
+        Arc::new(NoopStation),
+        server.clips(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+    server.set_dialogue_fsm(Arc::clone(&fsm)).await;
+    server.start().await.unwrap();
+
+    let base = format!("http://127.0.0.1:{}", server.admin_bound_port());
+    let client = reqwest::Client::new();
+
+    // Unauthenticated reset rejected.
+    let unauth = client
+        .post(format!("{base}/api/dialogue/reset"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Invalid JSON rejected with 400.
+    let bad_json = client
+        .post(format!("{base}/api/dialogue/reset"))
+        .bearer_auth("acc-tok")
+        .body("{not-json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), 400);
+
+    // Special FTS5 operators/punctuation never return 500.
+    for tricky in [
+        r#"--- ::: """ *** ()"#,
+        r#"маршрут -порт: "NOT" OR (NEAR/3)*"#,
+        r#"foo:bar"#,
+    ] {
+        let resp = client
+            .get(format!("{base}/api/threads/search"))
+            .bearer_auth("acc-tok")
+            .query(&[("q", tricky)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            200,
+            "FTS5 HTTP search must not error on {tricky:?}"
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], true);
+    }
+
+    // Demo mode query rejects POST /api/dialogue/reset with 409 Conflict (demo_mode).
+    let demo_blocked = client
+        .post(format!("{base}/api/dialogue/reset?demo=degraded"))
+        .bearer_auth("acc-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(demo_blocked.status(), 409);
+    let demo_body: Value = demo_blocked.json().await.unwrap();
+    assert_eq!(demo_body["error"], "demo_mode");
+
+    // Empty body on POST /api/dialogue/reset defaults clear_handoff=true.
+    let reset_ok = client
+        .post(format!("{base}/api/dialogue/reset"))
+        .bearer_auth("acc-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_ok.status(), 200);
+    let reset_body: Value = reset_ok.json().await.unwrap();
+    assert_eq!(reset_body["ok"], true);
+    let new_tid = reset_body["thread_id"].as_str().unwrap();
+    assert_ne!(new_tid, thr.id);
+    let fresh = db.get_thread(new_tid).await.unwrap().unwrap();
+    assert!(fresh.handoff_json.is_none());
+
+    server.stop().await;
     opencode.stop().await;
 }

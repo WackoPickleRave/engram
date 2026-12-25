@@ -235,10 +235,15 @@ pub fn redact_secrets(input: &str) -> String {
             ),
             (
                 Regex::new(
-                    r#"(?i)\b(ENGRAM_ADMIN_TOKEN|MUSIC_ASSISTANT_TOKEN|CODEX_WS_BEARER_TOKEN|LISTENBRAINZ_TOKEN|LASTFM_API_KEY|OPENAI_API_KEY|DASHSCOPE_API_KEY|OPENCODE_API_KEY|OPENCODE_PASSWORD|OPENCODE_SERVER_PASSWORD|OPENCODE_PROVIDER_API_KEY|api_key|admin_token|access_token|password)\s*([=:])\s*["']?([^\s"',}\]]{4,})"#,
+                    r#"(?i)\b([A-Za-z0-9_]+_(?:API_KEY|TOKEN|SECRET|PASSWORD)|ENGRAM_ADMIN_TOKEN|MUSIC_ASSISTANT_TOKEN|CODEX_WS_BEARER_TOKEN|LISTENBRAINZ_TOKEN|LASTFM_API_KEY|OPENAI_API_KEY|DASHSCOPE_API_KEY|OPENCODE_API_KEY|OPENCODE_PASSWORD|OPENCODE_SERVER_PASSWORD|OPENCODE_PROVIDER_API_KEY|BARK_DEVICE_KEY|STATION_ESPHOME_NOISE_PSK|REALTIME_API_KEY|QDRANT_API_KEY|T3_BRIDGE_TOKEN|api_key|admin_token|access_token|password)(["']?\s*[=:]\s*["']?)([^\s"',}\]]{4,})"#,
                 )
                 .expect("valid kv secret regex"),
                 "$1$2[REDACTED]",
+            ),
+            (
+                Regex::new(r"(?i)\b(https?://)([^\s/@:]+):([^\s/@]+)@")
+                    .expect("valid url credentials regex"),
+                "$1[REDACTED]:[REDACTED]@",
             ),
         ]
     });
@@ -364,50 +369,53 @@ pub fn append_history_entry_sync(vault_path: &Path, entry: &HistoryTurnEntry) ->
 /// into `ENGRAM/History/YYYY-MM-DD.md` on a dedicated background task.
 #[derive(Clone)]
 pub struct HistoryArchiver {
-    tx: mpsc::UnboundedSender<HistoryTurnEntry>,
-    consolidator: Option<std::sync::Arc<crate::memory_consolidator::MemoryConsolidator>>,
+    tx: Option<mpsc::UnboundedSender<HistoryTurnEntry>>,
 }
 
 impl HistoryArchiver {
     pub fn new(vault_path: PathBuf) -> Self {
-        Self::with_consolidator(vault_path, None)
-    }
-
-    pub fn with_consolidator(
-        vault_path: PathBuf,
-        consolidator: Option<std::sync::Arc<crate::memory_consolidator::MemoryConsolidator>>,
-    ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<HistoryTurnEntry>();
         tokio::spawn(async move {
             while let Some(entry) = rx.recv().await {
                 let vp = vault_path.clone();
-                let res = tokio::task::spawn_blocking(move || append_history_entry_sync(&vp, &entry)).await;
+                let res =
+                    tokio::task::spawn_blocking(move || append_history_entry_sync(&vp, &entry))
+                        .await;
                 match res {
                     Ok(Ok(_)) => {}
-                    Ok(Err(err)) => warn!("Failed to archive dialogue turn to Obsidian history: {err}"),
+                    Ok(Err(err)) => {
+                        warn!("Failed to archive dialogue turn to Obsidian history: {err}")
+                    }
                     Err(err) => warn!("History archiver task panicked: {err}"),
                 }
             }
         });
-        Self { tx, consolidator }
+        Self { tx: Some(tx) }
+    }
+
+    pub fn for_config(cfg: &crate::config::MemoryConfig) -> Self {
+        if cfg.obsidian_history_enabled {
+            Self::new(cfg.obsidian_vault_path.clone())
+        } else {
+            Self::noop()
+        }
     }
 
     pub fn noop() -> Self {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        Self {
-            tx,
-            consolidator: None,
-        }
+        Self { tx: None }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.tx.is_some()
     }
 
     pub fn record_turn(&self, entry: HistoryTurnEntry) {
         if entry.user_text.trim().is_empty() && entry.assistant_text.trim().is_empty() {
             return;
         }
-        if let Some(consolidator) = &self.consolidator {
-            consolidator.enqueue_turn(entry.clone());
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(entry);
         }
-        let _ = self.tx.send(entry);
     }
 }
 
@@ -1123,6 +1131,70 @@ pub fn truncate_utf8_safe(input: &str, max_bytes: usize) -> String {
     out
 }
 
+pub const TOOL_ARGS_MAX_BYTES: usize = 8 * 1024;
+pub const TOOL_RESULT_HEAD_BYTES: usize = 12 * 1024;
+pub const TOOL_RESULT_TAIL_BYTES: usize = 4 * 1024;
+pub const HEAD_TAIL_TRUNCATED_SEP: &str = "\n…[truncated]…\n";
+
+/// UTF-8-safe byte cap for persisted tool arguments/errors (`output.len() <= max_bytes`).
+pub fn truncate_utf8_cap(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    const SUFFIX: &str = "…[truncated]";
+    if max_bytes <= SUFFIX.len() {
+        let mut end = max_bytes.min(input.len());
+        while end > 0 && !input.is_char_boundary(end) {
+            end -= 1;
+        }
+        return input[..end].to_string();
+    }
+    let mut end = (max_bytes - SUFFIX.len()).min(input.len());
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + SUFFIX.len());
+    out.push_str(&input[..end]);
+    out.push_str(SUFFIX);
+    out
+}
+
+/// UTF-8-safe head+tail truncation preserving prefix and trailing context (e.g., exit codes).
+/// Guarantees `output.len() <= head_bytes + tail_bytes`.
+pub fn truncate_head_tail_utf8(input: &str, head_bytes: usize, tail_bytes: usize) -> String {
+    let max_total = head_bytes.saturating_add(tail_bytes);
+    if input.len() <= max_total {
+        return input.to_string();
+    }
+    if max_total <= HEAD_TAIL_TRUNCATED_SEP.len() {
+        let mut end = max_total.min(input.len());
+        while end > 0 && !input.is_char_boundary(end) {
+            end -= 1;
+        }
+        return input[..end].to_string();
+    }
+    let usable = max_total - HEAD_TAIL_TRUNCATED_SEP.len();
+    let eff_tail = tail_bytes.min(usable);
+    let eff_head = usable - eff_tail;
+
+    let mut head_end = eff_head.min(input.len());
+    while head_end > 0 && !input.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = input.len().saturating_sub(eff_tail).max(head_end);
+    while tail_start < input.len() && !input.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+
+    let mut out = String::with_capacity(
+        head_end + HEAD_TAIL_TRUNCATED_SEP.len() + (input.len() - tail_start),
+    );
+    out.push_str(&input[..head_end]);
+    out.push_str(HEAD_TAIL_TRUNCATED_SEP);
+    out.push_str(&input[tail_start..]);
+    out
+}
+
 /// Reads a single markdown note from `vault_path` with strict path traversal & symlink-escape protection.
 pub fn read_vault_note(vault_path: &Path, rel_path: &str) -> Result<MemoryNoteResponse, NoteReadError> {
     let clean_rel = validate_vault_rel_path(rel_path)?;
@@ -1204,10 +1276,64 @@ mod tests {
     fn redact_secrets_masks_dashscope_and_opencode_keys() {
         let sample = "DASHSCOPE_API_KEY=ds-secret123 OPENCODE_API_KEY=oc-secret456 \
             OPENCODE_PASSWORD=pw7890 OPENCODE_SERVER_PASSWORD=spw9999 \
-            OPENCODE_PROVIDER_API_KEY=provkey1234";
+            OPENCODE_PROVIDER_API_KEY=provkey1234 BARK_DEVICE_KEY=bark9876 \
+            STATION_ESPHOME_NOISE_PSK=pskBase64== REALTIME_API_KEY=rt-key555 \
+            QDRANT_API_KEY=qdrant-secret-99 T3_BRIDGE_TOKEN=t3-bridge-77 \
+            CUSTOM_SERVICE_API_KEY=cust-key-11 WEBHOOK_SECRET=hook-sec-22 \
+            max_tokens=100 \
+            https://alice:hunter2@proxy.local:8443/api http://bot:s3cr3t@10.0.0.5/hook \
+            https://safe.example:8080/path/user@domain";
         let redacted = redact_secrets(sample);
-        for leaked in ["ds-secret123", "oc-secret456", "pw7890", "spw9999", "provkey1234"] {
+        for leaked in [
+            "ds-secret123",
+            "oc-secret456",
+            "pw7890",
+            "spw9999",
+            "provkey1234",
+            "bark9876",
+            "pskBase64==",
+            "rt-key555",
+            "qdrant-secret-99",
+            "t3-bridge-77",
+            "cust-key-11",
+            "hook-sec-22",
+            "alice",
+            "hunter2",
+            "bot",
+            "s3cr3t",
+        ] {
             assert!(!redacted.contains(leaked), "secret leaked in {redacted}");
         }
+        assert!(
+            redacted.contains("max_tokens=100"),
+            "non-secret max_tokens should remain intact: {redacted}"
+        );
+        assert!(
+            redacted.contains("https://[REDACTED]:[REDACTED]@proxy.local:8443/api"),
+            "got: {redacted}"
+        );
+        assert!(
+            redacted.contains("https://safe.example:8080/path/user@domain"),
+            "non-credential URL should remain intact: {redacted}"
+        );
+    }
+
+    #[test]
+    fn truncate_head_tail_and_cap_preserve_utf8_and_bounds() {
+        let short = "Привет, мир!";
+        assert_eq!(truncate_head_tail_utf8(short, 12 * 1024, 4 * 1024), short);
+        assert_eq!(truncate_utf8_cap(short, 8 * 1024), short);
+
+        let cyrillic = format!("НАЧАЛО-{}КОНЕЦ: exit=1", "Ж".repeat(20_000));
+        let clipped = truncate_head_tail_utf8(&cyrillic, TOOL_RESULT_HEAD_BYTES, TOOL_RESULT_TAIL_BYTES);
+        assert!(clipped.len() <= TOOL_RESULT_HEAD_BYTES + TOOL_RESULT_TAIL_BYTES);
+        assert!(clipped.starts_with("НАЧАЛО-"));
+        assert!(clipped.contains(HEAD_TAIL_TRUNCATED_SEP));
+        assert!(clipped.ends_with("КОНЕЦ: exit=1"));
+
+        let args = format!("{{\"q\":\"{}\"}}", "я".repeat(10_000));
+        let capped = truncate_utf8_cap(&args, TOOL_ARGS_MAX_BYTES);
+        assert!(capped.len() <= TOOL_ARGS_MAX_BYTES);
+        assert!(capped.ends_with("…[truncated]"));
     }
 }

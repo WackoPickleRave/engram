@@ -360,6 +360,14 @@ pub struct OpenCodeVoiceThreadYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotate_max_age_hours: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotate_idle_sec: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotate_soft_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rotate_soft_turns: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_idle_hours: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub maintenance_idle_sec: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
@@ -494,6 +502,12 @@ pub struct MemoryYaml {
     pub xdg_cache_home: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic_cache_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_retention_days: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obsidian_history_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub consolidate_idle_sec: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -810,6 +824,26 @@ impl YamlConfig {
                 );
                 put_display(
                     &mut map,
+                    "OPENCODE_VOICE_THREAD_ROTATE_IDLE_SEC",
+                    &vt.rotate_idle_sec,
+                );
+                put_display(
+                    &mut map,
+                    "OPENCODE_VOICE_THREAD_ROTATE_SOFT_TOKENS",
+                    &vt.rotate_soft_tokens,
+                );
+                put_display(
+                    &mut map,
+                    "OPENCODE_VOICE_THREAD_ROTATE_SOFT_TURNS",
+                    &vt.rotate_soft_turns,
+                );
+                put_display(
+                    &mut map,
+                    "OPENCODE_VOICE_THREAD_STALE_IDLE_HOURS",
+                    &vt.stale_idle_hours,
+                );
+                put_display(
+                    &mut map,
                     "OPENCODE_VOICE_THREAD_MAINTENANCE_IDLE_SEC",
                     &vt.maintenance_idle_sec,
                 );
@@ -882,6 +916,17 @@ impl YamlConfig {
             put_str(&mut map, "HF_HOME", &mem.hf_home);
             put_str(&mut map, "XDG_CACHE_HOME", &mem.xdg_cache_home);
             put_str(&mut map, "MEMORY_SEMANTIC_CACHE_FILE", &mem.semantic_cache_file);
+            put_str(&mut map, "ENGRAM_DB_PATH", &mem.db_path);
+            put_display(
+                &mut map,
+                "MEMORY_HISTORY_RETENTION_DAYS",
+                &mem.history_retention_days,
+            );
+            put_bool(
+                &mut map,
+                "MEMORY_OBSIDIAN_HISTORY_ENABLED",
+                &mem.obsidian_history_enabled,
+            );
             put_display(&mut map, "MEMORY_CONSOLIDATE_IDLE_SEC", &mem.consolidate_idle_sec);
             put_display(&mut map, "MEMORY_CONSOLIDATE_MAX_TURNS", &mem.consolidate_max_turns);
             if let Some(q) = &mem.qdrant {
@@ -1437,6 +1482,58 @@ mod tests {
         assert_eq!(
             env_map.get("OPENCODE_WORKING_MODEL").map(String::as_str),
             Some("qwen3.8-omni-flash")
+        );
+        assert_eq!(
+            env_map.get("OPENCODE_VOICE_THREAD_COMPACT_TOKENS").map(String::as_str),
+            Some("160000")
+        );
+        assert_eq!(
+            env_map.get("OPENCODE_VOICE_THREAD_COMPACT_TURNS").map(String::as_str),
+            Some("40")
+        );
+        assert_eq!(
+            env_map.get("OPENCODE_VOICE_THREAD_ROTATE_MAX_TOKENS").map(String::as_str),
+            Some("320000")
+        );
+        assert_eq!(
+            env_map.get("OPENCODE_VOICE_THREAD_ROTATE_MAX_TURNS").map(String::as_str),
+            Some("100")
+        );
+        assert_eq!(
+            env_map.get("OPENCODE_VOICE_THREAD_ROTATE_IDLE_SEC").map(String::as_str),
+            Some("600")
+        );
+        assert_eq!(
+            env_map.get("OPENCODE_VOICE_THREAD_ROTATE_SOFT_TOKENS").map(String::as_str),
+            Some("60000")
+        );
+        assert_eq!(
+            env_map.get("OPENCODE_VOICE_THREAD_ROTATE_SOFT_TURNS").map(String::as_str),
+            Some("12")
+        );
+        assert_eq!(
+            env_map.get("OPENCODE_VOICE_THREAD_STALE_IDLE_HOURS").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            env_map.get("ENGRAM_DB_PATH").map(String::as_str),
+            Some("/var/lib/engram/data/engram.db")
+        );
+        assert_eq!(
+            env_map.get("MEMORY_HISTORY_RETENTION_DAYS").map(String::as_str),
+            Some("365")
+        );
+        assert_eq!(
+            env_map.get("MEMORY_OBSIDIAN_HISTORY_ENABLED").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env_map.get("MEMORY_CONSOLIDATE_IDLE_SEC").map(String::as_str),
+            Some("60")
+        );
+        assert_eq!(
+            env_map.get("MEMORY_CONSOLIDATE_MAX_TURNS").map(String::as_str),
+            Some("12")
         );
         // Empty URLs in example YAML must not shadow topology defaults
         assert!(!env_map.contains_key("BARK_SERVER_URL"));
