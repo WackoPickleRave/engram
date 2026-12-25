@@ -82,7 +82,7 @@ pub fn tools_spec() -> Value {
         },
         {
             "name": "browser_credentials_fill",
-            "description": "Fill a saved credential in the shared browser: focus the field first via playwright-cli click; field=password also submits the form (Enter) and clears the field afterwards.",
+            "description": "Fill a saved credential in the shared browser: focus the field first via agent-browser focus @eN (or agent-browser click @eN); field=password also submits the form (Enter) and clears the field afterwards.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

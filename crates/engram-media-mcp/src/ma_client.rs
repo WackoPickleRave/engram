@@ -395,10 +395,10 @@ impl MediaServiceClient {
             return Ok(json!({
                 "ok": false,
                 "mode": "browser",
-                "action_required": "use_browser_playwright",
+                "action_required": "use_agent_browser",
                 "preferred_service": settings.browser_music_service,
                 "preferred_service_url": settings.service_url,
-                "error": "Media playback mode is set to 'browser'. Open the preferred music service in the shared browser via playwright-cli and call media_play_browser_audio(action='start').",
+                "error": "Media playback mode is set to 'browser'. Open the preferred music service in the shared browser via agent-browser and call media_play_browser_audio(action='start').",
             }));
         }
 
@@ -1792,14 +1792,14 @@ mod tests {
             g.ma_played_urls.clear();
         }
 
-        // search_and_play returns structured use_browser_playwright instruction
+        // search_and_play returns structured use_agent_browser instruction
         let res = client
             .search_and_play("lofi", "track", "auto")
             .await
             .unwrap();
         assert_eq!(res["ok"], false);
         assert_eq!(res["mode"], "browser");
-        assert_eq!(res["action_required"], "use_browser_playwright");
+        assert_eq!(res["action_required"], "use_agent_browser");
         assert_eq!(res["preferred_service"], "youtube_music");
         assert_eq!(res["preferred_service_url"], "https://music.youtube.com");
         assert!(st.lock().unwrap().ma_commands.is_empty());

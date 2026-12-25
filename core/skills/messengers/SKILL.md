@@ -7,7 +7,7 @@ description: Чтение личных и рабочих мессенджеро�
 
 Навык описывает, где брать список веб-версий мессенджеров и какие ограничения обязательно соблюдать при работе с ними.
 
-Работа ведётся **только в общем видимом браузере ENGRAM** через `playwright-cli` с соблюдением [browser-workflow](../browser-workflow/SKILL.md) и [playwright-cli](../playwright-cli/SKILL.md).
+Работа ведётся **только в общем видимом браузере ENGRAM** через `agent-browser` с соблюдением [browser-workflow](../browser-workflow/SKILL.md) и [agent-browser](../agent-browser/SKILL.md).
 
 ## 1. Список мессенджеров из админки
 

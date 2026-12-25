@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -185,9 +187,45 @@ pub struct OpenCodeReloadResponse {
     pub error: Option<String>,
 }
 
+/// Manifest recording SHA-256 digests of the last bundled skill files written to `skills_dir`.
+const BUNDLED_HASHES_FILE: &str = ".bundled-hashes.json";
+
+/// Pre-migration SHA-256 digests of bundled skill files (before `playwright-cli` -> `agent-browser`)
+/// so existing unmodified `./data/skills` volumes auto-upgrade even without a prior manifest.
+const LEGACY_PRE_MIGRATION_SKILL_HASHES: &[(&str, &str)] = &[
+    (
+        "MAIN.md",
+        "480012a6583760ab8afe83dcd383b25975aeaddf514c9acbde0b7a75e8e4bda6",
+    ),
+    (
+        "browser-cast/SKILL.md",
+        "903ae2c140369acd4c4105792becdd98224aa0202e6ad218bdf6a7a362fd4d75",
+    ),
+    (
+        "browser-workflow/SKILL.md",
+        "e94a6d67797190c6cdeee58a07817158f8fa2b60a4048a075b96859fad8bc2d6",
+    ),
+    (
+        "messengers/SKILL.md",
+        "4e3ec1d60e662ab28fd7734fe73188ad31a6b2d6272e45a11faad338c010cb0d",
+    ),
+    (
+        "music-discovery/SKILL.md",
+        "ecd3ec77d7d3d149af6bb20b44410ec2d9fe2f24c257baaf27c33015f96efc95",
+    ),
+];
+
+/// Retired bundled skills removed only if unmodified on disk.
+const REMOVED_BUNDLED_SKILL_HASHES: &[(&str, &str)] = &[(
+    "playwright-cli/SKILL.md",
+    "c8b6774c19bcc267daaa4f2201bf4811732692409be98f0a3fe115664bcc8360",
+)];
+
 #[derive(Debug, Default, Clone)]
 pub struct SeedReport {
     pub seeded_files: Vec<String>,
+    pub upgraded_files: Vec<String>,
+    pub removed_legacy_files: Vec<String>,
     pub skipped_existing: usize,
 }
 
@@ -701,24 +739,279 @@ pub fn parse_main_links(content: &str, skills_dir: &Path) -> Vec<SkillLink> {
     links
 }
 
-/// Seed-only initialization of `target_dir` from the first existing source in `seed_sources`.
-/// Copies bundled files only when `!dst.exists()` — never overwrites existing user modifications.
-/// Also ensures `MAIN.md` exists using `DEFAULT_MAIN_SKILL_MD` if not already present.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn normalize_rel_key(rel: &Path) -> String {
+    rel.components()
+        .filter_map(|c| match c {
+            Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn is_unmodified_bundled(
+    rel_key: &str,
+    disk_hash: &str,
+    prev_hashes: &BTreeMap<String, String>,
+    legacy_hashes: &[(&str, &str)],
+) -> bool {
+    if prev_hashes.get(rel_key).is_some_and(|h| h == disk_hash) {
+        return true;
+    }
+    legacy_hashes
+        .iter()
+        .any(|(path, hash)| *path == rel_key && *hash == disk_hash)
+}
+
+fn cleanup_empty_parent_dirs(root: &Path, start_dir: Option<&Path>) {
+    let mut cur = start_dir.map(Path::to_path_buf);
+    while let Some(dir) = cur {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        let is_empty = fs::read_dir(&dir)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            let _ = fs::remove_dir(&dir);
+            cur = dir.parent().map(Path::to_path_buf);
+        } else {
+            break;
+        }
+    }
+}
+
+fn load_bundled_hashes(target_dir: &Path) -> BTreeMap<String, String> {
+    let manifest_path = target_dir.join(BUNDLED_HASHES_FILE);
+    let raw = match fs::read_to_string(&manifest_path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(err) => {
+            warn!(
+                "Failed to read {}: {err}; treating bundled hashes as empty",
+                manifest_path.display()
+            );
+            return BTreeMap::new();
+        }
+    };
+    match serde_json::from_str::<BTreeMap<String, String>>(&raw) {
+        Ok(map) => map,
+        Err(err) => {
+            warn!(
+                "Invalid {}: {err}; treating bundled hashes as empty",
+                manifest_path.display()
+            );
+            BTreeMap::new()
+        }
+    }
+}
+
+/// Seeds `target_dir` from the first existing source in `seed_sources` and auto-upgrades
+/// unmodified bundled files tracked via `.bundled-hashes.json` (plus pre-migration hashes).
+/// User-customized files (hash mismatch) are always preserved untouched.
+/// Unmodified retired bundled files (e.g. legacy `playwright-cli/SKILL.md`) are removed.
 pub fn seed_skills_dir(seed_sources: &[&Path], target_dir: &Path) -> anyhow::Result<SeedReport> {
+    seed_skills_dir_with_legacy(
+        seed_sources,
+        target_dir,
+        LEGACY_PRE_MIGRATION_SKILL_HASHES,
+        REMOVED_BUNDLED_SKILL_HASHES,
+    )
+}
+
+fn seed_skills_dir_with_legacy(
+    seed_sources: &[&Path],
+    target_dir: &Path,
+    legacy_hashes: &[(&str, &str)],
+    removed_hashes: &[(&str, &str)],
+) -> anyhow::Result<SeedReport> {
     fs::create_dir_all(target_dir)?;
     let mut report = SeedReport::default();
+    let prev_hashes = load_bundled_hashes(target_dir);
+    let mut next_hashes = BTreeMap::new();
+    let mut bundled_keys = HashSet::new();
 
-    if let Some(src_root) = seed_sources.iter().copied().find(|p| p.is_dir()) {
-        seed_dir_recursive(src_root, src_root, target_dir, &mut report)?;
+    let src_root = seed_sources.iter().copied().find(|p| p.is_dir());
+    if let Some(src_root) = src_root {
+        seed_bundled_dir_recursive(
+            src_root,
+            src_root,
+            target_dir,
+            &prev_hashes,
+            legacy_hashes,
+            &mut next_hashes,
+            &mut bundled_keys,
+            &mut report,
+        )?;
     }
 
-    let main_dst = target_dir.join("MAIN.md");
-    if !main_dst.exists() {
-        atomic_write_file(&main_dst, DEFAULT_MAIN_SKILL_MD.as_bytes())?;
-        report.seeded_files.push("MAIN.md".to_string());
+    if !bundled_keys.contains("MAIN.md") {
+        let main_bytes = DEFAULT_MAIN_SKILL_MD.as_bytes();
+        let main_hash = sha256_hex(main_bytes);
+        next_hashes.insert("MAIN.md".to_string(), main_hash.clone());
+        bundled_keys.insert("MAIN.md".to_string());
+        let main_dst = target_dir.join("MAIN.md");
+        match fs::symlink_metadata(&main_dst) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                atomic_write_file(&main_dst, main_bytes)?;
+                report.seeded_files.push("MAIN.md".to_string());
+            }
+            Ok(meta) if meta.is_file() => {
+                let dst_hash = sha256_hex(&fs::read(&main_dst)?);
+                if dst_hash != main_hash
+                    && is_unmodified_bundled("MAIN.md", &dst_hash, &prev_hashes, legacy_hashes)
+                {
+                    atomic_write_file(&main_dst, main_bytes)?;
+                    report.upgraded_files.push("MAIN.md".to_string());
+                }
+            }
+            Ok(_) => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let mut handled_removed = HashSet::new();
+    for &(rel_key, known_hash) in removed_hashes {
+        if bundled_keys.contains(rel_key) {
+            continue;
+        }
+        handled_removed.insert(rel_key.to_string());
+        let dst_path = target_dir.join(rel_key);
+        if let Ok(meta) = fs::symlink_metadata(&dst_path) {
+            if meta.is_file() {
+                let dst_hash = sha256_hex(&fs::read(&dst_path)?);
+                if dst_hash == known_hash
+                    || prev_hashes.get(rel_key).is_some_and(|h| h == &dst_hash)
+                {
+                    fs::remove_file(&dst_path)?;
+                    cleanup_empty_parent_dirs(target_dir, dst_path.parent());
+                    report.removed_legacy_files.push(rel_key.to_string());
+                }
+            }
+        }
+    }
+
+    if src_root.is_some() {
+        for (rel_key, prev_hash) in &prev_hashes {
+            if bundled_keys.contains(rel_key)
+                || handled_removed.contains(rel_key)
+                || is_main_skill_path(rel_key)
+            {
+                continue;
+            }
+            let Ok(clean_rel) = validate_skill_rel_path(rel_key) else {
+                continue;
+            };
+            let dst_path = target_dir.join(&clean_rel);
+            if let Ok(meta) = fs::symlink_metadata(&dst_path) {
+                if meta.is_file() {
+                    let dst_hash = sha256_hex(&fs::read(&dst_path)?);
+                    if dst_hash == *prev_hash {
+                        fs::remove_file(&dst_path)?;
+                        cleanup_empty_parent_dirs(target_dir, dst_path.parent());
+                        report.removed_legacy_files.push(rel_key.clone());
+                    }
+                }
+            }
+        }
+    } else {
+        for (k, v) in &prev_hashes {
+            if !handled_removed.contains(k) {
+                next_hashes.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+
+    let manifest_path = target_dir.join(BUNDLED_HASHES_FILE);
+    if !next_hashes.is_empty() && (next_hashes != prev_hashes || !manifest_path.is_file()) {
+        let mut rendered = serde_json::to_string_pretty(&next_hashes)?;
+        rendered.push('\n');
+        atomic_write_file(&manifest_path, rendered.as_bytes())?;
     }
 
     Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_bundled_dir_recursive(
+    src_root: &Path,
+    cur_src: &Path,
+    target_root: &Path,
+    prev_hashes: &BTreeMap<String, String>,
+    legacy_hashes: &[(&str, &str)],
+    next_hashes: &mut BTreeMap<String, String>,
+    bundled_keys: &mut HashSet<String>,
+    report: &mut SeedReport,
+) -> anyhow::Result<()> {
+    for entry in fs::read_dir(cur_src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let src_path = entry.path();
+        let rel = src_path
+            .strip_prefix(src_root)
+            .map_err(|e| anyhow::anyhow!("strip_prefix failed: {e}"))?;
+        let dst_path = target_root.join(rel);
+
+        if file_type.is_dir() {
+            fs::create_dir_all(&dst_path)?;
+            seed_bundled_dir_recursive(
+                src_root,
+                &src_path,
+                target_root,
+                prev_hashes,
+                legacy_hashes,
+                next_hashes,
+                bundled_keys,
+                report,
+            )?;
+        } else if file_type.is_file() {
+            let rel_key = normalize_rel_key(rel);
+            let src_bytes = fs::read(&src_path)?;
+            let src_hash = sha256_hex(&src_bytes);
+            bundled_keys.insert(rel_key.clone());
+            next_hashes.insert(rel_key.clone(), src_hash.clone());
+
+            match fs::symlink_metadata(&dst_path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    atomic_write_file(&dst_path, &src_bytes)?;
+                    report.seeded_files.push(rel_key);
+                }
+                Ok(meta) if meta.is_file() => {
+                    let dst_hash = sha256_hex(&fs::read(&dst_path)?);
+                    if dst_hash == src_hash {
+                        report.skipped_existing += 1;
+                    } else if is_unmodified_bundled(&rel_key, &dst_hash, prev_hashes, legacy_hashes)
+                    {
+                        atomic_write_file(&dst_path, &src_bytes)?;
+                        report.upgraded_files.push(rel_key);
+                    } else {
+                        report.skipped_existing += 1;
+                    }
+                }
+                Ok(_) => {
+                    report.skipped_existing += 1;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn seed_dir_recursive(
@@ -1493,7 +1786,7 @@ fn collect_extra_recursive(skills_root: &Path, dir: &Path, out: &mut Vec<String>
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() {
+        if ft.is_symlink() || entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
         let path = entry.path();
@@ -1531,7 +1824,7 @@ fn latest_tree_mtime_ms(dir: &Path) -> Option<i64> {
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() {
+        if ft.is_symlink() || entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
         let path = entry.path();
@@ -1938,5 +2231,72 @@ $another_var
             canon
         );
         assert!(opencode_home.join("config/opencode/skills/demo/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn test_seed_skills_dir_upgrades_pre_migration_and_preserves_user_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_v2 = tmp.path().join("src_v2");
+        fs::create_dir_all(src_v2.join("agent-browser")).unwrap();
+        fs::create_dir_all(src_v2.join("browser-workflow")).unwrap();
+        fs::write(src_v2.join("MAIN.md"), "MAIN v2 agent-browser").unwrap();
+        fs::write(
+            src_v2.join("agent-browser/SKILL.md"),
+            "---\nname: agent-browser\ndescription: v2\n---\n",
+        )
+        .unwrap();
+        fs::write(
+            src_v2.join("browser-workflow/SKILL.md"),
+            "---\nname: browser-workflow\ndescription: v2\n---\n",
+        )
+        .unwrap();
+
+        let target = tmp.path().join("data_skills");
+        fs::create_dir_all(target.join("browser-workflow")).unwrap();
+        fs::create_dir_all(target.join("playwright-cli")).unwrap();
+
+        let old_main = b"MAIN v1 playwright-cli";
+        let old_pw = b"OLD PLAYWRIGHT SKILL";
+        fs::write(target.join("MAIN.md"), old_main).unwrap();
+        fs::write(target.join("playwright-cli/SKILL.md"), old_pw).unwrap();
+        fs::write(target.join("browser-workflow/SKILL.md"), "USER CUSTOM WORKFLOW").unwrap();
+
+        let old_main_hash = sha256_hex(old_main);
+        let old_pw_hash = sha256_hex(old_pw);
+        let legacy = [("MAIN.md", old_main_hash.as_str())];
+        let removed = [("playwright-cli/SKILL.md", old_pw_hash.as_str())];
+
+        // No .bundled-hashes.json exists yet (simulates pre-migration volume)
+        let rep = seed_skills_dir_with_legacy(&[src_v2.as_path()], &target, &legacy, &removed)
+            .unwrap();
+        assert!(rep.upgraded_files.iter().any(|f| f == "MAIN.md"));
+        assert!(rep.seeded_files.iter().any(|f| f == "agent-browser/SKILL.md"));
+        assert!(rep
+            .removed_legacy_files
+            .iter()
+            .any(|f| f == "playwright-cli/SKILL.md"));
+        assert_eq!(
+            fs::read_to_string(target.join("MAIN.md")).unwrap(),
+            "MAIN v2 agent-browser"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("browser-workflow/SKILL.md")).unwrap(),
+            "USER CUSTOM WORKFLOW"
+        );
+        assert!(!target.join("playwright-cli/SKILL.md").exists());
+        assert!(!target.join("playwright-cli").exists());
+        assert!(target.join(BUNDLED_HASHES_FILE).is_file());
+
+        // Verify all built-in pre-migration hash constants are valid 64-char hex strings
+        for (rel, hash) in LEGACY_PRE_MIGRATION_SKILL_HASHES
+            .iter()
+            .chain(REMOVED_BUNDLED_SKILL_HASHES.iter())
+        {
+            assert_eq!(hash.len(), 64, "bad sha256 len for {rel}");
+            assert!(
+                hash.chars().all(|c| c.is_ascii_hexdigit()),
+                "non-hex sha256 for {rel}"
+            );
+        }
     }
 }

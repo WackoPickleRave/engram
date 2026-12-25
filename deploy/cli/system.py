@@ -46,6 +46,7 @@ UBUNTU_CORE_APT_PKGS = (
 )
 
 UBUNTU_BROWSER_APT_PKGS = (
+    "tigervnc-standalone-server",
     "xvfb",
     "openbox",
     "x11vnc",
@@ -56,6 +57,13 @@ UBUNTU_BROWSER_APT_PKGS = (
     "xsel",
     "x11-xkb-utils",
     "fonts-noto-color-emoji",
+    "libgl1-mesa-dri",
+    "libegl-mesa0",
+    "libgbm1",
+    "libvulkan1",
+    "mesa-vulkan-drivers",
+    "mesa-va-drivers",
+    "vainfo",
     "ffmpeg",
     "python3-venv",
     "python3-pip",

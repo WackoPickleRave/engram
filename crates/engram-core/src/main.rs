@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use engram_core::config::{
     load_dialogue_settings, load_media_playback_settings, load_voice_settings,
-    render_opencode_config_json, render_playwright_cli_config, AppConfig, DialogueRuntimeSettings,
-    MediaPlaybackSettings, VoicePipelineMode, VoiceSettings,
+    render_agent_browser_config, render_opencode_config_json, resolved_browser_cdp_endpoint,
+    AppConfig, DialogueRuntimeSettings, MediaPlaybackSettings, VoicePipelineMode, VoiceSettings,
 };
 use engram_core::db::ConversationDb;
 use engram_core::dialogue::fsm::DialogueFsm;
@@ -154,22 +154,24 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    match render_playwright_cli_config(&config.opencode.workdir, &env_map) {
+    let agent_browser_rendered = match render_agent_browser_config(
+        &config.opencode.opencode_home,
+        &config.opencode.workdir,
+        &env_map,
+    ) {
         Ok(true) => {
             info!(
-                "Rendered Playwright CLI config at {}",
-                config
-                    .opencode
-                    .workdir
-                    .join(".playwright/cli.config.json")
-                    .display()
+                "Rendered agent-browser config at {}",
+                config.opencode.agent_browser_config_path().display()
             );
+            true
         }
-        Ok(false) => {}
+        Ok(false) => false,
         Err(err) => {
-            warn!("Failed to render .playwright/cli.config.json: {err}");
+            warn!("Failed to render agent-browser config: {err}");
+            false
         }
-    }
+    };
 
     let home_dir = env_map
         .get("HOME")
@@ -201,9 +203,11 @@ async fn main() -> anyhow::Result<()> {
         match seed_skills_dir(&seed_sources, &config.opencode.skills_dir) {
             Ok(report) => {
                 info!(
-                    "Seeded skills dir {} (seeded={}, skipped_existing={})",
+                    "Seeded skills dir {} (seeded={}, upgraded={}, removed_legacy={}, skipped_existing={})",
                     config.opencode.skills_dir.display(),
                     report.seeded_files.len(),
+                    report.upgraded_files.len(),
+                    report.removed_legacy_files.len(),
                     report.skipped_existing
                 );
             }
@@ -397,7 +401,28 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let opencode = OpenCodeClient::new(config.opencode.clone(), Some(state_store.clone()), None);
-    opencode.set_extra_env(engram_core::yaml_config::collect_opencode_child_env(&env_map));
+    let mut opencode_child_env = engram_core::yaml_config::collect_opencode_child_env(&env_map);
+    let cdp_endpoint = resolved_browser_cdp_endpoint(&env_map);
+    let ab_config_path = config.opencode.agent_browser_config_path();
+    let ab_socket_dir = config.opencode.agent_browser_socket_dir();
+    opencode_child_env
+        .entry("AGENT_BROWSER_CDP".to_string())
+        .or_insert(cdp_endpoint);
+    if agent_browser_rendered || ab_config_path.is_file() {
+        opencode_child_env
+            .entry("AGENT_BROWSER_CONFIG".to_string())
+            .or_insert_with(|| ab_config_path.display().to_string());
+    }
+    opencode_child_env
+        .entry("AGENT_BROWSER_SOCKET_DIR".to_string())
+        .or_insert_with(|| ab_socket_dir.display().to_string());
+    opencode_child_env
+        .entry("AGENT_BROWSER_NO_XVFB".to_string())
+        .or_insert_with(|| "1".to_string());
+    opencode_child_env
+        .entry("AGENT_BROWSER_NO_VERSION_CHECK".to_string())
+        .or_insert_with(|| "1".to_string());
+    opencode.set_extra_env(opencode_child_env);
     let pulsar = PulsarBridge::new(
         config.station.clone(),
         state_store.clone(),

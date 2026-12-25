@@ -73,6 +73,12 @@ def has_local_t3_cli() -> bool:
     return (home / ".local" / "bin" / "t3").is_file() or (home / ".t3" / "bin" / "t3").is_file()
 
 
+def has_dri_render_node() -> bool:
+    """Return True if at least one Linux DRM render node (/dev/dri/renderD*) exists."""
+    dri_dir = Path("/dev/dri")
+    return dri_dir.is_dir() and any(dri_dir.glob("renderD*"))
+
+
 @dataclass
 class DeploymentConfig:
     mode: str = "hybrid"
@@ -82,6 +88,7 @@ class DeploymentConfig:
     t3_bridge: str = "auto"
     autostart: bool = False
     data_dir: str = ""
+    browser_gpu: str = "auto"
 
     def resolved_data_dir(self) -> Path:
         if self.data_dir.strip():
@@ -136,6 +143,8 @@ class DeploymentConfig:
             files.append(REPO_ROOT / "docker-compose.hybrid.yml")
             if host.os_name == "linux":
                 files.append(REPO_ROOT / "docker-compose.hybrid.linux.yml")
+        if host.os_name == "linux" and self.browser_gpu != "disabled" and has_dri_render_node():
+            files.append(REPO_ROOT / "docker-compose.gpu.yml")
         return files
 
 
@@ -149,9 +158,12 @@ def _dig(data: dict[str, Any], *keys: str, default: Any = None) -> Any:
 
 
 def parse_deployment_config(yaml_data: dict[str, Any]) -> DeploymentConfig:
+    raw_gpu = str(_dig(yaml_data, "media", "browser_bridge", "gpu", default="auto") or "auto").strip().lower()
+    browser_gpu = raw_gpu if raw_gpu in {"auto", "enabled", "disabled"} else "auto"
+
     dep = yaml_data.get("deployment")
     if not isinstance(dep, dict):
-        return DeploymentConfig()
+        return DeploymentConfig(browser_gpu=browser_gpu)
 
     mode = str(dep.get("mode") or "hybrid").strip().lower()
     if mode not in VALID_MODES:
@@ -183,6 +195,7 @@ def parse_deployment_config(yaml_data: dict[str, Any]) -> DeploymentConfig:
         t3_bridge=t3_bridge,
         autostart=autostart,
         data_dir=data_dir,
+        browser_gpu=browser_gpu,
     )
 
 
@@ -385,7 +398,10 @@ def _render_migrated_opencode_block(legacy: dict[str, Any]) -> str:
     approval_timeout_val = float(approval_timeout) if isinstance(approval_timeout, (int, float)) and not isinstance(approval_timeout, bool) else 30.0
 
     mock_mode = bool(legacy.get("mock_mode", False))
-    playwright_cli_enabled = bool(legacy.get("playwright_cli_enabled", True))
+    raw_ab = legacy.get("agent_browser_enabled")
+    if raw_ab is None:
+        raw_ab = legacy.get("playwright_cli_enabled", True)
+    agent_browser_enabled = bool(raw_ab)
 
     legacy_vt = legacy.get("voice_thread") if isinstance(legacy.get("voice_thread"), dict) else {}
     vt_defaults: list[tuple[str, Any]] = [
@@ -431,7 +447,7 @@ def _render_migrated_opencode_block(legacy: dict[str, Any]) -> str:
         f"  tool_progress_feedback_sec: {_format_yaml_scalar(tool_progress_val)}\n",
         f"  approval_timeout_sec: {_format_yaml_scalar(approval_timeout_val)}\n",
         f"  mock_mode: {_format_yaml_scalar(mock_mode)}\n",
-        f"  playwright_cli_enabled: {_format_yaml_scalar(playwright_cli_enabled)}\n",
+        f"  agent_browser_enabled: {_format_yaml_scalar(agent_browser_enabled)}\n",
         "  voice_thread:\n",
         *vt_lines,
     ]

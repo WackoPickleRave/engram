@@ -1346,11 +1346,37 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         check("yt-dlp", bool(shutil.which("yt-dlp")), shutil.which("yt-dlp") or "optional for media search", required=False)
 
     if "browser" in dep.host_services():
-        check("Xvfb", bool(shutil.which("Xvfb")), shutil.which("Xvfb") or "apt install xvfb")
+        xtigervnc = shutil.which("Xtigervnc")
+        xvfb = shutil.which("Xvfb")
+        x11vnc = shutil.which("x11vnc")
+        openbox = shutil.which("openbox")
+        if xtigervnc:
+            check("X11/VNC server (Xtigervnc)", True, xtigervnc)
+        else:
+            has_legacy_x11_vnc = bool(xvfb and x11vnc)
+            detail = (
+                f"{xvfb}, {x11vnc}"
+                if has_legacy_x11_vnc
+                else "apt install tigervnc-standalone-server (or xvfb x11vnc)"
+            )
+            check("X11/VNC server (Xtigervnc or Xvfb+x11vnc)", has_legacy_x11_vnc, detail)
+        check("openbox", bool(openbox), openbox or "apt install openbox")
         check("pulseaudio", bool(shutil.which("pulseaudio")), shutil.which("pulseaudio") or "apt install pulseaudio")
-        check("x11vnc + openbox", bool(shutil.which("x11vnc") and shutil.which("openbox")), "apt install x11vnc openbox")
         venv_py = dep.resolved_data_dir() / "venvs" / "browser-bridge" / "bin" / "python"
         check("browser-bridge venv", venv_py.is_file(), str(venv_py) if venv_py.is_file() else "run `./engram build`")
+
+    if host.os_name == "linux":
+        dri_dir = Path("/dev/dri")
+        render_nodes = sorted(str(p) for p in dri_dir.glob("renderD*")) if dri_dir.is_dir() else []
+        if render_nodes:
+            check("GPU (/dev/dri)", True, f"available ({', '.join(render_nodes)})", required=False)
+        else:
+            check(
+                "GPU (/dev/dri)",
+                False,
+                "no /dev/dri/renderD* device found (software rendering fallback)",
+                required=False,
+            )
 
     if "ml-worker" in dep.host_services():
         venv_py = dep.resolved_data_dir() / "venvs" / "ml-worker" / "bin" / "python"

@@ -182,7 +182,7 @@ make check-config
 | `opencode.tool_progress_feedback_sec` | `OPENCODE_TOOL_PROGRESS_SEC` | `3.0` | float `>= 0` | Задержка (с) перед голосовой/UI-индикацией прогресса, если инструмент выполняется долго. |
 | `opencode.approval_timeout_sec` | `OPENCODE_APPROVAL_TIMEOUT_SEC` | `30.0` | float `>= 1` | Таймаут ожидания подтверждения tool-call внутри клиента OpenCode. |
 | `opencode.mock_mode` | `ENGRAM_OPENCODE_MOCK` | `false` | bool | Включает mock-режим OpenCode без реального вызова `opencode serve`. |
-| `opencode.playwright_cli_enabled` | `PLAYWRIGHT_CLI_ENABLED` | `true` | bool | Разрешает агенту автоматизацию общего браузера через `playwright-cli`. |
+| `opencode.agent_browser_enabled` | `AGENT_BROWSER_ENABLED` | `true` | bool | Разрешает агенту автоматизацию общего браузера через `agent-browser` (поддерживается устаревший алиас `opencode.playwright_cli_enabled`). |
 
 ### `opencode.voice_thread` — Жизненный цикл и обслуживание макросессии (`voice_main`)
 
@@ -254,6 +254,9 @@ make check-config
 | `media.browser_bridge.xvfb_resolution` | `XVFB_RESOLUTION` | `"1920x1080x24"` | string | Разрешение виртуального дисплея Xvfb для общего Chromium. |
 | `media.browser_bridge.window_size` | `BROWSER_WINDOW_SIZE` | `"1920,1080"` | string | Размер окна Chromium (`width,height`). |
 | `media.browser_bridge.no_sandbox` | `BROWSER_NO_SANDBOX` | `false` | bool | Запуск Chromium с `--no-sandbox` (используется только если окружение требует этого). |
+| `media.browser_bridge.gpu` | `BROWSER_GPU` | `"auto"` | `auto`, `enabled`, `disabled` | Режим аппаратного GPU-ускорения (`auto` автоматически подключает `docker-compose.gpu.yml` при наличии `/dev/dri/renderD*` на Linux). |
+| `media.browser_bridge.shm_size` | `BROWSER_SHM_SIZE` | `"2g"` | string | Размер `/dev/shm` для Docker-контейнера `browser-audio-bridge`. |
+| `media.browser_bridge.cast_encoder` | `BROWSER_CAST_ENCODER` | `"auto"` | `auto`, `vaapi`, `libx264` | Видеокодер для трансляции экрана браузера по Google Cast. |
 
 ### `media.cache` и `media.discovery`
 

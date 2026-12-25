@@ -37,7 +37,7 @@ Stream settings (`1080p`/`720p`, `fps`, `latency_preset`, `transport`, `audio_ou
    - Confirm concisely that the Cast receiver is saved.
 
 4. **«Открой [сайт / видео / дашборд] и покажи на экране / телевизоре / проекторе»:**
-   - Open/navigate to the page in the shared visible browser using `playwright-cli` (via shell, `.playwright/cli.config.json`).
+   - Open/navigate to the page in the shared visible browser using `agent-browser` (via shell; CDP is configured automatically).
    - Call `cast_browser_start()` (and if `audio_output` is `"station"` and the user wants browser audio on Station 2, `media_play_browser_audio(action="start")`).
 
 5. **«Переведи звук на трансляцию» / «Передай звук на экран»:**

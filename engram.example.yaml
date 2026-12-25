@@ -134,7 +134,7 @@ opencode:
   tool_progress_feedback_sec: 3.0
   approval_timeout_sec: 30.0
   mock_mode: false
-  playwright_cli_enabled: true
+  agent_browser_enabled: true
   voice_thread:
     compact_tokens: 160000
     compact_turns: 40
@@ -178,6 +178,9 @@ media:
     xvfb_resolution: "1920x1080x24"
     window_size: "1920,1080"
     no_sandbox: false
+    gpu: "auto"             # auto | enabled | disabled
+    shm_size: "2g"          # /dev/shm size for Docker browser container (e.g. "2g")
+    cast_encoder: "auto"    # auto | vaapi | libx264
   cache:
     dir: "/var/lib/engram/data/media_cache"
     max_bytes: 1073741824

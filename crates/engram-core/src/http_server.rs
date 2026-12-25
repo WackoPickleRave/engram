@@ -4552,13 +4552,22 @@ fn sanitize_vnc_subpath(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-async fn run_cli_best_effort(bin: &str, args: &[&str], workdir: &Path, timeout_dur: Duration) -> bool {
+async fn run_cli_best_effort(
+    bin: &str,
+    args: &[&str],
+    workdir: &Path,
+    socket_dir: Option<&Path>,
+    timeout_dur: Duration,
+) -> bool {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     if workdir.is_dir() {
         cmd.current_dir(workdir);
+    }
+    if let Some(dir) = socket_dir {
+        cmd.env("AGENT_BROWSER_SOCKET_DIR", dir);
     }
     let Ok(mut child) = cmd.spawn() else {
         return false;
@@ -4573,13 +4582,46 @@ async fn run_cli_best_effort(bin: &str, args: &[&str], workdir: &Path, timeout_d
     }
 }
 
-async fn reset_playwright_cli_sessions(workdir: &Path) {
-    reset_playwright_cli_sessions_with_bin("playwright-cli", workdir).await;
+async fn resolve_agent_browser_socket_dir(state: &ServerAppState) -> PathBuf {
+    let env_map = state.render_env_map.read().await;
+    env_map
+        .get("AGENT_BROWSER_SOCKET_DIR")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.config.opencode.agent_browser_socket_dir())
 }
 
-async fn reset_playwright_cli_sessions_with_bin(bin: &str, workdir: &Path) {
-    if !run_cli_best_effort(bin, &["close-all"], workdir, Duration::from_secs(3)).await {
-        let _ = run_cli_best_effort(bin, &["kill-all"], workdir, Duration::from_secs(2)).await;
+async fn reset_agent_browser_sessions(workdir: &Path, socket_dir: &Path) {
+    reset_agent_browser_sessions_with_bin("agent-browser", workdir, socket_dir).await;
+}
+
+async fn reset_agent_browser_sessions_with_bin(bin: &str, workdir: &Path, socket_dir: &Path) {
+    let closed_ok = run_cli_best_effort(
+        bin,
+        &["close", "--all"],
+        workdir,
+        Some(socket_dir),
+        Duration::from_secs(3),
+    )
+    .await;
+
+    if let Ok(entries) = std::fs::read_dir(socket_dir) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str());
+            let should_remove = matches!(ext, Some("target"))
+                || (!closed_ok && matches!(ext, Some("sock" | "pid" | "stream")));
+            if should_remove {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 }
 
@@ -5329,7 +5371,8 @@ async fn handle_browser_select(
     )
     .await;
     if resp.status().is_success() {
-        reset_playwright_cli_sessions(&state.config.opencode.workdir).await;
+        let socket_dir = resolve_agent_browser_socket_dir(&state).await;
+        reset_agent_browser_sessions(&state.config.opencode.workdir, &socket_dir).await;
     }
     resp
 }
@@ -5349,7 +5392,8 @@ async fn handle_browser_restart(
     let token = state.config.server.admin_token.expose();
     let resp = proxy_bridge_json(&state.http_client, Method::POST, &url, None, token).await;
     if resp.status().is_success() {
-        reset_playwright_cli_sessions(&state.config.opencode.workdir).await;
+        let socket_dir = resolve_agent_browser_socket_dir(&state).await;
+        reset_agent_browser_sessions(&state.config.opencode.workdir, &socket_dir).await;
     }
     resp
 }
@@ -7205,25 +7249,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reset_playwright_cli_sessions_invokes_close_all_and_fallback_kill_all() {
+    async fn reset_agent_browser_sessions_closes_all_and_cleans_stale_files() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        let socket_dir = dir.path().join("agent-browser-sockets");
+        std::fs::create_dir_all(&socket_dir).unwrap();
         let log_path = dir.path().join("calls.log");
-        let script_path = dir.path().join("fake-pwcli.sh");
-        // Fail on close-all so fallback kill-all is also exercised
-        let script = format!(
-            "#!/bin/sh\necho \"$1\" >> \"{}\"\n[ \"$1\" = \"kill-all\" ]\n",
-            log_path.display()
-        );
-        std::fs::write(&script_path, script).unwrap();
-        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script_path, perms).unwrap();
 
-        reset_playwright_cli_sessions_with_bin(script_path.to_str().unwrap(), dir.path()).await;
+        // 1. When `close --all` succeeds: clears *.target only, passes AGENT_BROWSER_SOCKET_DIR
+        let ok_script = dir.path().join("fake-ab-ok.sh");
+        std::fs::write(
+            &ok_script,
+            format!(
+                "#!/bin/sh\necho \"$*|$AGENT_BROWSER_SOCKET_DIR\" >> \"{}\"\nexit 0\n",
+                log_path.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(socket_dir.join("default.target"), "t1").unwrap();
+        std::fs::write(socket_dir.join("default.sock"), "s").unwrap();
+        std::fs::write(socket_dir.join("keep.txt"), "ok").unwrap();
+
+        reset_agent_browser_sessions_with_bin(
+            ok_script.to_str().unwrap(),
+            dir.path(),
+            &socket_dir,
+        )
+        .await;
+
         let logged = std::fs::read_to_string(&log_path).unwrap();
-        let lines: Vec<&str> = logged.lines().collect();
-        assert_eq!(lines, vec!["close-all", "kill-all"]);
+        assert_eq!(
+            logged.trim(),
+            format!("close --all|{}", socket_dir.display())
+        );
+        assert!(!socket_dir.join("default.target").exists());
+        assert!(socket_dir.join("default.sock").exists());
+        assert!(socket_dir.join("keep.txt").exists());
+
+        // 2. When `close --all` fails: also cleans orphaned .sock / .pid / .stream files
+        let fail_script = dir.path().join("fake-ab-fail.sh");
+        std::fs::write(&fail_script, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(socket_dir.join("w1.target"), "t2").unwrap();
+        std::fs::write(socket_dir.join("w1.pid"), "1234").unwrap();
+        std::fs::write(socket_dir.join("w1.stream"), "9000").unwrap();
+
+        reset_agent_browser_sessions_with_bin(
+            fail_script.to_str().unwrap(),
+            dir.path(),
+            &socket_dir,
+        )
+        .await;
+
+        assert!(!socket_dir.join("w1.target").exists());
+        assert!(!socket_dir.join("default.sock").exists());
+        assert!(!socket_dir.join("w1.pid").exists());
+        assert!(!socket_dir.join("w1.stream").exists());
+        assert!(socket_dir.join("keep.txt").exists());
     }
 
     #[tokio::test]

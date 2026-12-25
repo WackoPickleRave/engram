@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -21,6 +24,15 @@ Version = tuple[int, int, int]
 MIN_RUST_VERSION: Version = (1, 85, 0)
 MIN_NODE_VERSION: Version = (22, 0, 0)
 MIN_BROWSER_VERSION: Version = (120, 0, 0)
+
+AGENT_BROWSER_VERSION = "0.45.1"
+AGENT_BROWSER_TARGET_VERSION: Version = (0, 45, 1)
+AGENT_BROWSER_SHA256: dict[str, str] = {
+    "linux-x64": "02a8212b11c45807eea77cee4dd3cd394f5b7574106d3b7f9d289fc23b934603",
+    "linux-arm64": "dfb777dc8730ed24ddbb9f832265307d3027c302660a04bd6c83f60fc7dc78c3",
+    "darwin-arm64": "2d066f18d715ef7e89eb5bd4026cd2a266e9532c9e1dcd07fe018bdf87183fc7",
+    "darwin-x64": "8bedfd15ffc822f171ea835272d2afb0524489ecbf1204ea4d52d8c8dcf17e7b",
+}
 
 MACOS_BROWSER_BINS: tuple[tuple[str, str], ...] = (
     ("chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
@@ -37,7 +49,7 @@ _RUSTUP_UPDATE_RE = re.compile(
 
 @dataclass
 class ComponentStatus:
-    key: str  # "rust" | "node" | "opencode" | "playwright-cli" | "uv" | "browser"
+    key: str  # "rust" | "node" | "opencode" | "agent-browser" | "uv" | "browser"
     label: str
     state: str  # "ok" | "missing" | "outdated"
     installed_version: Version | None = None
@@ -79,9 +91,13 @@ def _ensure_cargo_in_path() -> None:
     _ensure_dir_in_path(Path.home() / ".cargo" / "bin")
 
 
+def _ensure_local_bin_in_path() -> None:
+    _ensure_dir_in_path(Path.home() / ".local" / "bin")
+
+
 def _ensure_uv_in_path() -> None:
     _ensure_cargo_in_path()
-    _ensure_dir_in_path(Path.home() / ".local" / "bin")
+    _ensure_local_bin_in_path()
 
 
 def _capture_stdout(cmd: list[str], timeout: float = 5.0) -> str | None:
@@ -290,13 +306,47 @@ def detect_opencode_status(*, check_remote: bool = True) -> ComponentStatus:
     )
 
 
-def detect_playwright_cli_status(*, check_remote: bool = True) -> ComponentStatus:
-    return _detect_npm_cli_status(
-        key="playwright-cli",
-        label="Playwright CLI (@playwright/cli)",
-        bin_name="playwright-cli",
-        npm_pkg="@playwright/cli",
-        check_remote=check_remote,
+def _agent_browser_platform(host: HostInfo) -> str | None:
+    mapping = {
+        ("linux", "amd64"): "linux-x64",
+        ("linux", "arm64"): "linux-arm64",
+        ("darwin", "arm64"): "darwin-arm64",
+        ("darwin", "amd64"): "darwin-x64",
+    }
+    return mapping.get((host.os_name, host.docker_arch))
+
+
+def detect_agent_browser_status() -> ComponentStatus:
+    _ensure_local_bin_in_path()
+    cli_bin = shutil.which("agent-browser")
+    if not cli_bin:
+        return ComponentStatus(
+            key="agent-browser",
+            label="agent-browser",
+            state="missing",
+            target_version=AGENT_BROWSER_TARGET_VERSION,
+            reason=f"not installed (pinned v{AGENT_BROWSER_VERSION})",
+        )
+
+    out = _capture_stdout([cli_bin, "--version"])
+    ver = parse_version(out or "")
+    if ver is not None and ver < AGENT_BROWSER_TARGET_VERSION:
+        return ComponentStatus(
+            key="agent-browser",
+            label="agent-browser",
+            state="outdated",
+            installed_version=ver,
+            target_version=AGENT_BROWSER_TARGET_VERSION,
+            binary_path=cli_bin,
+            reason=f"installed {format_version(ver)}, pinned v{AGENT_BROWSER_VERSION}",
+        )
+
+    return ComponentStatus(
+        key="agent-browser",
+        label="agent-browser",
+        state="ok",
+        installed_version=ver,
+        binary_path=cli_bin,
     )
 
 
@@ -366,8 +416,8 @@ def required_component_keys(dep: DeploymentConfig) -> list[str]:
     if "core" in host_svcs:
         keys.append("node")
         keys.append("opencode")
-        # shortcut: always checked for host core regardless of opencode.playwright_cli_enabled; plumb yaml flag if callers pass config
-        keys.append("playwright-cli")
+        # shortcut: always checked for host core regardless of opencode.agent_browser_enabled; plumb yaml flag if callers pass config
+        keys.append("agent-browser")
     if "core" in host_svcs or "browser" in host_svcs or "ml-worker" in host_svcs:
         keys.append("uv")
     if "browser" in host_svcs:
@@ -389,8 +439,8 @@ def inspect_host_toolchains(
             statuses.append(detect_node_status())
         elif key == "opencode":
             statuses.append(detect_opencode_status(check_remote=check_remote))
-        elif key == "playwright-cli":
-            statuses.append(detect_playwright_cli_status(check_remote=check_remote))
+        elif key == "agent-browser":
+            statuses.append(detect_agent_browser_status())
         elif key == "uv":
             statuses.append(detect_uv_status())
         elif key == "browser":
@@ -509,13 +559,80 @@ def install_or_update_opencode(*, update: bool) -> bool:
     return _install_or_update_npm_cli("OpenCode CLI", "@opencode/cli@latest", update=update)
 
 
-def install_or_update_playwright_cli(*, update: bool) -> bool:
-    return _install_or_update_npm_cli(
-        "Playwright CLI",
-        "@playwright/cli@latest",
-        update=update,
-        extra_env={"PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD": "1"},
-    )
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def install_or_update_agent_browser(host: HostInfo, *, update: bool) -> bool:
+    plat = _agent_browser_platform(host)
+    if not plat or plat not in AGENT_BROWSER_SHA256:
+        print(
+            f"[toolchain] Unsupported host platform for agent-browser: {host.os_name}/{host.arch}",
+            file=sys.stderr,
+        )
+        return False
+
+    asset = f"agent-browser-{plat}"
+    expected_sha = AGENT_BROWSER_SHA256[plat]
+    url = f"https://github.com/vercel-labs/agent-browser/releases/download/v{AGENT_BROWSER_VERSION}/{asset}"
+    target_dir = Path.home() / ".local" / "bin"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target_path = target_dir / "agent-browser"
+    action = "Updating" if update else "Installing"
+    print(f"[toolchain] {action} agent-browser v{AGENT_BROWSER_VERSION} ({asset}) -> {target_path}...")
+
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".agent-browser.", dir=str(target_dir))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+
+        curl_bin = shutil.which("curl")
+        if curl_bin:
+            res = run_cmd([curl_bin, "-fsSL", "-o", str(tmp_path), url], check=False)
+            if res.returncode != 0:
+                print(f"[toolchain] Failed to download {url}", file=sys.stderr)
+                return False
+        else:
+            try:
+                with urllib.request.urlopen(url, timeout=120) as resp, tmp_path.open("wb") as out_fp:
+                    shutil.copyfileobj(resp, out_fp)
+            except (urllib.error.URLError, OSError) as exc:
+                print(f"[toolchain] Failed to download {url}: {exc}", file=sys.stderr)
+                return False
+
+        actual_sha = _sha256_file(tmp_path)
+        if actual_sha != expected_sha:
+            print(
+                f"[toolchain] SHA-256 mismatch for {asset}: expected {expected_sha}, got {actual_sha}",
+                file=sys.stderr,
+            )
+            return False
+
+        os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, target_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+    if host.os_name == "darwin" and shutil.which("xattr"):
+        subprocess.run(
+            ["xattr", "-d", "com.apple.quarantine", str(target_path)],
+            capture_output=True,
+            check=False,
+        )
+
+    _ensure_local_bin_in_path()
+    ver_out = _capture_stdout([str(target_path), "--version"])
+    if not ver_out:
+        print(f"[toolchain] Installed {target_path}, but `agent-browser --version` failed.", file=sys.stderr)
+        return False
+    return True
 
 
 def install_or_update_uv(host: HostInfo, *, update: bool) -> bool:
@@ -680,7 +797,7 @@ def ensure_host_toolchains(
     if not keys:
         return []
 
-    print("\nChecking host components (Rust, Node.js, OpenCode, Playwright CLI, uv, browser)...")
+    print("\nChecking host components (Rust, Node.js, OpenCode, agent-browser, uv, browser)...")
     statuses = inspect_host_toolchains(dep, host, check_remote=True)
 
     for st in statuses:
@@ -699,8 +816,6 @@ def ensure_host_toolchains(
         # If node was just installed/updated, re-detect npm CLIs before deciding
         if st.key == "opencode" and node_installed_now:
             st = detect_opencode_status(check_remote=True)
-        elif st.key == "playwright-cli" and node_installed_now:
-            st = detect_playwright_cli_status(check_remote=True)
 
         if st.state == "ok":
             updated_statuses.append(st)
@@ -721,9 +836,9 @@ def ensure_host_toolchains(
             elif st.key == "opencode":
                 ok = install_or_update_opencode(update=False)
                 st = detect_opencode_status(check_remote=False) if ok else st
-            elif st.key == "playwright-cli":
-                ok = install_or_update_playwright_cli(update=False)
-                st = detect_playwright_cli_status(check_remote=False) if ok else st
+            elif st.key == "agent-browser":
+                ok = install_or_update_agent_browser(host, update=False)
+                st = detect_agent_browser_status() if ok else st
             elif st.key == "uv":
                 ok = install_or_update_uv(host, update=False)
                 st = detect_uv_status() if ok else st
@@ -762,9 +877,9 @@ def ensure_host_toolchains(
             elif st.key == "opencode":
                 ok = install_or_update_opencode(update=True)
                 st = detect_opencode_status(check_remote=False) if ok else st
-            elif st.key == "playwright-cli":
-                ok = install_or_update_playwright_cli(update=True)
-                st = detect_playwright_cli_status(check_remote=False) if ok else st
+            elif st.key == "agent-browser":
+                ok = install_or_update_agent_browser(host, update=True)
+                st = detect_agent_browser_status() if ok else st
             elif st.key == "uv":
                 ok = install_or_update_uv(host, update=True)
                 st = detect_uv_status() if ok else st

@@ -81,22 +81,49 @@ class DeploymentTopologyTests(unittest.TestCase):
         hybrid = DeploymentConfig(mode="hybrid")
         full_docker = DeploymentConfig(mode="docker")
 
-        self.assertEqual(
-            [p.name for p in hybrid.compose_files(linux_x64)],
-            ["docker-compose.yml", "docker-compose.hybrid.yml", "docker-compose.hybrid.linux.yml"],
-        )
-        self.assertEqual(
-            [p.name for p in hybrid.compose_files(mac_arm)],
-            ["docker-compose.yml", "docker-compose.hybrid.yml"],
-        )
-        self.assertEqual(
-            [p.name for p in full_docker.compose_files(linux_x64)],
-            ["docker-compose.yml", "docker-compose.linux.yml"],
-        )
-        self.assertEqual(
-            [p.name for p in full_docker.compose_files(mac_arm)],
-            ["docker-compose.yml"],
-        )
+        with patch("deploy.cli.config_store.has_dri_render_node", return_value=False):
+            self.assertEqual(
+                [p.name for p in hybrid.compose_files(linux_x64)],
+                ["docker-compose.yml", "docker-compose.hybrid.yml", "docker-compose.hybrid.linux.yml"],
+            )
+            self.assertEqual(
+                [p.name for p in hybrid.compose_files(mac_arm)],
+                ["docker-compose.yml", "docker-compose.hybrid.yml"],
+            )
+            self.assertEqual(
+                [p.name for p in full_docker.compose_files(linux_x64)],
+                ["docker-compose.yml", "docker-compose.linux.yml"],
+            )
+            self.assertEqual(
+                [p.name for p in full_docker.compose_files(mac_arm)],
+                ["docker-compose.yml"],
+            )
+
+        with patch("deploy.cli.config_store.has_dri_render_node", return_value=True):
+            self.assertEqual(
+                [p.name for p in full_docker.compose_files(linux_x64)],
+                ["docker-compose.yml", "docker-compose.linux.yml", "docker-compose.gpu.yml"],
+            )
+            self.assertEqual(
+                [p.name for p in hybrid.compose_files(linux_x64)],
+                [
+                    "docker-compose.yml",
+                    "docker-compose.hybrid.yml",
+                    "docker-compose.hybrid.linux.yml",
+                    "docker-compose.gpu.yml",
+                ],
+            )
+            self.assertEqual(
+                [p.name for p in full_docker.compose_files(mac_arm)],
+                ["docker-compose.yml"],
+            )
+            disabled_gpu = parse_deployment_config(
+                {"deployment": {"mode": "docker"}, "media": {"browser_bridge": {"gpu": "disabled"}}}
+            )
+            self.assertEqual(
+                [p.name for p in disabled_gpu.compose_files(linux_x64)],
+                ["docker-compose.yml", "docker-compose.linux.yml"],
+            )
 
     def test_upsert_deployment_section_preserves_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -308,7 +335,8 @@ class DeploymentTopologyTests(unittest.TestCase):
             self.assertNotIn("# allow | ask | deny", text)
             self.assertEqual(oc["permission_mode"], "ask")
             self.assertTrue(oc["mock_mode"])
-            self.assertFalse(oc["playwright_cli_enabled"])
+            self.assertFalse(oc["agent_browser_enabled"])
+            self.assertNotIn("playwright_cli_enabled", oc)
             self.assertEqual(oc["voice_thread"]["compact_tokens"], 42000)
             self.assertEqual(oc["voice_thread"]["rotate_max_turns"], 40)
 
@@ -558,6 +586,56 @@ class DeploymentTopologyTests(unittest.TestCase):
         self.assertEqual(oc_props["background_effort"]["enum"], ["none", "low", "medium", "high"])
         self.assertEqual(schema["properties"]["media"]["properties"]["playback_mode"]["default"], "link")
         self.assertEqual(schema["properties"]["voice"]["properties"]["pipeline_mode"]["default"], "realtime")
+        self.assertTrue(example["opencode"]["agent_browser_enabled"])
+        self.assertNotIn("playwright_cli_enabled", example["opencode"])
+        self.assertIn("agent_browser_enabled", oc_props)
+        self.assertIn("playwright_cli_enabled", oc_props)
+        br_props = schema["properties"]["media"]["properties"]["browser_bridge"]["properties"]
+        self.assertEqual(br_props["gpu"]["enum"], ["auto", "enabled", "disabled"])
+        self.assertEqual(br_props["shm_size"]["default"], "2g")
+        self.assertEqual(br_props["cast_encoder"]["enum"], ["auto", "vaapi", "libx264"])
+        self.assertEqual(example["media"]["browser_bridge"]["gpu"], "auto")
+        self.assertEqual(example["media"]["browser_bridge"]["shm_size"], "2g")
+        self.assertEqual(example["media"]["browser_bridge"]["cast_encoder"], "auto")
+
+    def test_doctor_accepts_xtigervnc_and_reports_gpu(self) -> None:
+        linux_x64 = HostInfo(os_name="linux", arch="x86_64", docker_arch="amd64", is_ubuntu_debian=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            venv_py = data_dir / "venvs" / "browser-bridge" / "bin" / "python"
+            venv_py.parent.mkdir(parents=True)
+            venv_py.write_text("", encoding="utf-8")
+            cfg = Path(tmp) / "engram.yaml"
+            cfg.write_text(
+                "deployment:\n"
+                '  mode: "hybrid"\n'
+                "  services:\n"
+                '    core: "docker"\n'
+                '    browser: "host"\n'
+                '    ml_worker: "docker"\n'
+                '    t3_bridge: "disabled"\n'
+                f'  data_dir: "{data_dir}"\n',
+                encoding="utf-8",
+            )
+            fake_bins = {
+                "docker": "/usr/bin/docker",
+                "Xtigervnc": "/usr/bin/Xtigervnc",
+                "openbox": "/usr/bin/openbox",
+                "pulseaudio": "/usr/bin/pulseaudio",
+            }
+            buf = io.StringIO()
+            with (
+                patch.object(engram_cli.HostInfo, "detect", return_value=linux_x64),
+                patch.object(engram_cli.shutil, "which", side_effect=lambda name: fake_bins.get(name)),
+                patch.object(engram_cli.subprocess, "run", return_value=type("R", (), {"returncode": 0})()),
+                patch.object(engram_cli, "inspect_host_toolchains", return_value=[]),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = engram_cli.cmd_doctor(argparse.Namespace(config=str(cfg)))
+            out = buf.getvalue()
+            self.assertEqual(rc, 0, msg=out)
+            self.assertIn("Xtigervnc", out)
+            self.assertIn("GPU (/dev/dri)", out)
 
 
 if __name__ == "__main__":
