@@ -158,8 +158,8 @@
               "description": "Leading/trailing silence trimming for Supertonic TTS (hot-reloaded in engram-ml-worker).",
               "properties": {
                 "threshold": { "type": "number", "minimum": 0.001, "maximum": 0.1, "default": 0.008 },
-                "lead_pad_ms": { "type": "integer", "minimum": 0, "maximum": 200, "default": 20 },
-                "trail_pad_ms": { "type": "integer", "minimum": 0, "maximum": 300, "default": 40 },
+                "lead_pad_ms": { "type": "integer", "minimum": 0, "maximum": 200, "default": 30 },
+                "trail_pad_ms": { "type": "integer", "minimum": 0, "maximum": 300, "default": 50 },
                 "fade_ms": { "type": "integer", "minimum": 0, "maximum": 50, "default": 5 }
               }
             }

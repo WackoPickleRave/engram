@@ -87,8 +87,8 @@ voice:
       short_message_max_chars: 60 # 20..300; web "Озвучить" keeps messages <= this length in one chunk
     silence_trim:
       threshold: 0.008            # 0.001..0.1; amplitude threshold for leading/trailing silence trimming
-      lead_pad_ms: 20             # 0..200; kept silence before first audible sample (ms)
-      trail_pad_ms: 40            # 0..300; kept silence after last audible sample (ms)
+      lead_pad_ms: 30             # 0..200; kept silence before first audible sample (ms)
+      trail_pad_ms: 50            # 0..300; kept silence after last audible sample (ms)
       fade_ms: 5                  # 0..50; edge fade-in/out duration (ms) to avoid clicks
   realtime:
     api_key: ""             # Optional Alibaba Cloud Model Studio API key for Qwen Realtime voice (REALTIME_API_KEY)

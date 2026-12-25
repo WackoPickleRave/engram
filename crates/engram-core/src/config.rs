@@ -547,8 +547,8 @@ impl Default for TtsSilenceTrimSettings {
     fn default() -> Self {
         Self {
             threshold: 0.008,
-            lead_pad_ms: 20,
-            trail_pad_ms: 40,
+            lead_pad_ms: 30,
+            trail_pad_ms: 50,
             fade_ms: 5,
         }
     }

@@ -137,8 +137,8 @@ const INITIAL_SETTINGS: VoiceLocalSettings = {
     },
     silence_trim: {
       threshold: 0.008,
-      lead_pad_ms: 20,
-      trail_pad_ms: 40,
+      lead_pad_ms: 30,
+      trail_pad_ms: 50,
       fade_ms: 5,
     },
   },
@@ -286,8 +286,8 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
       expect(nextCharsInput?.value).toBe("12");
       expect(clauseSplitInput?.value).toBe("80");
       expect(shortMsgInput?.value).toBe("60");
-      expect(leadPadInput?.value).toBe("20");
-      expect(trailPadInput?.value).toBe("40");
+      expect(leadPadInput?.value).toBe("30");
+      expect(trailPadInput?.value).toBe("50");
       expect(fadeInput?.value).toBe("5");
       expect(thresholdInput?.value).toBe("0.008");
       // Same row container
