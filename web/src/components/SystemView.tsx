@@ -336,6 +336,12 @@ export function SystemView({
   const [opencodeFeedback, setOpencodeFeedback] = useState("");
   const [opencodeErr, setOpencodeErr] = useState("");
   const [voiceFeedback, setVoiceFeedback] = useState("");
+  const [outputGain, setOutputGain] = useState(3.5);
+  const [outputGainBusy, setOutputGainBusy] = useState(false);
+  const [outputGainFeedback, setOutputGainFeedback] = useState("");
+  const [outputGainFeedbackError, setOutputGainFeedbackError] = useState(false);
+  const outputGainDraggingRef = useRef(false);
+  const lastSavedOutputGainRef = useRef(3.5);
 
   const [barkConfigured, setBarkConfigured] = useState(false);
   const [barkServerUrl, setBarkServerUrl] = useState("");
@@ -465,6 +471,21 @@ export function SystemView({
     }
   }, [onUnauthorized]);
 
+  const loadOutputGain = useCallback(async () => {
+    if (isDemoActive) return;
+    const res = await apiFetch<{ ok?: boolean; output_gain?: number }>(
+      "/api/voice/output-gain",
+      { demoMode, onUnauthorized }
+    );
+    if (res.ok && typeof res.data?.output_gain === "number" && Number.isFinite(res.data.output_gain)) {
+      const rounded = Math.round(res.data.output_gain * 10) / 10;
+      lastSavedOutputGainRef.current = rounded;
+      if (!outputGainDraggingRef.current) {
+        setOutputGain(rounded);
+      }
+    }
+  }, [demoMode, isDemoActive, onUnauthorized]);
+
   const loadLocalVoice = useCallback(async () => {
     if (isDemoActive) return;
     const res = await apiFetch<{ ok?: boolean; settings?: VoiceLocalSettings }>(
@@ -506,10 +527,11 @@ export function SystemView({
 
   useEffect(() => {
     void loadDialogue();
+    void loadOutputGain();
     void loadLocalVoice();
     void loadMusicMode();
     void loadRoomCorrection();
-  }, [loadDialogue, loadLocalVoice, loadMusicMode, loadRoomCorrection]);
+  }, [loadDialogue, loadOutputGain, loadLocalVoice, loadMusicMode, loadRoomCorrection]);
 
   useEffect(() => {
     if (!rc?.calibrating) return;
@@ -601,6 +623,40 @@ export function SystemView({
       setLocalVoiceFeedback(
         res.data?.error || res.error || "Не удалось сохранить настройки локальной речи"
       );
+    }
+  };
+
+  const saveOutputGain = async (next: number) => {
+    const clamped = Math.max(0.5, Math.min(10.0, Math.round(next * 10) / 10));
+    setOutputGain(clamped);
+    outputGainDraggingRef.current = false;
+    if (isDemoActive || outputGainBusy) return;
+    setOutputGainBusy(true);
+    setOutputGainFeedback("Сохранение…");
+    setOutputGainFeedbackError(false);
+    const res = await apiFetch<{ ok?: boolean; output_gain?: number; error?: string }>(
+      "/api/voice/output-gain",
+      {
+        method: "POST",
+        body: { output_gain: clamped },
+        demoMode,
+        onUnauthorized,
+      }
+    );
+    setOutputGainBusy(false);
+    if (res.ok && res.data?.ok !== false) {
+      const saved =
+        typeof res.data?.output_gain === "number" && Number.isFinite(res.data.output_gain)
+          ? Math.round(res.data.output_gain * 10) / 10
+          : clamped;
+      lastSavedOutputGainRef.current = saved;
+      setOutputGain(saved);
+      setOutputGainFeedback("Сохранено в engram.yaml");
+      onRefreshStatus();
+    } else if (!res.unauthorized) {
+      setOutputGain(lastSavedOutputGainRef.current);
+      setOutputGainFeedbackError(true);
+      setOutputGainFeedback(res.data?.error || res.error || "Не удалось сохранить громкость голоса");
     }
   };
 
@@ -1123,6 +1179,37 @@ export function SystemView({
                   {voiceFeedback}
                 </div>
               )}
+            </div>
+
+            <div className="space-y-2 border-t border-[var(--border-hair)] pt-3">
+              <Slider
+                width="100%"
+                min={0.5}
+                max={10.0}
+                step={0.1}
+                value={outputGain}
+                disabled={isDemoActive || outputGainBusy}
+                label="Громкость голоса"
+                format={(v) => `${v.toFixed(1)}×`}
+                onChange={(v) => {
+                  outputGainDraggingRef.current = true;
+                  setOutputGain(Math.round(v * 10) / 10);
+                }}
+                onCommit={(v) => void saveOutputGain(v)}
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-3)]">
+                <span>Усиление ответа Realtime (voice.realtime.output_gain) · мягкий лимитер</span>
+                {outputGainFeedback && (
+                  <span
+                    className={`font-medium ${
+                      outputGainFeedbackError ? "text-[var(--negative)]" : "text-[var(--positive)]"
+                    }`}
+                    aria-live="polite"
+                  >
+                    {outputGainFeedback}
+                  </span>
+                )}
+              </div>
             </div>
 
             <div className="space-y-3 border-t border-[var(--border-hair)] pt-3">

@@ -1075,6 +1075,7 @@ impl DialogueFsm {
         let mode_str = voice.pipeline_mode.as_str().to_string();
         let rt_voice = voice.realtime_voice.clone();
         let rt_configured = voice.is_realtime_configured();
+        let rt_output_gain = voice.realtime_output_gain;
         let norm_tts = voice.tts_normalization.normalizes_tts();
         let chunker_cfg = voice.tts_chunker;
         *self.voice_config.lock().await = voice;
@@ -1087,6 +1088,7 @@ impl DialogueFsm {
             v.pipeline_mode = mode_str;
             v.realtime_voice = rt_voice;
             v.realtime_configured = rt_configured;
+            v.realtime_output_gain = rt_output_gain;
         });
     }
 
@@ -1110,6 +1112,29 @@ impl DialogueFsm {
     pub async fn local_voice_settings(&self) -> VoiceLocalSettings {
         let vc = self.voice_config.lock().await;
         VoiceLocalSettings::from_voice_config(&vc)
+    }
+
+    pub async fn realtime_output_gain(&self) -> f32 {
+        self.voice_config.lock().await.realtime_output_gain
+    }
+
+    pub async fn set_realtime_output_gain(&self, output_gain: f32) -> f32 {
+        let clamped = if output_gain.is_finite() {
+            output_gain.clamp(
+                crate::config::MIN_REALTIME_OUTPUT_GAIN as f32,
+                crate::config::MAX_REALTIME_OUTPUT_GAIN as f32,
+            )
+        } else {
+            crate::config::DEFAULT_REALTIME_OUTPUT_GAIN
+        };
+        self.voice_config.lock().await.realtime_output_gain = clamped;
+        if let Some(sess) = self.inner.lock().await.realtime_session.clone() {
+            sess.set_output_gain(clamped);
+        }
+        self.state_store.update_voice(|v| {
+            v.realtime_output_gain = clamped;
+        });
+        clamped
     }
 
     pub fn ml_backend(&self) -> Arc<dyn MlBackend> {

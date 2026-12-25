@@ -462,6 +462,10 @@ pub struct T3WatchRecord {
     pub reply_preview: Option<String>,
 }
 
+fn default_realtime_output_gain() -> f32 {
+    crate::config::DEFAULT_REALTIME_OUTPUT_GAIN
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceSubsystemState {
     pub vad_backend: String,
@@ -476,6 +480,8 @@ pub struct VoiceSubsystemState {
     pub realtime_configured: bool,
     pub realtime_status: String,
     pub realtime_voice: String,
+    #[serde(default = "default_realtime_output_gain")]
+    pub realtime_output_gain: f32,
     pub realtime_last_fallback_reason: Option<String>,
 }
 
@@ -493,6 +499,7 @@ impl Default for VoiceSubsystemState {
             realtime_configured: false,
             realtime_status: "inactive".to_string(),
             realtime_voice: "Tina".to_string(),
+            realtime_output_gain: default_realtime_output_gain(),
             realtime_last_fallback_reason: None,
         }
     }

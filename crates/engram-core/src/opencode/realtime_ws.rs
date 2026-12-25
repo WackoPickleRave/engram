@@ -472,6 +472,7 @@ enum WsLoopMsg {
     Pcm16(Vec<u8>),
     ClearPending,
     SetBypassAgc(bool),
+    SetOutputGain(f32),
     ResponseCancel,
 }
 
@@ -577,6 +578,12 @@ impl RealtimeWsSession {
         }
     }
 
+    pub fn set_output_gain(&self, output_gain: f32) {
+        if self.is_alive() {
+            let _ = self.cmd_tx.send(WsLoopMsg::SetOutputGain(output_gain));
+        }
+    }
+
     /// Sends `{"type": "response.cancel"}` over the Realtime WebSocket and interrupts any active
     /// OpenCode delegation turn.
     pub fn send_response_cancel(&self) -> Result<()> {
@@ -652,6 +659,7 @@ impl RealtimeWsSession {
                         Some(WsLoopMsg::SetBypassAgc(bypass)) => {
                             cond.set_bypass_agc(bypass);
                         }
+                        Some(WsLoopMsg::SetOutputGain(_)) => {}
                         Some(WsLoopMsg::ResponseCancel) => {}
                         None => break,
                     }
@@ -693,7 +701,7 @@ async fn run_ws_loop(
         cfg.agc_max_gain,
         cfg.noise_gate_peak,
     );
-    let output_gain = cfg.output_gain;
+    let mut output_gain = cfg.output_gain;
     let b64 = base64::engine::general_purpose::STANDARD;
 
     let mut session_ready = false;
@@ -770,6 +778,9 @@ async fn run_ws_loop(
                 }
                 Some(WsLoopMsg::SetBypassAgc(bypass)) => {
                     conditioner.set_bypass_agc(bypass);
+                }
+                Some(WsLoopMsg::SetOutputGain(gain)) => {
+                    output_gain = crate::config::sanitize_realtime_output_gain(f64::from(gain));
                 }
                 Some(WsLoopMsg::ResponseCancel) => {
                     let cancel_frame = json!({

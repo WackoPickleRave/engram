@@ -209,6 +209,7 @@ export interface StatusSnapshot {
     realtime_configured?: boolean;
     realtime_status?: string;
     realtime_voice?: string;
+    realtime_output_gain?: number;
     realtime_last_fallback_reason?: string | null;
     vad_backend?: string;
     stt_engine?: string;

@@ -368,6 +368,7 @@ struct ServerAppState {
     yaml_config_path: Arc<tokio::sync::RwLock<Option<PathBuf>>>,
     yaml_write_lock: Arc<tokio::sync::Mutex<()>>,
     local_voice_settings: Arc<tokio::sync::RwLock<VoiceLocalSettings>>,
+    realtime_output_gain: Arc<tokio::sync::RwLock<f32>>,
     render_env_map: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
     http_client: reqwest::Client,
     stream_http_client: reqwest::Client,
@@ -438,6 +439,10 @@ impl EngramHttpServer {
             .ok()
             .map(|n| Arc::new(n) as Arc<dyn crate::notify::PhoneNotifier>);
         let initial_local_voice = VoiceLocalSettings::from_voice_config(&cfg_arc.voice);
+        let initial_output_gain = cfg_arc.voice.realtime_output_gain;
+        state_store.update_voice(|v| {
+            v.realtime_output_gain = initial_output_gain;
+        });
         Self {
             app_state: ServerAppState {
                 config: cfg_arc,
@@ -462,6 +467,7 @@ impl EngramHttpServer {
                 yaml_config_path: Arc::new(tokio::sync::RwLock::new(None)),
                 yaml_write_lock: Arc::new(tokio::sync::Mutex::new(())),
                 local_voice_settings: Arc::new(tokio::sync::RwLock::new(initial_local_voice)),
+                realtime_output_gain: Arc::new(tokio::sync::RwLock::new(initial_output_gain)),
                 render_env_map: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
                 http_client: reqwest::Client::builder()
                     .timeout(Duration::from_secs(25))
@@ -585,6 +591,10 @@ impl EngramHttpServer {
             .route("/api/approvals/{approval_id}/deny", post(handle_deny))
             .route("/api/station/led", post(handle_station_led))
             .route("/api/voice/mode", post(handle_voice_mode))
+            .route(
+                "/api/voice/output-gain",
+                get(handle_voice_output_gain_get).post(handle_voice_output_gain_post),
+            )
             .route(
                 "/api/voice/local-settings",
                 get(handle_voice_local_settings_get).post(handle_voice_local_settings_post),
@@ -1675,6 +1685,106 @@ async fn handle_voice_mode(
     }
     let snap = state.state_store.snapshot(None, None, false);
     Json(json!({ "ok": true, "voice": snap["voice"] })).into_response()
+}
+
+#[derive(Deserialize)]
+struct VoiceOutputGainRequest {
+    output_gain: f64,
+}
+
+async fn handle_voice_output_gain_get(State(state): State<ServerAppState>) -> Response {
+    let gain = if let Some(fsm) = state.dialogue_fsm.read().await.clone() {
+        fsm.realtime_output_gain().await
+    } else {
+        *state.realtime_output_gain.read().await
+    };
+    Json(json!({
+        "ok": true,
+        "output_gain": gain,
+        "min": crate::config::MIN_REALTIME_OUTPUT_GAIN,
+        "max": crate::config::MAX_REALTIME_OUTPUT_GAIN,
+    }))
+    .into_response()
+}
+
+async fn handle_voice_output_gain_post(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+    body: Result<Json<VoiceOutputGainRequest>, JsonRejection>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid_json: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let validated = match crate::config::validate_realtime_output_gain(req.output_gain) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response();
+        }
+    };
+
+    let yaml_path = match state.yaml_config_path.read().await.clone() {
+        Some(p) => p,
+        None => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": "yaml_config_path_not_configured" })),
+            )
+                .into_response();
+        }
+    };
+
+    {
+        let _guard = state.yaml_write_lock.lock().await;
+        if let Err(err) =
+            crate::yaml_config::update_yaml_realtime_output_gain(&yaml_path, f64::from(validated))
+        {
+            warn!(
+                "Failed to persist voice.realtime.output_gain to {}: {err}",
+                yaml_path.display()
+            );
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": format!("yaml_write_failed: {err}") })),
+            )
+                .into_response();
+        }
+    }
+
+    *state.realtime_output_gain.write().await = validated;
+    let fsm = state.dialogue_fsm.read().await.clone();
+    let (applied, applied_live) = if let Some(ref f) = fsm {
+        (f.set_realtime_output_gain(validated).await, true)
+    } else {
+        state.state_store.update_voice(|v| {
+            v.realtime_output_gain = validated;
+        });
+        (validated, false)
+    };
+
+    Json(json!({
+        "ok": true,
+        "output_gain": applied,
+        "applied_live": applied_live,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -7628,6 +7738,182 @@ mod tests {
                 .map(String::as_str),
             Some("45")
         );
+
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_voice_output_gain_get_post_validation_and_yaml_persistence() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        struct NoopStation;
+        #[async_trait]
+        impl crate::dialogue::fsm::StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(
+                &self,
+                _media_url: &str,
+                _text: &str,
+                _start_conversation: bool,
+                _timeout: Duration,
+            ) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        std::fs::write(
+            &yaml_path,
+            r#"# keep comment
+voice:
+  pipeline_mode: "realtime"
+  realtime:
+    api_key: "sk-never-leak-gain"
+    output_gain: 3.5
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_token = crate::config::SecretString::secret("adm-gain-token");
+        cfg.voice.realtime_output_gain = 3.5;
+
+        let store = StateStore::new(false);
+        let srv = EngramHttpServer::new(cfg.clone(), store.clone());
+        srv.set_yaml_config_path(Some(yaml_path.clone())).await;
+
+        let ml: Arc<dyn crate::ml_client::MlBackend> =
+            Arc::new(crate::ml_client::MockMlClient::from_voice_config(&cfg.voice));
+        let mut oc_cfg = cfg.opencode.clone();
+        oc_cfg.mock_mode = true;
+        let opencode = OpenCodeClient::new(oc_cfg, Some(store.clone()), None);
+        opencode.start().await.unwrap();
+        let fsm = crate::dialogue::fsm::DialogueFsm::new(
+            cfg.dialogue.clone(),
+            store.clone(),
+            ml,
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        fsm.configure_voice(cfg.voice.clone()).await;
+        srv.set_dialogue_fsm(Arc::clone(&fsm)).await;
+
+        let router = srv.build_admin_router();
+
+        // 1. GET returns current output_gain and bounds without secrets
+        let get_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/voice/output-gain")
+                    .header(header::AUTHORIZATION, "Bearer adm-gain-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_bytes = to_bytes(get_resp.into_body(), 16384).await.unwrap();
+        assert!(!String::from_utf8_lossy(&get_bytes).contains("sk-never-leak-gain"));
+        let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
+        assert_eq!(get_json["ok"], true);
+        assert_eq!(get_json["output_gain"], 3.5);
+        assert_eq!(get_json["min"], 0.5);
+        assert_eq!(get_json["max"], 10.0);
+
+        // 2. Unauthenticated POST is rejected with 401
+        let unauth_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/output-gain")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"output_gain":5.0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Out-of-range values return 400
+        for bad_body in [r#"{"output_gain":0.4}"#, r#"{"output_gain":10.1}"#] {
+            let bad = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/voice/output-gain")
+                        .header(header::AUTHORIZATION, "Bearer adm-gain-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "body={bad_body}");
+        }
+
+        // 4. Valid POST persists to engram.yaml, updates FSM & StateStore live, and GET returns it
+        let post_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/output-gain")
+                    .header(header::AUTHORIZATION, "Bearer adm-gain-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"output_gain":5.5}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_resp.status(), StatusCode::OK);
+        let post_json: Value =
+            serde_json::from_slice(&to_bytes(post_resp.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(post_json["ok"], true);
+        assert_eq!(post_json["output_gain"], 5.5);
+        assert_eq!(post_json["applied_live"], true);
+        assert!((fsm.realtime_output_gain().await - 5.5).abs() < f32::EPSILON);
+        assert_eq!(store.snapshot(None, None, false)["voice"]["realtime_output_gain"], 5.5);
+
+        let disk_raw = std::fs::read_to_string(&yaml_path).unwrap();
+        assert!(disk_raw.contains("# keep comment"));
+        assert!(disk_raw.contains("sk-never-leak-gain"));
+        let disk_env = crate::yaml_config::YamlConfig::load_file(&yaml_path)
+            .unwrap()
+            .to_env_map();
+        assert_eq!(
+            disk_env.get("REALTIME_OUTPUT_GAIN").map(String::as_str),
+            Some("5.5")
+        );
+
+        let get_after = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/voice/output-gain")
+                    .header(header::AUTHORIZATION, "Bearer adm-gain-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_after.status(), StatusCode::OK);
+        let after_json: Value =
+            serde_json::from_slice(&to_bytes(get_after.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(after_json["output_gain"], 5.5);
 
         opencode.stop().await;
     }

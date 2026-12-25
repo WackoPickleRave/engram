@@ -1362,6 +1362,27 @@ pub fn sanitize_realtime_noise_gate_peak(raw: u16) -> u16 {
     }
 }
 
+pub const DEFAULT_REALTIME_OUTPUT_GAIN: f32 = 3.5;
+pub const MIN_REALTIME_OUTPUT_GAIN: f64 = 0.5;
+pub const MAX_REALTIME_OUTPUT_GAIN: f64 = 10.0;
+
+/// Sanitize `REALTIME_OUTPUT_GAIN` into `0.5..=10.0`, falling back to `3.5` on non-finite values.
+pub fn sanitize_realtime_output_gain(raw: f64) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(MIN_REALTIME_OUTPUT_GAIN, MAX_REALTIME_OUTPUT_GAIN) as f32
+    } else {
+        DEFAULT_REALTIME_OUTPUT_GAIN
+    }
+}
+
+/// Validate `voice.realtime.output_gain` at API boundaries (`0.5..=10.0`, finite).
+pub fn validate_realtime_output_gain(raw: f64) -> Result<f32, String> {
+    if !raw.is_finite() || !(MIN_REALTIME_OUTPUT_GAIN..=MAX_REALTIME_OUTPUT_GAIN).contains(&raw) {
+        return Err("output_gain_out_of_range".to_string());
+    }
+    Ok(raw as f32)
+}
+
 impl AppConfig {
     pub fn load() -> Self {
         match Self::load_with_env() {
@@ -1608,8 +1629,10 @@ impl AppConfig {
                     "REALTIME_NOISE_GATE_PEAK",
                     crate::opencode::realtime_ws::DEFAULT_NOISE_GATE_PEAK,
                 )),
-                realtime_output_gain: get_f64("REALTIME_OUTPUT_GAIN", 3.5)
-                    .clamp(0.5, 10.0) as f32,
+                realtime_output_gain: sanitize_realtime_output_gain(get_f64(
+                    "REALTIME_OUTPUT_GAIN",
+                    f64::from(DEFAULT_REALTIME_OUTPUT_GAIN),
+                )),
                 voice_settings_file: PathBuf::from(get_str(
                     "VOICE_SETTINGS_FILE",
                     "/var/lib/engram/data/voice_settings.json",

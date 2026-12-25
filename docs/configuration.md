@@ -139,7 +139,7 @@ make check-config
 | `voice.realtime.prompt` | `REALTIME_PROMPT` | встроенный русский промпт | string | Системная инструкция для голосовой Realtime-сессии. Если пусто — используется встроенный шаблон. |
 
 > **Как сделать голос ассистента громче?**
-> Увеличьте `voice.realtime.output_gain` (например, до `4.0–6.0`, максимум `10.0`) и перезапустите `engram-core`. Параметр `loudness_leveling` (CamillaDSP) временно обходится только во время нативного дакинга Pulsar (`DuckingMode::PulsarNative`), но не при активном дакинге BrowserBridge/Cast.
+> Увеличьте `voice.realtime.output_gain` (например, до `4.0–6.0`, максимум `10.0`) в Веб-интерфейсе («Система → Голос и Аудио → Режим и диалог → Громкость голоса», применяется сразу и сохраняется в `engram.yaml`) или вручную в `engram.yaml`. Параметр `loudness_leveling` (CamillaDSP) временно обходится только во время нативного дакинга Pulsar (`DuckingMode::PulsarNative`), но не при активном дакинге BrowserBridge/Cast.
 
 ### `voice.ml_worker` — Python ML-воркер (`:8093`)
 

@@ -1266,6 +1266,18 @@ pub fn update_yaml_credentials(path: &Path, patch: &YamlCredentialsPatch) -> any
     })
 }
 
+/// Atomically update `voice.realtime.output_gain` in `engram.yaml` while preserving comments
+/// and unrelated configuration.
+pub fn update_yaml_realtime_output_gain(path: &Path, output_gain: f64) -> anyhow::Result<()> {
+    update_yaml_lines(path, |lines| {
+        upsert_yaml_raw(
+            lines,
+            &["voice", "realtime", "output_gain"],
+            &format_yaml_f64(output_gain),
+        );
+    })
+}
+
 /// Atomically update `voice.vad.*`, `voice.stt.*`, and/or `voice.tts.*` fields in `engram.yaml`
 /// while preserving comments and unrelated configuration.
 pub fn update_yaml_voice_local_settings(
@@ -1798,6 +1810,41 @@ opencode:
         assert_eq!(
             env2.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str),
             Some("2")
+        );
+    }
+
+    #[test]
+    fn update_yaml_realtime_output_gain_updates_inserts_and_preserves_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml_path = dir.path().join("engram.yaml");
+        fs::write(
+            &yaml_path,
+            r#"# top comment
+voice:
+  pipeline_mode: "realtime"
+  realtime:
+    voice: "Tina"
+    output_gain: 3.5
+"#,
+        )
+        .unwrap();
+
+        update_yaml_realtime_output_gain(&yaml_path, 5.2).unwrap();
+        let raw = fs::read_to_string(&yaml_path).unwrap();
+        assert!(raw.contains("# top comment"));
+        assert!(raw.contains("voice: \"Tina\""));
+        assert!(raw.contains("output_gain: 5.2\n"));
+        let env = YamlConfig::load_file(&yaml_path).unwrap().to_env_map();
+        assert_eq!(env.get("REALTIME_OUTPUT_GAIN").map(String::as_str), Some("5.2"));
+
+        // Inserting when voice.realtime section does not exist yet
+        let minimal_path = dir.path().join("minimal.yaml");
+        fs::write(&minimal_path, "station:\n  mock_mode: true\n").unwrap();
+        update_yaml_realtime_output_gain(&minimal_path, 4.0).unwrap();
+        let min_env = YamlConfig::load_file(&minimal_path).unwrap().to_env_map();
+        assert_eq!(
+            min_env.get("REALTIME_OUTPUT_GAIN").map(String::as_str),
+            Some("4")
         );
     }
 }

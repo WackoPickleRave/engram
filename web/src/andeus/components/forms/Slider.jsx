@@ -48,6 +48,22 @@ function Slider({
     window.addEventListener('pointerup', up);
     window.addEventListener('pointercancel', up);
   };
+  const keyStep = step || (max - min) / 20;
+  const onKeyDown = (e) => {
+    if (disabled) return;
+    let next = null;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next = v + keyStep;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next = v - keyStep;
+    else if (e.key === 'Home') next = min;
+    else if (e.key === 'End') next = max;
+    if (next === null) return;
+    e.preventDefault();
+    if (step) next = Math.round(next / step) * step;
+    next = Math.min(max, Math.max(min, next));
+    if (value === undefined) setInner(next);
+    onChange && onChange(next);
+    onCommit && onCommit(next);
+  };
   return (
     <div
       style={{
@@ -61,7 +77,15 @@ function Slider({
     >
       <div
         ref={ref}
+        role="slider"
+        tabIndex={disabled ? -1 : 0}
+        aria-label={label || undefined}
+        aria-valuemin={min}
+        aria-valuemax={max}
+        aria-valuenow={v}
+        aria-disabled={disabled || undefined}
         onPointerDown={down}
+        onKeyDown={onKeyDown}
         style={{
           position: 'relative',
           height: 24,
