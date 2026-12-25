@@ -15,6 +15,7 @@ import bridge_server
 class BrowserSelectorAndVncTests(AioHTTPTestCase):
     async def get_application(self):
         self._prev_cdp_proxy = os.environ.get("BROWSER_CDP_PROXY_ENABLED")
+        self._prev_cdp_url = os.environ.get("BROWSER_CDP_URL")
         os.environ["BROWSER_CDP_PROXY_ENABLED"] = "0"
         self.tmpdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tmpdir.name)
@@ -50,6 +51,10 @@ class BrowserSelectorAndVncTests(AioHTTPTestCase):
             os.environ.pop("BROWSER_CDP_PROXY_ENABLED", None)
         else:
             os.environ["BROWSER_CDP_PROXY_ENABLED"] = self._prev_cdp_proxy
+        if self._prev_cdp_url is None:
+            os.environ.pop("BROWSER_CDP_URL", None)
+        else:
+            os.environ["BROWSER_CDP_URL"] = self._prev_cdp_url
         self.tmpdir.cleanup()
         await super().tearDownAsync()
 
@@ -508,10 +513,14 @@ class BrowserSelectorAndVncTests(AioHTTPTestCase):
         prev_async = sys.modules.get("playwright.async_api")
         prev_cdp = os.environ.get("BROWSER_CDP_URL")
         orig_cdp_ready = bridge_server._check_cdp_ready
+        orig_cdp_pages = bridge_server._fetch_cdp_pages
         sys.modules["playwright"] = fake_pkg
         sys.modules["playwright.async_api"] = fake_mod
         os.environ["BROWSER_CDP_URL"] = "http://127.0.0.1:9223"
         bridge_server._check_cdp_ready = lambda *_a, **_kw: asyncio.sleep(0, result=True)
+        bridge_server._fetch_cdp_pages = lambda *_a, **_kw: asyncio.sleep(
+            0, result=[{"type": "page", "url": blank_page.url}]
+        )
         try:
             st = await self.mgr.open_url("https://music.youtube.com")
             self.assertEqual(st["active_url"], "https://music.youtube.com")
@@ -525,6 +534,7 @@ class BrowserSelectorAndVncTests(AioHTTPTestCase):
             await self.mgr.stop()
         finally:
             bridge_server._check_cdp_ready = orig_cdp_ready
+            bridge_server._fetch_cdp_pages = orig_cdp_pages
             if prev_cdp is None:
                 os.environ.pop("BROWSER_CDP_URL", None)
             else:
@@ -735,59 +745,226 @@ class BrowserSelectorAndVncTests(AioHTTPTestCase):
             else:
                 sys.modules["playwright.async_api"] = prev_async
 
-    async def test_launch_engine_flags_remove_disable_dev_shm_and_disable_background_throttling(self):
+    async def test_launch_engine_flags_gpu_vs_cpu_and_env(self):
         args_file = self.root / "brave_args.txt"
+        env_file = self.root / "brave_env.txt"
         recording_brave = self.root / "stub-brave-args"
         recording_brave.write_text(
             f"#!/bin/sh\n"
             f"trap 'exit 0' TERM INT\n"
             f"printf '%s\\n' \"$@\" > {args_file}\n"
+            f"printf 'DBUS=%s\\nNO_AT=%s\\n' \"$DBUS_SESSION_BUS_ADDRESS\" \"$NO_AT_BRIDGE\" > {env_file}\n"
             f"sleep 30\n",
             encoding="utf-8",
         )
         recording_brave.chmod(0o755)
+        fake_render_node = self.root / "renderD128"
+        fake_render_node.write_text("", encoding="utf-8")
+        fake_render_node.chmod(0o660)
 
         mgr = bridge_server.BrowserSessionManager(
             profiles_dir=self.profiles_dir / "flags_test",
             engine_binaries={"chromium": None, "brave": str(recording_brave), "chrome": None},
             auto_start_browser=False,
         )
-        async def _wait_for_args_file() -> list[str]:
+        async def _wait_for_file(path: Path) -> list[str]:
             deadline = asyncio.get_running_loop().time() + 2.0
             while asyncio.get_running_loop().time() < deadline:
-                if args_file.is_file():
-                    content = args_file.read_text(encoding="utf-8")
+                if path.is_file():
+                    content = path.read_text(encoding="utf-8")
                     if content:
                         return content.splitlines()
                 await asyncio.sleep(0.02)
-            self.fail(f"Timed out waiting for {args_file}")
+            self.fail(f"Timed out waiting for {path}")
 
         orig_cdp = bridge_server._check_cdp_ready
         prev_no_sandbox = os.environ.get("BROWSER_NO_SANDBOX")
+        prev_gpu = os.environ.get("BROWSER_GPU")
+        prev_render = os.environ.get("BROWSER_RENDER_NODE")
         bridge_server._check_cdp_ready = lambda *_a, **_kw: asyncio.sleep(0, result=True)
         try:
+            # 1. CPU llvmpipe fallback (BROWSER_GPU=disabled): no GPU/VA-API flags, no backgrounding flags
             os.environ.pop("BROWSER_NO_SANDBOX", None)
+            os.environ["BROWSER_GPU"] = "disabled"
+            os.environ["BROWSER_RENDER_NODE"] = str(fake_render_node)
             await mgr.select_engine("brave")
-            flags = await _wait_for_args_file()
+            flags = await _wait_for_file(args_file)
+            env_lines = await _wait_for_file(env_file)
             self.assertNotIn("--no-sandbox", flags)
             self.assertNotIn("--disable-dev-shm-usage", flags)
             self.assertIn("--disable-background-timer-throttling", flags)
-            self.assertIn("--disable-backgrounding-occluded-windows", flags)
-            self.assertIn("--disable-renderer-backgrounding", flags)
+            self.assertIn("--autoplay-policy=no-user-gesture-required", flags)
+            self.assertNotIn("--disable-backgrounding-occluded-windows", flags)
+            self.assertNotIn("--disable-renderer-backgrounding", flags)
+            self.assertNotIn("--enable-gpu-rasterization", flags)
+            self.assertNotIn("--use-gl=angle", flags)
+            self.assertFalse(any(f.startswith("--enable-features=") for f in flags))
+            self.assertIn("DBUS=disabled:", env_lines)
+            self.assertIn("NO_AT=1", env_lines)
 
+            # 2. GPU enabled (BROWSER_GPU=auto + accessible render node) + opt-in --no-sandbox
             args_file.unlink()
             os.environ["BROWSER_NO_SANDBOX"] = "1"
+            os.environ["BROWSER_GPU"] = "auto"
+            os.environ["BROWSER_RENDER_NODE"] = str(fake_render_node)
             await mgr.restart_browser()
-            flags_opt_in = await _wait_for_args_file()
-            self.assertIn("--no-sandbox", flags_opt_in)
-            self.assertNotIn("--disable-dev-shm-usage", flags_opt_in)
+            flags_gpu = await _wait_for_file(args_file)
+            self.assertIn("--no-sandbox", flags_gpu)
+            self.assertNotIn("--disable-dev-shm-usage", flags_gpu)
+            for expected_flag in bridge_server._CHROMIUM_GPU_FLAGS:
+                self.assertIn(expected_flag, flags_gpu)
+            self.assertEqual(flags_gpu[-1], "about:blank")
         finally:
-            if prev_no_sandbox is None:
-                os.environ.pop("BROWSER_NO_SANDBOX", None)
-            else:
-                os.environ["BROWSER_NO_SANDBOX"] = prev_no_sandbox
+            for key, prev in (
+                ("BROWSER_NO_SANDBOX", prev_no_sandbox),
+                ("BROWSER_GPU", prev_gpu),
+                ("BROWSER_RENDER_NODE", prev_render),
+            ):
+                if prev is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev
             bridge_server._check_cdp_ready = orig_cdp
             await mgr.shutdown()
+
+    async def test_browser_status_uses_json_list_fast_path_and_exposes_gpu_fields(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        async def _cdp_version(_req):
+            return web.json_response({"Browser": "Chrome/135"})
+
+        async def _cdp_list(_req):
+            return web.json_response(
+                [
+                    {"type": "service_worker", "url": "https://ignored.example/sw.js"},
+                    {"type": "page", "url": "https://first.example/page"},
+                    {"type": "page", "url": "https://latest.example/watch"},
+                    {"type": "page", "url": "about:blank"},
+                ]
+            )
+
+        cdp_app = web.Application()
+        cdp_app.router.add_get("/json/version", _cdp_version)
+        cdp_app.router.add_get("/json/list", _cdp_list)
+
+        fake_render_node = self.root / "renderD129"
+        fake_render_node.write_text("", encoding="utf-8")
+        fake_render_node.chmod(0o660)
+
+        async def _forbid_select_active_tab():
+            raise AssertionError("browser_status must use /json/list, not _select_active_tab()")
+
+        orig_select = self.mgr._select_active_tab
+        prev_port = os.environ.get("BROWSER_CDP_INTERNAL_PORT")
+        prev_gpu = os.environ.get("BROWSER_GPU")
+        prev_render = os.environ.get("BROWSER_RENDER_NODE")
+        self.mgr._select_active_tab = _forbid_select_active_tab  # type: ignore[method-assign]
+        try:
+            async with TestServer(cdp_app) as cdp_srv:
+                os.environ["BROWSER_CDP_INTERNAL_PORT"] = str(cdp_srv.port)
+                os.environ["BROWSER_GPU"] = "disabled"
+                os.environ["BROWSER_RENDER_NODE"] = str(fake_render_node)
+                resp = await self.client.request("GET", "/browser/status")
+                self.assertEqual(resp.status, 200)
+                data = await resp.json()
+                self.assertTrue(data["cdp_ready"])
+                self.assertEqual(data["tab_count"], 3)
+                self.assertEqual(data["current_url"], "https://latest.example/watch")
+                self.assertFalse(data["gpu_enabled"])
+                self.assertIsNone(data["render_node"])
+
+                os.environ["BROWSER_GPU"] = "auto"
+                resp_gpu = await self.client.request("GET", "/browser/status")
+                self.assertEqual(resp_gpu.status, 200)
+                data_gpu = await resp_gpu.json()
+                self.assertTrue(data_gpu["gpu_enabled"])
+                self.assertEqual(data_gpu["render_node"], str(fake_render_node))
+        finally:
+            self.mgr._select_active_tab = orig_select  # type: ignore[method-assign]
+            for key, prev in (
+                ("BROWSER_CDP_INTERNAL_PORT", prev_port),
+                ("BROWSER_GPU", prev_gpu),
+                ("BROWSER_RENDER_NODE", prev_render),
+            ):
+                if prev is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = prev
+
+    async def test_get_cdp_browser_concurrency_lock_prevents_duplicate_playwright(self):
+        import sys
+        import types
+
+        counters = {"start": 0, "connect": 0}
+
+        class FakeBrowser:
+            contexts = []
+
+            def is_connected(self):
+                return True
+
+            async def close(self):
+                pass
+
+        shared_browser = FakeBrowser()
+
+        class FakeChromium:
+            async def connect_over_cdp(self, _url):
+                counters["connect"] += 1
+                await asyncio.sleep(0.03)
+                return shared_browser
+
+        class FakePw:
+            chromium = FakeChromium()
+
+            async def stop(self):
+                pass
+
+        class FakeAsyncPwCtx:
+            async def start(self):
+                counters["start"] += 1
+                await asyncio.sleep(0.03)
+                return FakePw()
+
+        fake_mod = types.ModuleType("playwright.async_api")
+        fake_mod.async_playwright = lambda: FakeAsyncPwCtx()
+        fake_pkg = types.ModuleType("playwright")
+        fake_pkg.async_api = fake_mod
+        prev_pw = sys.modules.get("playwright")
+        prev_async = sys.modules.get("playwright.async_api")
+        prev_cdp = os.environ.get("BROWSER_CDP_URL")
+        sys.modules["playwright"] = fake_pkg
+        sys.modules["playwright.async_api"] = fake_mod
+        os.environ["BROWSER_CDP_URL"] = "http://127.0.0.1:9223"
+        try:
+            mgr = bridge_server.BrowserSessionManager(
+                profiles_dir=self.profiles_dir / "cdp_lock",
+                auto_start_browser=False,
+            )
+            results = await asyncio.gather(
+                mgr._get_cdp_browser(),
+                mgr._get_cdp_browser(),
+                mgr._get_cdp_browser(),
+            )
+            self.assertEqual(counters["start"], 1)
+            self.assertEqual(counters["connect"], 1)
+            for b in results:
+                self.assertIs(b, shared_browser)
+            await mgr.shutdown()
+        finally:
+            if prev_cdp is None:
+                os.environ.pop("BROWSER_CDP_URL", None)
+            else:
+                os.environ["BROWSER_CDP_URL"] = prev_cdp
+            if prev_pw is None:
+                sys.modules.pop("playwright", None)
+            else:
+                sys.modules["playwright"] = prev_pw
+            if prev_async is None:
+                sys.modules.pop("playwright.async_api", None)
+            else:
+                sys.modules["playwright.async_api"] = prev_async
 
 
 if __name__ == "__main__":

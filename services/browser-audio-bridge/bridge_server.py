@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import sys
 import time
 from collections import deque
@@ -169,23 +170,6 @@ async def set_pulse_sink_ducking(active: bool, factor: float = 0.20) -> dict[str
         }
 
 _INSPECT_PAGE_JS = """() => {
-  const queryAllDeep = (root, selector) => {
-    const out = [];
-    const stack = [root];
-    while (stack.length > 0) {
-      const node = stack.pop();
-      if (!node || typeof node.querySelectorAll !== 'function') continue;
-      for (const el of node.querySelectorAll(selector)) {
-        out.push(el);
-      }
-      for (const el of node.querySelectorAll('*')) {
-        if (el.shadowRoot) stack.push(el.shadowRoot);
-      }
-    }
-    return out;
-  };
-  const els = queryAllDeep(document, 'video, audio');
-  const domPlaying = els.some(el => !el.paused && !el.ended);
   const ms = (typeof navigator !== 'undefined' && navigator.mediaSession)
     ? navigator.mediaSession
     : null;
@@ -196,7 +180,32 @@ _INSPECT_PAGE_JS = """() => {
     || msState === 'playing'
     || msState === 'paused'
   );
-  const hasMedia = els.length > 0 || msHasMedia;
+  const lightEls = Array.from(document.querySelectorAll('video, audio'));
+  let hasDomMedia = lightEls.length > 0;
+  let domPlaying = lightEls.some(el => !el.paused && !el.ended);
+  if (!domPlaying && msState !== 'playing') {
+    const stack = [];
+    for (const el of document.querySelectorAll('*')) {
+      if (el.shadowRoot) stack.push(el.shadowRoot);
+    }
+    while (stack.length > 0 && !domPlaying) {
+      const node = stack.pop();
+      if (!node || typeof node.querySelectorAll !== 'function') continue;
+      for (const el of node.querySelectorAll('video, audio')) {
+        hasDomMedia = true;
+        if (!el.paused && !el.ended) {
+          domPlaying = true;
+          break;
+        }
+      }
+      if (!domPlaying) {
+        for (const el of node.querySelectorAll('*')) {
+          if (el.shadowRoot) stack.push(el.shadowRoot);
+        }
+      }
+    }
+  }
+  const hasMedia = hasDomMedia || msHasMedia;
   const playing = domPlaying || msState === 'playing';
   return {
     has_media: hasMedia,
@@ -536,6 +545,38 @@ async def _check_tcp_port(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
+_GPU_DISABLED_VALUES = frozenset({"disabled", "0", "false", "off"})
+
+_CHROMIUM_GPU_FLAGS: tuple[str, ...] = (
+    "--ignore-gpu-blocklist",
+    "--enable-gpu-rasterization",
+    "--enable-zero-copy",
+    "--use-gl=angle",
+    "--use-angle=gl",
+    "--enable-unsafe-webgpu",
+    "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiVideoDecoder,VaapiVideoEncoder,VaapiIgnoreDriverChecks,Vulkan,CanvasOopRasterization",
+)
+
+
+def detect_render_node() -> str | None:
+    """Return a readable+writable DRM render node path when GPU is enabled, else None."""
+    if os.environ.get("BROWSER_GPU", "auto").strip().lower() in _GPU_DISABLED_VALUES:
+        return None
+    preferred = os.environ.get("BROWSER_RENDER_NODE", "").strip()
+    if preferred and os.access(preferred, os.R_OK | os.W_OK):
+        return preferred
+    default_node = "/dev/dri/renderD128"
+    if os.access(default_node, os.R_OK | os.W_OK):
+        return default_node
+    dri_dir = Path("/dev/dri")
+    if dri_dir.is_dir():
+        for candidate in sorted(dri_dir.glob("renderD*")):
+            cand_str = str(candidate)
+            if os.access(cand_str, os.R_OK | os.W_OK):
+                return cand_str
+    return None
+
+
 async def _check_cdp_ready(internal_port: int, timeout: float = 1.0) -> bool:
     url = f"http://127.0.0.1:{internal_port}/json/version"
     try:
@@ -544,6 +585,23 @@ async def _check_cdp_ready(internal_port: int, timeout: float = 1.0) -> bool:
                 return resp.status == 200
     except Exception:
         return False
+
+
+async def _fetch_cdp_pages(internal_port: int, timeout: float = 0.8) -> list[dict[str, Any]] | None:
+    url = f"http://127.0.0.1:{internal_port}/json/list"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as sess:
+            async with sess.get(url) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json(content_type=None)
+                if not isinstance(data, list):
+                    return None
+                return [
+                    item for item in data if isinstance(item, dict) and item.get("type") == "page"
+                ]
+    except Exception:
+        return None
 
 
 class BrowserSessionManager:
@@ -584,6 +642,7 @@ class BrowserSessionManager:
         )
         self._lock = asyncio.Lock()
         self._engine_lock = asyncio.Lock()
+        self._cdp_lock = asyncio.Lock()
         self._profiles_dir = Path(
             profiles_dir
             if profiles_dir is not None
@@ -722,6 +781,9 @@ class BrowserSessionManager:
             "yes",
         }
 
+        render_node = detect_render_node()
+        gpu_enabled = render_node is not None
+
         cmd = [
             binary,
             *(["--no-sandbox"] if no_sandbox else []),
@@ -731,8 +793,6 @@ class BrowserSessionManager:
             "--password-store=basic",
             "--autoplay-policy=no-user-gesture-required",
             "--disable-background-timer-throttling",
-            "--disable-backgrounding-occluded-windows",
-            "--disable-renderer-backgrounding",
             "--remote-debugging-address=127.0.0.1",
             f"--remote-debugging-port={internal_port}",
             "--remote-allow-origins=*",
@@ -740,19 +800,28 @@ class BrowserSessionManager:
             f"--window-size={window_size}",
             "--window-position=0,0",
             "--start-maximized",
+            *(_CHROMIUM_GPU_FLAGS if gpu_enabled else ()),
             "about:blank",
         ]
         env = os.environ.copy()
         env.setdefault("DISPLAY", ":99")
         env.setdefault("PULSE_SINK", "engram_browser")
-        env["DBUS_SESSION_BUS_ADDRESS"] = "/dev/null"
+        env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
+        env["NO_AT_BRIDGE"] = "1"
         env.pop("WAYLAND_DISPLAY", None)
         env.pop("WAYLAND_SOCKET", None)
         env["XDG_SESSION_TYPE"] = "x11"
         env["OZONE_PLATFORM"] = "x11"
         os.environ["BROWSER_CDP_URL"] = f"http://127.0.0.1:{internal_port}"
 
-        logger.info("Launching browser engine '%s' (%s) with profile %s", engine_id, binary, profile_dir)
+        logger.info(
+            "Launching browser engine '%s' (%s) with profile %s (gpu=%s, render_node=%s)",
+            engine_id,
+            binary,
+            profile_dir,
+            gpu_enabled,
+            render_node or "none",
+        )
         self._browser_stderr_tail.clear()
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -840,12 +909,21 @@ class BrowserSessionManager:
         current_url = self._active_url
         tab_count = 0
         if cdp_ready and not self._switching:
-            with suppress(Exception):
-                active, inspected = await asyncio.wait_for(self._select_active_tab(), timeout=1.0)
-                tab_count = len(inspected)
-                if active is not None and active.get("url"):
-                    current_url = str(active["url"])
+            pages = await _fetch_cdp_pages(internal_port, timeout=0.8)
+            if pages is not None:
+                tab_count = len(pages)
+                for item in reversed(pages):
+                    url = str(item.get("url") or "").strip()
+                    if url and url != "about:blank":
+                        current_url = url
+                        break
+                else:
+                    if pages and not current_url:
+                        url = str(pages[-1].get("url") or "").strip()
+                        if url:
+                            current_url = url
         active_engine = self._active_engine or self._load_saved_engine()
+        render_node = detect_render_node()
         return {
             "active_engine": active_engine,
             "available_engines": self.available_engines(),
@@ -854,6 +932,8 @@ class BrowserSessionManager:
             "current_url": current_url,
             "tab_count": tab_count,
             "switching": self._switching,
+            "gpu_enabled": render_node is not None,
+            "render_node": render_node,
         }
 
     @property
@@ -984,29 +1064,30 @@ class BrowserSessionManager:
                     setattr(ctx, "_engram_dialog_passthrough", True)
 
     async def _get_cdp_browser(self) -> Any | None:
-        if self._browser is not None:
-            is_conn = getattr(self._browser, "is_connected", None)
-            if not callable(is_conn) or is_conn():
-                self._preserve_interactive_dialogs(self._browser)
-                return self._browser
-        if self._cdp_browser is not None:
-            is_conn = getattr(self._cdp_browser, "is_connected", None)
-            if not callable(is_conn) or is_conn():
-                self._preserve_interactive_dialogs(self._cdp_browser)
-                return self._cdp_browser
-            with suppress(Exception):
-                await self._cdp_browser.close()
-            self._cdp_browser = None
-        cdp_url = os.environ.get("BROWSER_CDP_URL", "").strip()
-        if not cdp_url:
-            return None
-        from playwright.async_api import async_playwright
+        async with self._cdp_lock:
+            if self._browser is not None:
+                is_conn = getattr(self._browser, "is_connected", None)
+                if not callable(is_conn) or is_conn():
+                    self._preserve_interactive_dialogs(self._browser)
+                    return self._browser
+            if self._cdp_browser is not None:
+                is_conn = getattr(self._cdp_browser, "is_connected", None)
+                if not callable(is_conn) or is_conn():
+                    self._preserve_interactive_dialogs(self._cdp_browser)
+                    return self._cdp_browser
+                with suppress(Exception):
+                    await self._cdp_browser.close()
+                self._cdp_browser = None
+            cdp_url = os.environ.get("BROWSER_CDP_URL", "").strip()
+            if not cdp_url:
+                return None
+            from playwright.async_api import async_playwright
 
-        if self._cdp_playwright is None:
-            self._cdp_playwright = await async_playwright().start()
-        self._cdp_browser = await self._cdp_playwright.chromium.connect_over_cdp(cdp_url)
-        self._preserve_interactive_dialogs(self._cdp_browser)
-        return self._cdp_browser
+            if self._cdp_playwright is None:
+                self._cdp_playwright = await async_playwright().start()
+            self._cdp_browser = await self._cdp_playwright.chromium.connect_over_cdp(cdp_url)
+            self._preserve_interactive_dialogs(self._cdp_browser)
+            return self._cdp_browser
 
     async def _collect_pages(self) -> list[Any]:
         pages: list[Any] = []
@@ -1367,20 +1448,21 @@ class BrowserSessionManager:
         if self._playwright is not None:
             with suppress(Exception):
                 await self._playwright.stop()
-        if self._cdp_browser is not None:
-            with suppress(Exception):
-                await self._cdp_browser.close()
-        if self._cdp_playwright is not None:
-            with suppress(Exception):
-                await self._cdp_playwright.stop()
+        async with self._cdp_lock:
+            if self._cdp_browser is not None:
+                with suppress(Exception):
+                    await self._cdp_browser.close()
+            if self._cdp_playwright is not None:
+                with suppress(Exception):
+                    await self._cdp_playwright.stop()
+            self._browser = None
+            self._cdp_browser = None
+            self._cdp_playwright = None
         self._page = None
         self._context = None
-        self._browser = None
         self._owns_browser = True
         self._owns_context = True
         self._playwright = None
-        self._cdp_browser = None
-        self._cdp_playwright = None
         self._active_url = ""
         self._label = ""
         self._started_at = None
@@ -1581,7 +1663,7 @@ def create_app(
         pulse_sink_inputs_checker=pulse_sink_inputs_checker,
     )
     cast_mgr = cast_manager or CastManager()
-    credential_filler = CredentialFiller()
+    credential_filler = CredentialFiller(browser_getter=mgr._get_cdp_browser)
     app = web.Application(
         middlewares=[_bridge_security_middleware],
         client_max_size=2 * 1024 * 1024,
@@ -2104,6 +2186,10 @@ def create_app(
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(vnc_host, vnc_port), timeout=5.0
             )
+            with suppress(OSError, AttributeError):
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
             async def ws_to_tcp() -> None:
                 assert writer is not None

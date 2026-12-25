@@ -16,11 +16,12 @@ import secrets
 import tempfile
 import threading
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from idna import encode as idna_encode
@@ -38,7 +39,8 @@ def _native_vault() -> Path:
 MAX_LOGIN_LEN = 256
 MAX_PASSWORD_LEN = 1024
 MAX_NOTE_LEN = 500
-ACTION_TIMEOUT_MS = 1500
+CDP_CONNECT_TIMEOUT_MS = 5000
+ACTION_TIMEOUT_MS = 2000
 SUBMIT_TIMEOUT_SEC = 3
 LOGIN_TYPES = {"text", "email", "tel", "url", "number"}
 # Common multi-label public suffixes that must never act as wildcard parent domains.
@@ -53,15 +55,20 @@ _DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _URL_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
 
 _FOCUSED_FIELD = """() => {
-    const el = document.activeElement;
+    let el = document.activeElement;
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
     if (!el || el.matches('body, iframe, frame')) return null;
     return el.matches('input, textarea, select') || el.isContentEditable ? el : null;
 }"""
-_FIELD_STATE = """el => ({
-    focused: el === el.ownerDocument.activeElement,
-    editable: !el.matches(':disabled') && !el.readOnly,
-    type: el.localName === 'input' ? el.type : null
-})"""
+_FIELD_STATE = """el => {
+    let active = el.ownerDocument.activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+    return {
+        focused: el === active,
+        editable: !el.matches(':disabled') && !el.readOnly,
+        type: el.localName === 'input' ? el.type : null
+    };
+}"""
 
 
 def _ip_address(host: str) -> str | None:
@@ -425,7 +432,7 @@ async def _connect_browser():
     if not cdp_url:
         raise RuntimeError("Browser CDP unavailable")
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.connect_over_cdp(cdp_url, timeout=ACTION_TIMEOUT_MS)
+        browser = await playwright.chromium.connect_over_cdp(cdp_url, timeout=CDP_CONNECT_TIMEOUT_MS)
         try:
             yield browser
         finally:
@@ -438,7 +445,12 @@ async def _frame_has_focus(frame) -> bool:
     # A child document can retain its activeElement after focus leaves its iframe.
     while frame.parent_frame is not None:
         owner = await frame.frame_element()
-        if not await owner.evaluate("el => el === el.ownerDocument.activeElement"):
+        if not await owner.evaluate(
+            "el => { let active = el.ownerDocument.activeElement;"
+            " while (active && active.shadowRoot && active.shadowRoot.activeElement)"
+            " active = active.shadowRoot.activeElement;"
+            " return el === active; }"
+        ):
             return False
         frame = frame.parent_frame
     return True
@@ -552,8 +564,12 @@ async def _fill_field(browser, entry: Credential, field_name: str) -> tuple[int,
 
 
 class CredentialFiller:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        browser_getter: Callable[[], Awaitable[Any | None]] | None = None,
+    ) -> None:
         self._lock = asyncio.Lock()
+        self._browser_getter = browser_getter
 
     async def fill(self, entry_id: str, field_name: str) -> tuple[int, dict]:
         status, result = await self._fill(entry_id, field_name)
@@ -576,6 +592,16 @@ class CredentialFiller:
                 entry = next((entry for entry in entries if entry.id == entry_id), None)
                 if entry is None:
                     return credential_error(404, "not_found")
+                browser = None
+                if self._browser_getter is not None:
+                    with suppress(Exception):
+                        browser = await asyncio.wait_for(
+                            self._browser_getter(),
+                            timeout=CDP_CONNECT_TIMEOUT_MS / 1000.0,
+                        )
+                if browser is not None:
+                    # Borrowed browser is owned by BrowserSessionManager; never close it here.
+                    return await _fill_field(browser, entry, field_name)
                 async with _connect_browser() as browser:
                     return await _fill_field(browser, entry, field_name)
         except Exception as exc:

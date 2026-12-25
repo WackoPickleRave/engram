@@ -100,7 +100,7 @@ services:
     restart: unless-stopped
     security_opt:
       - seccomp:unconfined
-    shm_size: "512m"
+    shm_size: "${BROWSER_SHM_SIZE:-2g}"
     volumes:
       - ${ENGRAM_CONFIG_FILE:-./engram.yaml}:/etc/engram/engram.yaml:ro
       - browser_profiles:/var/lib/engram/browser-profiles
