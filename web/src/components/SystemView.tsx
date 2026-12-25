@@ -71,6 +71,12 @@ const DEFAULT_VOICE_LOCAL: VoiceLocalSettings = {
     sample_rate: 24000,
     normalization: "tts",
     chunker: { ...DEFAULT_TTS_CHUNKER_SETTINGS },
+    silence_trim: {
+      threshold: 0.008,
+      lead_pad_ms: 20,
+      trail_pad_ms: 40,
+      fade_ms: 5,
+    },
   },
 };
 
@@ -317,11 +323,20 @@ export function SystemView({
         ...DEFAULT_VOICE_LOCAL.tts.chunker,
         ...s.tts?.chunker,
       };
+      const mergedSilenceTrim = {
+        ...DEFAULT_VOICE_LOCAL.tts.silence_trim,
+        ...s.tts?.silence_trim,
+      };
       setCachedTtsChunkerSettings(mergedChunker);
       setLocalVoice({
         vad: { ...DEFAULT_VOICE_LOCAL.vad, ...s.vad },
         stt: { ...DEFAULT_VOICE_LOCAL.stt, ...s.stt },
-        tts: { ...DEFAULT_VOICE_LOCAL.tts, ...s.tts, chunker: mergedChunker },
+        tts: {
+          ...DEFAULT_VOICE_LOCAL.tts,
+          ...s.tts,
+          chunker: mergedChunker,
+          silence_trim: mergedSilenceTrim,
+        },
       });
     }
   }, [demoMode, isDemoActive, onUnauthorized]);
@@ -407,11 +422,20 @@ export function SystemView({
           ...DEFAULT_VOICE_LOCAL.tts.chunker,
           ...s.tts?.chunker,
         };
+        const mergedSilenceTrim = {
+          ...DEFAULT_VOICE_LOCAL.tts.silence_trim,
+          ...s.tts?.silence_trim,
+        };
         setCachedTtsChunkerSettings(mergedChunker);
         setLocalVoice({
           vad: { ...DEFAULT_VOICE_LOCAL.vad, ...s.vad },
           stt: { ...DEFAULT_VOICE_LOCAL.stt, ...s.stt },
-          tts: { ...DEFAULT_VOICE_LOCAL.tts, ...s.tts, chunker: mergedChunker },
+          tts: {
+            ...DEFAULT_VOICE_LOCAL.tts,
+            ...s.tts,
+            chunker: mergedChunker,
+            silence_trim: mergedSilenceTrim,
+          },
         });
       } else {
         setCachedTtsChunkerSettings(localVoice.tts.chunker);
@@ -1469,10 +1493,10 @@ export function SystemView({
                         </div>
                       </div>
                     )}
-                    {/* TTS Buffer & Chunking */}
+                    {/* TTS Buffer, Chunking & Silence Trim */}
                     <div className="space-y-2.5 border-t border-[var(--border-hair)] pt-3">
                       <div className="text-sm font-semibold text-[var(--text-1)]">
-                        Буфер и нарезка TTS
+                        Буфер, нарезка и обрезка тишины TTS
                       </div>
 
                       <div className="flex flex-wrap items-end gap-3">
@@ -1600,10 +1624,110 @@ export function SystemView({
                             className="andeus-field tabular w-full"
                           />
                         </label>
+
+                        <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
+                          <span>Тишина нач. (мс)</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={200}
+                            step={1}
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.silence_trim.lead_pad_ms}
+                            onChange={(e) => {
+                              const v = parseInt(e.target.value, 10);
+                              if (Number.isFinite(v)) {
+                                setLocalVoice((prev) => ({
+                                  ...prev,
+                                  tts: {
+                                    ...prev.tts,
+                                    silence_trim: { ...prev.tts.silence_trim, lead_pad_ms: v },
+                                  },
+                                }));
+                              }
+                            }}
+                            className="andeus-field tabular w-full"
+                          />
+                        </label>
+
+                        <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
+                          <span>Тишина кон. (мс)</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={300}
+                            step={1}
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.silence_trim.trail_pad_ms}
+                            onChange={(e) => {
+                              const v = parseInt(e.target.value, 10);
+                              if (Number.isFinite(v)) {
+                                setLocalVoice((prev) => ({
+                                  ...prev,
+                                  tts: {
+                                    ...prev.tts,
+                                    silence_trim: { ...prev.tts.silence_trim, trail_pad_ms: v },
+                                  },
+                                }));
+                              }
+                            }}
+                            className="andeus-field tabular w-full"
+                          />
+                        </label>
+
+                        <label className="flex min-w-[100px] flex-[1_1_100px] flex-col gap-1 text-xs text-[var(--text-2)]">
+                          <span>Fade (мс)</span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={50}
+                            step={1}
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.silence_trim.fade_ms}
+                            onChange={(e) => {
+                              const v = parseInt(e.target.value, 10);
+                              if (Number.isFinite(v)) {
+                                setLocalVoice((prev) => ({
+                                  ...prev,
+                                  tts: {
+                                    ...prev.tts,
+                                    silence_trim: { ...prev.tts.silence_trim, fade_ms: v },
+                                  },
+                                }));
+                              }
+                            }}
+                            className="andeus-field tabular w-full"
+                          />
+                        </label>
+
+                        <label className="flex min-w-[115px] flex-[1_1_115px] flex-col gap-1 text-xs text-[var(--text-2)]">
+                          <span>Порог тишины</span>
+                          <input
+                            type="number"
+                            min={0.001}
+                            max={0.1}
+                            step={0.001}
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.silence_trim.threshold}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              if (Number.isFinite(v)) {
+                                setLocalVoice((prev) => ({
+                                  ...prev,
+                                  tts: {
+                                    ...prev.tts,
+                                    silence_trim: { ...prev.tts.silence_trim, threshold: v },
+                                  },
+                                }));
+                              }
+                            }}
+                            className="andeus-field tabular w-full"
+                          />
+                        </label>
                       </div>
 
                       <div className="text-xs text-[var(--text-3)]">
-                        Меньше значения — быстрее первый звук (чаще нарезка); больше — длиннее и плавнее фразы. Применяется сразу в ядре и веб-озвучке.
+                        Меньше значения нарезки — быстрее первый звук; меньше тишина в начале/конце — плотнее стыки между кусками. Применяется сразу.
                       </div>
                     </div>
                   </div>

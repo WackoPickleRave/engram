@@ -15,6 +15,10 @@ from aiohttp import web
 from ml_worker.config_yaml import apply_yaml_config
 from ml_worker.stt import FasterWhisperSTT, GigaAMOnnxSTT, create_stt_engine
 from ml_worker.tts import (
+    SILENCE_TRIM_FADE_MS_DEFAULT,
+    SILENCE_TRIM_LEAD_PAD_MS_DEFAULT,
+    SILENCE_TRIM_THRESHOLD_DEFAULT,
+    SILENCE_TRIM_TRAIL_PAD_MS_DEFAULT,
     SUPERTONIC_DEFAULT_SPEED,
     SUPERTONIC_DEFAULT_STEPS,
     SUPERTONIC_DEFAULT_VOICE,
@@ -22,6 +26,10 @@ from ml_worker.tts import (
     PiperOnnxTTS,
     SileroTTS,
     SupertonicTtsEngine,
+    clamp_silence_fade_ms,
+    clamp_silence_lead_pad_ms,
+    clamp_silence_threshold,
+    clamp_silence_trail_pad_ms,
     clamp_supertonic_speed,
     clamp_supertonic_steps,
     create_tts_engine,
@@ -140,6 +148,16 @@ class MLWorkerService:
             tts_sample_rate=_env_int("TTS_SAMPLE_RATE", 24000),
             tts_speed=_env_float("TTS_SPEED", SUPERTONIC_DEFAULT_SPEED),
             tts_total_steps=_env_int("TTS_SUPERTONIC_STEPS", SUPERTONIC_DEFAULT_STEPS),
+            tts_silence_threshold=_env_float(
+                "TTS_SILENCE_THRESHOLD", SILENCE_TRIM_THRESHOLD_DEFAULT
+            ),
+            tts_silence_lead_pad_ms=_env_float(
+                "TTS_SILENCE_LEAD_PAD_MS", SILENCE_TRIM_LEAD_PAD_MS_DEFAULT
+            ),
+            tts_silence_trail_pad_ms=_env_float(
+                "TTS_SILENCE_TRAIL_PAD_MS", SILENCE_TRIM_TRAIL_PAD_MS_DEFAULT
+            ),
+            tts_silence_fade_ms=_env_float("TTS_SILENCE_FADE_MS", SILENCE_TRIM_FADE_MS_DEFAULT),
             models_dir=models_dir,
         )
         return cls(vad=vad, stt=stt, tts=tts, models_dir=models_dir)
@@ -162,6 +180,13 @@ class MLWorkerService:
             tts_meta["speed"] = float(self.tts.speed)
         if hasattr(self.tts, "total_steps"):
             tts_meta["total_steps"] = int(self.tts.total_steps)
+        if hasattr(self.tts, "silence_threshold"):
+            tts_meta["silence_trim"] = {
+                "threshold": float(self.tts.silence_threshold),
+                "lead_pad_ms": float(self.tts.silence_lead_pad_ms),
+                "trail_pad_ms": float(self.tts.silence_trail_pad_ms),
+                "fade_ms": float(self.tts.silence_fade_ms),
+            }
         return {
             "ready": ready,
             "status": "ok" if ready else "degraded",
@@ -386,7 +411,21 @@ class MLWorkerService:
                 stt_quant = cur_quant
             stt_update = (stt_engine, stt_model, stt_quant)
 
-        tts_update: tuple[str, str | None, str | None, float | None, int | None, int] | None = None
+        tts_update: (
+            tuple[
+                str,
+                str | None,
+                str | None,
+                float | None,
+                int | None,
+                int,
+                float | None,
+                float | None,
+                float | None,
+                float | None,
+            ]
+            | None
+        ) = None
         if tts_raw is not None:
             if not isinstance(tts_raw, dict):
                 return web.json_response({"ok": False, "error": "invalid_tts_config"}, status=400)
@@ -450,6 +489,37 @@ class MLWorkerService:
             else:
                 tts_sample_rate = int(self.tts.sample_rate)
 
+            silence_threshold: float | None = None
+            silence_lead_pad_ms: float | None = None
+            silence_trail_pad_ms: float | None = None
+            silence_fade_ms: float | None = None
+            trim_raw = tts_raw.get("silence_trim")
+            if trim_raw is not None:
+                if not isinstance(trim_raw, dict):
+                    return web.json_response(
+                        {"ok": False, "error": "invalid_tts_silence_trim"}, status=400
+                    )
+                for key in ("threshold", "lead_pad_ms", "trail_pad_ms", "fade_ms"):
+                    if key in trim_raw and trim_raw[key] is not None:
+                        raw_val = trim_raw[key]
+                        if (
+                            isinstance(raw_val, bool)
+                            or not isinstance(raw_val, (int, float))
+                            or not math.isfinite(float(raw_val))
+                        ):
+                            return web.json_response(
+                                {"ok": False, "error": f"invalid_tts_silence_{key}"}, status=400
+                            )
+                        val = float(raw_val)
+                        if key == "threshold":
+                            silence_threshold = clamp_silence_threshold(val)
+                        elif key == "lead_pad_ms":
+                            silence_lead_pad_ms = clamp_silence_lead_pad_ms(val)
+                        elif key == "trail_pad_ms":
+                            silence_trail_pad_ms = clamp_silence_trail_pad_ms(val)
+                        elif key == "fade_ms":
+                            silence_fade_ms = clamp_silence_fade_ms(val)
+
             tts_update = (
                 tts_engine,
                 tts_voice,
@@ -457,6 +527,10 @@ class MLWorkerService:
                 tts_speed,
                 tts_steps,
                 tts_sample_rate,
+                silence_threshold,
+                silence_lead_pad_ms,
+                silence_trail_pad_ms,
+                silence_fade_ms,
             )
 
         if stt_update is not None:
@@ -486,7 +560,18 @@ class MLWorkerService:
                     logger.info("Hot-reloaded STT engine -> %s", self.stt.name)
 
         if tts_update is not None:
-            tts_engine, tts_voice, tts_speaker, tts_speed, tts_steps, tts_sample_rate = tts_update
+            (
+                tts_engine,
+                tts_voice,
+                tts_speaker,
+                tts_speed,
+                tts_steps,
+                tts_sample_rate,
+                silence_threshold,
+                silence_lead_pad_ms,
+                silence_trail_pad_ms,
+                silence_fade_ms,
+            ) = tts_update
             async with self._tts_lock:
                 if (
                     isinstance(self.tts, SupertonicTtsEngine)
@@ -498,12 +583,20 @@ class MLWorkerService:
                         voice=tts_voice,
                         speed=tts_speed,
                         total_steps=tts_steps,
+                        silence_threshold=silence_threshold,
+                        silence_lead_pad_ms=silence_lead_pad_ms,
+                        silence_trail_pad_ms=silence_trail_pad_ms,
+                        silence_fade_ms=silence_fade_ms,
                     )
                     logger.info(
-                        "Hot-reloaded Supertonic TTS params in place -> %s (speed=%.2f, steps=%d)",
+                        "Hot-reloaded Supertonic TTS params in place -> %s (speed=%.2f, steps=%d, trim_lead=%.0fms, trim_trail=%.0fms, fade=%.0fms, thr=%.3f)",
                         self.tts.name,
                         self.tts.speed,
                         self.tts.total_steps,
+                        self.tts.silence_lead_pad_ms,
+                        self.tts.silence_trail_pad_ms,
+                        self.tts.silence_fade_ms,
+                        self.tts.silence_threshold,
                     )
                 elif (
                     isinstance(self.tts, SileroTTS)
@@ -554,6 +647,34 @@ class MLWorkerService:
                             tts_steps
                             if tts_steps is not None
                             else getattr(self.tts, "total_steps", SUPERTONIC_DEFAULT_STEPS)
+                        ),
+                        tts_silence_threshold=(
+                            silence_threshold
+                            if silence_threshold is not None
+                            else getattr(
+                                self.tts, "silence_threshold", SILENCE_TRIM_THRESHOLD_DEFAULT
+                            )
+                        ),
+                        tts_silence_lead_pad_ms=(
+                            silence_lead_pad_ms
+                            if silence_lead_pad_ms is not None
+                            else getattr(
+                                self.tts, "silence_lead_pad_ms", SILENCE_TRIM_LEAD_PAD_MS_DEFAULT
+                            )
+                        ),
+                        tts_silence_trail_pad_ms=(
+                            silence_trail_pad_ms
+                            if silence_trail_pad_ms is not None
+                            else getattr(
+                                self.tts,
+                                "silence_trail_pad_ms",
+                                SILENCE_TRIM_TRAIL_PAD_MS_DEFAULT,
+                            )
+                        ),
+                        tts_silence_fade_ms=(
+                            silence_fade_ms
+                            if silence_fade_ms is not None
+                            else getattr(self.tts, "silence_fade_ms", SILENCE_TRIM_FADE_MS_DEFAULT)
                         ),
                         models_dir=models_dir,
                     )

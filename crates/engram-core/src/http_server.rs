@@ -1703,6 +1703,14 @@ struct VoiceLocalTtsChunkerPatchRequest {
 }
 
 #[derive(Deserialize, Default)]
+struct VoiceLocalTtsSilenceTrimPatchRequest {
+    threshold: Option<f64>,
+    lead_pad_ms: Option<u32>,
+    trail_pad_ms: Option<u32>,
+    fade_ms: Option<u32>,
+}
+
+#[derive(Deserialize, Default)]
 struct VoiceLocalTtsPatchRequest {
     engine: Option<String>,
     voice: Option<String>,
@@ -1712,6 +1720,7 @@ struct VoiceLocalTtsPatchRequest {
     sample_rate: Option<u32>,
     normalization: Option<String>,
     chunker: Option<VoiceLocalTtsChunkerPatchRequest>,
+    silence_trim: Option<VoiceLocalTtsSilenceTrimPatchRequest>,
 }
 
 #[derive(Deserialize)]
@@ -1882,6 +1891,28 @@ async fn handle_voice_local_settings_post(
             if let Some(v) = ch.short_message_max_chars {
                 next.tts.chunker.short_message_max_chars = v;
                 yaml_patch.tts_chunker_short_message_max_chars = Some(v);
+                any_field = true;
+            }
+        }
+        if let Some(st) = tts.silence_trim {
+            if let Some(v) = st.threshold {
+                next.tts.silence_trim.threshold = v;
+                yaml_patch.tts_silence_threshold = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = st.lead_pad_ms {
+                next.tts.silence_trim.lead_pad_ms = v;
+                yaml_patch.tts_silence_lead_pad_ms = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = st.trail_pad_ms {
+                next.tts.silence_trim.trail_pad_ms = v;
+                yaml_patch.tts_silence_trail_pad_ms = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = st.fade_ms {
+                next.tts.silence_trim.fade_ms = v;
+                yaml_patch.tts_silence_fade_ms = Some(v);
                 any_field = true;
             }
         }

@@ -596,6 +596,23 @@ def test_trim_silence_f32_trims_lead_and_trail_and_keeps_all_silent() -> None:
     empty = np.array([], dtype=np.float32)
     assert trim_silence_f32(empty, sr).size == 0
 
+    # SupertonicTtsEngine stores and updates silence trim params in place
+    eng = SupertonicTtsEngine()
+    assert eng.silence_threshold == pytest.approx(0.008)
+    assert eng.silence_lead_pad_ms == pytest.approx(20.0)
+    assert eng.silence_trail_pad_ms == pytest.approx(40.0)
+    assert eng.silence_fade_ms == pytest.approx(5.0)
+    eng.update_params(
+        silence_threshold=0.015,
+        silence_lead_pad_ms=10.0,
+        silence_trail_pad_ms=25.0,
+        silence_fade_ms=8.0,
+    )
+    assert eng.silence_threshold == pytest.approx(0.015)
+    assert eng.silence_lead_pad_ms == pytest.approx(10.0)
+    assert eng.silence_trail_pad_ms == pytest.approx(25.0)
+    assert eng.silence_fade_ms == pytest.approx(8.0)
+
 
 def test_create_tts_engine_selection_and_yaml_env_wiring(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch

@@ -534,6 +534,58 @@ impl TtsChunkerSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TtsSilenceTrimSettings {
+    pub threshold: f64,
+    pub lead_pad_ms: u32,
+    pub trail_pad_ms: u32,
+    pub fade_ms: u32,
+}
+
+impl Default for TtsSilenceTrimSettings {
+    fn default() -> Self {
+        Self {
+            threshold: 0.008,
+            lead_pad_ms: 20,
+            trail_pad_ms: 40,
+            fade_ms: 5,
+        }
+    }
+}
+
+impl TtsSilenceTrimSettings {
+    pub fn sanitized(self) -> Self {
+        let threshold = if self.threshold.is_finite() {
+            self.threshold.clamp(0.001, 0.1)
+        } else {
+            0.008
+        };
+        Self {
+            threshold,
+            lead_pad_ms: self.lead_pad_ms.clamp(0, 200),
+            trail_pad_ms: self.trail_pad_ms.clamp(0, 300),
+            fade_ms: self.fade_ms.clamp(0, 50),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.threshold.is_finite() || !(0.001..=0.1).contains(&self.threshold) {
+            return Err("tts_silence_threshold_out_of_range".to_string());
+        }
+        if self.lead_pad_ms > 200 {
+            return Err("tts_silence_lead_pad_ms_out_of_range".to_string());
+        }
+        if self.trail_pad_ms > 300 {
+            return Err("tts_silence_trail_pad_ms_out_of_range".to_string());
+        }
+        if self.fade_ms > 50 {
+            return Err("tts_silence_fade_ms_out_of_range".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceConfig {
     pub models_dir: PathBuf,
@@ -554,6 +606,7 @@ pub struct VoiceConfig {
     pub tts_streaming_single_http: bool,
     pub tts_normalization: TtsNormalizationMode,
     pub tts_chunker: TtsChunkerSettings,
+    pub tts_silence_trim: TtsSilenceTrimSettings,
     pub pipeline_mode: VoicePipelineMode,
     pub realtime_api_key: SecretString,
     pub realtime_model: String,
@@ -591,6 +644,7 @@ impl Default for VoiceConfig {
             tts_streaming_single_http: true,
             tts_normalization: TtsNormalizationMode::Tts,
             tts_chunker: TtsChunkerSettings::default(),
+            tts_silence_trim: TtsSilenceTrimSettings::default(),
             pipeline_mode: VoicePipelineMode::Local,
             realtime_api_key: SecretString::secret(""),
             realtime_model: DEFAULT_REALTIME_MODEL.to_string(),
@@ -645,6 +699,8 @@ pub struct VoiceLocalTtsSettings {
     pub normalization: TtsNormalizationMode,
     #[serde(default)]
     pub chunker: TtsChunkerSettings,
+    #[serde(default)]
+    pub silence_trim: TtsSilenceTrimSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -678,6 +734,7 @@ impl VoiceLocalSettings {
                 sample_rate: cfg.tts_sample_rate,
                 normalization: cfg.tts_normalization,
                 chunker: cfg.tts_chunker,
+                silence_trim: cfg.tts_silence_trim,
             },
         }
     }
@@ -699,6 +756,7 @@ impl VoiceLocalSettings {
         cfg.tts_sample_rate = self.tts.sample_rate;
         cfg.tts_normalization = self.tts.normalization;
         cfg.tts_chunker = self.tts.chunker;
+        cfg.tts_silence_trim = self.tts.silence_trim;
     }
 
     pub fn stt_or_tts_changed(&self, other: &Self) -> bool {
@@ -709,6 +767,10 @@ impl VoiceLocalSettings {
             || (self.tts.speed - other.tts.speed).abs() > 1e-6
             || self.tts.steps != other.tts.steps
             || self.tts.sample_rate != other.tts.sample_rate
+            || (self.tts.silence_trim.threshold - other.tts.silence_trim.threshold).abs() > 1e-6
+            || self.tts.silence_trim.lead_pad_ms != other.tts.silence_trim.lead_pad_ms
+            || self.tts.silence_trim.trail_pad_ms != other.tts.silence_trim.trail_pad_ms
+            || self.tts.silence_trim.fade_ms != other.tts.silence_trim.fade_ms
     }
 
     pub fn normalize(&mut self) {
@@ -768,6 +830,7 @@ impl VoiceLocalSettings {
             return Err("invalid_tts_sample_rate".to_string());
         }
         self.tts.chunker.validate()?;
+        self.tts.silence_trim.validate()?;
         Ok(())
     }
 }
@@ -1502,6 +1565,16 @@ impl AppConfig {
                             "TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS",
                             defaults.short_message_max_chars,
                         ),
+                    }
+                    .sanitized()
+                },
+                tts_silence_trim: {
+                    let defaults = TtsSilenceTrimSettings::default();
+                    TtsSilenceTrimSettings {
+                        threshold: get_f64("TTS_SILENCE_THRESHOLD", defaults.threshold),
+                        lead_pad_ms: get_u32("TTS_SILENCE_LEAD_PAD_MS", defaults.lead_pad_ms),
+                        trail_pad_ms: get_u32("TTS_SILENCE_TRAIL_PAD_MS", defaults.trail_pad_ms),
+                        fade_ms: get_u32("TTS_SILENCE_FADE_MS", defaults.fade_ms),
                     }
                     .sanitized()
                 },

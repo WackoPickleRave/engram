@@ -34,6 +34,18 @@ SUPERTONIC_MIN_STEPS = 1
 SUPERTONIC_MAX_STEPS = 100
 SUPERTONIC_DEFAULT_STEPS = 5
 SUPERTONIC_NATIVE_SAMPLE_RATE = 44100
+SILENCE_TRIM_THRESHOLD_MIN = 0.001
+SILENCE_TRIM_THRESHOLD_MAX = 0.1
+SILENCE_TRIM_THRESHOLD_DEFAULT = 0.008
+SILENCE_TRIM_LEAD_PAD_MS_MIN = 0.0
+SILENCE_TRIM_LEAD_PAD_MS_MAX = 200.0
+SILENCE_TRIM_LEAD_PAD_MS_DEFAULT = 20.0
+SILENCE_TRIM_TRAIL_PAD_MS_MIN = 0.0
+SILENCE_TRIM_TRAIL_PAD_MS_MAX = 300.0
+SILENCE_TRIM_TRAIL_PAD_MS_DEFAULT = 40.0
+SILENCE_TRIM_FADE_MS_MIN = 0.0
+SILENCE_TRIM_FADE_MS_MAX = 50.0
+SILENCE_TRIM_FADE_MS_DEFAULT = 5.0
 
 
 def _download_file_atomic(url: str, dest: Path, *, timeout_sec: float = 60.0) -> bool:
@@ -331,13 +343,29 @@ def clamp_supertonic_steps(total_steps: int) -> int:
     return max(SUPERTONIC_MIN_STEPS, min(SUPERTONIC_MAX_STEPS, int(total_steps)))
 
 
+def clamp_silence_threshold(value: float) -> float:
+    return max(SILENCE_TRIM_THRESHOLD_MIN, min(SILENCE_TRIM_THRESHOLD_MAX, float(value)))
+
+
+def clamp_silence_lead_pad_ms(value: float) -> float:
+    return max(SILENCE_TRIM_LEAD_PAD_MS_MIN, min(SILENCE_TRIM_LEAD_PAD_MS_MAX, float(value)))
+
+
+def clamp_silence_trail_pad_ms(value: float) -> float:
+    return max(SILENCE_TRIM_TRAIL_PAD_MS_MIN, min(SILENCE_TRIM_TRAIL_PAD_MS_MAX, float(value)))
+
+
+def clamp_silence_fade_ms(value: float) -> float:
+    return max(SILENCE_TRIM_FADE_MS_MIN, min(SILENCE_TRIM_FADE_MS_MAX, float(value)))
+
+
 def trim_silence_f32(
     pcm: np.ndarray,
     sample_rate: int,
-    threshold: float = 0.008,
-    lead_pad_ms: float = 20.0,
-    trail_pad_ms: float = 40.0,
-    fade_ms: float = 5.0,
+    threshold: float = SILENCE_TRIM_THRESHOLD_DEFAULT,
+    lead_pad_ms: float = SILENCE_TRIM_LEAD_PAD_MS_DEFAULT,
+    trail_pad_ms: float = SILENCE_TRIM_TRAIL_PAD_MS_DEFAULT,
+    fade_ms: float = SILENCE_TRIM_FADE_MS_DEFAULT,
 ) -> np.ndarray:
     """Trim leading and trailing silence from a float32 waveform with short edge pads and fades."""
     arr = np.asarray(pcm, dtype=np.float32)
@@ -417,6 +445,10 @@ class SupertonicTtsEngine:
         lang: str = SUPERTONIC_DEFAULT_LANG,
         speed: float = SUPERTONIC_DEFAULT_SPEED,
         total_steps: int = SUPERTONIC_DEFAULT_STEPS,
+        silence_threshold: float = SILENCE_TRIM_THRESHOLD_DEFAULT,
+        silence_lead_pad_ms: float = SILENCE_TRIM_LEAD_PAD_MS_DEFAULT,
+        silence_trail_pad_ms: float = SILENCE_TRIM_TRAIL_PAD_MS_DEFAULT,
+        silence_fade_ms: float = SILENCE_TRIM_FADE_MS_DEFAULT,
         models_dir: Path | None = None,
         num_threads: int | None = None,
         backend_loader: Callable[[], Any] | None = None,
@@ -426,6 +458,10 @@ class SupertonicTtsEngine:
         self._lang = (lang or SUPERTONIC_DEFAULT_LANG).strip().lower() or SUPERTONIC_DEFAULT_LANG
         self._speed = clamp_supertonic_speed(speed)
         self._total_steps = clamp_supertonic_steps(total_steps)
+        self._silence_threshold = clamp_silence_threshold(silence_threshold)
+        self._silence_lead_pad_ms = clamp_silence_lead_pad_ms(silence_lead_pad_ms)
+        self._silence_trail_pad_ms = clamp_silence_trail_pad_ms(silence_trail_pad_ms)
+        self._silence_fade_ms = clamp_silence_fade_ms(silence_fade_ms)
         self._models_dir = models_dir
         if num_threads is not None and num_threads > 0:
             self._num_threads: int | None = num_threads
@@ -468,11 +504,31 @@ class SupertonicTtsEngine:
     def lang(self) -> str:
         return self._lang
 
+    @property
+    def silence_threshold(self) -> float:
+        return self._silence_threshold
+
+    @property
+    def silence_lead_pad_ms(self) -> float:
+        return self._silence_lead_pad_ms
+
+    @property
+    def silence_trail_pad_ms(self) -> float:
+        return self._silence_trail_pad_ms
+
+    @property
+    def silence_fade_ms(self) -> float:
+        return self._silence_fade_ms
+
     def update_params(
         self,
         voice: str | None = None,
         speed: float | None = None,
         total_steps: int | None = None,
+        silence_threshold: float | None = None,
+        silence_lead_pad_ms: float | None = None,
+        silence_trail_pad_ms: float | None = None,
+        silence_fade_ms: float | None = None,
     ) -> None:
         new_voice: str | None = None
         if voice is not None:
@@ -484,6 +540,20 @@ class SupertonicTtsEngine:
             new_voice = cand
         new_speed = clamp_supertonic_speed(speed) if speed is not None else None
         new_steps = clamp_supertonic_steps(total_steps) if total_steps is not None else None
+        new_threshold = (
+            clamp_silence_threshold(silence_threshold) if silence_threshold is not None else None
+        )
+        new_lead = (
+            clamp_silence_lead_pad_ms(silence_lead_pad_ms)
+            if silence_lead_pad_ms is not None
+            else None
+        )
+        new_trail = (
+            clamp_silence_trail_pad_ms(silence_trail_pad_ms)
+            if silence_trail_pad_ms is not None
+            else None
+        )
+        new_fade = clamp_silence_fade_ms(silence_fade_ms) if silence_fade_ms is not None else None
 
         with self._load_lock:
             if new_voice is not None and new_voice != self._voice:
@@ -496,6 +566,14 @@ class SupertonicTtsEngine:
                 self._speed = new_speed
             if new_steps is not None:
                 self._total_steps = new_steps
+            if new_threshold is not None:
+                self._silence_threshold = new_threshold
+            if new_lead is not None:
+                self._silence_lead_pad_ms = new_lead
+            if new_trail is not None:
+                self._silence_trail_pad_ms = new_trail
+            if new_fade is not None:
+                self._silence_fade_ms = new_fade
 
     def _resolve_model_dir(self) -> Path | None:
         env_dir = os.environ.get("SUPERTONIC_CACHE_DIR", "").strip()
@@ -599,7 +677,14 @@ class SupertonicTtsEngine:
             lang=self._lang,
         )
         src_sr = int(getattr(tts, "sample_rate", SUPERTONIC_NATIVE_SAMPLE_RATE))
-        wav = trim_silence_f32(wav, src_sr)
+        wav = trim_silence_f32(
+            wav,
+            src_sr,
+            threshold=self._silence_threshold,
+            lead_pad_ms=self._silence_lead_pad_ms,
+            trail_pad_ms=self._silence_trail_pad_ms,
+            fade_ms=self._silence_fade_ms,
+        )
         pcm = _float32_to_pcm16(wav, src_rate=src_sr, dst_rate=self._sample_rate)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return TTSAudio(
@@ -615,6 +700,10 @@ def create_tts_engine(
     tts_speed: float = SUPERTONIC_DEFAULT_SPEED,
     tts_total_steps: int = SUPERTONIC_DEFAULT_STEPS,
     tts_lang: str = SUPERTONIC_DEFAULT_LANG,
+    tts_silence_threshold: float = SILENCE_TRIM_THRESHOLD_DEFAULT,
+    tts_silence_lead_pad_ms: float = SILENCE_TRIM_LEAD_PAD_MS_DEFAULT,
+    tts_silence_trail_pad_ms: float = SILENCE_TRIM_TRAIL_PAD_MS_DEFAULT,
+    tts_silence_fade_ms: float = SILENCE_TRIM_FADE_MS_DEFAULT,
     models_dir: Path | None = None,
 ) -> SupertonicTtsEngine | SileroTTS | PiperOnnxTTS:
     engine = tts_engine.strip().lower()
@@ -646,5 +735,9 @@ def create_tts_engine(
         lang=tts_lang,
         speed=tts_speed,
         total_steps=tts_total_steps,
+        silence_threshold=tts_silence_threshold,
+        silence_lead_pad_ms=tts_silence_lead_pad_ms,
+        silence_trail_pad_ms=tts_silence_trail_pad_ms,
+        silence_fade_ms=tts_silence_fade_ms,
         models_dir=models_dir,
     )

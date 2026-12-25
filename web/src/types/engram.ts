@@ -272,6 +272,13 @@ export interface TtsChunkerSettings {
   short_message_max_chars: number;
 }
 
+export interface TtsSilenceTrimSettings {
+  threshold: number;
+  lead_pad_ms: number;
+  trail_pad_ms: number;
+  fade_ms: number;
+}
+
 export interface VoiceLocalTtsSettings {
   engine: "supertonic" | "silero" | "piper";
   voice: "M1" | "M2" | "M3" | "M4" | "M5" | "F1" | "F2" | "F3" | "F4" | "F5";
@@ -281,6 +288,7 @@ export interface VoiceLocalTtsSettings {
   sample_rate: 16000 | 22050 | 24000 | 44100;
   normalization: TtsNormalizationMode;
   chunker: TtsChunkerSettings;
+  silence_trim: TtsSilenceTrimSettings;
 }
 
 export interface VoiceLocalSettings {

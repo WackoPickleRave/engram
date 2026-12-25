@@ -211,6 +211,19 @@ pub struct TtsChunkerYaml {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct TtsSilenceTrimYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lead_pad_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trail_pad_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fade_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct TtsYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
@@ -232,6 +245,8 @@ pub struct TtsYaml {
     pub normalization: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chunker: Option<TtsChunkerYaml>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silence_trim: Option<TtsSilenceTrimYaml>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -704,6 +719,12 @@ impl YamlConfig {
                         &ch.short_message_max_chars,
                     );
                 }
+                if let Some(st) = &tts.silence_trim {
+                    put_display(&mut map, "TTS_SILENCE_THRESHOLD", &st.threshold);
+                    put_display(&mut map, "TTS_SILENCE_LEAD_PAD_MS", &st.lead_pad_ms);
+                    put_display(&mut map, "TTS_SILENCE_TRAIL_PAD_MS", &st.trail_pad_ms);
+                    put_display(&mut map, "TTS_SILENCE_FADE_MS", &st.fade_ms);
+                }
             }
             if let Some(rt) = &voice.realtime {
                 put_str(&mut map, "REALTIME_API_KEY", &rt.api_key);
@@ -1095,6 +1116,10 @@ pub struct YamlVoiceLocalPatch {
     pub tts_chunker_min_next_chars: Option<usize>,
     pub tts_chunker_clause_split_chars: Option<usize>,
     pub tts_chunker_short_message_max_chars: Option<usize>,
+    pub tts_silence_threshold: Option<f64>,
+    pub tts_silence_lead_pad_ms: Option<u32>,
+    pub tts_silence_trail_pad_ms: Option<u32>,
+    pub tts_silence_fade_ms: Option<u32>,
 }
 
 fn format_yaml_f64(v: f64) -> String {
@@ -1333,6 +1358,34 @@ pub fn update_yaml_voice_local_settings(
             upsert_yaml_raw(
                 lines,
                 &["voice", "tts", "chunker", "short_message_max_chars"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_silence_threshold {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "silence_trim", "threshold"],
+                &format_yaml_f64(v),
+            );
+        }
+        if let Some(v) = patch.tts_silence_lead_pad_ms {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "silence_trim", "lead_pad_ms"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_silence_trail_pad_ms {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "silence_trim", "trail_pad_ms"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_silence_fade_ms {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "silence_trim", "fade_ms"],
                 &v.to_string(),
             );
         }
@@ -1673,6 +1726,10 @@ opencode:
                 tts_chunker_min_next_chars: Some(24),
                 tts_chunker_clause_split_chars: Some(120),
                 tts_chunker_short_message_max_chars: Some(90),
+                tts_silence_threshold: Some(0.012),
+                tts_silence_lead_pad_ms: Some(15),
+                tts_silence_trail_pad_ms: Some(30),
+                tts_silence_fade_ms: Some(8),
             },
         )
         .unwrap();

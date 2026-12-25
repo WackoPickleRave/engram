@@ -135,6 +135,12 @@ const INITIAL_SETTINGS: VoiceLocalSettings = {
       clause_split_chars: 80,
       short_message_max_chars: 60,
     },
+    silence_trim: {
+      threshold: 0.008,
+      lead_pad_ms: 20,
+      trail_pad_ms: 40,
+      fade_ms: 5,
+    },
   },
 };
 
@@ -260,8 +266,8 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
       // Change TTS steps from 5 -> 10 (ratio = (10 - 1) / (20 - 1) = 9/19)
       clickSliderAtRatio(container, "Шаги качества", 9 / 19);
 
-      // Verify & edit TTS chunker controls
-      expect(container.textContent).toContain("Буфер и нарезка TTS");
+      // Verify & edit TTS chunker and silence trim controls in the same row
+      expect(container.textContent).toContain("Буфер, нарезка и обрезка тишины TTS");
       const findNumberInput = (labelText: string) =>
         Array.from(container.querySelectorAll<HTMLLabelElement>("label"))
           .find((l) => l.textContent?.includes(labelText))
@@ -271,16 +277,32 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
       const nextCharsInput = findNumberInput("След. куски (симв.)");
       const clauseSplitInput = findNumberInput("Разрыв фразы (симв.)");
       const shortMsgInput = findNumberInput("Без нарезки до (симв.)");
+      const leadPadInput = findNumberInput("Тишина нач. (мс)");
+      const trailPadInput = findNumberInput("Тишина кон. (мс)");
+      const fadeInput = findNumberInput("Fade (мс)");
+      const thresholdInput = findNumberInput("Порог тишины");
       expect(firstCharsInput?.value).toBe("28");
       expect(firstWordsInput?.value).toBe("4");
       expect(nextCharsInput?.value).toBe("12");
       expect(clauseSplitInput?.value).toBe("80");
       expect(shortMsgInput?.value).toBe("60");
+      expect(leadPadInput?.value).toBe("20");
+      expect(trailPadInput?.value).toBe("40");
+      expect(fadeInput?.value).toBe("5");
+      expect(thresholdInput?.value).toBe("0.008");
+      // Same row container
+      expect(leadPadInput?.closest("label")?.parentElement).toBe(
+        firstCharsInput?.closest("label")?.parentElement
+      );
       setInputValue(firstCharsInput!, "20");
       setInputValue(firstWordsInput!, "3");
       setInputValue(nextCharsInput!, "16");
       setInputValue(clauseSplitInput!, "100");
       setInputValue(shortMsgInput!, "45");
+      setInputValue(leadPadInput!, "15");
+      setInputValue(trailPadInput!, "30");
+      setInputValue(fadeInput!, "8");
+      setInputValue(thresholdInput!, "0.012");
 
       const saveBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
         (b) => b.textContent?.trim() === "Сохранить"
@@ -322,6 +344,12 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
             min_next_chars: 16,
             clause_split_chars: 100,
             short_message_max_chars: 45,
+          },
+          silence_trim: {
+            threshold: 0.012,
+            lead_pad_ms: 15,
+            trail_pad_ms: 30,
+            fade_ms: 8,
           },
         },
       });
