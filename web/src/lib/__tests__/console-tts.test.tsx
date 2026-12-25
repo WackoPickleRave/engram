@@ -406,7 +406,7 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
     }
   });
 
-  it("starts playing chunk 1 while prefetching chunk 2 and advances cleanly through chunks", async () => {
+  it("continuously prefetches chunks sequentially while chunk 0 is still playing", async () => {
     const longText =
       "Сегодня отличная погода в Москве, и можно пойти погулять в парке рядом с домом. " +
       "После прогулки мы зайдём в небольшое кафе за свежим кофе и обсудим планы на выходные. " +
@@ -460,12 +460,12 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
       });
       await flushMicrotasks();
 
-      // Only chunk 1 requested so far while loading
+      // Only chunk 0 requested so far while loading
       expect(getMsgTtsBtn().textContent?.trim()).toBe("Подготовка…");
       expect(ttsPosts).toHaveLength(1);
       expect(ttsPosts[0].text).toBe(expectedChunks[0]);
 
-      // Resolve chunk 1 TTS + WAV -> switches to Стоп & immediately prefetches chunk 2
+      // Resolve chunk 0 TTS + WAV -> switches to Стоп & immediately prefetches chunk 1
       ttsPosts[0].resolve(
         new Response(JSON.stringify({ ok: true, audio_url: "/api/tts/c0.wav" }), {
           status: 200,
@@ -486,7 +486,7 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
       expect(ttsPosts).toHaveLength(2);
       expect(ttsPosts[1].text).toBe(expectedChunks[1]);
 
-      // Resolve prefetched chunk 2 while chunk 1 is still playing
+      // Resolve prefetched chunk 1 while chunk 0 is still playing -> chunk 2 immediately starts fetching
       ttsPosts[1].resolve(
         new Response(JSON.stringify({ ok: true, audio_url: "/api/tts/c1.wav" }), {
           status: 200,
@@ -495,6 +495,8 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
       );
       await flushMicrotasks();
       expect(wavGets).toHaveLength(2);
+      // Sequential producer: chunk 2 must not start until chunk 1 WAV finishes
+      expect(ttsPosts).toHaveLength(2);
       wavGets[1].resolve(
         new Response(new Uint8Array([82, 73, 70, 71]), {
           status: 200,
@@ -502,21 +504,12 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
         })
       );
       await flushMicrotasks();
-      // Chunk 3 must not prefetch until chunk 2 starts playing
-      expect(ttsPosts).toHaveLength(2);
 
-      // Finish chunk 1 -> chunk 2 starts playing and chunk 3 begins prefetching
-      const audioEl = MockAudioElement.instances[0];
-      act(() => {
-        audioEl.onended?.();
-      });
-      await flushMicrotasks();
-
-      expect(getMsgTtsBtn().textContent?.trim()).toBe("Стоп");
+      // Chunk 2 starts fetching immediately even though chunk 0 has not ended yet
       expect(ttsPosts).toHaveLength(3);
       expect(ttsPosts[2].text).toBe(expectedChunks[2]);
 
-      // Play remaining chunks to completion
+      // Resolve remaining chunks sequentially while chunk 0 is still playing
       for (let idx = 2; idx < expectedChunks.length; idx++) {
         ttsPosts[idx].resolve(
           new Response(JSON.stringify({ ok: true, audio_url: `/api/tts/c${idx}.wav` }), {
@@ -532,16 +525,18 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
           })
         );
         await flushMicrotasks();
+      }
+      expect(ttsPosts).toHaveLength(expectedChunks.length);
+
+      // Advance playback through every chunk in order until idle
+      const audioEl = MockAudioElement.instances[0];
+      for (let idx = 0; idx < expectedChunks.length; idx++) {
+        expect(getMsgTtsBtn().textContent?.trim()).toBe("Стоп");
         act(() => {
           audioEl.onended?.();
         });
         await flushMicrotasks();
       }
-      // Final chunk ends -> back to Озвучить
-      act(() => {
-        audioEl.onended?.();
-      });
-      await flushMicrotasks();
       expect(getMsgTtsBtn().textContent?.trim()).toBe("Озвучить");
     } finally {
       cleanup();

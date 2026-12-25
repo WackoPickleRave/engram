@@ -1221,19 +1221,26 @@ export function useWebVoiceChat({
       };
 
       try {
-        let nextChunkPromise: Promise<ArrayBuffer | null> | null = prepareChunk(0);
-        // Suppress unhandled rejections if playback is aborted while a prefetched chunk is in flight.
-        nextChunkPromise.catch(() => {});
+        const chunkPromises: Array<Promise<ArrayBuffer | null>> = [];
+        for (let i = 0; i < chunks.length; i++) {
+          const p: Promise<ArrayBuffer | null> =
+            i === 0
+              ? prepareChunk(0)
+              : chunkPromises[i - 1].then(
+                  (prev) =>
+                    prev && !controller.signal.aborted && gen === playbackGenRef.current
+                      ? prepareChunk(i)
+                      : null,
+                  () => null
+                );
+          // Suppress unhandled rejections if playback is aborted or an earlier chunk fails.
+          p.catch(() => {});
+          chunkPromises.push(p);
+        }
 
         for (let i = 0; i < chunks.length; i++) {
-          const arrBuf = await nextChunkPromise;
-          nextChunkPromise = null;
+          const arrBuf = await chunkPromises[i];
           if (!arrBuf || controller.signal.aborted || gen !== playbackGenRef.current) return;
-
-          if (i + 1 < chunks.length) {
-            nextChunkPromise = prepareChunk(i + 1);
-            nextChunkPromise.catch(() => {});
-          }
 
           await playWavBuffer(arrBuf, entryId, gen, controller.signal);
           if (controller.signal.aborted || gen !== playbackGenRef.current) return;
