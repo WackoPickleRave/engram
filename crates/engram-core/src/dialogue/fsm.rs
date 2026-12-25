@@ -1076,8 +1076,13 @@ impl DialogueFsm {
         let rt_voice = voice.realtime_voice.clone();
         let rt_configured = voice.is_realtime_configured();
         let norm_tts = voice.tts_normalization.normalizes_tts();
+        let chunker_cfg = voice.tts_chunker;
         *self.voice_config.lock().await = voice;
-        self.inner.lock().await.chunker.set_normalize(norm_tts);
+        {
+            let mut g = self.inner.lock().await;
+            g.chunker.set_normalize(norm_tts);
+            g.chunker.set_settings(chunker_cfg);
+        }
         self.state_store.update_voice(|v| {
             v.pipeline_mode = mode_str;
             v.realtime_voice = rt_voice;
@@ -1119,11 +1124,12 @@ impl DialogueFsm {
             next.apply_to_voice_config(&mut vc);
             restart_required
         };
-        self.inner
-            .lock()
-            .await
-            .chunker
-            .set_normalize(next.tts.normalization.normalizes_tts());
+        {
+            let mut g = self.inner.lock().await;
+            g.chunker
+                .set_normalize(next.tts.normalization.normalizes_tts());
+            g.chunker.set_settings(next.tts.chunker);
+        }
         restart_required
     }
 
@@ -4123,7 +4129,10 @@ impl DialogueFsm {
     }
 
     async fn start_opencode_turn_with_speak(self: &Arc<Self>, user_text: &str, speak: bool) {
-        let norm_tts = self.tts_normalization_mode().await.normalizes_tts();
+        let (norm_tts, chunker_cfg) = {
+            let vc = self.voice_config.lock().await;
+            (vc.tts_normalization.normalizes_tts(), vc.tts_chunker)
+        };
         let (epoch, phrase_rx) = {
             let mut g = self.inner.lock().await;
             Self::cancel_voice_thread_maintenance_locked(&mut g);
@@ -4136,6 +4145,7 @@ impl DialogueFsm {
             self.transition_locked(&mut g, FsmState::Thinking, None);
             g.chunker.reset();
             g.chunker.set_normalize(norm_tts);
+            g.chunker.set_settings(chunker_cfg);
             g.directive_filter = DialogueDirectiveFilter::new();
             g.choice_filter = ChoiceBlockFilter::new();
             g.current_turn_native_choices = None;

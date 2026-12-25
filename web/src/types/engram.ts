@@ -264,6 +264,14 @@ export interface VoiceLocalSttSettings {
 
 export type TtsNormalizationMode = "none" | "tts" | "chat_and_tts";
 
+export interface TtsChunkerSettings {
+  min_first_chars: number;
+  min_first_words: number;
+  min_next_chars: number;
+  clause_split_chars: number;
+  short_message_max_chars: number;
+}
+
 export interface VoiceLocalTtsSettings {
   engine: "supertonic" | "silero" | "piper";
   voice: "M1" | "M2" | "M3" | "M4" | "M5" | "F1" | "F2" | "F3" | "F4" | "F5";
@@ -272,6 +280,7 @@ export interface VoiceLocalTtsSettings {
   steps: number;
   sample_rate: 16000 | 22050 | 24000 | 44100;
   normalization: TtsNormalizationMode;
+  chunker: TtsChunkerSettings;
 }
 
 export interface VoiceLocalSettings {

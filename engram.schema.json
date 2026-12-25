@@ -139,6 +139,18 @@
               "enum": ["none", "tts", "chat_and_tts"],
               "default": "tts",
               "description": "Text normalization mode: none, tts (TTS only), or chat_and_tts (both chat and TTS)."
+            },
+            "chunker": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "TTS buffering and sentence/clause splitting thresholds (live-applied in engram-core and web TTS).",
+              "properties": {
+                "min_first_chars": { "type": "integer", "minimum": 10, "maximum": 150, "default": 28 },
+                "min_first_words": { "type": "integer", "minimum": 1, "maximum": 12, "default": 4 },
+                "min_next_chars": { "type": "integer", "minimum": 10, "maximum": 250, "default": 12 },
+                "clause_split_chars": { "type": "integer", "minimum": 30, "maximum": 350, "default": 80 },
+                "short_message_max_chars": { "type": "integer", "minimum": 20, "maximum": 300, "default": 60 }
+              }
             }
           }
         },

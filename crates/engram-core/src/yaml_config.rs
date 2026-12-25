@@ -196,6 +196,21 @@ pub struct SttYaml {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct TtsChunkerYaml {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_first_chars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_first_words: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_next_chars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clause_split_chars: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_message_max_chars: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct TtsYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
@@ -215,6 +230,8 @@ pub struct TtsYaml {
     pub streaming_single_http: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub normalization: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunker: Option<TtsChunkerYaml>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -672,6 +689,21 @@ impl YamlConfig {
                 put_display(&mut map, "TTS_NUM_THREADS", &tts.num_threads);
                 put_bool(&mut map, "TTS_STREAMING_SINGLE_HTTP", &tts.streaming_single_http);
                 put_str(&mut map, "TTS_NORMALIZATION", &tts.normalization);
+                if let Some(ch) = &tts.chunker {
+                    put_display(&mut map, "TTS_CHUNKER_MIN_FIRST_CHARS", &ch.min_first_chars);
+                    put_display(&mut map, "TTS_CHUNKER_MIN_FIRST_WORDS", &ch.min_first_words);
+                    put_display(&mut map, "TTS_CHUNKER_MIN_NEXT_CHARS", &ch.min_next_chars);
+                    put_display(
+                        &mut map,
+                        "TTS_CHUNKER_CLAUSE_SPLIT_CHARS",
+                        &ch.clause_split_chars,
+                    );
+                    put_display(
+                        &mut map,
+                        "TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS",
+                        &ch.short_message_max_chars,
+                    );
+                }
             }
             if let Some(rt) = &voice.realtime {
                 put_str(&mut map, "REALTIME_API_KEY", &rt.api_key);
@@ -1058,6 +1090,11 @@ pub struct YamlVoiceLocalPatch {
     pub tts_steps: Option<u32>,
     pub tts_sample_rate: Option<u32>,
     pub tts_normalization: Option<String>,
+    pub tts_chunker_min_first_chars: Option<usize>,
+    pub tts_chunker_min_first_words: Option<usize>,
+    pub tts_chunker_min_next_chars: Option<usize>,
+    pub tts_chunker_clause_split_chars: Option<usize>,
+    pub tts_chunker_short_message_max_chars: Option<usize>,
 }
 
 fn format_yaml_f64(v: f64) -> String {
@@ -1264,6 +1301,41 @@ pub fn update_yaml_voice_local_settings(
         if let Some(ref v) = patch.tts_normalization {
             upsert_yaml_scalar(lines, &["voice", "tts", "normalization"], v);
         }
+        if let Some(v) = patch.tts_chunker_min_first_chars {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "chunker", "min_first_chars"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_chunker_min_first_words {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "chunker", "min_first_words"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_chunker_min_next_chars {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "chunker", "min_next_chars"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_chunker_clause_split_chars {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "chunker", "clause_split_chars"],
+                &v.to_string(),
+            );
+        }
+        if let Some(v) = patch.tts_chunker_short_message_max_chars {
+            upsert_yaml_raw(
+                lines,
+                &["voice", "tts", "chunker", "short_message_max_chars"],
+                &v.to_string(),
+            );
+        }
     })
 }
 
@@ -1284,6 +1356,14 @@ mod tests {
         assert_eq!(env_map.get("TTS_SPEED").map(String::as_str), Some("1.05"));
         assert_eq!(env_map.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("5"));
         assert_eq!(env_map.get("TTS_NORMALIZATION").map(String::as_str), Some("tts"));
+        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_CHARS").map(String::as_str), Some("28"));
+        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str), Some("4"));
+        assert_eq!(env_map.get("TTS_CHUNKER_MIN_NEXT_CHARS").map(String::as_str), Some("12"));
+        assert_eq!(env_map.get("TTS_CHUNKER_CLAUSE_SPLIT_CHARS").map(String::as_str), Some("80"));
+        assert_eq!(
+            env_map.get("TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS").map(String::as_str),
+            Some("60")
+        );
         assert_eq!(env_map.get("VOICE_PIPELINE_MODE").map(String::as_str), Some("realtime"));
         assert_eq!(env_map.get("REALTIME_VOICE").map(String::as_str), Some("Tina"));
         assert_eq!(
@@ -1588,6 +1668,11 @@ opencode:
                 tts_steps: Some(10),
                 tts_sample_rate: Some(44100),
                 tts_normalization: Some("chat_and_tts".to_string()),
+                tts_chunker_min_first_chars: Some(42),
+                tts_chunker_min_first_words: Some(6),
+                tts_chunker_min_next_chars: Some(24),
+                tts_chunker_clause_split_chars: Some(120),
+                tts_chunker_short_message_max_chars: Some(90),
             },
         )
         .unwrap();
@@ -1617,6 +1702,45 @@ opencode:
         assert_eq!(
             env.get("TTS_NORMALIZATION").map(String::as_str),
             Some("chat_and_tts")
+        );
+        assert_eq!(
+            env.get("TTS_CHUNKER_MIN_FIRST_CHARS").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            env.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(
+            env.get("TTS_CHUNKER_MIN_NEXT_CHARS").map(String::as_str),
+            Some("24")
+        );
+        assert_eq!(
+            env.get("TTS_CHUNKER_CLAUSE_SPLIT_CHARS").map(String::as_str),
+            Some("120")
+        );
+        assert_eq!(
+            env.get("TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS").map(String::as_str),
+            Some("90")
+        );
+
+        // Updating a single chunker field in-place preserves sibling chunker fields
+        update_yaml_voice_local_settings(
+            &yaml_path,
+            &YamlVoiceLocalPatch {
+                tts_chunker_min_first_words: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let env2 = YamlConfig::load_file(&yaml_path).unwrap().to_env_map();
+        assert_eq!(
+            env2.get("TTS_CHUNKER_MIN_FIRST_CHARS").map(String::as_str),
+            Some("42")
+        );
+        assert_eq!(
+            env2.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str),
+            Some("2")
         );
     }
 }

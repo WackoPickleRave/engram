@@ -481,6 +481,59 @@ impl TtsNormalizationMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TtsChunkerSettings {
+    pub min_first_chars: usize,
+    pub min_first_words: usize,
+    pub min_next_chars: usize,
+    pub clause_split_chars: usize,
+    pub short_message_max_chars: usize,
+}
+
+impl Default for TtsChunkerSettings {
+    fn default() -> Self {
+        Self {
+            min_first_chars: 28,
+            min_first_words: 4,
+            min_next_chars: 12,
+            clause_split_chars: 80,
+            short_message_max_chars: 60,
+        }
+    }
+}
+
+impl TtsChunkerSettings {
+    pub fn sanitized(self) -> Self {
+        Self {
+            min_first_chars: self.min_first_chars.clamp(10, 150),
+            min_first_words: self.min_first_words.clamp(1, 12),
+            min_next_chars: self.min_next_chars.clamp(10, 250),
+            clause_split_chars: self.clause_split_chars.clamp(30, 350),
+            short_message_max_chars: self.short_message_max_chars.clamp(20, 300),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(10..=150).contains(&self.min_first_chars) {
+            return Err("tts_chunker_min_first_chars_out_of_range".to_string());
+        }
+        if !(1..=12).contains(&self.min_first_words) {
+            return Err("tts_chunker_min_first_words_out_of_range".to_string());
+        }
+        if !(10..=250).contains(&self.min_next_chars) {
+            return Err("tts_chunker_min_next_chars_out_of_range".to_string());
+        }
+        if !(30..=350).contains(&self.clause_split_chars) {
+            return Err("tts_chunker_clause_split_chars_out_of_range".to_string());
+        }
+        if !(20..=300).contains(&self.short_message_max_chars) {
+            return Err("tts_chunker_short_message_max_chars_out_of_range".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceConfig {
     pub models_dir: PathBuf,
@@ -500,6 +553,7 @@ pub struct VoiceConfig {
     pub tts_sample_rate: u32,
     pub tts_streaming_single_http: bool,
     pub tts_normalization: TtsNormalizationMode,
+    pub tts_chunker: TtsChunkerSettings,
     pub pipeline_mode: VoicePipelineMode,
     pub realtime_api_key: SecretString,
     pub realtime_model: String,
@@ -536,6 +590,7 @@ impl Default for VoiceConfig {
             tts_sample_rate: 24000,
             tts_streaming_single_http: true,
             tts_normalization: TtsNormalizationMode::Tts,
+            tts_chunker: TtsChunkerSettings::default(),
             pipeline_mode: VoicePipelineMode::Local,
             realtime_api_key: SecretString::secret(""),
             realtime_model: DEFAULT_REALTIME_MODEL.to_string(),
@@ -588,6 +643,8 @@ pub struct VoiceLocalTtsSettings {
     pub sample_rate: u32,
     #[serde(default)]
     pub normalization: TtsNormalizationMode,
+    #[serde(default)]
+    pub chunker: TtsChunkerSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -620,6 +677,7 @@ impl VoiceLocalSettings {
                 steps: cfg.tts_steps,
                 sample_rate: cfg.tts_sample_rate,
                 normalization: cfg.tts_normalization,
+                chunker: cfg.tts_chunker,
             },
         }
     }
@@ -640,6 +698,7 @@ impl VoiceLocalSettings {
         cfg.tts_steps = self.tts.steps;
         cfg.tts_sample_rate = self.tts.sample_rate;
         cfg.tts_normalization = self.tts.normalization;
+        cfg.tts_chunker = self.tts.chunker;
     }
 
     pub fn stt_or_tts_changed(&self, other: &Self) -> bool {
@@ -708,6 +767,7 @@ impl VoiceLocalSettings {
         if !VALID_TTS_SAMPLE_RATES.contains(&self.tts.sample_rate) {
             return Err("invalid_tts_sample_rate".to_string());
         }
+        self.tts.chunker.validate()?;
         Ok(())
     }
 }
@@ -1418,6 +1478,32 @@ impl AppConfig {
                         tracing::warn!("Invalid TTS_NORMALIZATION={raw:?}; defaulting to 'tts'");
                         TtsNormalizationMode::Tts
                     })
+                },
+                tts_chunker: {
+                    let defaults = TtsChunkerSettings::default();
+                    TtsChunkerSettings {
+                        min_first_chars: get_usize(
+                            "TTS_CHUNKER_MIN_FIRST_CHARS",
+                            defaults.min_first_chars,
+                        ),
+                        min_first_words: get_usize(
+                            "TTS_CHUNKER_MIN_FIRST_WORDS",
+                            defaults.min_first_words,
+                        ),
+                        min_next_chars: get_usize(
+                            "TTS_CHUNKER_MIN_NEXT_CHARS",
+                            defaults.min_next_chars,
+                        ),
+                        clause_split_chars: get_usize(
+                            "TTS_CHUNKER_CLAUSE_SPLIT_CHARS",
+                            defaults.clause_split_chars,
+                        ),
+                        short_message_max_chars: get_usize(
+                            "TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS",
+                            defaults.short_message_max_chars,
+                        ),
+                    }
+                    .sanitized()
                 },
                 pipeline_mode: VoicePipelineMode::from_env_str(&get_str(
                     "VOICE_PIPELINE_MODE",

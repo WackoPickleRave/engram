@@ -1694,6 +1694,15 @@ struct VoiceLocalSttPatchRequest {
 }
 
 #[derive(Deserialize, Default)]
+struct VoiceLocalTtsChunkerPatchRequest {
+    min_first_chars: Option<usize>,
+    min_first_words: Option<usize>,
+    min_next_chars: Option<usize>,
+    clause_split_chars: Option<usize>,
+    short_message_max_chars: Option<usize>,
+}
+
+#[derive(Deserialize, Default)]
 struct VoiceLocalTtsPatchRequest {
     engine: Option<String>,
     voice: Option<String>,
@@ -1702,6 +1711,7 @@ struct VoiceLocalTtsPatchRequest {
     steps: Option<u32>,
     sample_rate: Option<u32>,
     normalization: Option<String>,
+    chunker: Option<VoiceLocalTtsChunkerPatchRequest>,
 }
 
 #[derive(Deserialize)]
@@ -1847,6 +1857,33 @@ async fn handle_voice_local_settings_post(
             next.tts.normalization = mode;
             yaml_patch.tts_normalization = Some(mode.as_str().to_string());
             any_field = true;
+        }
+        if let Some(ch) = tts.chunker {
+            if let Some(v) = ch.min_first_chars {
+                next.tts.chunker.min_first_chars = v;
+                yaml_patch.tts_chunker_min_first_chars = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = ch.min_first_words {
+                next.tts.chunker.min_first_words = v;
+                yaml_patch.tts_chunker_min_first_words = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = ch.min_next_chars {
+                next.tts.chunker.min_next_chars = v;
+                yaml_patch.tts_chunker_min_next_chars = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = ch.clause_split_chars {
+                next.tts.chunker.clause_split_chars = v;
+                yaml_patch.tts_chunker_clause_split_chars = Some(v);
+                any_field = true;
+            }
+            if let Some(v) = ch.short_message_max_chars {
+                next.tts.chunker.short_message_max_chars = v;
+                yaml_patch.tts_chunker_short_message_max_chars = Some(v);
+                any_field = true;
+            }
         }
     }
 
@@ -7239,6 +7276,11 @@ mod tests {
         assert_eq!(get_json["settings"]["vad"]["threshold"], 0.5);
         assert_eq!(get_json["settings"]["tts"]["voice"], "F1");
         assert_eq!(get_json["settings"]["tts"]["normalization"], "tts");
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_chars"], 28);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_words"], 4);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_next_chars"], 12);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["clause_split_chars"], 80);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["short_message_max_chars"], 60);
 
         // 2. Unauthenticated POST is rejected with 401
         let unauth_resp = router
@@ -7267,6 +7309,16 @@ mod tests {
             r#"{"tts":{"steps":0}}"#,
             r#"{"tts":{"sample_rate":8000}}"#,
             r#"{"tts":{"normalization":"bogus"}}"#,
+            r#"{"tts":{"chunker":{"min_first_chars":9}}}"#,
+            r#"{"tts":{"chunker":{"min_first_chars":151}}}"#,
+            r#"{"tts":{"chunker":{"min_first_words":0}}}"#,
+            r#"{"tts":{"chunker":{"min_first_words":13}}}"#,
+            r#"{"tts":{"chunker":{"min_next_chars":9}}}"#,
+            r#"{"tts":{"chunker":{"min_next_chars":251}}}"#,
+            r#"{"tts":{"chunker":{"clause_split_chars":29}}}"#,
+            r#"{"tts":{"chunker":{"clause_split_chars":351}}}"#,
+            r#"{"tts":{"chunker":{"short_message_max_chars":19}}}"#,
+            r#"{"tts":{"chunker":{"short_message_max_chars":301}}}"#,
         ] {
             let bad = router
                 .clone()
@@ -7417,7 +7469,7 @@ mod tests {
         )
         .await;
         offline_fsm.configure_voice(cfg.voice.clone()).await;
-        srv.set_dialogue_fsm(offline_fsm).await;
+        srv.set_dialogue_fsm(Arc::clone(&offline_fsm)).await;
 
         let err_resp = router
             .clone()
@@ -7471,6 +7523,79 @@ mod tests {
         assert_eq!(
             disk_env_norm.get("TTS_NORMALIZATION").map(String::as_str),
             Some("chat_and_tts")
+        );
+
+        // 8. Changing ONLY tts.chunker applies live without calling ml-worker reload (restart_required=false even when ml-worker is offline)
+        let chunker_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/voice/local-settings")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"tts":{"chunker":{"min_first_chars":18,"min_first_words":2,"min_next_chars":20,"clause_split_chars":110,"short_message_max_chars":45}}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(chunker_resp.status(), StatusCode::OK);
+        let chunker_json: Value =
+            serde_json::from_slice(&to_bytes(chunker_resp.into_body(), 16384).await.unwrap())
+                .unwrap();
+        assert_eq!(chunker_json["ok"], true);
+        assert_eq!(chunker_json["applied_live"], true);
+        assert_eq!(chunker_json["restart_required"], false);
+        assert!(chunker_json.get("reload_error").is_none());
+        assert_eq!(chunker_json["settings"]["tts"]["chunker"]["min_first_chars"], 18);
+        assert_eq!(chunker_json["settings"]["tts"]["chunker"]["min_first_words"], 2);
+        assert_eq!(chunker_json["settings"]["tts"]["chunker"]["min_next_chars"], 20);
+        assert_eq!(chunker_json["settings"]["tts"]["chunker"]["clause_split_chars"], 110);
+        assert_eq!(chunker_json["settings"]["tts"]["chunker"]["short_message_max_chars"], 45);
+        assert_eq!(
+            offline_fsm.local_voice_settings().await.tts.chunker,
+            crate::config::TtsChunkerSettings {
+                min_first_chars: 18,
+                min_first_words: 2,
+                min_next_chars: 20,
+                clause_split_chars: 110,
+                short_message_max_chars: 45,
+            }
+        );
+        let disk_env_chunker = crate::yaml_config::YamlConfig::load_file(&yaml_path)
+            .unwrap()
+            .to_env_map();
+        assert_eq!(
+            disk_env_chunker
+                .get("TTS_CHUNKER_MIN_FIRST_CHARS")
+                .map(String::as_str),
+            Some("18")
+        );
+        assert_eq!(
+            disk_env_chunker
+                .get("TTS_CHUNKER_MIN_FIRST_WORDS")
+                .map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            disk_env_chunker
+                .get("TTS_CHUNKER_MIN_NEXT_CHARS")
+                .map(String::as_str),
+            Some("20")
+        );
+        assert_eq!(
+            disk_env_chunker
+                .get("TTS_CHUNKER_CLAUSE_SPLIT_CHARS")
+                .map(String::as_str),
+            Some("110")
+        );
+        assert_eq!(
+            disk_env_chunker
+                .get("TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS")
+                .map(String::as_str),
+            Some("45")
         );
 
         opencode.stop().await;

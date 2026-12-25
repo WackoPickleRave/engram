@@ -1,9 +1,52 @@
-const SHORT_MESSAGE_LIMIT = 60;
-const FIRST_CHUNK_MIN_CHARS = 30;
-const FIRST_CHUNK_MIN_WORDS = 4;
-const NEXT_CHUNK_TARGET_CHARS = 120;
-const NEXT_CHUNK_SOFT_MAX_CHARS = 180;
+import type { TtsChunkerSettings } from "@/types/engram";
+
+export const DEFAULT_TTS_CHUNKER_SETTINGS: TtsChunkerSettings = {
+  min_first_chars: 28,
+  min_first_words: 4,
+  min_next_chars: 12,
+  clause_split_chars: 80,
+  short_message_max_chars: 60,
+};
+
 const MIN_TAIL_CHARS = 15;
+
+let cachedChunkerSettings: TtsChunkerSettings | null = null;
+
+export function getCachedTtsChunkerSettings(): TtsChunkerSettings | null {
+  return cachedChunkerSettings;
+}
+
+export function setCachedTtsChunkerSettings(
+  next: Partial<TtsChunkerSettings> | null | undefined
+): TtsChunkerSettings {
+  if (!next) {
+    cachedChunkerSettings = null;
+    return DEFAULT_TTS_CHUNKER_SETTINGS;
+  }
+  cachedChunkerSettings = resolveOptions(next);
+  return cachedChunkerSettings;
+}
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+function resolveOptions(options?: Partial<TtsChunkerSettings>): TtsChunkerSettings {
+  const d = DEFAULT_TTS_CHUNKER_SETTINGS;
+  return {
+    min_first_chars: clampInt(options?.min_first_chars, d.min_first_chars, 10, 150),
+    min_first_words: clampInt(options?.min_first_words, d.min_first_words, 1, 12),
+    min_next_chars: clampInt(options?.min_next_chars, d.min_next_chars, 10, 250),
+    clause_split_chars: clampInt(options?.clause_split_chars, d.clause_split_chars, 30, 350),
+    short_message_max_chars: clampInt(
+      options?.short_message_max_chars,
+      d.short_message_max_chars,
+      20,
+      300
+    ),
+  };
+}
 
 const STRONG_TERMINATORS = new Set([".", "!", "?", "…", "\n"]);
 const PUNCT_CONTINUATION = new Set([".", "!", "?", "…"]);
@@ -53,16 +96,16 @@ function clauseBreakEnd(s: string, idx: number): number | null {
   return end;
 }
 
-function hasUsableTail(s: string, end: number): boolean {
-  return s.slice(end).trim().length >= MIN_TAIL_CHARS;
+function hasUsableTail(s: string, end: number, minTail: number): boolean {
+  return s.slice(end).trim().length >= minTail;
 }
 
-function findFirstChunkSplit(s: string): number | null {
+function findFirstChunkSplit(s: string, opts: TtsChunkerSettings, minTail: number): number | null {
   for (let i = 0; i < s.length; i++) {
     const end = strongBreakEnd(s, i) ?? clauseBreakEnd(s, i);
-    if (end !== null && end >= FIRST_CHUNK_MIN_CHARS) {
-      if (!hasUsableTail(s, end)) return null;
-      if (countWords(s.slice(0, end)) >= FIRST_CHUNK_MIN_WORDS) {
+    if (end !== null && end >= opts.min_first_chars) {
+      if (!hasUsableTail(s, end, minTail)) return null;
+      if (countWords(s.slice(0, end)) >= opts.min_first_words) {
         return end;
       }
     }
@@ -70,53 +113,54 @@ function findFirstChunkSplit(s: string): number | null {
   return null;
 }
 
-function findNextChunkSplit(s: string): number | null {
-  if (s.length <= NEXT_CHUNK_TARGET_CHARS) return null;
-
-  let lastStrongBeforeTarget: number | null = null;
-  let firstStrongAfterTarget: number | null = null;
+function findNextChunkSplit(s: string, opts: TtsChunkerSettings, minTail: number): number | null {
+  let strongEnd: number | null = null;
   for (let i = 0; i < s.length; i++) {
     const end = strongBreakEnd(s, i);
-    if (end === null || !hasUsableTail(s, end)) continue;
-    if (end >= 40 && end <= NEXT_CHUNK_TARGET_CHARS) {
-      lastStrongBeforeTarget = end;
-    } else if (end > NEXT_CHUNK_TARGET_CHARS && end <= NEXT_CHUNK_SOFT_MAX_CHARS) {
-      firstStrongAfterTarget = end;
+    if (end !== null && end >= opts.min_next_chars && hasUsableTail(s, end, minTail)) {
+      strongEnd = end;
       break;
     }
   }
-  if (lastStrongBeforeTarget !== null) return lastStrongBeforeTarget;
-  if (firstStrongAfterTarget !== null) return firstStrongAfterTarget;
 
-  let lastClauseBeforeTarget: number | null = null;
-  for (let i = 0; i < s.length; i++) {
-    const end = clauseBreakEnd(s, i);
-    if (end === null || !hasUsableTail(s, end)) continue;
-    if (end >= 60 && end <= NEXT_CHUNK_TARGET_CHARS) {
-      lastClauseBeforeTarget = end;
-    } else if (end > NEXT_CHUNK_TARGET_CHARS) {
-      return lastClauseBeforeTarget ?? end;
+  if (strongEnd !== null && strongEnd <= opts.clause_split_chars) {
+    return strongEnd;
+  }
+
+  const upper = strongEnd ?? s.length;
+  if (upper > opts.clause_split_chars) {
+    for (let i = opts.clause_split_chars; i < upper; i++) {
+      const end = clauseBreakEnd(s, i);
+      if (end !== null && hasUsableTail(s, end, minTail)) {
+        return end;
+      }
     }
   }
-  return lastClauseBeforeTarget;
+
+  return strongEnd;
 }
 
 /**
  * Split a long chat message into natural TTS chunks:
- * - Short messages (<= 60 chars) stay a single chunk.
- * - First chunk splits early on clause/sentence punctuation (>= 30 chars & >= 4 words)
+ * - Short messages (<= short_message_max_chars) stay a single chunk.
+ * - First chunk splits early on clause/sentence punctuation (>= min_first_chars & >= min_first_words)
  *   so playback begins fast while chunk 2 prefetches.
- * - Subsequent chunks target full sentences or ~120 chars.
+ * - Subsequent chunks split on sentence terminators (>= min_next_chars) or clause breaks past clause_split_chars.
  */
-export function splitTextForTts(text: string): string[] {
+export function splitTextForTts(text: string, options?: Partial<TtsChunkerSettings>): string[] {
   const trimmed = text.trim();
   if (!trimmed) return [];
-  if (trimmed.length <= SHORT_MESSAGE_LIMIT) return [trimmed];
+  const opts = resolveOptions(options);
+  if (trimmed.length <= opts.short_message_max_chars) return [trimmed];
 
+  const minTail = Math.min(MIN_TAIL_CHARS, opts.min_next_chars);
   const chunks: string[] = [];
   let rest = trimmed;
   while (rest.length > 0) {
-    const split = chunks.length === 0 ? findFirstChunkSplit(rest) : findNextChunkSplit(rest);
+    const split =
+      chunks.length === 0
+        ? findFirstChunkSplit(rest, opts, minTail)
+        : findNextChunkSplit(rest, opts, minTail);
     if (split === null) {
       chunks.push(rest);
       break;

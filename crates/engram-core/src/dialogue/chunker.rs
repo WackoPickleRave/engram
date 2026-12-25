@@ -1,3 +1,4 @@
+use crate::config::TtsChunkerSettings;
 use crate::dialogue::tts_normalizer::normalize_for_tts;
 
 const RU_ABBREVIATIONS: &[&str] = &[
@@ -30,6 +31,7 @@ pub fn clean_for_tts(text: &str) -> String {
 
 pub struct SentenceChunker {
     min_first_chars: usize,
+    min_first_words: usize,
     min_next_chars: usize,
     clause_split_chars: usize,
     normalize: bool,
@@ -39,7 +41,10 @@ pub struct SentenceChunker {
 
 impl Default for SentenceChunker {
     fn default() -> Self {
-        Self::new(28, 12, 80)
+        let d = TtsChunkerSettings::default();
+        let mut c = Self::new(d.min_first_chars, d.min_next_chars, d.clause_split_chars);
+        c.min_first_words = d.min_first_words;
+        c
     }
 }
 
@@ -47,12 +52,21 @@ impl SentenceChunker {
     pub fn new(min_first_chars: usize, min_next_chars: usize, clause_split_chars: usize) -> Self {
         Self {
             min_first_chars,
+            min_first_words: MIN_FIRST_CLAUSE_WORDS,
             min_next_chars,
             clause_split_chars,
             normalize: true,
             buffer: Vec::new(),
             emitted_count: 0,
         }
+    }
+
+    pub fn set_settings(&mut self, settings: TtsChunkerSettings) {
+        let s = settings.sanitized();
+        self.min_first_chars = s.min_first_chars;
+        self.min_first_words = s.min_first_words;
+        self.min_next_chars = s.min_next_chars;
+        self.clause_split_chars = s.clause_split_chars;
     }
 
     pub fn set_normalize(&mut self, normalize: bool) {
@@ -178,14 +192,14 @@ impl SentenceChunker {
 
         let upper = strong_split.unwrap_or(n);
         // Split the very first chunk early on a natural clause boundary so TTS starts
-        // fast without fragmenting short intros (requires >= min_first_chars and >= 4 words).
+        // fast without fragmenting short intros (requires >= min_first_chars and >= min_first_words).
         if self.emitted_count == 0 && upper >= self.min_first_chars {
             let start = self.min_first_chars.saturating_sub(1);
             for i in start..upper {
                 let end = i + 1;
                 if end >= self.min_first_chars
                     && Self::is_valid_clause_break(buf, i, is_final)
-                    && Self::count_words(&buf[..end]) >= MIN_FIRST_CLAUSE_WORDS
+                    && Self::count_words(&buf[..end]) >= self.min_first_words
                 {
                     return Some(end);
                 }
@@ -429,5 +443,42 @@ mod tests {
         assert_eq!(chunks2[0], "Первое короткое предложение уже готово.");
         assert!(chunks2[1].chars().count() > 80 && chunks2[1].ends_with(','));
         assert_eq!(chunks2[2], "а хвост пойдёт следом.");
+    }
+
+    #[test]
+    fn runtime_settings_adjust_first_chunk_words_and_chars() {
+        let text = "Да, хорошо, сейчас я проверю статус сервера, а потом расскажу подробнее.";
+
+        // Aggressive first chunk: >= 10 chars and >= 2 words splits right after "Да, хорошо,"
+        let mut aggressive = SentenceChunker::default();
+        aggressive.set_normalize(false);
+        aggressive.set_settings(TtsChunkerSettings {
+            min_first_chars: 10,
+            min_first_words: 2,
+            min_next_chars: 12,
+            clause_split_chars: 80,
+            short_message_max_chars: 60,
+        });
+        let agg_chunks = chunk_stream(&mut aggressive, text, 3);
+        assert_eq!(
+            agg_chunks,
+            vec![
+                "Да, хорошо,",
+                "сейчас я проверю статус сервера, а потом расскажу подробнее."
+            ]
+        );
+
+        // Conservative first chunk: high min_first_chars & min_first_words keeps whole sentence together
+        let mut conservative = SentenceChunker::default();
+        conservative.set_normalize(false);
+        conservative.set_settings(TtsChunkerSettings {
+            min_first_chars: 60,
+            min_first_words: 8,
+            min_next_chars: 12,
+            clause_split_chars: 120,
+            short_message_max_chars: 60,
+        });
+        let cons_chunks = chunk_stream(&mut conservative, text, 3);
+        assert_eq!(cons_chunks, vec![text]);
     }
 }

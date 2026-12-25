@@ -3,7 +3,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConsoleView } from "@/components/ConsoleView";
-import { splitTextForTts } from "@/lib/ttsChunker";
+import { setCachedTtsChunkerSettings, splitTextForTts } from "@/lib/ttsChunker";
 import type { StatusSnapshot, TranscriptEntry } from "@/types/engram";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -131,6 +131,7 @@ function renderConsole(overrides?: {
 
 describe("ConsoleView TTS button lifecycle & chunk latency", () => {
   beforeEach(() => {
+    setCachedTtsChunkerSettings(null);
     MockAudioElement.instances = [];
     vi.stubGlobal("Audio", MockAudioElement);
     vi.stubGlobal("AudioContext", MockAudioContext);
@@ -141,6 +142,7 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
   });
 
   afterEach(() => {
+    setCachedTtsChunkerSettings(null);
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -161,6 +163,14 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
     const onVoiceCompleted = vi.fn();
 
     const fetchMock = vi.fn((url: string) => {
+      if (String(url).includes("/api/voice/local-settings")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
       if (String(url).includes("/api/dialogue/tts")) {
         return new Promise<Response>((resolve) => {
           resolveTts = resolve;
@@ -231,7 +241,15 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
 
   it("aborts in-flight TTS request cleanly when clicking Подготовка…", async () => {
     let capturedSignal: AbortSignal | undefined;
-    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (String(url).includes("/api/voice/local-settings")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
       capturedSignal = init?.signal ?? undefined;
       return new Promise<Response>((_resolve, reject) => {
         init?.signal?.addEventListener("abort", () => {
@@ -291,6 +309,103 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
     ]);
   });
 
+  it("respects custom chunker options in splitTextForTts", () => {
+    const sample =
+      "Да, хорошо, сейчас я проверю статус сервера, а потом расскажу все подробности работы системы.";
+
+    // Aggressive first chunk: >= 10 chars & >= 2 words splits right after "Да, хорошо,"
+    expect(
+      splitTextForTts(sample, {
+        min_first_chars: 10,
+        min_first_words: 2,
+        min_next_chars: 12,
+        clause_split_chars: 80,
+        short_message_max_chars: 30,
+      })
+    ).toEqual([
+      "Да, хорошо,",
+      "сейчас я проверю статус сервера, а потом расскажу все подробности работы системы.",
+    ]);
+
+    // Conservative short_message_max_chars keeps entire message as one chunk
+    expect(
+      splitTextForTts(sample, {
+        short_message_max_chars: 120,
+      })
+    ).toEqual([sample]);
+  });
+
+  it("loads live chunker settings from GET /api/voice/local-settings for web Озвучить", async () => {
+    const text =
+      "Да, хорошо, сейчас я проверю статус сервера, а потом расскажу все подробности работы системы.";
+    const ttsTexts: string[] = [];
+
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (String(url).includes("/api/voice/local-settings")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              settings: {
+                tts: {
+                  chunker: {
+                    min_first_chars: 10,
+                    min_first_words: 2,
+                    min_next_chars: 12,
+                    clause_split_chars: 80,
+                    short_message_max_chars: 30,
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      }
+      if (String(url).includes("/api/dialogue/tts")) {
+        const body = JSON.parse(String(init?.body || "{}")) as { text: string };
+        ttsTexts.push(body.text);
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, audio_url: "/api/tts/live.wav" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
+      return Promise.resolve(
+        new Response(new Uint8Array([82, 73, 70, 70]), {
+          status: 200,
+          headers: { "Content-Type": "audio/wav" },
+        })
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container, cleanup } = renderConsole({
+      transcript: [
+        {
+          id: "msg-custom-chunker",
+          role: "assistant",
+          text,
+          timestamp: "2026-12-24T12:00:00Z",
+        },
+      ],
+    });
+    try {
+      await flushMicrotasks();
+      const btn = Array.from(container.querySelectorAll('[role="log"] button')).find((b) =>
+        /Озвучить/.test(b.textContent || "")
+      ) as HTMLButtonElement;
+      act(() => {
+        btn.click();
+      });
+      await flushMicrotasks(10);
+      expect(ttsTexts[0]).toBe("Да, хорошо,");
+    } finally {
+      cleanup();
+    }
+  });
+
   it("starts playing chunk 1 while prefetching chunk 2 and advances cleanly through chunks", async () => {
     const longText =
       "Сегодня отличная погода в Москве, и можно пойти погулять в парке рядом с домом. " +
@@ -303,6 +418,14 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
     const wavGets: Array<{ url: string; resolve: (res: Response) => void }> = [];
 
     const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (String(url).includes("/api/voice/local-settings")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
       if (String(url).includes("/api/dialogue/tts")) {
         const body = JSON.parse(String(init?.body || "{}")) as { text: string };
         return new Promise<Response>((resolve) => {
@@ -434,6 +557,14 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
     let postCount = 0;
 
     const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (String(url).includes("/api/voice/local-settings")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      }
       if (String(url).includes("/api/dialogue/tts")) {
         postCount += 1;
         if (postCount === 1) {

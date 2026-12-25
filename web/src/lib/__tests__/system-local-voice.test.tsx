@@ -42,6 +42,15 @@ function renderNode(node: React.ReactElement) {
   };
 }
 
+function setInputValue(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+  act(() => {
+    setter?.call(input, value);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
 function setSelectValue(select: HTMLSelectElement, value: string) {
   const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")?.set;
   act(() => {
@@ -119,6 +128,13 @@ const INITIAL_SETTINGS: VoiceLocalSettings = {
     steps: 5,
     sample_rate: 24000,
     normalization: "tts",
+    chunker: {
+      min_first_chars: 28,
+      min_first_words: 4,
+      min_next_chars: 12,
+      clause_split_chars: 80,
+      short_message_max_chars: 60,
+    },
   },
 };
 
@@ -244,6 +260,28 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
       // Change TTS steps from 5 -> 10 (ratio = (10 - 1) / (20 - 1) = 9/19)
       clickSliderAtRatio(container, "Шаги качества", 9 / 19);
 
+      // Verify & edit TTS chunker controls
+      expect(container.textContent).toContain("Буфер и нарезка TTS");
+      const findNumberInput = (labelText: string) =>
+        Array.from(container.querySelectorAll<HTMLLabelElement>("label"))
+          .find((l) => l.textContent?.includes(labelText))
+          ?.querySelector<HTMLInputElement>("input");
+      const firstCharsInput = findNumberInput("1-й кусок (симв.)");
+      const firstWordsInput = findNumberInput("1-й кусок (слов)");
+      const nextCharsInput = findNumberInput("След. куски (симв.)");
+      const clauseSplitInput = findNumberInput("Разрыв фразы (симв.)");
+      const shortMsgInput = findNumberInput("Без нарезки до (симв.)");
+      expect(firstCharsInput?.value).toBe("28");
+      expect(firstWordsInput?.value).toBe("4");
+      expect(nextCharsInput?.value).toBe("12");
+      expect(clauseSplitInput?.value).toBe("80");
+      expect(shortMsgInput?.value).toBe("60");
+      setInputValue(firstCharsInput!, "20");
+      setInputValue(firstWordsInput!, "3");
+      setInputValue(nextCharsInput!, "16");
+      setInputValue(clauseSplitInput!, "100");
+      setInputValue(shortMsgInput!, "45");
+
       const saveBtn = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).find(
         (b) => b.textContent?.trim() === "Сохранить"
       );
@@ -278,6 +316,13 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
           steps: 10,
           sample_rate: 24000,
           normalization: "chat_and_tts",
+          chunker: {
+            min_first_chars: 20,
+            min_first_words: 3,
+            min_next_chars: 16,
+            clause_split_chars: 100,
+            short_message_max_chars: 45,
+          },
         },
       });
 

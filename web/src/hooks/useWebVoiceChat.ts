@@ -6,7 +6,12 @@ import {
   removeHoldSource,
   removeHoldSourcesMatching,
 } from "@/lib/ptt";
-import { splitTextForTts } from "@/lib/ttsChunker";
+import {
+  getCachedTtsChunkerSettings,
+  setCachedTtsChunkerSettings,
+  splitTextForTts,
+} from "@/lib/ttsChunker";
+import type { VoiceLocalSettings } from "@/types/engram";
 
 export type WebVoiceStatus =
   | "idle"
@@ -196,6 +201,22 @@ export function useWebVoiceChat({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activeOneShotSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const clipUrlCacheRef = useRef<Map<string, string[]>>(new Map());
+
+  useEffect(() => {
+    if (disabled) return;
+    const controller = new AbortController();
+    void apiFetch<{ ok?: boolean; settings?: VoiceLocalSettings }>("/api/voice/local-settings", {
+      onUnauthorized,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!controller.signal.aborted && res.ok && res.data?.settings?.tts?.chunker) {
+          setCachedTtsChunkerSettings(res.data.settings.tts.chunker);
+        }
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [disabled, onUnauthorized]);
 
   const isSupported =
     typeof window !== "undefined" &&
@@ -1139,8 +1160,9 @@ export function useWebVoiceChat({
         stopOneShotPlayback();
         return;
       }
-      const chunks = splitTextForTts(text);
+      const chunks = splitTextForTts(text, getCachedTtsChunkerSettings() ?? undefined);
       if (chunks.length === 0) return;
+      const cacheKey = `${entryId}\0${chunks.join("\0")}`;
 
       unlockAudio("playback");
       stopOneShotPlayback();
@@ -1153,7 +1175,7 @@ export function useWebVoiceChat({
       let notifiedCompleted = false;
       const prepareChunk = async (index: number): Promise<ArrayBuffer | null> => {
         if (controller.signal.aborted || gen !== playbackGenRef.current) return null;
-        const cachedList = clipUrlCacheRef.current.get(entryId);
+        const cachedList = clipUrlCacheRef.current.get(cacheKey);
         const cachedUrl = cachedList?.length === chunks.length ? cachedList[index] : undefined;
         if (cachedUrl) {
           try {
@@ -1182,10 +1204,10 @@ export function useWebVoiceChat({
           throw new Error(`TTS_UNAVAILABLE:${res.error || "TTS недоступен"}`);
         }
 
-        let list = clipUrlCacheRef.current.get(entryId);
+        let list = clipUrlCacheRef.current.get(cacheKey);
         if (!list || list.length !== chunks.length) {
           list = new Array<string>(chunks.length).fill("");
-          clipUrlCacheRef.current.set(entryId, list);
+          clipUrlCacheRef.current.set(cacheKey, list);
         }
         list[index] = res.data.audio_url;
         if (!notifiedCompleted) {

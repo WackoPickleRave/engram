@@ -29,6 +29,7 @@ import { MessengersView } from "@/components/MessengersView";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { apiFetch } from "@/lib/api";
 import { fmtDuration, formatClock } from "@/lib/format";
+import { DEFAULT_TTS_CHUNKER_SETTINGS, setCachedTtsChunkerSettings } from "@/lib/ttsChunker";
 import type {
   DialogueSettings,
   RoomCorrectionState,
@@ -69,6 +70,7 @@ const DEFAULT_VOICE_LOCAL: VoiceLocalSettings = {
     steps: 5,
     sample_rate: 24000,
     normalization: "tts",
+    chunker: { ...DEFAULT_TTS_CHUNKER_SETTINGS },
   },
 };
 
@@ -311,10 +313,15 @@ export function SystemView({
     );
     if (res.ok && res.data?.settings) {
       const s = res.data.settings;
+      const mergedChunker = {
+        ...DEFAULT_VOICE_LOCAL.tts.chunker,
+        ...s.tts?.chunker,
+      };
+      setCachedTtsChunkerSettings(mergedChunker);
       setLocalVoice({
         vad: { ...DEFAULT_VOICE_LOCAL.vad, ...s.vad },
         stt: { ...DEFAULT_VOICE_LOCAL.stt, ...s.stt },
-        tts: { ...DEFAULT_VOICE_LOCAL.tts, ...s.tts },
+        tts: { ...DEFAULT_VOICE_LOCAL.tts, ...s.tts, chunker: mergedChunker },
       });
     }
   }, [demoMode, isDemoActive, onUnauthorized]);
@@ -396,11 +403,18 @@ export function SystemView({
     if (res.ok && res.data?.ok) {
       if (res.data.settings) {
         const s = res.data.settings;
+        const mergedChunker = {
+          ...DEFAULT_VOICE_LOCAL.tts.chunker,
+          ...s.tts?.chunker,
+        };
+        setCachedTtsChunkerSettings(mergedChunker);
         setLocalVoice({
           vad: { ...DEFAULT_VOICE_LOCAL.vad, ...s.vad },
           stt: { ...DEFAULT_VOICE_LOCAL.stt, ...s.stt },
-          tts: { ...DEFAULT_VOICE_LOCAL.tts, ...s.tts },
+          tts: { ...DEFAULT_VOICE_LOCAL.tts, ...s.tts, chunker: mergedChunker },
         });
+      } else {
+        setCachedTtsChunkerSettings(localVoice.tts.chunker);
       }
       setLocalVoiceFeedback(
         res.data.restart_required
@@ -1455,6 +1469,143 @@ export function SystemView({
                         </div>
                       </div>
                     )}
+                    {/* TTS Buffer & Chunking */}
+                    <div className="space-y-2.5 border-t border-[var(--border-hair)] pt-3">
+                      <div className="text-sm font-semibold text-[var(--text-1)]">
+                        Буфер и нарезка TTS
+                      </div>
+
+                      <div className="flex flex-wrap items-end gap-3">
+                        <label className="flex min-w-[120px] flex-[1_1_120px] flex-col gap-1 text-xs text-[var(--text-2)]">
+                          <span>1-й кусок (симв.)</span>
+                          <input
+                            type="number"
+                            min={10}
+                            max={150}
+                            step={1}
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.chunker.min_first_chars}
+                            onChange={(e) => {
+                              const v = parseInt(e.target.value, 10);
+                              if (Number.isFinite(v)) {
+                                setLocalVoice((prev) => ({
+                                  ...prev,
+                                  tts: {
+                                    ...prev.tts,
+                                    chunker: { ...prev.tts.chunker, min_first_chars: v },
+                                  },
+                                }));
+                              }
+                            }}
+                            className="andeus-field tabular w-full"
+                          />
+                        </label>
+
+                        <label className="flex min-w-[120px] flex-[1_1_120px] flex-col gap-1 text-xs text-[var(--text-2)]">
+                          <span>1-й кусок (слов)</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={12}
+                            step={1}
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.chunker.min_first_words}
+                            onChange={(e) => {
+                              const v = parseInt(e.target.value, 10);
+                              if (Number.isFinite(v)) {
+                                setLocalVoice((prev) => ({
+                                  ...prev,
+                                  tts: {
+                                    ...prev.tts,
+                                    chunker: { ...prev.tts.chunker, min_first_words: v },
+                                  },
+                                }));
+                              }
+                            }}
+                            className="andeus-field tabular w-full"
+                          />
+                        </label>
+
+                        <label className="flex min-w-[120px] flex-[1_1_120px] flex-col gap-1 text-xs text-[var(--text-2)]">
+                          <span>След. куски (симв.)</span>
+                          <input
+                            type="number"
+                            min={10}
+                            max={250}
+                            step={1}
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.chunker.min_next_chars}
+                            onChange={(e) => {
+                              const v = parseInt(e.target.value, 10);
+                              if (Number.isFinite(v)) {
+                                setLocalVoice((prev) => ({
+                                  ...prev,
+                                  tts: {
+                                    ...prev.tts,
+                                    chunker: { ...prev.tts.chunker, min_next_chars: v },
+                                  },
+                                }));
+                              }
+                            }}
+                            className="andeus-field tabular w-full"
+                          />
+                        </label>
+
+                        <label className="flex min-w-[120px] flex-[1_1_120px] flex-col gap-1 text-xs text-[var(--text-2)]">
+                          <span>Разрыв фразы (симв.)</span>
+                          <input
+                            type="number"
+                            min={30}
+                            max={350}
+                            step={1}
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.chunker.clause_split_chars}
+                            onChange={(e) => {
+                              const v = parseInt(e.target.value, 10);
+                              if (Number.isFinite(v)) {
+                                setLocalVoice((prev) => ({
+                                  ...prev,
+                                  tts: {
+                                    ...prev.tts,
+                                    chunker: { ...prev.tts.chunker, clause_split_chars: v },
+                                  },
+                                }));
+                              }
+                            }}
+                            className="andeus-field tabular w-full"
+                          />
+                        </label>
+
+                        <label className="flex min-w-[120px] flex-[1_1_120px] flex-col gap-1 text-xs text-[var(--text-2)]">
+                          <span>Без нарезки до (симв.)</span>
+                          <input
+                            type="number"
+                            min={20}
+                            max={300}
+                            step={1}
+                            disabled={isDemoActive || localVoiceBusy}
+                            value={localVoice.tts.chunker.short_message_max_chars}
+                            onChange={(e) => {
+                              const v = parseInt(e.target.value, 10);
+                              if (Number.isFinite(v)) {
+                                setLocalVoice((prev) => ({
+                                  ...prev,
+                                  tts: {
+                                    ...prev.tts,
+                                    chunker: { ...prev.tts.chunker, short_message_max_chars: v },
+                                  },
+                                }));
+                              }
+                            }}
+                            className="andeus-field tabular w-full"
+                          />
+                        </label>
+                      </div>
+
+                      <div className="text-xs text-[var(--text-3)]">
+                        Меньше значения — быстрее первый звук (чаще нарезка); больше — длиннее и плавнее фразы. Применяется сразу в ядре и веб-озвучке.
+                      </div>
+                    </div>
                   </div>
 
                   {/* Save */}

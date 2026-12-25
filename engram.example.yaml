@@ -79,6 +79,12 @@ voice:
     num_threads: null       # null = auto (min(4, cpu_count))
     streaming_single_http: true
     normalization: "tts"    # none | tts | chat_and_tts
+    chunker:
+      min_first_chars: 28         # 10..150; min chars before first TTS chunk splits
+      min_first_words: 4          # 1..12; min words in first TTS chunk before early clause split
+      min_next_chars: 12          # 10..250; min chars for subsequent TTS chunks
+      clause_split_chars: 80      # 30..350; split long subsequent chunks on clause breaks past this length
+      short_message_max_chars: 60 # 20..300; web "Озвучить" keeps messages <= this length in one chunk
   realtime:
     api_key: ""             # Optional Alibaba Cloud Model Studio API key for Qwen Realtime voice (REALTIME_API_KEY)
     model: "qwen3.8-omni-flash-realtime"
