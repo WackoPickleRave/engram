@@ -143,7 +143,12 @@ class DeploymentConfig:
             files.append(REPO_ROOT / "docker-compose.hybrid.yml")
             if host.os_name == "linux":
                 files.append(REPO_ROOT / "docker-compose.hybrid.linux.yml")
-        if host.os_name == "linux" and self.browser_gpu != "disabled" and has_dri_render_node():
+        if (
+            host.os_name == "linux"
+            and self.effective_browser() == "docker"
+            and self.browser_gpu != "disabled"
+            and has_dri_render_node()
+        ):
             files.append(REPO_ROOT / "docker-compose.gpu.yml")
         return files
 

@@ -768,7 +768,7 @@ class BridgeControlTests(AioHTTPTestCase):
             )
             values, _ = config_yaml.resolve_bridge_yaml_values({"ENGRAM_CONFIG": str(cfg)})
             self.assertEqual(values["BROWSER_GPU"], "disabled")
-            self.assertEqual(values["CAST_VIDEO_ENCODER"], "libx264")
+            self.assertEqual(values["BROWSER_CAST_ENCODER"], "libx264")
 
 
 if __name__ == "__main__":

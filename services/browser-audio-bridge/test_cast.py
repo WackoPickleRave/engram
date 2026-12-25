@@ -253,6 +253,44 @@ class TestFfmpegCastCommand(unittest.TestCase):
                         cast_controller.resolve_video_encoder("auto", render_node=str(fake_node)),
                         ("libx264", None),
                     )
+
+                # BROWSER_CAST_ENCODER takes precedence over legacy CAST_VIDEO_ENCODER
+                with (
+                    patch("cast_controller.probe_vaapi_h264", return_value=True),
+                    patch.dict(
+                        os.environ,
+                        {"BROWSER_CAST_ENCODER": "libx264", "CAST_VIDEO_ENCODER": "vaapi"},
+                        clear=False,
+                    ),
+                ):
+                    self.assertEqual(
+                        cast_controller.resolve_video_encoder(None, render_node=str(fake_node)),
+                        ("libx264", None),
+                    )
+                with (
+                    patch("cast_controller.probe_vaapi_h264", return_value=True),
+                    patch.dict(
+                        os.environ,
+                        {"BROWSER_CAST_ENCODER": "", "CAST_VIDEO_ENCODER": "libx264"},
+                        clear=False,
+                    ),
+                ):
+                    self.assertEqual(
+                        cast_controller.resolve_video_encoder(None, render_node=str(fake_node)),
+                        ("libx264", None),
+                    )
+
+                # probe_vaapi_h264 uses 256x144 (above hardware encoder minimum frame sizes)
+                cast_controller._VAAPI_PROBE_CACHE.pop(str(fake_node), None)
+                with (
+                    patch("cast_controller.shutil.which", return_value="/usr/bin/ffmpeg"),
+                    patch(
+                        "cast_controller.subprocess.run",
+                        return_value=type("R", (), {"returncode": 0})(),
+                    ) as mock_run,
+                ):
+                    self.assertTrue(cast_controller.probe_vaapi_h264(str(fake_node)))
+                    self.assertIn("color=c=black:s=256x144:d=0.1", mock_run.call_args[0][0])
             finally:
                 cast_controller._VAAPI_PROBE_CACHE.pop(str(fake_node), None)
 
@@ -1201,23 +1239,111 @@ class TestCastManagerAndAuth(AioHTTPTestCase):
                 hls_ready_timeout_sec=1.5,
                 process_factory=factory,
             )
+            dev_node = "/dev/dri/renderD128"
+            cast_controller._VAAPI_PROBE_CACHE[dev_node] = True
+            try:
+                with (
+                    patch("cast_controller.resolve_video_encoder", return_value=("h264_vaapi", dev_node)),
+                    patch.object(mgr, "_launch_cast_playback_sync", return_value=object()),
+                    patch.object(mgr, "_stop_cast_device_sync", return_value=None),
+                    patch("cast_controller.os.killpg", side_effect=lambda *_a: x264_ok.trigger_exit(0)),
+                ):
+                    st = await mgr.start(
+                        host="192.168.1.50",
+                        media_url="http://192.168.1.10:18095/cast/tok/hls/index.m3u8",
+                        transport="hls",
+                    )
+                    self.assertTrue(st["active"])
+                    self.assertEqual(st["video_encoder"], "libx264")
+                    self.assertEqual(len(seen_cmds), 2)
+                    self.assertIn("h264_vaapi", seen_cmds[0])
+                    self.assertIn("libx264", seen_cmds[1])
+                    self.assertIs(cast_controller._VAAPI_PROBE_CACHE.get(dev_node), False)
+                    await mgr.stop()
+            finally:
+                cast_controller._VAAPI_PROBE_CACHE.pop(dev_node, None)
+
+    async def test_vaapi_fmp4_eof_and_timeout_fall_back_to_libx264_and_invalidate_cache(self) -> None:
+        ftyp = _bmff_box(b"ftyp", b"isom")
+        moov = _bmff_box(b"moov", b"head")
+        dev_node = "/dev/dri/renderD129"
+
+        # 1. fMP4 stdout EOF while process has not exited yet (returncode is None)
+        eof_cmds: list[tuple[str, ...]] = []
+        vaapi_eof = _FakeProc(b"", returncode=None, keep_stdout_open=False)
+        x264_ok = _FakeProc(ftyp + moov, keep_stdout_open=True)
+
+        async def eof_factory(*cmd, **_kw):
+            eof_cmds.append(cmd)
+            return vaapi_eof if len(eof_cmds) == 1 else x264_ok
+
+        mgr_eof = cast_controller.CastManager(
+            fmp4_ready_timeout_sec=1.0,
+            process_factory=eof_factory,
+        )
+        cast_controller._VAAPI_PROBE_CACHE[dev_node] = True
+        try:
             with (
-                patch("cast_controller.resolve_video_encoder", return_value=("h264_vaapi", "/dev/dri/renderD128")),
-                patch.object(mgr, "_launch_cast_playback_sync", return_value=object()),
-                patch.object(mgr, "_stop_cast_device_sync", return_value=None),
-                patch("cast_controller.os.killpg", side_effect=lambda *_a: x264_ok.trigger_exit(0)),
+                patch("cast_controller.resolve_video_encoder", return_value=("h264_vaapi", dev_node)),
+                patch.object(mgr_eof, "_launch_cast_playback_sync", return_value=object()),
+                patch.object(mgr_eof, "_stop_cast_device_sync", return_value=None),
+                patch(
+                    "cast_controller.os.killpg",
+                    side_effect=lambda *_a: (
+                        vaapi_eof.trigger_exit(0) if vaapi_eof.returncode is None else x264_ok.trigger_exit(0)
+                    ),
+                ),
             ):
-                st = await mgr.start(
+                st = await mgr_eof.start(
                     host="192.168.1.50",
-                    media_url="http://192.168.1.10:18095/cast/tok/hls/index.m3u8",
-                    transport="hls",
+                    media_url="http://192.168.1.10:18095/cast/tok/stream.mp4",
+                    transport="fmp4",
                 )
                 self.assertTrue(st["active"])
                 self.assertEqual(st["video_encoder"], "libx264")
-                self.assertEqual(len(seen_cmds), 2)
-                self.assertIn("h264_vaapi", seen_cmds[0])
-                self.assertIn("libx264", seen_cmds[1])
-                await mgr.stop()
+                self.assertEqual(len(eof_cmds), 2)
+                self.assertIn("h264_vaapi", eof_cmds[0])
+                self.assertIn("libx264", eof_cmds[1])
+                self.assertIs(cast_controller._VAAPI_PROBE_CACHE.get(dev_node), False)
+                await mgr_eof.stop()
+
+            # 2. Startup timeout while process hangs silently (returncode is None)
+            to_cmds: list[tuple[str, ...]] = []
+            vaapi_hang = _FakeProc(b"", returncode=None, keep_stdout_open=True)
+            x264_ok2 = _FakeProc(ftyp + moov, keep_stdout_open=True)
+
+            async def to_factory(*cmd, **_kw):
+                to_cmds.append(cmd)
+                return vaapi_hang if len(to_cmds) == 1 else x264_ok2
+
+            mgr_to = cast_controller.CastManager(
+                fmp4_ready_timeout_sec=0.15,
+                process_factory=to_factory,
+            )
+            cast_controller._VAAPI_PROBE_CACHE[dev_node] = True
+            with (
+                patch("cast_controller.resolve_video_encoder", return_value=("h264_vaapi", dev_node)),
+                patch.object(mgr_to, "_launch_cast_playback_sync", return_value=object()),
+                patch.object(mgr_to, "_stop_cast_device_sync", return_value=None),
+                patch(
+                    "cast_controller.os.killpg",
+                    side_effect=lambda *_a: (
+                        vaapi_hang.trigger_exit(0) if vaapi_hang.returncode is None else x264_ok2.trigger_exit(0)
+                    ),
+                ),
+            ):
+                st2 = await mgr_to.start(
+                    host="192.168.1.50",
+                    media_url="http://192.168.1.10:18095/cast/tok/stream.mp4",
+                    transport="fmp4",
+                )
+                self.assertTrue(st2["active"])
+                self.assertEqual(st2["video_encoder"], "libx264")
+                self.assertEqual(len(to_cmds), 2)
+                self.assertIs(cast_controller._VAAPI_PROBE_CACHE.get(dev_node), False)
+                await mgr_to.stop()
+        finally:
+            cast_controller._VAAPI_PROBE_CACHE.pop(dev_node, None)
 
 
 if __name__ == "__main__":

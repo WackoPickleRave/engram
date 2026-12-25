@@ -188,9 +188,13 @@ class FakeElement:
         self.on_press = lambda: None
         self.fail_fill = False
         self.broken = False
+        self.disposed = 0
 
     def as_element(self):
         return self
+
+    async def dispose(self):
+        self.disposed += 1
 
     async def evaluate(self, script):
         if self.broken:
@@ -450,23 +454,28 @@ class CredentialHttpTests(AioHTTPTestCase):
         self.assertEqual(element.value, "")
 
     async def test_shadow_dom_focus_snippets_and_warm_browser_getter_not_closed(self):
-        self.assertIn("shadowRoot.activeElement", vault._FOCUSED_FIELD)
-        self.assertIn("shadowRoot.activeElement", vault._FIELD_STATE)
+        for snippet in (vault._FOCUSED_FIELD, vault._FIELD_STATE, vault._FRAME_HAS_FOCUS):
+            self.assertIn("shadowRoot.activeElement", snippet)
+            self.assertIn("depth < 32", snippet)
         self.assertEqual(vault.CDP_CONNECT_TIMEOUT_MS, 5000)
         self.assertEqual(vault.ACTION_TIMEOUT_MS, 2000)
 
         closed_called = False
 
         class BorrowedBrowser:
-            def __init__(self, page):
-                self.contexts = [SimpleNamespace(pages=[page])]
+            def __init__(self, *pages):
+                self.contexts = [SimpleNamespace(pages=list(pages))]
 
             async def close(self):
                 nonlocal closed_called
                 closed_called = True
 
         element = FakeElement("text")
-        borrowed = BorrowedBrowser(FakePage(FakeFrame("https://example.com/login", element)))
+        hidden_el = FakeElement("text")
+        borrowed = BorrowedBrowser(
+            FakePage(FakeFrame("https://example.com/login", element)),
+            FakePage(FakeFrame("https://example.com/bg", hidden_el), visible=False),
+        )
 
         @asynccontextmanager
         async def forbid_cold_connect():
@@ -480,3 +489,5 @@ class CredentialHttpTests(AioHTTPTestCase):
         self.assertEqual(data["login"], "login@example.com")
         self.assertEqual(element.value, "login@example.com")
         self.assertFalse(closed_called, "Borrowed browser from browser_getter must NOT be closed")
+        self.assertEqual(element.disposed, 1, "Borrowed ElementHandle must be disposed after fill")
+        self.assertEqual(hidden_el.disposed, 1, "Discarded hidden-tab ElementHandle must be disposed")

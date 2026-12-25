@@ -2281,19 +2281,8 @@ pub fn resolved_browser_cdp_endpoint(env: &HashMap<String, String>) -> String {
         .unwrap_or_else(|| "http://browser-audio-bridge:9222".to_string())
 }
 
-/// Atomically render `agent-browser` trusted JSON config (`0600` on Unix) to both
-/// `<opencode_home>/agent-browser.config.json` (referenced via `AGENT_BROWSER_CONFIG`) and
-/// `$HOME/.agent-browser/config.json` when `AGENT_BROWSER_ENABLED` (or deprecated
-/// `PLAYWRIGHT_CLI_ENABLED`, default `true`) is enabled and `agent-browser` is in `PATH`.
-/// Also ensures `<opencode_home>/agent-browser-sockets` exists (`0700` on Unix) and
-/// removes legacy `<workdir>/.playwright/cli.config.json` on a best-effort basis.
-pub fn render_agent_browser_config(
-    opencode_home: &Path,
-    workdir: &Path,
-    env: &HashMap<String, String>,
-) -> anyhow::Result<bool> {
-    let enabled = env
-        .get("AGENT_BROWSER_ENABLED")
+pub fn is_agent_browser_enabled(env: &HashMap<String, String>) -> bool {
+    env.get("AGENT_BROWSER_ENABLED")
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
         .or_else(|| {
@@ -2302,8 +2291,86 @@ pub fn render_agent_browser_config(
                 .filter(|v| !v.is_empty())
         })
         .map(parse_bool)
-        .unwrap_or(true);
-    if !enabled {
+        .unwrap_or(true)
+}
+
+/// Populate `AGENT_BROWSER_*` environment variables for `opencode serve` when enabled,
+/// or strip CDP/config/socket overrides when explicitly disabled.
+pub fn apply_agent_browser_child_env(
+    child_env: &mut HashMap<String, String>,
+    opencode_cfg: &OpenCodeConfig,
+    env_map: &HashMap<String, String>,
+    agent_browser_rendered: bool,
+) {
+    if !is_agent_browser_enabled(env_map) {
+        child_env.remove("AGENT_BROWSER_CDP");
+        child_env.remove("AGENT_BROWSER_CONFIG");
+        child_env.remove("AGENT_BROWSER_SOCKET_DIR");
+        return;
+    }
+    let cdp_endpoint = resolved_browser_cdp_endpoint(env_map);
+    let ab_config_path = opencode_cfg.agent_browser_config_path();
+    let ab_socket_dir = opencode_cfg.agent_browser_socket_dir();
+    child_env
+        .entry("AGENT_BROWSER_CDP".to_string())
+        .or_insert(cdp_endpoint);
+    if agent_browser_rendered || ab_config_path.is_file() {
+        child_env
+            .entry("AGENT_BROWSER_CONFIG".to_string())
+            .or_insert_with(|| ab_config_path.display().to_string());
+    }
+    child_env
+        .entry("AGENT_BROWSER_SOCKET_DIR".to_string())
+        .or_insert_with(|| ab_socket_dir.display().to_string());
+    child_env
+        .entry("AGENT_BROWSER_NO_XVFB".to_string())
+        .or_insert_with(|| "1".to_string());
+    child_env
+        .entry("AGENT_BROWSER_NO_VERSION_CHECK".to_string())
+        .or_insert_with(|| "1".to_string());
+}
+
+/// Atomically render `agent-browser` trusted JSON config (`0600` on Unix) to
+/// `<opencode_home>/agent-browser.config.json` (referenced via `AGENT_BROWSER_CONFIG`) and,
+/// when running inside Docker (`/.dockerenv`), also `$HOME/.agent-browser/config.json`.
+/// When `AGENT_BROWSER_ENABLED` (or deprecated `PLAYWRIGHT_CLI_ENABLED`, default `true`) is
+/// disabled, removes stale rendered config files on a best-effort basis and returns `Ok(false)`.
+/// Also ensures `<opencode_home>/agent-browser-sockets` exists (`0700` on Unix) and
+/// removes legacy `<workdir>/.playwright/cli.config.json` on a best-effort basis.
+pub fn render_agent_browser_config(
+    opencode_home: &Path,
+    workdir: &Path,
+    env: &HashMap<String, String>,
+) -> anyhow::Result<bool> {
+    render_agent_browser_config_inner(
+        opencode_home,
+        workdir,
+        env,
+        Path::new("/.dockerenv").exists(),
+    )
+}
+
+fn render_agent_browser_config_inner(
+    opencode_home: &Path,
+    workdir: &Path,
+    env: &HashMap<String, String>,
+    in_docker: bool,
+) -> anyhow::Result<bool> {
+    let oc_cfg_path = opencode_home.join("agent-browser.config.json");
+    let home_cfg_path = if in_docker {
+        env.get("HOME")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(|home| PathBuf::from(home).join(".agent-browser/config.json"))
+    } else {
+        None
+    };
+
+    if !is_agent_browser_enabled(env) {
+        let _ = fs::remove_file(&oc_cfg_path);
+        if let Some(ref p) = home_cfg_path {
+            let _ = fs::remove_file(p);
+        }
         return Ok(false);
     }
 
@@ -2323,13 +2390,9 @@ pub fn render_agent_browser_config(
     }))?;
     content.push('\n');
 
-    let mut config_targets = vec![opencode_home.join("agent-browser.config.json")];
-    if let Some(home) = env.get("HOME").map(|v| v.trim()).filter(|v| !v.is_empty()) {
-        config_targets.push(PathBuf::from(home).join(".agent-browser/config.json"));
-    }
-
-    for output_path in config_targets {
-        atomic_write_file_mode(&output_path, content.as_bytes(), Some(0o600))?;
+    atomic_write_file_mode(&oc_cfg_path, content.as_bytes(), Some(0o600))?;
+    if let Some(ref p) = home_cfg_path {
+        atomic_write_file_mode(p, content.as_bytes(), Some(0o600))?;
     }
 
     let socket_dir = opencode_home.join("agent-browser-sockets");
@@ -2379,11 +2442,15 @@ mod tests {
         let home_dir = dir.path().join("home");
         let bin_dir = dir.path().join("bin");
         fs::create_dir_all(workdir.join(".playwright")).unwrap();
-        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(home_dir.join(".agent-browser")).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
         let legacy_pw = workdir.join(".playwright/cli.config.json");
         fs::write(&legacy_pw, "{}").unwrap();
         fs::write(bin_dir.join("agent-browser"), "#!/bin/sh\n").unwrap();
+
+        let oc_cfg_path = opencode_home.join("agent-browser.config.json");
+        let home_cfg_path = home_dir.join(".agent-browser/config.json");
+        fs::write(&home_cfg_path, "{\"user\":true}\n").unwrap();
 
         let mut env = HashMap::new();
         env.insert("PATH".to_string(), bin_dir.display().to_string());
@@ -2393,24 +2460,22 @@ mod tests {
             "http://127.0.0.1:9222".to_string(),
         );
 
-        assert!(render_agent_browser_config(&opencode_home, &workdir, &env).unwrap());
+        // 1. Host/hybrid mode (in_docker=false): writes only <opencode_home>, preserves user $HOME config
+        assert!(render_agent_browser_config_inner(&opencode_home, &workdir, &env, false).unwrap());
         assert!(!legacy_pw.exists());
+        assert_eq!(fs::read_to_string(&home_cfg_path).unwrap(), "{\"user\":true}\n");
 
-        let oc_cfg_path = opencode_home.join("agent-browser.config.json");
-        let home_cfg_path = home_dir.join(".agent-browser/config.json");
-        for cfg_path in [&oc_cfg_path, &home_cfg_path] {
-            let parsed: serde_json::Value =
-                serde_json::from_str(&fs::read_to_string(cfg_path).unwrap()).unwrap();
-            assert_eq!(parsed["cdp"], "http://127.0.0.1:9222");
-            assert_eq!(parsed["idleTimeout"], "10m");
-            assert_eq!(parsed["maxSessions"], 8);
-            assert_eq!(parsed["noAutoDialog"], true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = fs::metadata(cfg_path).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode, 0o600);
-            }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&oc_cfg_path).unwrap()).unwrap();
+        assert_eq!(parsed["cdp"], "http://127.0.0.1:9222");
+        assert_eq!(parsed["idleTimeout"], "10m");
+        assert_eq!(parsed["maxSessions"], 8);
+        assert_eq!(parsed["noAutoDialog"], true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&oc_cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
         }
 
         let socket_dir = opencode_home.join("agent-browser-sockets");
@@ -2422,13 +2487,63 @@ mod tests {
             assert_eq!(mode, 0o700);
         }
 
-        // Deprecated PLAYWRIGHT_CLI_ENABLED=false fallback still disables rendering
+        // Disabled on host: removes stale <opencode_home> config, never touches user $HOME config
         env.insert("PLAYWRIGHT_CLI_ENABLED".to_string(), "false".to_string());
-        assert!(!render_agent_browser_config(&opencode_home, &workdir, &env).unwrap());
+        assert!(!render_agent_browser_config_inner(&opencode_home, &workdir, &env, false).unwrap());
+        assert!(!oc_cfg_path.exists());
+        assert_eq!(fs::read_to_string(&home_cfg_path).unwrap(), "{\"user\":true}\n");
 
-        // Explicit AGENT_BROWSER_ENABLED=true overrides deprecated PLAYWRIGHT_CLI_ENABLED=false
+        // 2. Docker mode (in_docker=true): writes both <opencode_home> and container $HOME config
         env.insert("AGENT_BROWSER_ENABLED".to_string(), "true".to_string());
-        assert!(render_agent_browser_config(&opencode_home, &workdir, &env).unwrap());
+        assert!(render_agent_browser_config_inner(&opencode_home, &workdir, &env, true).unwrap());
+        for cfg_path in [&oc_cfg_path, &home_cfg_path] {
+            let doc: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(cfg_path).unwrap()).unwrap();
+            assert_eq!(doc["cdp"], "http://127.0.0.1:9222");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(cfg_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+
+        // Disabled in Docker: cleans up both stale config files
+        env.insert("AGENT_BROWSER_ENABLED".to_string(), "false".to_string());
+        assert!(!render_agent_browser_config_inner(&opencode_home, &workdir, &env, true).unwrap());
+        assert!(!oc_cfg_path.exists());
+        assert!(!home_cfg_path.exists());
+
+        // 3. apply_agent_browser_child_env gates CDP/CONFIG/SOCKET_DIR on agent_browser_enabled
+        let oc_cfg = OpenCodeConfig {
+            opencode_home: opencode_home.clone(),
+            ..OpenCodeConfig::default()
+        };
+        let mut child_disabled = HashMap::from([
+            ("AGENT_BROWSER_CDP".to_string(), "http://127.0.0.1:9222".to_string()),
+            ("AGENT_BROWSER_CONFIG".to_string(), oc_cfg_path.display().to_string()),
+            ("AGENT_BROWSER_SOCKET_DIR".to_string(), socket_dir.display().to_string()),
+        ]);
+        apply_agent_browser_child_env(&mut child_disabled, &oc_cfg, &env, false);
+        assert!(!child_disabled.contains_key("AGENT_BROWSER_CDP"));
+        assert!(!child_disabled.contains_key("AGENT_BROWSER_CONFIG"));
+        assert!(!child_disabled.contains_key("AGENT_BROWSER_SOCKET_DIR"));
+
+        env.insert("AGENT_BROWSER_ENABLED".to_string(), "true".to_string());
+        let mut child_enabled = HashMap::new();
+        apply_agent_browser_child_env(&mut child_enabled, &oc_cfg, &env, true);
+        assert_eq!(
+            child_enabled.get("AGENT_BROWSER_CDP").map(String::as_str),
+            Some("http://127.0.0.1:9222")
+        );
+        assert_eq!(
+            child_enabled.get("AGENT_BROWSER_CONFIG").map(String::as_str),
+            Some(oc_cfg_path.to_str().unwrap())
+        );
+        assert_eq!(
+            child_enabled.get("AGENT_BROWSER_SOCKET_DIR").map(String::as_str),
+            Some(socket_dir.to_str().unwrap())
+        );
     }
 
     #[test]

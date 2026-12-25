@@ -220,7 +220,7 @@ def probe_vaapi_h264(render_node: str) -> bool:
                 "-f",
                 "lavfi",
                 "-i",
-                "color=c=black:s=64x64:d=0.1",
+                "color=c=black:s=256x144:d=0.1",
                 "-vf",
                 "format=nv12,hwupload",
                 "-c:v",
@@ -250,9 +250,13 @@ def resolve_video_encoder(
     render_node: str | None = None,
 ) -> tuple[str, str | None]:
     """Return `(encoder_name, vaapi_device)` where encoder_name is `'h264_vaapi'` or `'libx264'`."""
-    mode = (
-        requested if requested is not None else os.environ.get("CAST_VIDEO_ENCODER", "auto")
-    ).strip().lower()
+    if requested is not None:
+        raw_mode = requested
+    else:
+        raw_mode = os.environ.get("BROWSER_CAST_ENCODER", "").strip() or os.environ.get(
+            "CAST_VIDEO_ENCODER", "auto"
+        )
+    mode = raw_mode.strip().lower()
     if mode in {"libx264", "x264", "cpu", "software"}:
         return ("libx264", None)
     if mode in {"", "auto", "vaapi", "h264_vaapi"}:
@@ -1147,16 +1151,14 @@ class CastManager:
                             await self._wait_for_fmp4_ready()
                         break
                     except Exception as exc:
-                        exited_early = (
-                            self._proc is not None and self._proc.returncode is not None
-                        )
                         if (
                             attempt_encoder == "h264_vaapi"
                             and attempt_idx + 1 < len(attempts)
-                            and exited_early
                         ):
+                            if attempt_vaapi_device:
+                                _VAAPI_PROBE_CACHE[attempt_vaapi_device] = False
                             logger.warning(
-                                "Cast h264_vaapi exited early before first segment; retrying once with libx264: %s",
+                                "Cast h264_vaapi failed before first segment; retrying once with libx264: %s",
                                 exc,
                             )
                             await self._stop_unlocked(stop_cast_app=False)

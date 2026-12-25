@@ -146,7 +146,8 @@ fn test_config_redaction_validation_and_opencode_json_render() {
     assert!(!opencode_home.join("agent-browser.config.json").exists());
     assert!(!home_dir.join(".agent-browser/config.json").exists());
 
-    // When agent-browser binary exists in PATH, renders both configs, creates socket dir, and cleans legacy playwright config
+    // When agent-browser binary exists in PATH, renders <opencode_home>/agent-browser.config.json
+    // (and $HOME/.agent-browser/config.json only inside Docker), creates socket dir, and cleans legacy playwright config
     let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let fake_bin = bin_dir.join("agent-browser");
@@ -168,21 +169,31 @@ fn test_config_redaction_validation_and_opencode_json_render() {
     assert!(render_agent_browser_config(&opencode_home, &workdir, &env_ab).unwrap());
     assert!(!workdir.join(".playwright/cli.config.json").exists());
     assert!(opencode_home.join("agent-browser-sockets").is_dir());
-    for cfg_path in [
-        opencode_home.join("agent-browser.config.json"),
-        home_dir.join(".agent-browser/config.json"),
-    ] {
+    let oc_ab_cfg = opencode_home.join("agent-browser.config.json");
+    let home_ab_cfg = home_dir.join(".agent-browser/config.json");
+    let in_docker = std::path::Path::new("/.dockerenv").exists();
+    let expected_paths: Vec<&std::path::Path> = if in_docker {
+        vec![oc_ab_cfg.as_path(), home_ab_cfg.as_path()]
+    } else {
+        assert!(!home_ab_cfg.exists());
+        vec![oc_ab_cfg.as_path()]
+    };
+    for cfg_path in expected_paths {
         let ab_cfg: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(cfg_path).unwrap()).unwrap();
         assert_eq!(ab_cfg["cdp"], "http://browser-audio-bridge:9222");
         assert_eq!(ab_cfg["idleTimeout"], "10m");
         assert_eq!(ab_cfg["maxSessions"], 8);
         assert_eq!(ab_cfg["noAutoDialog"], true);
     }
 
-    // Disabled via AGENT_BROWSER_ENABLED=false -> returns false
+    // Disabled via AGENT_BROWSER_ENABLED=false -> returns false and removes stale rendered config
     env_ab.insert("AGENT_BROWSER_ENABLED".into(), "false".into());
     assert!(!render_agent_browser_config(&opencode_home, &workdir, &env_ab).unwrap());
+    assert!(!oc_ab_cfg.exists());
+    if in_docker {
+        assert!(!home_ab_cfg.exists());
+    }
 
     // Skill seeding: auto-upgrades unmodified bundled skills, removes unmodified retired skills,
     // preserves user-customized skills untouched, and mirrors cleanly to OpenCode home.

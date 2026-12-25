@@ -63,6 +63,7 @@ UBUNTU_BROWSER_APT_PKGS = (
     "libvulkan1",
     "mesa-vulkan-drivers",
     "mesa-va-drivers",
+    "va-driver-all",
     "vainfo",
     "ffmpeg",
     "python3-venv",

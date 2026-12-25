@@ -13,6 +13,7 @@ into containers at `/etc/engram/engram.yaml`).
 from __future__ import annotations
 
 import argparse
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -116,7 +117,11 @@ def _detect_dri_gpu(
     gpu_mode: str,
     dri_dir: Path = Path("/dev/dri"),
 ) -> tuple[bool, int | None, int | None]:
-    """Return `(detected, video_gid, render_gid)` from host `/dev/dri` when GPU is not disabled."""
+    """Return `(detected, video_gid, render_gid)` from host `/dev/dri` when GPU is not disabled.
+
+    Never returns gid 0 (root) for `group_add`, and treats non-world-accessible root-only
+    render nodes (e.g. `0600 root:root` or `0660 root:root`) as not GPU-accessible.
+    """
     if (gpu_mode or "auto").strip().lower() in _GPU_DISABLED_VALUES:
         return (False, None, None)
     if not dri_dir.is_dir():
@@ -124,18 +129,39 @@ def _detect_dri_gpu(
     render_nodes = sorted(dri_dir.glob("renderD*"))
     if not render_nodes:
         return (False, None, None)
-    card_nodes = sorted(dri_dir.glob("card*"))
+
+    accessible = False
     render_gid: int | None = None
-    video_gid: int | None = None
-    try:
-        render_gid = render_nodes[0].stat().st_gid
-    except OSError:
-        render_gid = None
-    if card_nodes:
+    for node in render_nodes:
         try:
-            video_gid = card_nodes[0].stat().st_gid
+            st = node.stat()
         except OSError:
-            video_gid = None
+            continue
+        mode = stat.S_IMODE(st.st_mode)
+        world_rw = (mode & 0o006) == 0o006
+        group_rw = (mode & 0o060) == 0o060
+        if group_rw and st.st_gid != 0:
+            accessible = True
+            render_gid = st.st_gid
+            break
+        if world_rw:
+            accessible = True
+            render_gid = st.st_gid if st.st_gid != 0 else None
+            break
+
+    if not accessible:
+        return (False, None, None)
+
+    card_nodes = sorted(dri_dir.glob("card*"))
+    video_gid: int | None = None
+    for card in card_nodes:
+        try:
+            gid = card.stat().st_gid
+        except OSError:
+            continue
+        if gid != 0:
+            video_gid = gid
+            break
     return (True, video_gid, render_gid)
 
 

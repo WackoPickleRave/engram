@@ -553,14 +553,15 @@ _CHROMIUM_GPU_FLAGS: tuple[str, ...] = (
     "--enable-zero-copy",
     "--use-gl=angle",
     "--use-angle=gl",
-    "--enable-unsafe-webgpu",
-    "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiVideoDecoder,VaapiVideoEncoder,VaapiIgnoreDriverChecks,Vulkan,CanvasOopRasterization",
+    "--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,AcceleratedVideoEncoder,VaapiVideoDecoder,VaapiVideoEncoder,VaapiIgnoreDriverChecks,CanvasOopRasterization",
 )
 
 
 def detect_render_node() -> str | None:
-    """Return a readable+writable DRM render node path when GPU is enabled, else None."""
+    """Return a readable+writable DRM render node path when GPU and X11 DRI3 are enabled, else None."""
     if os.environ.get("BROWSER_GPU", "auto").strip().lower() in _GPU_DISABLED_VALUES:
+        return None
+    if os.environ.get("CHROMIUM_DRI3_ENABLED", "").strip().lower() in _GPU_DISABLED_VALUES:
         return None
     preferred = os.environ.get("BROWSER_RENDER_NODE", "").strip()
     if preferred and os.access(preferred, os.R_OK | os.W_OK):
@@ -793,6 +794,7 @@ class BrowserSessionManager:
             "--password-store=basic",
             "--autoplay-policy=no-user-gesture-required",
             "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
             "--remote-debugging-address=127.0.0.1",
             f"--remote-debugging-port={internal_port}",
             "--remote-allow-origins=*",
@@ -912,14 +914,14 @@ class BrowserSessionManager:
             pages = await _fetch_cdp_pages(internal_port, timeout=0.8)
             if pages is not None:
                 tab_count = len(pages)
-                for item in reversed(pages):
+                for item in pages:
                     url = str(item.get("url") or "").strip()
                     if url and url != "about:blank":
                         current_url = url
                         break
                 else:
                     if pages and not current_url:
-                        url = str(pages[-1].get("url") or "").strip()
+                        url = str(pages[0].get("url") or "").strip()
                         if url:
                             current_url = url
         active_engine = self._active_engine or self._load_saved_engine()

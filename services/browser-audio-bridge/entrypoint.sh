@@ -104,18 +104,29 @@ DISPLAY_INDEX="${DISPLAY_NUM#:}"
 DISPLAY_INDEX="${DISPLAY_INDEX%%.*}"
 rm -f "/tmp/.X${DISPLAY_INDEX}-lock" "/tmp/.X11-unix/X${DISPLAY_INDEX}"
 USE_XTIGERVNC=0
+DRI3_ACTIVE=0
+
+_wait_x11_socket() {
+  local pid="$1"
+  for _ in $(seq 1 30); do
+    if [ -S "/tmp/.X11-unix/X${DISPLAY_INDEX}" ]; then
+      return 0
+    fi
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      return 1
+    fi
+    sleep 0.1
+  done
+  [ -S "/tmp/.X11-unix/X${DISPLAY_INDEX}" ]
+}
+
 if command -v Xtigervnc >/dev/null 2>&1; then
   USE_XTIGERVNC=1
-  XTIGERVNC_ARGS=(
+  # Disable RFB cut-text / clipboard sync so Latin-1 ClientCutText cannot overwrite xsel UTF-8.
+  XTIGERVNC_BASE_ARGS=(
     "${DISPLAY_NUM}"
     -geometry "${GEOM}"
     -depth "${DEPTH}"
-  )
-  if [ -n "${RENDER_NODE}" ]; then
-    XTIGERVNC_ARGS+=(-rendernode "${RENDER_NODE}")
-  fi
-  # Disable RFB cut-text / clipboard sync so Latin-1 ClientCutText cannot overwrite xsel UTF-8.
-  XTIGERVNC_ARGS+=(
     -localhost
     -rfbport 5900
     -SecurityTypes None
@@ -129,21 +140,51 @@ if command -v Xtigervnc >/dev/null 2>&1; then
     -noreset
     -quiet
   )
-  Xtigervnc "${XTIGERVNC_ARGS[@]}" >"${XDG_RUNTIME_DIR}/xtigervnc.log" 2>&1 &
+  XTIGERVNC_TRY_DRI3=0
+  if [ -n "${RENDER_NODE}" ]; then
+    XTIGERVNC_HELP="$(Xtigervnc -help 2>&1 || true)"
+    if grep -q -- '-rendernode' <<< "${XTIGERVNC_HELP}"; then
+      XTIGERVNC_TRY_DRI3=1
+    else
+      echo "WARNING: Xtigervnc does not support -rendernode; starting without DRI3." >&2
+    fi
+  fi
+  if [ "${XTIGERVNC_TRY_DRI3}" -eq 1 ]; then
+    Xtigervnc "${XTIGERVNC_BASE_ARGS[@]}" -rendernode "${RENDER_NODE}" >"${XDG_RUNTIME_DIR}/xtigervnc.log" 2>&1 &
+    XVNC_PID=$!
+    if _wait_x11_socket "${XVNC_PID}"; then
+      DRI3_ACTIVE=1
+    elif ! kill -0 "${XVNC_PID}" 2>/dev/null; then
+      wait "${XVNC_PID}" 2>/dev/null || true
+      echo "WARNING: Xtigervnc exited early with -rendernode ${RENDER_NODE}; retrying once without -rendernode." >&2
+      rm -f "/tmp/.X${DISPLAY_INDEX}-lock" "/tmp/.X11-unix/X${DISPLAY_INDEX}"
+      Xtigervnc "${XTIGERVNC_BASE_ARGS[@]}" >"${XDG_RUNTIME_DIR}/xtigervnc.log" 2>&1 &
+      XVNC_PID=$!
+      _wait_x11_socket "${XVNC_PID}" || true
+    fi
+  else
+    Xtigervnc "${XTIGERVNC_BASE_ARGS[@]}" >"${XDG_RUNTIME_DIR}/xtigervnc.log" 2>&1 &
+    XVNC_PID=$!
+    _wait_x11_socket "${XVNC_PID}" || true
+  fi
 else
   Xvfb "${DISPLAY_NUM}" -screen 0 "${XVFB_RESOLUTION}" -ac +extension GLX +render -noreset >"${XDG_RUNTIME_DIR}/xvfb.log" 2>&1 &
+  XVFB_PID=$!
+  _wait_x11_socket "${XVFB_PID}" || true
 fi
-
-for _ in $(seq 1 30); do
-  if [ -S "/tmp/.X11-unix/X${DISPLAY_INDEX}" ]; then
-    break
-  fi
-  sleep 0.1
-done
 
 if [ ! -S "/tmp/.X11-unix/X${DISPLAY_INDEX}" ]; then
   echo "ERROR: X11 display socket /tmp/.X11-unix/X${DISPLAY_INDEX} did not appear." >&2
   exit 1
+fi
+
+# Only expose DRI3 GPU to Chromium when X11 actually initialized DRI3; Cast VA-API still probes /dev/dri directly.
+if [ "${DRI3_ACTIVE}" -eq 1 ]; then
+  export BROWSER_RENDER_NODE="${RENDER_NODE}"
+  export CHROMIUM_DRI3_ENABLED="1"
+else
+  export BROWSER_RENDER_NODE=""
+  export CHROMIUM_DRI3_ENABLED="0"
 fi
 
 # Configure US/RU XKB layouts so Latin and Cyrillic keysyms work consistently

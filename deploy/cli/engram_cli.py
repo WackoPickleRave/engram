@@ -649,6 +649,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
             t3_bridge=t3_bridge,
             autostart=autostart,
             data_dir=data_dir,
+            browser_gpu=current.browser_gpu,
         )
     else:
         print(f"ENGRAM Interactive Setup ({host.os_name}/{host.arch})")
@@ -705,6 +706,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
             t3_bridge=t3_bridge,
             autostart=autostart,
             data_dir=current.data_dir,
+            browser_gpu=current.browser_gpu,
         )
 
     upsert_deployment_section(config_path, dep)

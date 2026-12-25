@@ -65,6 +65,7 @@ config-hybrid:
 	$(PYTHON) deploy/scripts/sync_compose_env.py --config "$(ENGRAM_CONFIG)" --output "$(COMPOSE_ENV)" --allow-example
 	$(COMPOSE_HYBRID) config -q && echo "docker-compose.yml + docker-compose.hybrid.yml: OK"
 	$(COMPOSE_HYBRID) -f docker-compose.hybrid.linux.yml config -q && echo "docker-compose.yml + docker-compose.hybrid.yml + docker-compose.hybrid.linux.yml: OK"
+	$(COMPOSE_HYBRID) -f docker-compose.hybrid.linux.yml -f docker-compose.gpu.yml config -q && echo "docker-compose.yml + docker-compose.hybrid.yml + docker-compose.hybrid.linux.yml + docker-compose.gpu.yml: OK"
 
 up: sync-compose-env
 	$(COMPOSE) up -d --build

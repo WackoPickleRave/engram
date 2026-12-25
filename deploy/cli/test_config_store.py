@@ -26,7 +26,7 @@ from deploy.cli.config_store import (
     update_yaml_scalars,
     upsert_deployment_section,
 )
-from sync_compose_env import _fallback_parse_yaml, extract_compose_env  # type: ignore[import-not-found]
+from sync_compose_env import _detect_dri_gpu, _fallback_parse_yaml, extract_compose_env  # type: ignore[import-not-found]
 
 
 class DeploymentTopologyTests(unittest.TestCase):
@@ -104,8 +104,19 @@ class DeploymentTopologyTests(unittest.TestCase):
                 [p.name for p in full_docker.compose_files(linux_x64)],
                 ["docker-compose.yml", "docker-compose.linux.yml", "docker-compose.gpu.yml"],
             )
+            # Hybrid with host browser does NOT append docker-compose.gpu.yml
             self.assertEqual(
                 [p.name for p in hybrid.compose_files(linux_x64)],
+                [
+                    "docker-compose.yml",
+                    "docker-compose.hybrid.yml",
+                    "docker-compose.hybrid.linux.yml",
+                ],
+            )
+            # Hybrid with docker browser DOES append docker-compose.gpu.yml
+            hybrid_docker_browser = DeploymentConfig(mode="hybrid", browser="docker")
+            self.assertEqual(
+                [p.name for p in hybrid_docker_browser.compose_files(linux_x64)],
                 [
                     "docker-compose.yml",
                     "docker-compose.hybrid.yml",
@@ -124,6 +135,41 @@ class DeploymentTopologyTests(unittest.TestCase):
                 [p.name for p in disabled_gpu.compose_files(linux_x64)],
                 ["docker-compose.yml", "docker-compose.linux.yml"],
             )
+
+    def test_detect_dri_gpu_never_emits_gid_zero_and_skips_root_only_nodes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dri = Path(tmp)
+            render_node = dri / "renderD128"
+            card_node = dri / "card0"
+            render_node.write_text("", encoding="utf-8")
+            card_node.write_text("", encoding="utf-8")
+
+            def _fake_stat(mode_by_name: dict[str, tuple[int, int]]):
+                orig_stat = Path.stat
+
+                def _stat(self_path: Path, *args, **kwargs):
+                    if self_path.name in mode_by_name:
+                        m, g = mode_by_name[self_path.name]
+                        return type("S", (), {"st_mode": m, "st_gid": g})()
+                    return orig_stat(self_path, *args, **kwargs)
+
+                return _stat
+
+            # 0600 root:root -> not accessible
+            with patch.object(Path, "stat", _fake_stat({"renderD128": (0o20600, 0), "card0": (0o20600, 0)})):
+                self.assertEqual(_detect_dri_gpu("auto", dri), (False, None, None))
+
+            # 0660 root:root -> gid 0 must be ignored, not accessible without root group
+            with patch.object(Path, "stat", _fake_stat({"renderD128": (0o20660, 0), "card0": (0o20660, 0)})):
+                self.assertEqual(_detect_dri_gpu("auto", dri), (False, None, None))
+
+            # 0666 root:root -> world-accessible, gid 0 still ignored (None -> default fallback)
+            with patch.object(Path, "stat", _fake_stat({"renderD128": (0o20666, 0), "card0": (0o20660, 0)})):
+                self.assertEqual(_detect_dri_gpu("auto", dri), (True, None, None))
+
+            # 0660 root:105 + card0 root:44 -> detected with non-zero gids
+            with patch.object(Path, "stat", _fake_stat({"renderD128": (0o20660, 105), "card0": (0o20660, 44)})):
+                self.assertEqual(_detect_dri_gpu("auto", dri), (True, 44, 105))
 
     def test_upsert_deployment_section_preserves_comments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

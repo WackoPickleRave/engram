@@ -56,18 +56,35 @@ _URL_SCHEME = re.compile(r"^[a-z][a-z0-9+.-]*://", re.IGNORECASE)
 
 _FOCUSED_FIELD = """() => {
     let el = document.activeElement;
-    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+    for (let depth = 0; depth < 32 && el && el.shadowRoot; depth++) {
+        const next = el.shadowRoot.activeElement;
+        if (!next || next === el) break;
+        el = next;
+    }
     if (!el || el.matches('body, iframe, frame')) return null;
     return el.matches('input, textarea, select') || el.isContentEditable ? el : null;
 }"""
 _FIELD_STATE = """el => {
     let active = el.ownerDocument.activeElement;
-    while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+    for (let depth = 0; depth < 32 && active && active.shadowRoot; depth++) {
+        const next = active.shadowRoot.activeElement;
+        if (!next || next === active) break;
+        active = next;
+    }
     return {
         focused: el === active,
         editable: !el.matches(':disabled') && !el.readOnly,
         type: el.localName === 'input' ? el.type : null
     };
+}"""
+_FRAME_HAS_FOCUS = """el => {
+    let active = el.ownerDocument.activeElement;
+    for (let depth = 0; depth < 32 && active && active.shadowRoot; depth++) {
+        const next = active.shadowRoot.activeElement;
+        if (!next || next === active) break;
+        active = next;
+    }
+    return el === active;
 }"""
 
 
@@ -441,17 +458,22 @@ async def _connect_browser():
                 await browser.close()
 
 
+async def _dispose_handle(handle: Any) -> None:
+    dispose = getattr(handle, "dispose", None)
+    if callable(dispose):
+        with suppress(Exception):
+            await dispose()
+
+
 async def _frame_has_focus(frame) -> bool:
     # A child document can retain its activeElement after focus leaves its iframe.
     while frame.parent_frame is not None:
         owner = await frame.frame_element()
-        if not await owner.evaluate(
-            "el => { let active = el.ownerDocument.activeElement;"
-            " while (active && active.shadowRoot && active.shadowRoot.activeElement)"
-            " active = active.shadowRoot.activeElement;"
-            " return el === active; }"
-        ):
-            return False
+        try:
+            if not await owner.evaluate(_FRAME_HAS_FOCUS):
+                return False
+        finally:
+            await _dispose_handle(owner)
         frame = frame.parent_frame
     return True
 
@@ -459,24 +481,44 @@ async def _frame_has_focus(frame) -> bool:
 async def _focused_fields(browser):
     visible = []
     hidden = []
-    for context in browser.contexts:
-        for page in context.pages:
-            if page.is_closed():
-                continue
-            candidates = []
-            for frame in page.frames:
-                try:
-                    handle = await frame.evaluate_handle(_FOCUSED_FIELD)
-                    element = handle.as_element()
-                    if element is not None and await _frame_has_focus(frame):
-                        candidates.append((page, frame, element))
-                except Exception:
-                    # A navigating/detached frame (ads, widgets) must not break the fill.
+    try:
+        for context in browser.contexts:
+            for page in context.pages:
+                if page.is_closed():
                     continue
-            if candidates:
-                is_visible = await page.evaluate("document.visibilityState === 'visible'")
-                (visible if is_visible else hidden).extend(candidates)
-    return visible or hidden
+                candidates = []
+                try:
+                    for frame in page.frames:
+                        handle = None
+                        kept = False
+                        try:
+                            handle = await frame.evaluate_handle(_FOCUSED_FIELD)
+                            element = handle.as_element()
+                            if element is not None and await _frame_has_focus(frame):
+                                candidates.append((page, frame, element))
+                                kept = True
+                        except Exception:
+                            # A navigating/detached frame (ads, widgets) must not break the fill.
+                            continue
+                        finally:
+                            if handle is not None and not kept:
+                                await _dispose_handle(handle)
+                    if candidates:
+                        is_visible = await page.evaluate("document.visibilityState === 'visible'")
+                        (visible if is_visible else hidden).extend(candidates)
+                        candidates = []
+                finally:
+                    for _, _, element in candidates:
+                        await _dispose_handle(element)
+    except BaseException:
+        for _, _, element in visible + hidden:
+            await _dispose_handle(element)
+        raise
+    if visible:
+        for _, _, element in hidden:
+            await _dispose_handle(element)
+        return visible
+    return hidden
 
 
 async def _fill_and_submit(page, frame, element, password: str) -> dict:
@@ -534,33 +576,37 @@ async def _fill_and_submit(page, frame, element, password: str) -> dict:
 
 async def _fill_field(browser, entry: Credential, field_name: str) -> tuple[int, dict]:
     candidates = await _focused_fields(browser)
-    if not candidates:
-        return credential_error(409, "no_focused_field")
-    if len(candidates) != 1:
-        return credential_error(409, "ambiguous_focus")
-    page, frame, element = candidates[0]
-    frame_url = frame.url
-    if not _URL_SCHEME.match(frame_url):
-        # A CDP client that attaches after load sees an empty URL for out-of-process
-        # (cross-origin) iframes. `location` is unforgeable for page scripts.
-        with suppress(Exception):
-            frame_url = await frame.evaluate("() => location.href")
-    page_host = normalize_host(frame_url) if _URL_SCHEME.match(frame_url) else None
-    if not host_covered_by(entry.domain, page_host):
-        return credential_error(403, "domain_mismatch", page_host=page_host, cred_domain=entry.domain)
-    state = await element.evaluate(_FIELD_STATE)
-    if not state["focused"] or not await _frame_has_focus(frame):
-        return credential_error(409, "no_focused_field")
-    allowed_types = {"password"} if field_name == "password" else LOGIN_TYPES
-    if not state["editable"] or state["type"] not in allowed_types:
-        return credential_error(409, "wrong_field_type")
+    try:
+        if not candidates:
+            return credential_error(409, "no_focused_field")
+        if len(candidates) != 1:
+            return credential_error(409, "ambiguous_focus")
+        page, frame, element = candidates[0]
+        frame_url = frame.url
+        if not _URL_SCHEME.match(frame_url):
+            # A CDP client that attaches after load sees an empty URL for out-of-process
+            # (cross-origin) iframes. `location` is unforgeable for page scripts.
+            with suppress(Exception):
+                frame_url = await frame.evaluate("() => location.href")
+        page_host = normalize_host(frame_url) if _URL_SCHEME.match(frame_url) else None
+        if not host_covered_by(entry.domain, page_host):
+            return credential_error(403, "domain_mismatch", page_host=page_host, cred_domain=entry.domain)
+        state = await element.evaluate(_FIELD_STATE)
+        if not state["focused"] or not await _frame_has_focus(frame):
+            return credential_error(409, "no_focused_field")
+        allowed_types = {"password"} if field_name == "password" else LOGIN_TYPES
+        if not state["editable"] or state["type"] not in allowed_types:
+            return credential_error(409, "wrong_field_type")
 
-    result = {"ok": True, "field": field_name, "domain": entry.domain, "login": entry.login}
-    if field_name == "password":
-        result.update(await _fill_and_submit(page, frame, element, entry.password))
-    else:
-        await element.fill(entry.login, timeout=ACTION_TIMEOUT_MS)
-    return 200, result
+        result = {"ok": True, "field": field_name, "domain": entry.domain, "login": entry.login}
+        if field_name == "password":
+            result.update(await _fill_and_submit(page, frame, element, entry.password))
+        else:
+            await element.fill(entry.login, timeout=ACTION_TIMEOUT_MS)
+        return 200, result
+    finally:
+        for _, _, element in candidates:
+            await _dispose_handle(element)
 
 
 class CredentialFiller:

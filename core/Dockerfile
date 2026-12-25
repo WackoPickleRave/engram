@@ -49,7 +49,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
     XDG_CACHE_HOME=/var/lib/engram/models/xdg \
     ML_WORKER_URL=http://engram-ml-worker:8093 \
     BROWSER_CDP_ENDPOINT=http://browser-audio-bridge:9222 \
-    AGENT_BROWSER_ENABLED=true \
     AGENT_BROWSER_NO_XVFB=1 \
     AGENT_BROWSER_NO_VERSION_CHECK=1
 

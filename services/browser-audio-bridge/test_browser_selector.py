@@ -781,10 +781,12 @@ class BrowserSelectorAndVncTests(AioHTTPTestCase):
         prev_no_sandbox = os.environ.get("BROWSER_NO_SANDBOX")
         prev_gpu = os.environ.get("BROWSER_GPU")
         prev_render = os.environ.get("BROWSER_RENDER_NODE")
+        prev_dri3 = os.environ.get("CHROMIUM_DRI3_ENABLED")
         bridge_server._check_cdp_ready = lambda *_a, **_kw: asyncio.sleep(0, result=True)
         try:
-            # 1. CPU llvmpipe fallback (BROWSER_GPU=disabled): no GPU/VA-API flags, no backgrounding flags
+            # 1. CPU llvmpipe fallback (BROWSER_GPU=disabled): no GPU/VA-API flags, keeps renderer-backgrounding
             os.environ.pop("BROWSER_NO_SANDBOX", None)
+            os.environ.pop("CHROMIUM_DRI3_ENABLED", None)
             os.environ["BROWSER_GPU"] = "disabled"
             os.environ["BROWSER_RENDER_NODE"] = str(fake_render_node)
             await mgr.select_engine("brave")
@@ -793,9 +795,9 @@ class BrowserSelectorAndVncTests(AioHTTPTestCase):
             self.assertNotIn("--no-sandbox", flags)
             self.assertNotIn("--disable-dev-shm-usage", flags)
             self.assertIn("--disable-background-timer-throttling", flags)
+            self.assertIn("--disable-renderer-backgrounding", flags)
             self.assertIn("--autoplay-policy=no-user-gesture-required", flags)
             self.assertNotIn("--disable-backgrounding-occluded-windows", flags)
-            self.assertNotIn("--disable-renderer-backgrounding", flags)
             self.assertNotIn("--enable-gpu-rasterization", flags)
             self.assertNotIn("--use-gl=angle", flags)
             self.assertFalse(any(f.startswith("--enable-features=") for f in flags))
@@ -811,14 +813,26 @@ class BrowserSelectorAndVncTests(AioHTTPTestCase):
             flags_gpu = await _wait_for_file(args_file)
             self.assertIn("--no-sandbox", flags_gpu)
             self.assertNotIn("--disable-dev-shm-usage", flags_gpu)
+            self.assertIn("--disable-renderer-backgrounding", flags_gpu)
+            self.assertNotIn("--enable-unsafe-webgpu", flags_gpu)
+            self.assertNotIn("Vulkan", " ".join(flags_gpu))
             for expected_flag in bridge_server._CHROMIUM_GPU_FLAGS:
                 self.assertIn(expected_flag, flags_gpu)
             self.assertEqual(flags_gpu[-1], "about:blank")
+
+            # 3. CHROMIUM_DRI3_ENABLED=0 suppresses GPU flags even with BROWSER_GPU=auto + render node
+            args_file.unlink()
+            os.environ["CHROMIUM_DRI3_ENABLED"] = "0"
+            await mgr.restart_browser()
+            flags_no_dri3 = await _wait_for_file(args_file)
+            self.assertNotIn("--enable-gpu-rasterization", flags_no_dri3)
+            self.assertNotIn("--use-gl=angle", flags_no_dri3)
         finally:
             for key, prev in (
                 ("BROWSER_NO_SANDBOX", prev_no_sandbox),
                 ("BROWSER_GPU", prev_gpu),
                 ("BROWSER_RENDER_NODE", prev_render),
+                ("CHROMIUM_DRI3_ENABLED", prev_dri3),
             ):
                 if prev is None:
                     os.environ.pop(key, None)
@@ -835,12 +849,13 @@ class BrowserSelectorAndVncTests(AioHTTPTestCase):
             return web.json_response({"Browser": "Chrome/135"})
 
         async def _cdp_list(_req):
+            # Chromium /json/list returns targets most-recently-active first.
             return web.json_response(
                 [
                     {"type": "service_worker", "url": "https://ignored.example/sw.js"},
-                    {"type": "page", "url": "https://first.example/page"},
-                    {"type": "page", "url": "https://latest.example/watch"},
                     {"type": "page", "url": "about:blank"},
+                    {"type": "page", "url": "https://latest.example/watch"},
+                    {"type": "page", "url": "https://first.example/page"},
                 ]
             )
 
