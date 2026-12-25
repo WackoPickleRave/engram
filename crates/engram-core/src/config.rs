@@ -455,6 +455,14 @@ impl OpenCodeConfig {
     pub fn config_json_path(&self) -> PathBuf {
         self.opencode_home.join("opencode.json")
     }
+
+    pub fn agent_browser_config_path(&self) -> PathBuf {
+        self.opencode_home.join("agent-browser.config.json")
+    }
+
+    pub fn agent_browser_socket_dir(&self) -> PathBuf {
+        self.opencode_home.join("agent-browser-sockets")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -2039,7 +2047,7 @@ pub fn render_opencode_config_json(
     );
 
     // OpenCode V2 evaluates permission rules sequentially (last match wins).
-    // Built-in `websearch` is always denied (live lookups use `playwright-cli` or direct HTTP).
+    // Built-in `websearch` is always denied (live lookups use `agent-browser` or direct HTTP).
     let permissions = match cfg.permission_mode.as_str() {
         "allow" => serde_json::json!([
             { "action": "*", "resource": "*", "effect": "allow" },
@@ -2097,7 +2105,7 @@ pub fn render_opencode_config_json(
 
     let worker_base_system = "\
 Ты автономный фоновый воркер ENGRAM, а не интерактивная сессия программиста. \
-Ты выполняешь делегированные задачи без ожидания ответов пользователя: браузер через playwright-cli, \
+Ты выполняешь делегированные задачи без ожидания ответов пользователя: браузер через agent-browser, \
 воспроизведение медиа, проверка мессенджеров, поиск и исследование, задачи T3 Code, файлы и shell. \
 Действуй прагматично и без перфекционизма: в бытовых задачах (музыка, плейлисты, поиск в браузере) \
 выбирай первый достойный подходящий результат и сразу запускай — не перебирай по 3–5 плейлистов и не пиши \
@@ -2266,68 +2274,75 @@ pub(crate) fn atomic_write_file_mode(
     Ok(())
 }
 
-/// Atomically render `<workdir>/.playwright/cli.config.json` for `@playwright/cli`
-/// when `PLAYWRIGHT_CLI_ENABLED` is enabled (default `true`) and `playwright-cli` is in `PATH`.
-pub fn render_playwright_cli_config(
+pub fn resolved_browser_cdp_endpoint(env: &HashMap<String, String>) -> String {
+    env.get("BROWSER_CDP_ENDPOINT")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "http://browser-audio-bridge:9222".to_string())
+}
+
+/// Atomically render `agent-browser` trusted JSON config (`0600` on Unix) to both
+/// `<opencode_home>/agent-browser.config.json` (referenced via `AGENT_BROWSER_CONFIG`) and
+/// `$HOME/.agent-browser/config.json` when `AGENT_BROWSER_ENABLED` (or deprecated
+/// `PLAYWRIGHT_CLI_ENABLED`, default `true`) is enabled and `agent-browser` is in `PATH`.
+/// Also ensures `<opencode_home>/agent-browser-sockets` exists (`0700` on Unix) and
+/// removes legacy `<workdir>/.playwright/cli.config.json` on a best-effort basis.
+pub fn render_agent_browser_config(
+    opencode_home: &Path,
     workdir: &Path,
     env: &HashMap<String, String>,
 ) -> anyhow::Result<bool> {
     let enabled = env
-        .get("PLAYWRIGHT_CLI_ENABLED")
+        .get("AGENT_BROWSER_ENABLED")
         .map(|v| v.trim())
         .filter(|v| !v.is_empty())
+        .or_else(|| {
+            env.get("PLAYWRIGHT_CLI_ENABLED")
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+        })
         .map(parse_bool)
         .unwrap_or(true);
     if !enabled {
         return Ok(false);
     }
 
-    if find_bin_in_env_path("playwright-cli", env).is_none() {
+    if find_bin_in_env_path("agent-browser", env).is_none() {
         tracing::warn!(
-            "PLAYWRIGHT_CLI_ENABLED=true, but 'playwright-cli' binary not found in PATH; skipping .playwright/cli.config.json"
+            "AGENT_BROWSER_ENABLED=true, but 'agent-browser' binary not found in PATH; skipping agent-browser config"
         );
         return Ok(false);
     }
 
-    let cdp_endpoint = env
-        .get("BROWSER_CDP_ENDPOINT")
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "http://browser-audio-bridge:9222".to_string());
-
-    let content = serde_json::to_string_pretty(&serde_json::json!({
-        "browser": {
-            "cdpEndpoint": cdp_endpoint
-        }
+    let cdp_endpoint = resolved_browser_cdp_endpoint(env);
+    let mut content = serde_json::to_string_pretty(&serde_json::json!({
+        "cdp": cdp_endpoint,
+        "idleTimeout": "10m",
+        "maxSessions": 8,
+        "noAutoDialog": true
     }))?;
+    content.push('\n');
 
-    let mut targets = vec![workdir.to_path_buf()];
+    let mut config_targets = vec![opencode_home.join("agent-browser.config.json")];
     if let Some(home) = env.get("HOME").map(|v| v.trim()).filter(|v| !v.is_empty()) {
-        let home_path = PathBuf::from(home);
-        if home_path != workdir {
-            targets.push(home_path);
-        }
+        config_targets.push(PathBuf::from(home).join(".agent-browser/config.json"));
     }
 
-    for base_dir in targets {
-        let pw_dir = base_dir.join(".playwright");
-        fs::create_dir_all(&pw_dir)?;
-        let output_path = pw_dir.join("cli.config.json");
-        let tmp_path = pw_dir.join(format!(".cli.config.{}.tmp", uuid::Uuid::new_v4().simple()));
-        let write_res = (|| -> std::io::Result<()> {
-            let mut f = fs::File::create(&tmp_path)?;
-            f.write_all(content.as_bytes())?;
-            f.write_all(b"\n")?;
-            f.sync_all()?;
-            fs::rename(&tmp_path, &output_path)?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
+    for output_path in config_targets {
+        atomic_write_file_mode(&output_path, content.as_bytes(), Some(0o600))?;
     }
+
+    let socket_dir = opencode_home.join("agent-browser-sockets");
+    fs::create_dir_all(&socket_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    }
+
+    // Best-effort cleanup of legacy Playwright CLI config in workdir
+    let _ = fs::remove_file(workdir.join(".playwright/cli.config.json"));
+
     Ok(true)
 }
 
@@ -2357,15 +2372,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_render_playwright_cli_config_writes_workdir_and_home() {
+    fn test_render_agent_browser_config_writes_home_opencode_sockets_and_cleans_legacy() {
         let dir = tempfile::tempdir().unwrap();
+        let opencode_home = dir.path().join("opencode");
         let workdir = dir.path().join("workspace");
         let home_dir = dir.path().join("home");
         let bin_dir = dir.path().join("bin");
-        fs::create_dir_all(&workdir).unwrap();
+        fs::create_dir_all(workdir.join(".playwright")).unwrap();
         fs::create_dir_all(&home_dir).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
-        fs::write(bin_dir.join("playwright-cli"), "#!/bin/sh\n").unwrap();
+        let legacy_pw = workdir.join(".playwright/cli.config.json");
+        fs::write(&legacy_pw, "{}").unwrap();
+        fs::write(bin_dir.join("agent-browser"), "#!/bin/sh\n").unwrap();
 
         let mut env = HashMap::new();
         env.insert("PATH".to_string(), bin_dir.display().to_string());
@@ -2375,17 +2393,42 @@ mod tests {
             "http://127.0.0.1:9222".to_string(),
         );
 
-        assert!(render_playwright_cli_config(&workdir, &env).unwrap());
-        let work_cfg: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(workdir.join(".playwright/cli.config.json")).unwrap(),
-        )
-        .unwrap();
-        let home_cfg: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(home_dir.join(".playwright/cli.config.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(work_cfg["browser"]["cdpEndpoint"], "http://127.0.0.1:9222");
-        assert_eq!(home_cfg["browser"]["cdpEndpoint"], "http://127.0.0.1:9222");
+        assert!(render_agent_browser_config(&opencode_home, &workdir, &env).unwrap());
+        assert!(!legacy_pw.exists());
+
+        let oc_cfg_path = opencode_home.join("agent-browser.config.json");
+        let home_cfg_path = home_dir.join(".agent-browser/config.json");
+        for cfg_path in [&oc_cfg_path, &home_cfg_path] {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(cfg_path).unwrap()).unwrap();
+            assert_eq!(parsed["cdp"], "http://127.0.0.1:9222");
+            assert_eq!(parsed["idleTimeout"], "10m");
+            assert_eq!(parsed["maxSessions"], 8);
+            assert_eq!(parsed["noAutoDialog"], true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(cfg_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+
+        let socket_dir = opencode_home.join("agent-browser-sockets");
+        assert!(socket_dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&socket_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+
+        // Deprecated PLAYWRIGHT_CLI_ENABLED=false fallback still disables rendering
+        env.insert("PLAYWRIGHT_CLI_ENABLED".to_string(), "false".to_string());
+        assert!(!render_agent_browser_config(&opencode_home, &workdir, &env).unwrap());
+
+        // Explicit AGENT_BROWSER_ENABLED=true overrides deprecated PLAYWRIGHT_CLI_ENABLED=false
+        env.insert("AGENT_BROWSER_ENABLED".to_string(), "true".to_string());
+        assert!(render_agent_browser_config(&opencode_home, &workdir, &env).unwrap());
     }
 
     #[test]

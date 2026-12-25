@@ -1660,7 +1660,7 @@ mod tests {
                 message_seq: None,
                 call_id: Some("call-1".to_string()),
                 kind: Some("mcp".to_string()),
-                name: "playwright_cli".to_string(),
+                name: "agent_browser".to_string(),
                 args_json: Some(big_args),
                 status: "running".to_string(),
                 started_at_ms: 2000,

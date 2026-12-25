@@ -49,12 +49,14 @@ ENV DEBIAN_FRONTEND=noninteractive \
     XDG_CACHE_HOME=/var/lib/engram/models/xdg \
     ML_WORKER_URL=http://engram-ml-worker:8093 \
     BROWSER_CDP_ENDPOINT=http://browser-audio-bridge:9222 \
-    PLAYWRIGHT_CLI_ENABLED=true \
-    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
+    AGENT_BROWSER_ENABLED=true \
+    AGENT_BROWSER_NO_XVFB=1 \
+    AGENT_BROWSER_NO_VERSION_CHECK=1
 
 ARG OPENCODE_CLI_SPEC=@opencode/cli@latest
+ARG AGENT_BROWSER_VERSION=0.45.1
 
-# Runtime utilities, Node.js 22 LTS, OpenCode CLI + Playwright CLI (without browser binaries), and standalone yt-dlp
+# Runtime utilities, Node.js 22 LTS, OpenCode CLI, pinned agent-browser native CLI, and standalone yt-dlp
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
@@ -66,14 +68,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ripgrep \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
-    && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g "${OPENCODE_CLI_SPEC}" @playwright/cli \
+    && npm install -g "${OPENCODE_CLI_SPEC}" \
     && npm cache clean --force \
     && arch="$(uname -m)" \
     && if [ "$arch" = "aarch64" ]; then \
          yt_asset="yt-dlp_linux_aarch64"; \
-       else \
+         ab_asset="agent-browser-linux-arm64"; \
+         ab_sha256="dfb777dc8730ed24ddbb9f832265307d3027c302660a04bd6c83f60fc7dc78c3"; \
+       elif [ "$arch" = "x86_64" ]; then \
          yt_asset="yt-dlp_linux"; \
+         ab_asset="agent-browser-linux-x64"; \
+         ab_sha256="02a8212b11c45807eea77cee4dd3cd394f5b7574106d3b7f9d289fc23b934603"; \
+       else \
+         echo "Unsupported architecture for agent-browser: $arch" >&2; exit 1; \
        fi \
+    && curl -fsSL "https://github.com/vercel-labs/agent-browser/releases/download/v${AGENT_BROWSER_VERSION}/${ab_asset}" -o /usr/local/bin/agent-browser \
+    && echo "${ab_sha256}  /usr/local/bin/agent-browser" | sha256sum -c - \
+    && chmod 0755 /usr/local/bin/agent-browser \
+    && agent-browser --version \
     && curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/${yt_asset}" -o /usr/local/bin/yt-dlp \
     && chmod +x /usr/local/bin/yt-dlp \
     && rm -rf /var/lib/apt/lists/*
@@ -97,8 +109,6 @@ COPY --from=web-builder /web/dist /app/web/dist
 RUN chown -R engram:engram /app && (setcap cap_net_bind_service=+ep /usr/local/bin/engram-core || true)
 
 USER engram
-
-RUN cd /home/engram && (playwright-cli install --skills || true)
 
 COPY --chown=engram:engram core/skills/ /usr/local/share/engram/skills/
 

@@ -1459,7 +1459,7 @@ mod tests {
         let media_spawn = mgr
             .spawn(
                 "Включить YouTube Music",
-                "Открой YouTube Music через playwright-cli и вызови media_play_browser_audio(action=\"start\")",
+                "Открой YouTube Music через agent-browser и вызови media_play_browser_audio(action=\"start\")",
                 None,
             )
             .await;

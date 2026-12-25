@@ -5,7 +5,7 @@ description: Discover music by style, mood, or similarity and answer deep questi
 
 # Music Discovery & Knowledge (`engram-media-mcp`)
 
-Используй встроенные инструменты музыкальной базы знаний в `engram-media-mcp` (`music_explore_style`, `music_find_similar`, `music_artist_profile`) вместо угадывания жанров и артистов из памяти модели. Они опираются на открытую энциклопедию **MusicBrainz**, граф реальных прослушиваний **ListenBrainz** (включая MLHD+) и опциональный **Last.fm** — и работают одинаково в обоих режимах воспроизведения (`link` через Music Assistant и `browser` через `playwright-cli`).
+Используй встроенные инструменты музыкальной базы знаний в `engram-media-mcp` (`music_explore_style`, `music_find_similar`, `music_artist_profile`) вместо угадывания жанров и артистов из памяти модели. Они опираются на открытую энциклопедию **MusicBrainz**, граф реальных прослушиваний **ListenBrainz** (включая MLHD+) и опциональный **Last.fm** — и работают одинаково в обоих режимах воспроизведения (`link` через Music Assistant и `browser` через `agent-browser`).
 
 ## Доступные инструменты
 
@@ -43,7 +43,7 @@ description: Discover music by style, mood, or similarity and answer deep questi
 ### 3. Воспроизведение найденного (уважай текущий режим!)
 
 - **В режиме `link` (Music Assistant):** включи первый трек через `media_search_and_play(query=play_query, media_type="track", queue_mode="play")`, а затем добавь в очередь ещё 2–4 разнообразных трека через `media_search_and_play(..., queue_mode="add")`, чтобы получилась живая мини-подборка, а не одиночная песня.
-- **В режиме `browser`:** открой найденный трек или радио по артисту в предпочтительном музыкальном сервисе через `playwright-cli` и запусти `media_play_browser_audio(action="start")`.
+- **В режиме `browser`:** открой найденный трек или радио по артисту в предпочтительном музыкальном сервисе через `agent-browser` и запусти `media_play_browser_audio(action="start")`.
 
 ### 4. Вопросы об исполнителях, сценах и дискографии
 

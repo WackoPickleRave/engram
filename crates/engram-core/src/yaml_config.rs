@@ -343,6 +343,8 @@ pub struct OpenCodeYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mock_mode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_browser_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub playwright_cli_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_thread: Option<OpenCodeVoiceThreadYaml>,
@@ -457,6 +459,12 @@ pub struct BrowserBridgeYaml {
     pub window_size: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_sandbox: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shm_size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cast_encoder: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -628,7 +636,27 @@ impl YamlConfig {
                 );
             }
         }
-        serde_yaml::from_str(raw).map_err(|err| anyhow::anyhow!("Invalid engram.yaml: {err}"))
+        let cfg: Self =
+            serde_yaml::from_str(raw).map_err(|err| anyhow::anyhow!("Invalid engram.yaml: {err}"))?;
+        if let Some(br) = cfg.media.as_ref().and_then(|m| m.browser_bridge.as_ref()) {
+            if let Some(ref gpu) = br.gpu {
+                let normalized = gpu.trim().to_ascii_lowercase();
+                if !matches!(normalized.as_str(), "auto" | "enabled" | "disabled") {
+                    anyhow::bail!(
+                        "Invalid engram.yaml: media.browser_bridge.gpu={gpu:?} must be one of: auto, enabled, disabled"
+                    );
+                }
+            }
+            if let Some(ref enc) = br.cast_encoder {
+                let normalized = enc.trim().to_ascii_lowercase();
+                if !matches!(normalized.as_str(), "auto" | "vaapi" | "libx264") {
+                    anyhow::bail!(
+                        "Invalid engram.yaml: media.browser_bridge.cast_encoder={enc:?} must be one of: auto, vaapi, libx264"
+                    );
+                }
+            }
+        }
+        Ok(cfg)
     }
 
     pub fn load_file(path: &Path) -> anyhow::Result<Self> {
@@ -798,7 +826,8 @@ impl YamlConfig {
                 &oc.approval_timeout_sec,
             );
             put_bool(&mut map, "ENGRAM_OPENCODE_MOCK", &oc.mock_mode);
-            put_bool(&mut map, "PLAYWRIGHT_CLI_ENABLED", &oc.playwright_cli_enabled);
+            let agent_browser_enabled = oc.agent_browser_enabled.or(oc.playwright_cli_enabled);
+            put_bool(&mut map, "AGENT_BROWSER_ENABLED", &agent_browser_enabled);
             if let Some(vt) = &oc.voice_thread {
                 put_display(
                     &mut map,
@@ -895,6 +924,9 @@ impl YamlConfig {
                 put_str(&mut map, "XVFB_RESOLUTION", &br.xvfb_resolution);
                 put_str(&mut map, "BROWSER_WINDOW_SIZE", &br.window_size);
                 put_bool(&mut map, "BROWSER_NO_SANDBOX", &br.no_sandbox);
+                put_str(&mut map, "BROWSER_GPU", &br.gpu);
+                put_str(&mut map, "BROWSER_SHM_SIZE", &br.shm_size);
+                put_str(&mut map, "BROWSER_CAST_ENCODER", &br.cast_encoder);
             }
             if let Some(cache) = &media.cache {
                 put_str(&mut map, "MEDIA_CACHE_DIR", &cache.dir);
@@ -1005,6 +1037,7 @@ pub fn build_merged_env_map(
     const ALIAS_GROUPS: &[&[&str]] = &[
         &["OPENCODE_API_KEY", "OPENCODE_PROVIDER_API_KEY", "DASHSCOPE_API_KEY"],
         &["OPENCODE_SERVER_PASSWORD", "OPENCODE_PASSWORD"],
+        &["AGENT_BROWSER_ENABLED", "PLAYWRIGHT_CLI_ENABLED"],
     ];
     for group in ALIAS_GROUPS {
         let os_overrides_group = group
@@ -1071,6 +1104,12 @@ pub const OPENCODE_CHILD_ENV_KEYS: &[&str] = &[
     "MEDIA_DUCK_VOLUME",
     "BROWSER_AUDIO_BRIDGE_URL",
     "BROWSER_AUDIO_STREAM_URL",
+    "AGENT_BROWSER_CDP",
+    "AGENT_BROWSER_CONFIG",
+    "AGENT_BROWSER_SOCKET_DIR",
+    "AGENT_BROWSER_NO_XVFB",
+    "AGENT_BROWSER_NO_VERSION_CHECK",
+    "AGENT_BROWSER_ENABLED",
     "MEDIA_CACHE_DIR",
     "MEDIA_CACHE_MAX_BYTES",
     "MEDIA_CACHE_BASE_URL",
@@ -1948,6 +1987,53 @@ voice:
         assert_eq!(
             min_env.get("REALTIME_OUTPUT_GAIN").map(String::as_str),
             Some("4")
+        );
+    }
+
+    #[test]
+    fn agent_browser_yaml_fallback_and_browser_bridge_gpu_validation() {
+        // Legacy playwright_cli_enabled still parses under deny_unknown_fields and maps to AGENT_BROWSER_ENABLED
+        let legacy = YamlConfig::parse_str("opencode:\n  playwright_cli_enabled: false\n")
+            .expect("legacy playwright_cli_enabled must remain accepted");
+        assert_eq!(
+            legacy.to_env_map().get("AGENT_BROWSER_ENABLED").map(String::as_str),
+            Some("false")
+        );
+
+        // Explicit agent_browser_enabled wins over deprecated playwright_cli_enabled
+        let both = YamlConfig::parse_str(
+            "opencode:\n  agent_browser_enabled: true\n  playwright_cli_enabled: false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            both.to_env_map().get("AGENT_BROWSER_ENABLED").map(String::as_str),
+            Some("true")
+        );
+
+        // Valid browser_bridge gpu/shm_size/cast_encoder values
+        let valid_br = YamlConfig::parse_str(
+            r#"
+media:
+  browser_bridge:
+    gpu: "enabled"
+    shm_size: "2g"
+    cast_encoder: "vaapi"
+"#,
+        )
+        .unwrap();
+        let env = valid_br.to_env_map();
+        assert_eq!(env.get("BROWSER_GPU").map(String::as_str), Some("enabled"));
+        assert_eq!(env.get("BROWSER_SHM_SIZE").map(String::as_str), Some("2g"));
+        assert_eq!(
+            env.get("BROWSER_CAST_ENCODER").map(String::as_str),
+            Some("vaapi")
+        );
+
+        // Invalid gpu or cast_encoder rejected
+        assert!(YamlConfig::parse_str("media:\n  browser_bridge:\n    gpu: \"cuda\"\n").is_err());
+        assert!(
+            YamlConfig::parse_str("media:\n  browser_bridge:\n    cast_encoder: \"nvenc\"\n")
+                .is_err()
         );
     }
 }

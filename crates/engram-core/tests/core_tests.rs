@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use engram_core::config::{
-    render_opencode_config_json, render_playwright_cli_config, AppConfig, DialogueConfig,
+    render_agent_browser_config, render_opencode_config_json, AppConfig, DialogueConfig,
     MlWorkerConfig, OpenCodeConfig, VoiceConfig,
 };
 use engram_core::dialogue::chunker::SentenceChunker;
@@ -134,18 +134,22 @@ fn test_config_redaction_validation_and_opencode_json_render() {
     );
     assert!(invalid_transport_cfg.validate_runtime().is_err());
 
-    // Graceful fallback: PLAYWRIGHT_CLI_ENABLED=true without playwright-cli in PATH skips config
+    // Graceful fallback: AGENT_BROWSER_ENABLED=true without agent-browser in PATH skips config
     let workdir = tmp.path().join("workspace");
-    let mut env_pw = env.clone();
-    env_pw.insert("PLAYWRIGHT_CLI_ENABLED".into(), "true".into());
-    env_pw.insert("PATH".into(), tmp.path().to_string_lossy().into_owned());
-    assert!(!render_playwright_cli_config(&workdir, &env_pw).unwrap());
-    assert!(!workdir.join(".playwright/cli.config.json").exists());
+    let home_dir = tmp.path().join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    let mut env_ab = env.clone();
+    env_ab.insert("HOME".into(), home_dir.to_string_lossy().into_owned());
+    env_ab.insert("AGENT_BROWSER_ENABLED".into(), "true".into());
+    env_ab.insert("PATH".into(), tmp.path().to_string_lossy().into_owned());
+    assert!(!render_agent_browser_config(&opencode_home, &workdir, &env_ab).unwrap());
+    assert!(!opencode_home.join("agent-browser.config.json").exists());
+    assert!(!home_dir.join(".agent-browser/config.json").exists());
 
-    // When playwright-cli binary exists in PATH, renders .playwright/cli.config.json
+    // When agent-browser binary exists in PATH, renders both configs, creates socket dir, and cleans legacy playwright config
     let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
-    let fake_bin = bin_dir.join("playwright-cli");
+    let fake_bin = bin_dir.join("agent-browser");
     std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
     #[cfg(unix)]
     {
@@ -154,41 +158,102 @@ fn test_config_redaction_validation_and_opencode_json_render() {
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake_bin, perms).unwrap();
     }
-    env_pw.insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
-    env_pw.insert(
+    std::fs::create_dir_all(workdir.join(".playwright")).unwrap();
+    std::fs::write(workdir.join(".playwright/cli.config.json"), "{}").unwrap();
+    env_ab.insert("PATH".into(), bin_dir.to_string_lossy().into_owned());
+    env_ab.insert(
         "BROWSER_CDP_ENDPOINT".into(),
         "http://browser-audio-bridge:9222".into(),
     );
-    assert!(render_playwright_cli_config(&workdir, &env_pw).unwrap());
-    let pw_cfg: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(workdir.join(".playwright/cli.config.json")).unwrap(),
+    assert!(render_agent_browser_config(&opencode_home, &workdir, &env_ab).unwrap());
+    assert!(!workdir.join(".playwright/cli.config.json").exists());
+    assert!(opencode_home.join("agent-browser-sockets").is_dir());
+    for cfg_path in [
+        opencode_home.join("agent-browser.config.json"),
+        home_dir.join(".agent-browser/config.json"),
+    ] {
+        let ab_cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(ab_cfg["cdp"], "http://browser-audio-bridge:9222");
+        assert_eq!(ab_cfg["idleTimeout"], "10m");
+        assert_eq!(ab_cfg["maxSessions"], 8);
+        assert_eq!(ab_cfg["noAutoDialog"], true);
+    }
+
+    // Disabled via AGENT_BROWSER_ENABLED=false -> returns false
+    env_ab.insert("AGENT_BROWSER_ENABLED".into(), "false".into());
+    assert!(!render_agent_browser_config(&opencode_home, &workdir, &env_ab).unwrap());
+
+    // Skill seeding: auto-upgrades unmodified bundled skills, removes unmodified retired skills,
+    // preserves user-customized skills untouched, and mirrors cleanly to OpenCode home.
+    let skills_dir = tmp.path().join("skills");
+    let v1_seed = tmp.path().join("v1_seed");
+    std::fs::create_dir_all(v1_seed.join("playwright-cli")).unwrap();
+    std::fs::create_dir_all(v1_seed.join("browser-workflow")).unwrap();
+    std::fs::write(v1_seed.join("MAIN.md"), "legacy MAIN").unwrap();
+    std::fs::write(
+        v1_seed.join("playwright-cli/SKILL.md"),
+        "---\nname: playwright-cli\ndescription: legacy\n---\n",
     )
     .unwrap();
-    assert_eq!(
-        pw_cfg["browser"]["cdpEndpoint"],
-        "http://browser-audio-bridge:9222"
-    );
+    std::fs::write(
+        v1_seed.join("browser-workflow/SKILL.md"),
+        "---\nname: browser-workflow\ndescription: legacy\n---\n",
+    )
+    .unwrap();
+    seed_skills_dir(&[v1_seed.as_path()], &skills_dir).unwrap();
 
-    // Disabled via PLAYWRIGHT_CLI_ENABLED=false -> returns false
-    env_pw.insert("PLAYWRIGHT_CLI_ENABLED".into(), "false".into());
-    assert!(!render_playwright_cli_config(&workdir, &env_pw).unwrap());
-
-    // Seed-only skill sync preserves user edits and mirrors cleanly to OpenCode home
-    let skills_dir = tmp.path().join("skills");
-    let user_skill = skills_dir.join("playwright-cli/SKILL.md");
-    std::fs::create_dir_all(user_skill.parent().unwrap()).unwrap();
+    // User customizes browser-workflow/SKILL.md; MAIN.md and playwright-cli/SKILL.md stay unmodified
+    let user_skill = skills_dir.join("browser-workflow/SKILL.md");
     std::fs::write(&user_skill, "user customized skill content").unwrap();
+
     let real_skills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core/skills");
-    seed_skills_dir(&[real_skills.as_path()], &skills_dir).unwrap();
+    let upgrade_report = seed_skills_dir(&[real_skills.as_path()], &skills_dir).unwrap();
+    assert!(upgrade_report.upgraded_files.iter().any(|f| f == "MAIN.md"));
+    assert!(upgrade_report
+        .seeded_files
+        .iter()
+        .any(|f| f == "agent-browser/SKILL.md"));
+    assert!(upgrade_report
+        .removed_legacy_files
+        .iter()
+        .any(|f| f == "playwright-cli/SKILL.md"));
+    assert!(!skills_dir.join("playwright-cli/SKILL.md").exists());
+    assert!(!skills_dir.join("playwright-cli").exists());
+    assert!(std::fs::read_to_string(skills_dir.join("MAIN.md"))
+        .unwrap()
+        .contains("agent-browser"));
     assert_eq!(
         std::fs::read_to_string(&user_skill).unwrap(),
         "user customized skill content"
     );
+
+    // User-customized legacy playwright-cli/SKILL.md is preserved untouched
+    let custom_pw_dir = tmp.path().join("skills_custom_pw");
+    seed_skills_dir(&[v1_seed.as_path()], &custom_pw_dir).unwrap();
+    std::fs::write(
+        custom_pw_dir.join("playwright-cli/SKILL.md"),
+        "my custom legacy skill",
+    )
+    .unwrap();
+    let preserve_report = seed_skills_dir(&[real_skills.as_path()], &custom_pw_dir).unwrap();
+    assert!(!preserve_report
+        .removed_legacy_files
+        .iter()
+        .any(|f| f == "playwright-cli/SKILL.md"));
+    assert_eq!(
+        std::fs::read_to_string(custom_pw_dir.join("playwright-cli/SKILL.md")).unwrap(),
+        "my custom legacy skill"
+    );
+
     sync_to_opencode_home(&opencode_home, &skills_dir).unwrap();
     assert_eq!(
-        std::fs::read_to_string(opencode_home.join("skills/playwright-cli/SKILL.md")).unwrap(),
+        std::fs::read_to_string(opencode_home.join("skills/browser-workflow/SKILL.md")).unwrap(),
         "user customized skill content"
     );
+    assert!(opencode_home
+        .join("skills/agent-browser/SKILL.md")
+        .is_file());
 }
 
 // =========================================================================

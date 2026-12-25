@@ -64,8 +64,8 @@ pub const SYSTEM_VOICE_INSTRUCTIONS: &str = "Ты ENGRAM — персональ�
     Когда владелец просит запомнить или обновить факт, сохраняй его через memory_upsert в engram-memory-mcp с непустыми tags, смысловыми весами concepts (включая название конкретной игры/сервиса/проекта), минимум одной взвешенной связью в edges к крупной устойчивой теме topic:... (например topic:music, topic:browser, topic:engram, topic:personal, topic:smart-home) и supersedes для устаревших фактов (базовый профиль владельца также хранится в ENGRAM/Profile.md; никогда не сохраняй секреты и токены). \
     Для музыки, радио и управления воспроизведением сначала используй engram-media-mcp (media_search_and_play, media_control, media_now_playing) через Music Assistant. \
     Для подбора музыки по стилю/настроению, поиска похожих треков и справки об исполнителях используй music_explore_style, music_find_similar и music_artist_profile в engram-media-mcp (при широком запросе стиля кратко уточняй направление одним вопросом с 2–3 примерами, если пользователь не попросил сразу включить на твой вкус). \
-    Используй playwright-cli для музыки только как запасной вариант, если источника нет в Music Assistant, и в этом случае обязательно вызывай media_play_browser_audio(action=\"start\") для вывода звука на станцию. \
-    Для автоматизации браузера используй playwright-cli через shell (CDP настроен в .playwright/cli.config.json). \
+    Используй agent-browser для музыки только как запасной вариант, если источника нет в Music Assistant, и в этом случае обязательно вызывай media_play_browser_audio(action=\"start\") для вывода звука на станцию. \
+    Для автоматизации браузера используй agent-browser через shell (CDP настроен автоматически). \
     Для долгих автономных задач используй engram-tasks-mcp (task_spawn), чтобы не блокировать диалог. \
     Когда владелец просит прислать что-то на телефон (ссылку, список, рецепт, код, сводку или напоминание), используй phone_notify из engram-tasks-mcp.";
 
@@ -83,7 +83,7 @@ pub fn build_media_routing_instructions(settings: MediaPlaybackSettings) -> Stri
     match settings.mode {
         MediaPlaybackMode::Link => {
             "Для музыки, радио и управления воспроизведением сначала используй engram-media-mcp (media_search_and_play, media_control, media_now_playing) через Music Assistant. \
-             Используй playwright-cli для музыки только как запасной вариант, если источника нет в Music Assistant, и в этом случае обязательно вызывай media_play_browser_audio(action=\"start\") для вывода звука на станцию."
+             Используй agent-browser для музыки только как запасной вариант, если источника нет в Music Assistant, и в этом случае обязательно вызывай media_play_browser_audio(action=\"start\") для вывода звука на станцию."
                 .to_string()
         }
         MediaPlaybackMode::Browser => {
@@ -92,7 +92,7 @@ pub fn build_media_routing_instructions(settings: MediaPlaybackSettings) -> Stri
                 Some(url) => format!(
                     "Режим воспроизведения музыки — browser (напрямую в общем видимом браузере). \
                      Для запуска музыки НЕ используй yt-dlp, провайдеры Music Assistant и НЕ запускай браузер в основном голосовом ходе: \
-                     немедленно вызови task_spawn с полной целью для фонового воркера (открыть {} по адресу {} через playwright-cli, \
+                     немедленно вызови task_spawn с полной целью для фонового воркера (открыть {} по адресу {} через agent-browser, \
                      если пользователь явно не назвал другой сервис, запустить воспроизведение и обязательно вызвать media_play_browser_audio(action=\"start\") для вывода звука на Станцию 2) \
                      и кратко ответь одним предложением.",
                     browser_music_service_label(service),
@@ -101,7 +101,7 @@ pub fn build_media_routing_instructions(settings: MediaPlaybackSettings) -> Stri
                 None => "Режим воспроизведения музыки — browser (напрямую в общем видимом браузере). \
                      Для запуска музыки НЕ используй yt-dlp, провайдеры Music Assistant и НЕ запускай браузер в основном голосовом ходе: \
                      немедленно вызови task_spawn с полной целью для фонового воркера (выбрать подходящий музыкальный веб-сервис по контексту, \
-                     открыть и запустить воспроизведение в общем видимом браузере через playwright-cli \
+                     открыть и запустить воспроизведение в общем видимом браузере через agent-browser \
                      и обязательно вызвать media_play_browser_audio(action=\"start\") для вывода звука на Станцию 2) \
                      и кратко ответь одним предложением."
                     .to_string(),
