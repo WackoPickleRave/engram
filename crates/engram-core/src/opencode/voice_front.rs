@@ -11,7 +11,7 @@ use reqwest::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::{
     normalize_effort, MediaPlaybackMode, MediaPlaybackSettings, OpenCodeConfig,
@@ -50,11 +50,12 @@ const VOICE_FRONT_SYSTEM_PROMPT: &str = "\
 \nПравила инструментов:\n\
 1. Обычный разговор, факты и статус текущей работы из блока [ACTIVE_WORK] отвечай сразу без вызова инструментов (и тоже от первого лица: «Я ещё смотрю…» / «Я уже нашёл…»).\n\
 2. Не вызывай memory_recall перед delegate_to_brain, если пользователь не ссылается на личные предпочтения или прошлые разговоры.\n\
-3. Для любых задач с браузером, поиском/включением музыки (особенно в режиме browser), новостями, сайтами, мессенджерами, T3 Code, shell или многошаговыми действиями вызывай delegate_to_brain(goal, mode). \
+3. Для любых задач с браузером, поиском/включением музыки (особенно в режиме browser), погодой, курсами валют, временем/событиями, актуальными фактами из интернета, новостями, сайтами, мессенджерами, T3 Code, shell или многошаговыми действиями вызывай delegate_to_brain(goal, mode). \
 ВАЖНО: сначала в этом же ответе напиши ОДНУ короткую естественную фразу от первого лица (4–10 слов, например «[[D:END]] Сейчас открою, подожди секунду.» или «[[D:END]] Сейчас посмотрю, скоро вернусь.»), и сразу в этом же сообщении вызови delegate_to_brain с краткой целью в 1 предложение (mode=\"followup\" для продолжения прошлой задачи, иначе \"new\"). Если пользователь сказал «в браузере» или попросил открыть/показать сайт, обязательно укажи в goal: «открой в общем видимом браузере (agent-browser)». Не утверждай потом, что открывал страницу в браузере, если данные были получены через webfetch или RSS.\n\
 4. Для корректировки (steer), отмены (cancel) или детального статуса активной работы используй control_active_work; при steer/cancel сначала напиши короткое подтверждение от первого лица в одном предложении.\n\
 5. Для мгновенного управления плеером (pause, resume, next, prev, stop, volume, now_playing) используй media_quick_control.\n\
-6. Для поиска личных фактов и предпочтений владельца используй memory_recall.";
+6. Для поиска личных фактов и предпочтений владельца используй memory_recall.\n\
+7. У тебя НЕТ прямого доступа к интернету, погоде, новостям, курсам валют или браузеру без вызова delegate_to_brain. КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО выдумывать свежие факты или обещать «сейчас проверю / открою / уточню / посмотрю / найду / подберу / включу / ищу», если в этом же ответе ты реально не вызываешь delegate_to_brain или control_active_work.";
 
 pub type FrontDeltaCallback =
     Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
@@ -136,6 +137,7 @@ pub struct FrontRequest {
     pub effort: String,
     pub messages: Vec<FrontMessage>,
     pub tools: Vec<Value>,
+    pub tool_choice: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -182,6 +184,7 @@ pub struct FrontTurnOutcome {
     pub delegated_async: bool,
     pub delegated_task_ids: Vec<String>,
     pub llm_calls: u32,
+    pub phantom_guard_retried: bool,
 }
 
 pub fn format_front_media_hint(settings: MediaPlaybackSettings) -> String {
@@ -442,7 +445,8 @@ impl VoiceFrontBackend for HttpVoiceFrontClient {
         }
         if !req.tools.is_empty() {
             body["tools"] = Value::Array(req.tools);
-            body["tool_choice"] = Value::String("auto".to_string());
+            let choice = req.tool_choice.as_deref().unwrap_or("auto");
+            body["tool_choice"] = Value::String(choice.to_string());
         }
 
         // Retry once on transient overload/gateway status before any stream bytes are emitted.
@@ -722,6 +726,97 @@ fn finalize_tool_calls(tool_acc: BTreeMap<usize, FrontToolCall>) -> Vec<FrontToo
         .collect()
 }
 
+fn contains_word_prefix(haystack: &str, needle: &str) -> bool {
+    for (idx, _) in haystack.match_indices(needle) {
+        let prev_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphabetic());
+        if prev_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_whole_word(haystack: &str, needle: &str) -> bool {
+    for (idx, _) in haystack.match_indices(needle) {
+        let prev_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphabetic());
+        let next_ok = haystack[idx + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphabetic());
+        if prev_ok && next_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detect Russian action-promise replies where VoiceFront promised to look up, open, play,
+/// or steer work without actually emitting a tool call in the same turn.
+fn looks_like_action_promise(raw: &str) -> bool {
+    let mut filter = DialogueDirectiveFilter::new();
+    let mut clean = filter.push(raw);
+    clean.push_str(&filter.finish());
+    let has_end_tag = matches!(filter.directive(), Some(crate::dialogue::policy::LlmDirective::End));
+    let lower = clean.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+
+    const EXPLICIT_PROMISES: &[&str] = &[
+        "сейчас проверю",
+        "сейчас уточню",
+        "сейчас открою",
+        "сейчас посмотрю",
+        "сейчас найду",
+        "сейчас подберу",
+        "сейчас включу",
+        "сейчас поищу",
+        "сейчас запущу",
+        "сейчас узнаю",
+        "сейчас гляну",
+        "сейчас сделаю",
+        "сейчас поставлю",
+        "сейчас переключу",
+        "сейчас займусь",
+    ];
+    if EXPLICIT_PROMISES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+
+    if contains_whole_word(&lower, "ищу") {
+        return true;
+    }
+
+    // With [[D:END]] or a hold cue ("сейчас"/"секунду"/"минуту"/"подожди"/"скоро вернусь"),
+    // an unbacked first-person action verb indicates a phantom delegation/steering promise.
+    const HOLD_CUES: &[&str] = &["сейчас", "секунд", "минут", "подожди", "скоро вернусь", "занимаюсь"];
+    const ACTION_VERBS: &[&str] = &[
+        "проверю",
+        "проверяю",
+        "уточню",
+        "уточняю",
+        "открою",
+        "посмотрю",
+        "найду",
+        "подберу",
+        "подбираю",
+        "включу",
+        "поищу",
+        "запущу",
+        "запускаю",
+        "узнаю",
+        "гляну",
+    ];
+    let has_cue = has_end_tag || HOLD_CUES.iter().any(|c| lower.contains(c));
+    has_cue && ACTION_VERBS.iter().any(|v| contains_word_prefix(&lower, v))
+}
+
 fn visible_spoken_len(raw: &str) -> usize {
     let mut filter = DialogueDirectiveFilter::new();
     let mut clean = filter.push(raw);
@@ -853,6 +948,16 @@ impl VoiceFrontClient {
         let mut messages = build_front_messages(ctx);
         let mut outcome = FrontTurnOutcome::default();
         let mut allow_tools = true;
+        let mut called_tools: Vec<String> = Vec::new();
+        let mut phantom_retry_attempted = false;
+
+        info!(
+            target: "engram_core::opencode",
+            model = %model,
+            effort = %effort,
+            tools = tool_defs.len(),
+            "VoiceFront turn started"
+        );
 
         for round in 0..=MAX_TOOL_ROUNDS {
             let tools = if allow_tools && round < MAX_TOOL_ROUNDS {
@@ -865,8 +970,9 @@ impl VoiceFrontClient {
                 effort: effort.clone(),
                 messages: messages.clone(),
                 tools,
+                tool_choice: None,
             };
-            let completion = self
+            let mut completion = self
                 .backend
                 .stream_completion(req, Arc::clone(&on_delta))
                 .await?;
@@ -882,13 +988,69 @@ impl VoiceFrontClient {
             }
 
             if completion.tool_calls.is_empty() {
-                break;
+                let should_force_tool = round == 0
+                    && !phantom_retry_attempted
+                    && allow_tools
+                    && !read_only
+                    && !tool_defs.is_empty()
+                    && ctx.brain_event.is_none()
+                    && looks_like_action_promise(&completion.text);
+                if !should_force_tool {
+                    break;
+                }
+                phantom_retry_attempted = true;
+                outcome.phantom_guard_retried = true;
+                warn!(
+                    target: "engram_core::opencode",
+                    "VoiceFront promised action without tool call; running 1 forced tool pass"
+                );
+                let mut retry_messages = messages.clone();
+                retry_messages.push(FrontMessage::assistant(
+                    (!completion.text.is_empty()).then_some(completion.text.clone()),
+                    None,
+                ));
+                retry_messages.push(FrontMessage::user(
+                    "Ты пообещал выполнить действие, но не вызвал ни одного инструмента. \
+                     Вызови нужный инструмент (delegate_to_brain, control_active_work, \
+                     media_quick_control или memory_recall) прямо сейчас, не повторяя ответ вслух.",
+                ));
+                let muted_delta: FrontDeltaCallback = Arc::new(|_| Box::pin(async {}));
+                let retry_req = FrontRequest {
+                    model: model.clone(),
+                    effort: effort.clone(),
+                    messages: retry_messages.clone(),
+                    tools: tool_defs.clone(),
+                    tool_choice: Some("required".to_string()),
+                };
+                match self.backend.stream_completion(retry_req, muted_delta).await {
+                    Ok(retry_comp) => {
+                        outcome.llm_calls += 1;
+                        if retry_comp.tool_calls.is_empty() {
+                            warn!(
+                                target: "engram_core::opencode",
+                                "VoiceFront forced tool retry returned no tool calls; keeping initial reply"
+                            );
+                            break;
+                        }
+                        messages = retry_messages;
+                        completion = retry_comp;
+                    }
+                    Err(err) => {
+                        warn!(
+                            target: "engram_core::opencode",
+                            error = %err,
+                            "VoiceFront forced tool retry failed; keeping initial reply"
+                        );
+                        break;
+                    }
+                }
             }
 
             let mut needs_followup = false;
             let mut tool_messages = Vec::with_capacity(completion.tool_calls.len());
 
             for tc in &completion.tool_calls {
+                called_tools.push(tc.function.name.clone());
                 let started_at_ms = chrono::Utc::now().timestamp_millis();
                 if let Some(cb) = &on_tool_event {
                     cb(ToolCallEvent {
@@ -968,6 +1130,20 @@ impl VoiceFrontClient {
             on_delta(ack).await;
         }
 
+        let tools_label = if called_tools.is_empty() {
+            "no_tools".to_string()
+        } else {
+            called_tools.join(",")
+        };
+        info!(
+            target: "engram_core::opencode",
+            llm_calls = outcome.llm_calls,
+            delegated = outcome.delegated_async,
+            tools = %tools_label,
+            phantom_guard_retried = outcome.phantom_guard_retried,
+            "VoiceFront turn completed"
+        );
+
         Ok(outcome)
     }
 
@@ -983,6 +1159,7 @@ impl VoiceFrontClient {
             effort: cfg.resolved_front_effort(),
             messages: build_front_messages(ctx),
             tools: Vec::new(),
+            tool_choice: None,
         };
         self.backend.stream_completion(req, on_delta).await
     }
@@ -1352,6 +1529,7 @@ mod tests {
                     effort: "none".to_string(),
                     messages: vec![FrontMessage::user("Включи техно")],
                     tools: voice_front_tools(false),
+                    tool_choice: None,
                 },
                 Arc::new(move |d| {
                     let sink = Arc::clone(&deltas_cb);
@@ -1563,6 +1741,7 @@ mod tests {
                     effort: "none".to_string(),
                     messages: vec![FrontMessage::user("Привет")],
                     tools: Vec::new(),
+                    tool_choice: None,
                 },
                 Arc::clone(&noop_cb),
             )
@@ -1579,6 +1758,7 @@ mod tests {
                     effort: "none".to_string(),
                     messages: vec![FrontMessage::user("Привет")],
                     tools: Vec::new(),
+                    tool_choice: None,
                 },
                 Arc::clone(&noop_cb),
             )
@@ -1595,6 +1775,7 @@ mod tests {
                     effort: "none".to_string(),
                     messages: vec![FrontMessage::user("Привет")],
                     tools: Vec::new(),
+                    tool_choice: None,
                 },
                 Arc::clone(&noop_cb),
             )
@@ -1611,6 +1792,7 @@ mod tests {
                     effort: "low".to_string(),
                     messages: vec![FrontMessage::user("Hi")],
                     tools: Vec::new(),
+                    tool_choice: None,
                 },
                 Arc::clone(&noop_cb),
             )
@@ -1698,6 +1880,7 @@ mod tests {
                     effort: "none".to_string(),
                     messages: vec![FrontMessage::user("Привет")],
                     tools: Vec::new(),
+                    tool_choice: None,
                 },
                 Arc::clone(&on_delta),
             )
@@ -1717,6 +1900,7 @@ mod tests {
                     effort: "none".to_string(),
                     messages: vec![FrontMessage::user("Привет")],
                     tools: Vec::new(),
+                    tool_choice: None,
                 },
                 on_delta,
             )
@@ -1788,6 +1972,83 @@ mod tests {
         let bg_id = bg_res["task_id"].as_str().unwrap();
         let bg_rec = state.get_task(bg_id).expect("background task in state");
         assert_eq!(bg_rec.kind, crate::state::TASK_KIND_BACKGROUND);
+
+        mgr.stop_all().await;
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn phantom_promise_guard_triggers_single_forced_tool_retry_without_duplicate_speech() {
+        assert!(looks_like_action_promise("[[D:END]] Сейчас проверю погоду в Москве."));
+        assert!(looks_like_action_promise("Ищу свежие новости."));
+        assert!(!looks_like_action_promise("Люди часто ищут смысл жизни."));
+        assert!(!looks_like_action_promise("[[D:END]] Доброе утро! Чем помочь?"));
+
+        let state = crate::state::StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(state.clone()),
+            None,
+        );
+        opencode.start().await.unwrap();
+        let mgr = BackgroundTaskManager::new(Arc::clone(&opencode), state.clone(), None).await;
+
+        let mock = MockVoiceFrontBackend::new(vec![
+            // Round 0 promises action without calling any tool.
+            MockFrontResponse::text_chunks(["[[D:END]] Сейчас проверю погоду."]),
+            // Forced tool retry calls delegate_to_brain (any text emitted must stay muted).
+            MockFrontResponse::text_and_tools(
+                ["Дубль текста не должен прозвучать"],
+                vec![FrontToolCall {
+                    id: "call_guard_1".to_string(),
+                    kind: "function".to_string(),
+                    function: FrontToolFunction {
+                        name: "delegate_to_brain".to_string(),
+                        arguments: "{\"goal\":\"Проверь погоду в Москве\",\"mode\":\"new\"}"
+                            .to_string(),
+                    },
+                }],
+            ),
+        ]);
+        let vf = VoiceFrontClient::new(
+            Arc::clone(&mock) as Arc<dyn VoiceFrontBackend>,
+            Arc::new(OpenCodeConfig::default),
+        );
+        vf.set_task_manager(Arc::clone(&mgr));
+
+        let spoken = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let spoken_ref = Arc::clone(&spoken);
+        let outcome = vf
+            .run_turn(
+                &FrontPromptContext {
+                    user_text: Some("Какая сейчас погода в Москве?".to_string()),
+                    ..Default::default()
+                },
+                ResponseAudioTarget::Station,
+                Arc::new(move |delta| {
+                    let s = Arc::clone(&spoken_ref);
+                    Box::pin(async move {
+                        s.lock().await.push_str(&delta);
+                    })
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(outcome.phantom_guard_retried);
+        assert!(outcome.delegated_async);
+        assert_eq!(outcome.llm_calls, 2);
+        let spoken_text = spoken.lock().await.clone();
+        assert_eq!(spoken_text, "[[D:END]] Сейчас проверю погоду.");
+        let reqs = mock.requests.lock().await;
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].tool_choice, None);
+        assert_eq!(reqs[1].tool_choice.as_deref(), Some("required"));
+        drop(reqs);
 
         mgr.stop_all().await;
         opencode.stop().await;
