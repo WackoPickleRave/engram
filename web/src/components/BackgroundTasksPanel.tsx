@@ -6,13 +6,11 @@ import type { Approval, BackgroundTask, T3Watch } from "@/types/engram";
 const GRACE_DURATION_MS = 8000;
 
 /**
- * Only explicit background tasks and any task awaiting user approval belong in
- * the BackgroundTasksPanel and its badge count; ordinary inline assistant work
- * stays strictly in the chat transcript/live work pill.
+ * Active tasks (running or waiting_approval), including assistant_work,
+ * belong in BackgroundTasksPanel and its badge count.
  */
 export function isBackgroundPanelTask(task: BackgroundTask): boolean {
-  if (task.status === "waiting_approval") return true;
-  return task.status === "running" && task.kind !== "assistant_work";
+  return task.status === "waiting_approval" || task.status === "running";
 }
 
 interface PanelItem {
@@ -132,7 +130,13 @@ export function BackgroundTasksPanel({
           }
         } else {
           const t = tasks.find((x) => x.task_id === id);
-          if (t && t.status !== "running") {
+          // Skip finished assistant_work in the 8s grace strip; its result belongs in the chat feed.
+          if (
+            t &&
+            t.status !== "running" &&
+            t.status !== "waiting_approval" &&
+            t.kind !== "assistant_work"
+          ) {
             completed.push({
               id: t.task_id,
               kind: "task",
@@ -150,6 +154,8 @@ export function BackgroundTasksPanel({
       if (completed.length > 0) {
         setGraceItems(completed);
         setGraceRemainingMs(GRACE_DURATION_MS);
+      } else {
+        setOpen(false);
       }
     }
 
@@ -187,6 +193,11 @@ export function BackgroundTasksPanel({
   if (visibleItems.length === 0) return null;
 
   const hasUrgent = visibleItems.some((i) => i.status === "waiting_approval");
+  const stripLabel = visibleItems.every(
+    (i) => i.kind === "task" && i.task?.kind === "assistant_work"
+  )
+    ? "Активная работа"
+    : "Фоновые задачи";
 
   return (
     <div
@@ -208,7 +219,7 @@ export function BackgroundTasksPanel({
         <div className="flex items-center gap-2.5">
           <Icon name="list" size={16} color="var(--signal-orange)" />
           <span className="text-xs font-semibold text-[var(--text-1)]">
-            Фоновые задачи
+            {stripLabel}
           </span>
           <Badge tone={hasUrgent ? "accent" : "ink"} led>
             {visibleItems.length}
