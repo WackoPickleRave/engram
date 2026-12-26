@@ -23,6 +23,12 @@ SAMPLE_RATE = 16000
 FRAME_SAMPLES = 512  # 32 ms @ 16 kHz
 FRAME_BYTES = FRAME_SAMPLES * 2  # 1024 bytes (s16le mono)
 FRAME_MS = 32.0
+# shortcut: fixed hysteresis/onset/early-word constants; expose via /v1/vad/reset if rooms need per-env tuning.
+HYSTERESIS_DELTA = 0.15
+HYSTERESIS_MIN_NEG_THRESHOLD = 0.15
+ONSET_GRACE_MS = 64.0
+EARLY_SPEECH_MS = 600.0
+EARLY_SILENCE_FLOOR_MS = 1100
 
 
 class VADState(str, Enum):
@@ -66,6 +72,7 @@ class _SessionState:
         self.pending_pcm = bytearray()
         self.elapsed_ms = 0.0
         self.speech_accum_ms = 0.0
+        self.onset_gap_ms = 0.0
         self.silence_accum_ms = 0.0
         self.speech_started = False
         self.finalized = False
@@ -92,7 +99,7 @@ class SileroVADEngine:
         models_dir: Path | None = None,
         threshold: float = 0.5,
         min_speech_ms: int = 150,
-        silence_end_ms: int = 700,
+        silence_end_ms: int = 900,
         no_speech_timeout_sec: float = 6.0,
         max_utterance_sec: float = 45.0,
         max_sessions: int = 4,
@@ -274,17 +281,26 @@ class SileroVADEngine:
     def _process_exact_frame(self, st: _SessionState, pcm16_frame: bytes) -> VADDecision:
         st.elapsed_ms += FRAME_MS
         prob = self._score_exact_frame(st, pcm16_frame)
-        is_speech = prob >= st.threshold
+        active_threshold = (
+            min(st.threshold, max(HYSTERESIS_MIN_NEG_THRESHOLD, st.threshold - HYSTERESIS_DELTA))
+            if st.speech_started
+            else st.threshold
+        )
+        is_speech = prob >= active_threshold
 
         if not st.speech_started:
             if is_speech:
+                st.onset_gap_ms = 0.0
                 st.speech_accum_ms += FRAME_MS
                 if st.speech_accum_ms >= st.min_speech_ms:
                     st.speech_started = True
                     st.silence_accum_ms = 0.0
                     return VADDecision(state=VADState.SPEAKING, speech_prob=prob)
-            else:
-                st.speech_accum_ms = 0.0
+            elif st.speech_accum_ms > 0.0:
+                st.onset_gap_ms += FRAME_MS
+                if st.onset_gap_ms > ONSET_GRACE_MS:
+                    st.speech_accum_ms = 0.0
+                    st.onset_gap_ms = 0.0
 
             if st.elapsed_ms >= st.no_speech_timeout_ms:
                 st.finalized = True
@@ -297,11 +313,17 @@ class SileroVADEngine:
             return VADDecision(state=VADState.WAITING_SPEECH, speech_prob=prob)
 
         if is_speech:
+            st.speech_accum_ms += FRAME_MS
             st.silence_accum_ms = 0.0
         else:
             st.silence_accum_ms += FRAME_MS
 
-        if st.silence_accum_ms >= st.silence_end_ms:
+        effective_silence_end_ms = (
+            max(st.silence_end_ms, EARLY_SILENCE_FLOOR_MS)
+            if st.speech_accum_ms < EARLY_SPEECH_MS
+            else st.silence_end_ms
+        )
+        if st.silence_accum_ms >= effective_silence_end_ms:
             st.finalized = True
             return VADDecision(
                 state=VADState.SPEECH_ENDED,

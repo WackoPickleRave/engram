@@ -174,6 +174,7 @@ export function useWebVoiceChat({
   const pttGenRef = useRef(0);
   const holdSourcesRef = useRef<Set<string>>(new Set());
   const isHoldingRef = useRef(false);
+  const pttHoldSentRef = useRef(false);
   const hadTransmittedRef = useRef(false);
   const silenceTimerRef = useRef<number | null>(null);
   const preRollFramesRef = useRef<ArrayBuffer[]>([]);
@@ -470,6 +471,30 @@ export function useWebVoiceChat({
     }
   }, []);
 
+  const sendPttHold = useCallback((ws: WebSocket | null, active: boolean) => {
+    if (active) {
+      if (pttHoldSentRef.current) return;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: "ptt_hold", active: true }));
+          pttHoldSentRef.current = true;
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
+    if (!pttHoldSentRef.current) return;
+    pttHoldSentRef.current = false;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ type: "ptt_hold", active: false }));
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
   const sendPlaybackDone = useCallback(
     (ws: WebSocket | null) => {
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -558,6 +583,7 @@ export function useWebVoiceChat({
 
     const ws = wsRef.current;
     wsRef.current = null;
+    sendPttHold(ws, false);
     if (ws) {
       ws.onopen = null;
       ws.onmessage = null;
@@ -581,7 +607,7 @@ export function useWebVoiceChat({
     setIsPttPressed(false);
     setIsTransmitting(false);
     setStatus("idle");
-  }, [cleanupLiveCapture, resetBargeIn, setPlaybackDucked, stopSilenceFrames, stopStreamPlayback]);
+  }, [cleanupLiveCapture, resetBargeIn, sendPttHold, setPlaybackDucked, stopSilenceFrames, stopStreamPlayback]);
 
   const openVoiceCall = useCallback(() => {
     if (disabled || isCallOpenRef.current) return;
@@ -601,6 +627,7 @@ export function useWebVoiceChat({
 
     const gen = ++callGenRef.current;
     isCallOpenRef.current = true;
+    pttHoldSentRef.current = false;
     hadTransmittedRef.current = false;
     serverStateRef.current = "connecting";
     setIsCallOpen(true);
@@ -626,6 +653,9 @@ export function useWebVoiceChat({
     ws.onopen = () => {
       finishOpenWait(true);
       if (gen !== callGenRef.current) return;
+      if (isHoldingRef.current) {
+        sendPttHold(ws, true);
+      }
       if (serverStateRef.current === "connecting") {
         serverStateRef.current = "listening";
         setStatus("listening");
@@ -733,6 +763,7 @@ export function useWebVoiceChat({
       pttGenRef.current += 1;
       holdSourcesRef.current.clear();
       isHoldingRef.current = false;
+      pttHoldSentRef.current = false;
       hadTransmittedRef.current = false;
       cleanupLiveCapture();
       stopStreamPlayback();
@@ -762,6 +793,7 @@ export function useWebVoiceChat({
     onUnauthorized,
     resetBargeIn,
     sendPlaybackDone,
+    sendPttHold,
     setPlaybackDucked,
     startSilenceFrames,
     stopOneShotPlayback,
@@ -799,6 +831,7 @@ export function useWebVoiceChat({
       if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) {
         throw new Error("Голосовое соединение не установлено");
       }
+      sendPttHold(ws, true);
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -930,6 +963,7 @@ export function useWebVoiceChat({
       resetBargeIn();
       holdSourcesRef.current.clear();
       isHoldingRef.current = false;
+      sendPttHold(wsRef.current, false);
       setIsPttPressed(false);
       setIsTransmitting(false);
       setPlaybackDucked(false);
@@ -947,6 +981,7 @@ export function useWebVoiceChat({
     disabled,
     ensureAudioContext,
     resetBargeIn,
+    sendPttHold,
     setPlaybackDucked,
     stopOneShotPlayback,
     stopSilenceFrames,
@@ -955,6 +990,7 @@ export function useWebVoiceChat({
   const stopTransmission = useCallback(() => {
     pttGenRef.current += 1;
     isHoldingRef.current = false;
+    sendPttHold(wsRef.current, false);
     setIsPttPressed(false);
     setIsTransmitting(false);
     const didInterrupt = interruptedThisHoldRef.current;
@@ -968,7 +1004,7 @@ export function useWebVoiceChat({
       hadTransmittedRef.current = false;
     }
     startSilenceFrames();
-  }, [cleanupLiveCapture, resetBargeIn, setPlaybackDucked, startSilenceFrames]);
+  }, [cleanupLiveCapture, resetBargeIn, sendPttHold, setPlaybackDucked, startSilenceFrames]);
 
   const pressPtt = useCallback(
     (sourceId: string) => {
@@ -1303,6 +1339,7 @@ export function useWebVoiceChat({
       resolveWsOpenRef.current = null;
       const ws = wsRef.current;
       wsRef.current = null;
+      sendPttHold(ws, false);
       if (ws) {
         try {
           ws.close();
