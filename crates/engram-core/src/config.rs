@@ -730,9 +730,9 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         Self {
             models_dir: PathBuf::from("/var/lib/engram/models"),
-            vad_threshold: 0.5,
+            vad_threshold: 0.45,
             vad_min_speech_ms: 150,
-            vad_silence_end_ms: 520,
+            vad_silence_end_ms: 900,
             vad_no_speech_timeout_sec: 6.0,
             vad_max_utterance_sec: 45.0,
             stt_engine: "gigaam_onnx".to_string(),
@@ -1718,9 +1718,9 @@ impl AppConfig {
             },
             voice: VoiceConfig {
                 models_dir: PathBuf::from(get_str("ENGRAM_MODELS_DIR", "/var/lib/engram/models")),
-                vad_threshold: get_f64("VAD_THRESHOLD", 0.5),
+                vad_threshold: get_f64("VAD_THRESHOLD", 0.45),
                 vad_min_speech_ms: get_u32("VAD_MIN_SPEECH_MS", 150),
-                vad_silence_end_ms: get_u32("VAD_SILENCE_END_MS", 520),
+                vad_silence_end_ms: get_u32("VAD_SILENCE_END_MS", 900),
                 vad_no_speech_timeout_sec: get_f64("VAD_NO_SPEECH_TIMEOUT_SEC", 6.0),
                 vad_max_utterance_sec: get_f64("VAD_MAX_UTTERANCE_SEC", 45.0),
                 stt_engine: get_str("STT_ENGINE", "gigaam_onnx"),

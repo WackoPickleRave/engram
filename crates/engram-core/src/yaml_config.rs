@@ -1523,7 +1523,7 @@ mod tests {
         assert_eq!(env_map.get("TTS_SPEED").map(String::as_str), Some("1.05"));
         assert_eq!(env_map.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("5"));
         assert_eq!(env_map.get("TTS_NORMALIZATION").map(String::as_str), Some("tts"));
-        assert_eq!(env_map.get("VAD_SILENCE_END_MS").map(String::as_str), Some("520"));
+        assert_eq!(env_map.get("VAD_SILENCE_END_MS").map(String::as_str), Some("900"));
         assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_CHARS").map(String::as_str), Some("18"));
         assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str), Some("3"));
         assert_eq!(env_map.get("TTS_CHUNKER_MIN_NEXT_CHARS").map(String::as_str), Some("12"));
