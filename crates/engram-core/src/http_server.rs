@@ -3300,6 +3300,12 @@ async fn run_dialogue_voice_ws(socket: AxumWebSocket, fsm: Arc<DialogueFsm>) {
                                 Some("interrupt") => {
                                     fsm.interrupt_web_live_session(session_id).await;
                                 }
+                                Some("ptt_hold") => {
+                                    if let Some(active) = val.get("active").and_then(|v| v.as_bool())
+                                    {
+                                        fsm.set_web_ptt_held(session_id, active).await;
+                                    }
+                                }
                                 _ => {}
                             }
                         }

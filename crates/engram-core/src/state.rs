@@ -199,6 +199,10 @@ pub struct ThinkingStep {
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_preview: Option<String>,
     pub status: ThinkingStepStatus,
     pub started_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -260,12 +264,19 @@ pub fn complete_thinking_step(
                     && s.status == ThinkingStepStatus::Running
             })
         });
+    let trimmed = summary.trim();
+    let is_bare_status = trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("completed")
+        || trimmed.eq_ignore_ascii_case("failed")
+        || trimmed.eq_ignore_ascii_case("error");
     if let Some(i) = idx {
         let step = &mut steps[i];
         step.status = next_status;
         step.finished_at = Some(now);
         step.duration_ms = Some(now.saturating_sub(step.started_at));
-        step.detail = Some(summary.to_string());
+        if !is_bare_status && (step.detail.is_none() || is_failed) {
+            step.detail = Some(trimmed.to_string());
+        }
     } else {
         steps.push(ThinkingStep {
             id: format!("tool-{}", steps.len() + 1),
@@ -275,7 +286,9 @@ pub fn complete_thinking_step(
                 ThinkingStepKind::Tool
             },
             label: name.to_string(),
-            detail: Some(summary.to_string()),
+            detail: (!is_bare_status).then(|| trimmed.to_string()),
+            args_json: None,
+            result_preview: None,
             status: next_status,
             started_at: now,
             finished_at: Some(now),
@@ -1224,6 +1237,8 @@ impl StateStore {
                     kind,
                     label: label.to_string(),
                     detail,
+                    args_json: None,
+                    result_preview: None,
                     status: ThinkingStepStatus::Running,
                     started_at: unix_ms_now(),
                     finished_at: None,
@@ -1288,6 +1303,8 @@ impl StateStore {
                     kind: kind.unwrap_or(ThinkingStepKind::Tool),
                     label: lbl.to_string(),
                     detail,
+                    args_json: None,
+                    result_preview: None,
                     status: next_status,
                     started_at: now,
                     finished_at: Some(now),
@@ -1519,6 +1536,37 @@ impl StateStore {
         self.push_transcript_entry(entry)
     }
 
+    pub fn add_system_notice_with_meta(
+        &self,
+        id: Option<String>,
+        created_at_ms: Option<i64>,
+        text: impl Into<String>,
+    ) -> TranscriptEntry {
+        let entry = TranscriptEntry {
+            id: id.unwrap_or_else(new_message_id),
+            role: "system".to_string(),
+            text: text.into(),
+            timestamp: iso_utc(created_at_ms.and_then(DateTime::from_timestamp_millis)),
+            latency_ms: None,
+            turn_id: None,
+            kind: TranscriptKind::SystemNotice,
+            reasoning_summary: None,
+            thinking: Vec::new(),
+            task_ref: None,
+            choices: None,
+        };
+        self.push_transcript_entry(entry)
+    }
+
+    pub fn update_transcript_text(&self, id: &str, new_text: impl Into<String>) -> bool {
+        let mut g = self.inner.write().unwrap();
+        if let Some(entry) = g.transcript.iter_mut().rev().find(|e| e.id == id) {
+            entry.text = new_text.into();
+            return true;
+        }
+        false
+    }
+
     pub fn clear_transcript(&self) {
         self.inner.write().unwrap().transcript.clear();
     }
@@ -1578,6 +1626,8 @@ impl StateStore {
                         kind: step_kind,
                         label: tc.name,
                         detail,
+                        args_json: tc.args_json,
+                        result_preview: tc.result_preview,
                         status,
                         started_at: tc.started_at_ms.max(0) as u64,
                         finished_at: tc.finished_at_ms.map(|v| v.max(0) as u64),
@@ -2308,6 +2358,8 @@ impl StateStore {
                         kind: ThinkingStepKind::Tool,
                         label: "MCP: engram-media.play_music (утренний джаз)".into(),
                         detail: None,
+                        args_json: None,
+                        result_preview: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(480_000),
                         finished_at: Some(now_ms.saturating_sub(479_680)),
@@ -2318,6 +2370,8 @@ impl StateStore {
                         kind: ThinkingStepKind::Tool,
                         label: "LED: яркость → 75%".into(),
                         detail: None,
+                        args_json: None,
+                        result_preview: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(479_680),
                         finished_at: Some(now_ms.saturating_sub(479_635)),
@@ -2355,6 +2409,8 @@ impl StateStore {
                         kind: ThinkingStepKind::Tool,
                         label: "MCP: engram-memory.search (\"фильтр 60 Гц бас\")".into(),
                         detail: None,
+                        args_json: None,
+                        result_preview: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(300_000),
                         finished_at: Some(now_ms.saturating_sub(299_810)),
@@ -2394,6 +2450,8 @@ impl StateStore {
                         kind: ThinkingStepKind::Tool,
                         label: "MCP: engram-tasks.list_tasks".into(),
                         detail: None,
+                        args_json: None,
+                        result_preview: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(58_000),
                         finished_at: Some(now_ms.saturating_sub(57_860)),
@@ -2404,6 +2462,8 @@ impl StateStore {
                         kind: ThinkingStepKind::Command,
                         label: "Команда: docker ps --filter name=browser-audio-bridge".into(),
                         detail: None,
+                        args_json: None,
+                        result_preview: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(57_860),
                         finished_at: Some(now_ms.saturating_sub(57_580)),
@@ -2414,6 +2474,8 @@ impl StateStore {
                         kind: ThinkingStepKind::Command,
                         label: "Команда: curl -sf http://127.0.0.1:18098/healthz".into(),
                         detail: None,
+                        args_json: None,
+                        result_preview: None,
                         status: ThinkingStepStatus::Failed,
                         started_at: now_ms.saturating_sub(57_580),
                         finished_at: Some(now_ms.saturating_sub(57_485)),
@@ -2424,6 +2486,8 @@ impl StateStore {
                         kind: ThinkingStepKind::Approval,
                         label: "Запрос подтверждения: перезапуск browser-audio-bridge".into(),
                         detail: None,
+                        args_json: None,
+                        result_preview: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(57_485),
                         finished_at: Some(now_ms.saturating_sub(57_425)),
@@ -2747,6 +2811,8 @@ mod tests {
                 kind: ThinkingStepKind::Tool,
                 label: format!("tool_{i}"),
                 detail: None,
+                args_json: None,
+                result_preview: None,
                 status: ThinkingStepStatus::Completed,
                 started_at: 1000 + i,
                 finished_at: Some(1010 + i),
@@ -2924,5 +2990,34 @@ mod tests {
         let snap2 = store.snapshot(None, None, false);
         assert_eq!(snap2["station"]["led_state"], "idle");
         assert_eq!(snap2["media"]["ducking_active"], false);
+    }
+
+    #[test]
+    fn complete_thinking_step_preserves_meaningful_detail_and_serializes_args() {
+        let mut steps = vec![ThinkingStep {
+            id: "call_1".to_string(),
+            kind: ThinkingStepKind::Command,
+            label: "agent-browser: open nytimes.com".to_string(),
+            detail: Some("agent-browser open https://nytimes.com".to_string()),
+            args_json: Some("{\"code\":\"agent-browser open https://nytimes.com\"}".to_string()),
+            result_preview: Some("Page loaded".to_string()),
+            status: ThinkingStepStatus::Running,
+            started_at: 1000,
+            finished_at: None,
+            duration_ms: None,
+        }];
+        complete_thinking_step(&mut steps, "agent-browser: open nytimes.com", "completed", false);
+        assert_eq!(steps[0].status, ThinkingStepStatus::Completed);
+        assert_eq!(
+            steps[0].detail.as_deref(),
+            Some("agent-browser open https://nytimes.com"),
+            "bare 'completed' must not overwrite existing meaningful detail"
+        );
+        let json = serde_json::to_value(&steps[0]).unwrap();
+        assert_eq!(
+            json["args_json"],
+            "{\"code\":\"agent-browser open https://nytimes.com\"}"
+        );
+        assert_eq!(json["result_preview"], "Page loaded");
     }
 }

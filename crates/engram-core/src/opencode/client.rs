@@ -2874,25 +2874,11 @@ impl OpenCodeClient {
             .or_else(|| part.get("id"))
             .and_then(|v| v.as_str())
             .unwrap_or(part_id);
-        let input_val = state_obj.get("input").or_else(|| part.get("arguments"));
-        let normalized_item = normalize_tool_part_to_item(call_id, tool_name, status, input_val);
-        let lower_name = tool_name.to_ascii_lowercase();
-        let is_shell = matches!(
-            lower_name.as_str(),
-            "bash" | "shell" | "command" | "commandexecution"
-        );
-        let tool_kind = if is_shell {
-            "command"
-        } else if lower_name.contains("websearch")
-            || lower_name.contains("web_search")
-            || lower_name == "webfetch"
-        {
-            "web_search"
-        } else {
-            "tool"
-        };
+        let input_val = state_obj
+            .get("input")
+            .or_else(|| part.get("arguments"))
+            .filter(|v| has_nonempty_input(v));
         let args_json = input_val
-            .filter(|v| !v.is_null())
             .and_then(|v| serde_json::to_string(v).ok())
             .filter(|s| !s.is_empty() && s != "null");
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -2906,7 +2892,7 @@ impl OpenCodeClient {
             .and_then(|v| v.as_i64());
 
         if matches!(status, "pending" | "running") {
-            let (is_new, started_at_ms, stored_args) = {
+            let (is_new, args_upgraded, started_at_ms, stored_args) = {
                 let mut turns = self.active_turns.lock().await;
                 let turn = turns
                     .entry(session_id.to_string())
@@ -2915,6 +2901,7 @@ impl OpenCodeClient {
                     .tool_started_at
                     .entry(call_id.to_string())
                     .or_insert_with(|| part_start_ms.unwrap_or(now_ms));
+                let had_prev_args = turn.tool_args.contains_key(call_id);
                 if let Some(ref a) = args_json {
                     turn.tool_args.insert(call_id.to_string(), a.clone());
                 }
@@ -2923,21 +2910,38 @@ impl OpenCodeClient {
                     .get(call_id)
                     .cloned()
                     .or_else(|| args_json.clone());
-                (turn.started_tools.insert(call_id.to_string()), started_ms, a)
+                let inserted_new = turn.started_tools.insert(call_id.to_string());
+                (
+                    inserted_new,
+                    !inserted_new && !had_prev_args && args_json.is_some(),
+                    started_ms,
+                    a,
+                )
             };
-            if is_new {
-                let cbs = self.item_started_callbacks.lock().await.clone();
-                for cb in cbs {
-                    cb(
-                        session_id.to_string(),
-                        turn_id.clone(),
-                        normalized_item.clone(),
-                    )
-                    .await;
+            let effective_input: Option<Value> = input_val.cloned().or_else(|| {
+                stored_args
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            });
+            let normalized_item =
+                normalize_tool_part_to_item(call_id, tool_name, status, effective_input.as_ref());
+            let (tool_kind, is_shell, event_name) =
+                classify_normalized_tool(tool_name, &normalized_item);
+            if is_new || args_upgraded {
+                if is_new {
+                    let cbs = self.item_started_callbacks.lock().await.clone();
+                    for cb in cbs {
+                        cb(
+                            session_id.to_string(),
+                            turn_id.clone(),
+                            normalized_item.clone(),
+                        )
+                        .await;
+                    }
                 }
                 let tc_ev = ToolCallEvent {
                     call_id: call_id.to_string(),
-                    name: tool_name.to_string(),
+                    name: event_name.clone(),
                     kind: tool_kind.to_string(),
                     args_json: stored_args,
                     result_preview: None,
@@ -2950,7 +2954,8 @@ impl OpenCodeClient {
                 for cb in tc_cbs {
                     cb(session_id.to_string(), turn_id.clone(), tc_ev.clone()).await;
                 }
-
+            }
+            if is_new {
                 // Schedule tool progress feedback timer if the tool runs longer than threshold.
                 let call_key = format!("{session_id}:{call_id}");
                 let mut timers = self.tool_timers.lock().await;
@@ -2963,7 +2968,7 @@ impl OpenCodeClient {
                     let key_clone = entry.key().clone();
                     let sid = session_id.to_string();
                     let tid = turn_id.clone();
-                    let label = format!("Выполняю {tool_name}");
+                    let label = format!("Выполняю {event_name}");
                     let handle = tokio::spawn(async move {
                         tokio::time::sleep(delay).await;
                         let cbs = callbacks.lock().await.clone();
@@ -3012,8 +3017,23 @@ impl OpenCodeClient {
                 )
             };
             if first_complete {
+                // Recover start-time input before building normalized_item so completed summaries
+                // and codemode `execute` unwrapping retain real arguments instead of bare "completed".
+                let effective_input: Option<Value> = input_val.cloned().or_else(|| {
+                    stored_args
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                });
+                let normalized_item = normalize_tool_part_to_item(
+                    call_id,
+                    tool_name,
+                    status,
+                    effective_input.as_ref(),
+                );
+                let (tool_kind, _, fallback_name) =
+                    classify_normalized_tool(tool_name, &normalized_item);
                 let (name, summary) = extract_tool_call_summary(&normalized_item)
-                    .unwrap_or_else(|| (tool_name.to_string(), status.to_string()));
+                    .unwrap_or_else(|| (fallback_name, status.to_string()));
                 let cbs = self.tool_completed_callbacks.lock().await.clone();
                 for cb in cbs {
                     cb(
@@ -3542,6 +3562,272 @@ fn extract_tool_output_preview(
     None
 }
 
+fn has_nonempty_input(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Object(m) => !m.is_empty(),
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    }
+}
+
+fn classify_normalized_tool(raw_tool_name: &str, normalized_item: &Value) -> (&'static str, bool, String) {
+    let raw_lower = raw_tool_name.to_ascii_lowercase();
+    let is_codemode = raw_lower == "execute"
+        || raw_lower == "codemode_execute"
+        || raw_lower.ends_with("/execute");
+    match normalized_item.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+        "commandExecution" => {
+            let unwrapped_label = normalized_item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            let name = if let Some(lbl) = unwrapped_label {
+                lbl.to_string()
+            } else if is_codemode {
+                "shell".to_string()
+            } else {
+                raw_tool_name.to_string()
+            };
+            ("command", true, name)
+        }
+        "webSearch" => {
+            let name = if is_codemode {
+                normalized_item
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("web_search")
+                    .to_string()
+            } else {
+                raw_tool_name.to_string()
+            };
+            ("web_search", false, name)
+        }
+        _ => {
+            let name = if is_codemode {
+                normalized_item
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(raw_tool_name)
+                    .to_string()
+            } else {
+                raw_tool_name.to_string()
+            };
+            ("tool", false, name)
+        }
+    }
+}
+
+fn extract_js_string_literal(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let quote = *bytes.get(i)?;
+    if !matches!(quote, b'"' | b'\'' | b'`') {
+        return None;
+    }
+    i += 1;
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in s[i..].chars() {
+        if escaped {
+            match ch {
+                'n' => out.push(' '),
+                't' => out.push(' '),
+                other => out.push(other),
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch as u32 == quote as u32 {
+            return Some(out);
+        }
+        out.push(ch);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn extract_agent_browser_summary(text: &str) -> Option<(String, String)> {
+    let idx = text.find("agent-browser")?;
+    let after = &text[idx + "agent-browser".len()..];
+    let mut raw_args = String::new();
+    let mut prev_escape = false;
+    for ch in after.chars() {
+        if prev_escape {
+            if matches!(ch, '"' | '\'' | '\\') {
+                raw_args.push(ch);
+            }
+            prev_escape = false;
+            continue;
+        }
+        if ch == '\\' {
+            prev_escape = true;
+            continue;
+        }
+        if matches!(ch, '"' | '\'' | '`' | '\n' | '\r' | ';' | '|' | '&' | ')') {
+            break;
+        }
+        raw_args.push(ch);
+    }
+    let collapsed = raw_args
+        .split_whitespace()
+        .map(|tok| {
+            tok.strip_prefix("https://")
+                .or_else(|| tok.strip_prefix("http://"))
+                .unwrap_or(tok)
+                .trim_end_matches('/')
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let full_cmd = if raw_args.trim().is_empty() {
+        "agent-browser".to_string()
+    } else {
+        format!("agent-browser {}", raw_args.trim())
+    };
+    let label = if collapsed.is_empty() {
+        "agent-browser".to_string()
+    } else {
+        format!("agent-browser: {}", truncate_chars(&collapsed, 72))
+    };
+    Some((label, truncate_chars(&full_cmd, 120)))
+}
+
+fn extract_shell_command_from_code(code: &str, after_call: &str) -> Option<String> {
+    for key in ["command:", "\"command\":", "'command':", "cmd:", "\"cmd\":", "'cmd':"] {
+        if let Some(pos) = after_call.find(key) {
+            if let Some(val) = extract_js_string_literal(&after_call[pos + key.len()..]) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    if let Some(val) = extract_js_string_literal(after_call) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let compact = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!compact.is_empty()).then(|| truncate_chars(&compact, 100))
+}
+
+fn extract_first_codemode_tool_call(code: &str) -> Option<(String, &str)> {
+    let mut rest = code;
+    while let Some(pos) = rest.find("tools") {
+        let tail = &rest[pos + "tools".len()..];
+        let mut chars = tail.chars();
+        match chars.next() {
+            Some('.') => {
+                let after_dot = &tail[1..];
+                let name_len = after_dot
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                    .unwrap_or(after_dot.len());
+                if name_len > 0 {
+                    let name = &after_dot[..name_len];
+                    let after_name = after_dot[name_len..].trim_start();
+                    if let Some(args_tail) = after_name.strip_prefix('(') {
+                        return Some((name.to_string(), args_tail));
+                    }
+                }
+                rest = after_dot;
+            }
+            Some('[') => {
+                let after_bracket = &tail[1..];
+                if let Some(name) = extract_js_string_literal(after_bracket) {
+                    if let Some(close_idx) = after_bracket.find(']') {
+                        let after_close = after_bracket[close_idx + 1..].trim_start();
+                        if let Some(args_tail) = after_close.strip_prefix('(') {
+                            return Some((name, args_tail));
+                        }
+                    }
+                }
+                rest = after_bracket;
+            }
+            _ => {
+                rest = tail;
+            }
+        }
+    }
+    None
+}
+
+// shortcut: codemode `execute` unwrapping uses lexical extraction on `input.code` rather than full JS AST parsing; upgrade if OpenCode exposes structured inner tool events
+fn unwrap_codemode_execute_to_item(
+    call_id: &str,
+    status: &str,
+    input: Option<&Value>,
+) -> Option<Value> {
+    let code = input
+        .and_then(|v| {
+            v.get("code")
+                .or_else(|| v.get("script"))
+                .and_then(|c| c.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    if let Some((label, full_cmd)) = extract_agent_browser_summary(code) {
+        return Some(json!({
+            "id": call_id,
+            "type": "commandExecution",
+            "label": label,
+            "command": full_cmd,
+            "status": status,
+        }));
+    }
+
+    if let Some((inner_name, args_tail)) = extract_first_codemode_tool_call(code) {
+        let lower_inner = inner_name.to_ascii_lowercase();
+        if matches!(lower_inner.as_str(), "shell" | "bash" | "command" | "exec") {
+            let cmd = extract_shell_command_from_code(code, args_tail).unwrap_or_default();
+            if let Some((label, full_cmd)) = extract_agent_browser_summary(&cmd) {
+                return Some(json!({
+                    "id": call_id,
+                    "type": "commandExecution",
+                    "label": label,
+                    "command": full_cmd,
+                    "status": status,
+                }));
+            }
+            return Some(json!({
+                "id": call_id,
+                "type": "commandExecution",
+                "command": cmd,
+                "status": status,
+            }));
+        }
+        let args_brief = args_tail
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(|c| matches!(c, ')' | ';'))
+            .trim();
+        let args_val = if args_brief.is_empty() {
+            Value::Null
+        } else {
+            Value::String(truncate_chars(args_brief, 100))
+        };
+        return Some(json!({
+            "id": call_id,
+            "type": "mcpToolCall",
+            "tool": inner_name,
+            "arguments": args_val,
+            "status": status,
+        }));
+    }
+    None
+}
+
 fn normalize_tool_part_to_item(
     call_id: &str,
     tool_name: &str,
@@ -3549,6 +3835,11 @@ fn normalize_tool_part_to_item(
     input: Option<&Value>,
 ) -> Value {
     let lower = tool_name.to_ascii_lowercase();
+    if lower == "execute" || lower == "codemode_execute" || lower.ends_with("/execute") {
+        if let Some(unwrapped) = unwrap_codemode_execute_to_item(call_id, status, input) {
+            return unwrapped;
+        }
+    }
     if matches!(lower.as_str(), "bash" | "shell" | "command" | "commandexecution") {
         let cmd = input
             .and_then(|v| {
@@ -3830,6 +4121,11 @@ pub fn extract_tool_call_summary(item: &Value) -> Option<(String, String)> {
             Some((full_name, summary))
         }
         "commandExecution" | "command_execution" => {
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("shell");
             let cmd = match item.get("command") {
                 Some(Value::String(s)) => truncate_chars(s, 100),
                 Some(Value::Array(arr)) => {
@@ -3852,7 +4148,7 @@ pub fn extract_tool_call_summary(item: &Value) -> Option<(String, String)> {
             } else {
                 format!("{status_norm}: `{cmd}`")
             };
-            Some(("shell".to_string(), summary))
+            Some((label.to_string(), summary))
         }
         "webSearch" | "web_search" | "web_search_call" => {
             let (label, detail) = extract_web_search_label_and_detail(item);
@@ -3889,6 +4185,19 @@ pub fn describe_started_item(item: &Value) -> Option<StartedItemInfo> {
                 .or_else(|| item.get("name"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("mcp_tool");
+            let lower_tool = tool.to_ascii_lowercase();
+            if lower_tool == "execute"
+                || lower_tool == "codemode_execute"
+                || lower_tool.ends_with("/execute")
+            {
+                if let Some(unwrapped) = unwrap_codemode_execute_to_item(
+                    &item_id,
+                    "running",
+                    item.get("arguments").or_else(|| item.get("input")),
+                ) {
+                    return describe_started_item(&unwrapped);
+                }
+            }
             let server = item.get("server").and_then(|v| v.as_str()).unwrap_or("");
             let label = if server.is_empty() || tool.starts_with(server) {
                 tool.to_string()
@@ -3911,6 +4220,12 @@ pub fn describe_started_item(item: &Value) -> Option<StartedItemInfo> {
             })
         }
         "commandExecution" | "command_execution" => {
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("shell")
+                .to_string();
             let cmd = match item.get("command") {
                 Some(Value::String(s)) => truncate_chars(s, 100),
                 Some(Value::Array(arr)) => {
@@ -3926,7 +4241,7 @@ pub fn describe_started_item(item: &Value) -> Option<StartedItemInfo> {
             Some(StartedItemInfo {
                 item_id,
                 kind: ThinkingStepKind::Command,
-                label: "shell".to_string(),
+                label,
                 detail: if cmd.is_empty() { None } else { Some(cmd) },
             })
         }
@@ -5261,5 +5576,115 @@ mod tests {
 
         client.stop().await;
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn codemode_execute_unwraps_agent_browser_shell_and_mcp_and_retains_args() {
+        let ab_item = normalize_tool_part_to_item(
+            "call_ab",
+            "execute",
+            "running",
+            Some(&json!({
+                "code": "await tools.shell({ command: \"agent-browser open https://nytimes.com\" })"
+            })),
+        );
+        let started = describe_started_item(&ab_item).expect("started item");
+        assert_eq!(started.kind, ThinkingStepKind::Command);
+        assert_eq!(started.label, "agent-browser: open nytimes.com");
+        let (sum_name, sum_detail) = extract_tool_call_summary(&ab_item).expect("summary");
+        assert_eq!(sum_name, "agent-browser: open nytimes.com");
+        assert!(sum_detail.contains("agent-browser open https://nytimes.com"));
+
+        let mcp_item = normalize_tool_part_to_item(
+            "call_mcp",
+            "execute",
+            "running",
+            Some(&json!({
+                "code": "return await tools.engram_media_mcp_media_search_and_play({ query: \"Sade\" });"
+            })),
+        );
+        let mcp_started = describe_started_item(&mcp_item).expect("mcp started");
+        assert_eq!(mcp_started.kind, ThinkingStepKind::Tool);
+        assert_eq!(mcp_started.label, "engram_media_mcp_media_search_and_play");
+
+        let client = OpenCodeClient::new(OpenCodeConfig::default(), None, None);
+        let completed_events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let tc_events: Arc<Mutex<Vec<ToolCallEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ce = Arc::clone(&completed_events);
+        client
+            .on_tool_completed(Arc::new(move |_sid, _tid, name, summary| {
+                let ce = Arc::clone(&ce);
+                Box::pin(async move {
+                    ce.lock().await.push((name, summary));
+                })
+            }))
+            .await;
+        let te = Arc::clone(&tc_events);
+        client
+            .on_tool_call_event(Arc::new(move |_sid, _tid, ev| {
+                let te = Arc::clone(&te);
+                Box::pin(async move {
+                    te.lock().await.push(ev);
+                })
+            }))
+            .await;
+
+        // Pending arrives empty, running supplies codemode input, completed omits input (empty {}).
+        client
+            .handle_tool_part(
+                "ses_1",
+                Some("turn_1".to_string()),
+                "part_1",
+                &json!({
+                    "id": "part_1",
+                    "callID": "call_1",
+                    "tool": "execute",
+                    "state": { "status": "pending", "input": {} }
+                }),
+            )
+            .await;
+        client
+            .handle_tool_part(
+                "ses_1",
+                Some("turn_1".to_string()),
+                "part_1",
+                &json!({
+                    "id": "part_1",
+                    "callID": "call_1",
+                    "tool": "execute",
+                    "state": {
+                        "status": "running",
+                        "input": { "code": "await tools.shell({ command: \"agent-browser open https://nytimes.com\" })" }
+                    }
+                }),
+            )
+            .await;
+        client
+            .handle_tool_part(
+                "ses_1",
+                Some("turn_1".to_string()),
+                "part_1",
+                &json!({
+                    "id": "part_1",
+                    "callID": "call_1",
+                    "tool": "execute",
+                    "state": { "status": "completed", "input": {}, "output": "Opened page" }
+                }),
+            )
+            .await;
+
+        let comp = completed_events.lock().await;
+        assert_eq!(comp.len(), 1);
+        assert_eq!(comp[0].0, "agent-browser: open nytimes.com");
+        assert!(comp[0].1.contains("agent-browser open https://nytimes.com"));
+
+        let events = tc_events.lock().await;
+        let done = events.last().expect("completed ToolCallEvent");
+        assert_eq!(done.name, "agent-browser: open nytimes.com");
+        assert!(done
+            .args_json
+            .as_deref()
+            .is_some_and(|a| a.contains("nytimes.com")));
+        assert_eq!(done.result_preview.as_deref(), Some("Opened page"));
     }
 }

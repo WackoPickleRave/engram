@@ -17,6 +17,24 @@ use crate::dialogue::fsm::{DialogueFsm, StationBridge};
 use crate::media_client::MediaClient;
 use crate::state::{iso_utc, StateStore};
 
+const BG_WORK_LED_EFFECT: &str = "Waves";
+const BG_WORK_LED_SPEED: f32 = 1.50;
+
+#[derive(Debug, Clone, PartialEq)]
+struct LedPanelSnapshot {
+    on: bool,
+    effect: String,
+    led_speed: f32,
+}
+
+#[derive(Debug, Default)]
+struct BgLedOverlayState {
+    active_workers: usize,
+    voice_busy: bool,
+    saved_panel: Option<LedPanelSnapshot>,
+    overlay_applied: bool,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct LedPatch {
     pub on: Option<bool>,
@@ -92,6 +110,7 @@ struct PulsarHandler {
     follow_up_sync_notify: Arc<tokio::sync::Notify>,
     last_media_player_state: StdRwLock<HashMap<u32, i32>>,
     last_announce_finished_at: Arc<StdRwLock<Option<Instant>>>,
+    bg_led_overlay: Arc<Mutex<BgLedOverlayState>>,
 }
 
 #[async_trait]
@@ -229,10 +248,16 @@ impl EspHomeEventHandler for PulsarHandler {
                 info.entity_count
             ),
         );
+        if let Some(f) = self.fsm.read().await.clone() {
+            tokio::spawn(async move {
+                f.sync_background_work_led().await;
+            });
+        }
     }
 
     async fn on_disconnected(&self, expected: bool, error: Option<String>) {
         *self.last_wake_sound_sent.lock().await = None;
+        self.bg_led_overlay.lock().await.overlay_applied = false;
         self.state_store.update_station(|st| {
             st.connected = false;
             st.native_api_status = if expected {
@@ -265,6 +290,7 @@ impl EspHomeEventHandler for PulsarHandler {
                 blue,
                 effect,
             } if Some(key) == keys.panel => {
+                let became_synced = !self.state_store.led_panel_snapshot(None).synced;
                 self.state_store.update_station(|st| {
                     st.led_panel.synced = true;
                     st.led_panel.source = "live".to_string();
@@ -276,6 +302,13 @@ impl EspHomeEventHandler for PulsarHandler {
                         st.led_panel.effect = effect;
                     }
                 });
+                if became_synced && self.bg_led_overlay.lock().await.active_workers > 0 {
+                    if let Some(f) = self.fsm.read().await.clone() {
+                        tokio::spawn(async move {
+                            f.sync_background_work_led().await;
+                        });
+                    }
+                }
             }
             EntityState::NumberState {
                 key,
@@ -332,6 +365,13 @@ impl EspHomeEventHandler for PulsarHandler {
                         st.led_state.clone()
                     };
                 });
+                if !muted {
+                    if let Some(f) = self.fsm.read().await.clone() {
+                        tokio::spawn(async move {
+                            f.sync_background_work_led().await;
+                        });
+                    }
+                }
             }
             EntityState::BinarySensorState {
                 key,
@@ -348,6 +388,13 @@ impl EspHomeEventHandler for PulsarHandler {
                         st.led_state.clone()
                     };
                 });
+                if !state {
+                    if let Some(f) = self.fsm.read().await.clone() {
+                        tokio::spawn(async move {
+                            f.sync_background_work_led().await;
+                        });
+                    }
+                }
             }
             EntityState::MediaPlayerState {
                 key,
@@ -594,6 +641,7 @@ pub struct PulsarBridge {
     follow_up_sync_notify: Arc<tokio::sync::Notify>,
     announce_seq: AtomicU64,
     last_announce_finished_at: Arc<StdRwLock<Option<Instant>>>,
+    bg_led_overlay: Arc<Mutex<BgLedOverlayState>>,
 }
 
 impl PulsarBridge {
@@ -611,6 +659,7 @@ impl PulsarBridge {
         let follow_up_min_target = Arc::new(StdRwLock::new(8.0_f32));
         let follow_up_sync_notify = Arc::new(tokio::sync::Notify::new());
         let last_announce_finished_at = Arc::new(StdRwLock::new(None));
+        let bg_led_overlay = Arc::new(Mutex::new(BgLedOverlayState::default()));
         let handler = Arc::new(PulsarHandler {
             state_store: state_store.clone(),
             media_client: Arc::clone(&media_client),
@@ -624,6 +673,7 @@ impl PulsarBridge {
             follow_up_sync_notify: Arc::clone(&follow_up_sync_notify),
             last_media_player_state: StdRwLock::new(HashMap::new()),
             last_announce_finished_at: Arc::clone(&last_announce_finished_at),
+            bg_led_overlay: Arc::clone(&bg_led_overlay),
         });
         let is_configured = config.is_configured();
         let esphome_cfg = EspHomeClientConfig {
@@ -657,6 +707,7 @@ impl PulsarBridge {
             follow_up_sync_notify,
             announce_seq: AtomicU64::new(0),
             last_announce_finished_at,
+            bg_led_overlay,
         })
     }
 
@@ -765,7 +816,179 @@ impl PulsarBridge {
         }
     }
 
+    async fn send_overlay_led_patch(
+        &self,
+        on: Option<bool>,
+        effect: Option<String>,
+        led_speed: Option<f32>,
+    ) -> Result<(), LedControlError> {
+        if self.config.mock_mode {
+            self.state_store.update_station(|st| {
+                st.led_panel.synced = true;
+                st.led_panel.source = "mock".to_string();
+                if let Some(v) = on {
+                    st.led_panel.on = v;
+                }
+                if let Some(fx) = &effect {
+                    st.led_panel.effect = fx.clone();
+                }
+                if let Some(sp) = led_speed {
+                    st.led_panel.led_speed = sp;
+                }
+            });
+            return Ok(());
+        }
+
+        if !self.client.is_connected() {
+            return Err(LedControlError::Offline);
+        }
+
+        let keys = self.entity_keys.read().unwrap().clone();
+        if on.is_some() || effect.is_some() {
+            let Some(panel_key) = keys.panel else {
+                return Err(LedControlError::CommandFailed(
+                    "panel entity key not discovered".to_string(),
+                ));
+            };
+            let params = LightCommandParams {
+                key: panel_key,
+                state: on,
+                brightness: None,
+                rgb: None,
+                color_brightness: None,
+                effect: effect.clone(),
+            };
+            self.client
+                .send_light_command(&params)
+                .await
+                .map_err(|e| LedControlError::CommandFailed(e.to_string()))?;
+        }
+
+        if let Some(speed) = led_speed {
+            if let Some(speed_key) = keys.led_speed {
+                self.client
+                    .send_number_command(speed_key, speed)
+                    .await
+                    .map_err(|e| LedControlError::CommandFailed(e.to_string()))?;
+            }
+        }
+
+        self.state_store.update_station(|st| {
+            if let Some(v) = on {
+                st.led_panel.on = v;
+            }
+            if let Some(fx) = &effect {
+                st.led_panel.effect = fx.clone();
+            }
+            if let Some(sp) = led_speed {
+                st.led_panel.led_speed = sp;
+            }
+        });
+        Ok(())
+    }
+
+    /// Synchronize Station 2 background-work LED overlay (`Waves` at `led_speed=1.50`).
+    /// Snapshots the pre-worker LED state once on `0 -> 1` active workers, applies the overlay
+    /// only when idle and not `red_muted`, pauses it cleanly during voice interaction, and
+    /// restores the snapshot when active worker count returns to `0`.
+    pub async fn sync_background_work_led(&self, active_workers: usize, voice_busy: bool) {
+        let mut ov = self.bg_led_overlay.lock().await;
+        let panel = self.state_store.led_panel_snapshot(None);
+        let is_red_muted = panel.mic_muted || panel.voice_state == "red_muted";
+
+        ov.active_workers = active_workers;
+        ov.voice_busy = voice_busy;
+
+        if !self.config.mock_mode && !panel.synced {
+            if active_workers == 0 && !ov.overlay_applied {
+                ov.saved_panel = None;
+            }
+            return;
+        }
+
+        if active_workers > 0 && ov.saved_panel.is_none() {
+            ov.saved_panel = Some(LedPanelSnapshot {
+                on: panel.on,
+                effect: panel.effect.clone(),
+                led_speed: panel.led_speed,
+            });
+        }
+
+        let want_overlay = active_workers > 0 && !voice_busy && !is_red_muted;
+        if want_overlay && !ov.overlay_applied {
+            let effect_name = if panel.available_effects.is_empty() {
+                Some(BG_WORK_LED_EFFECT.to_string())
+            } else {
+                panel
+                    .available_effects
+                    .iter()
+                    .find(|fx| fx.eq_ignore_ascii_case(BG_WORK_LED_EFFECT))
+                    .cloned()
+            };
+            let Some(fx) = effect_name else {
+                debug!("Station LED available_effects does not include '{BG_WORK_LED_EFFECT}'; skipping background-work overlay");
+                return;
+            };
+            match self
+                .send_overlay_led_patch(Some(true), Some(fx.clone()), Some(BG_WORK_LED_SPEED))
+                .await
+            {
+                Ok(()) => {
+                    ov.overlay_applied = true;
+                    info!(
+                        active_workers,
+                        effect = %fx,
+                        led_speed = BG_WORK_LED_SPEED,
+                        "Activated Station 2 background-work LED overlay"
+                    );
+                }
+                Err(LedControlError::Offline) => {
+                    debug!("Station 2 offline; deferring background-work LED overlay");
+                }
+                Err(LedControlError::CommandFailed(err)) => {
+                    debug!("Failed to activate background-work LED overlay: {err}");
+                }
+            }
+        } else if !want_overlay && ov.overlay_applied {
+            if is_red_muted {
+                // Keep overlay_applied + saved_panel intact while muted so we never write LED
+                // commands over red_muted and still restore cleanly once unmuted.
+                return;
+            }
+            let restore_snap = if active_workers == 0 {
+                ov.saved_panel.take()
+            } else {
+                ov.saved_panel.clone()
+            };
+            ov.overlay_applied = false;
+            if let Some(snap) = restore_snap {
+                let effect_opt = (!snap.effect.is_empty()).then_some(snap.effect.clone());
+                match self
+                    .send_overlay_led_patch(Some(snap.on), effect_opt, Some(snap.led_speed))
+                    .await
+                {
+                    Ok(()) => {
+                        info!(
+                            active_workers,
+                            voice_busy,
+                            on = snap.on,
+                            effect = %snap.effect,
+                            led_speed = snap.led_speed,
+                            "Restored Station 2 LED panel from background-work overlay"
+                        );
+                    }
+                    Err(err) => {
+                        debug!("Restore of Station 2 LED panel skipped: {err:?}");
+                    }
+                }
+            }
+        } else if active_workers == 0 {
+            ov.saved_panel = None;
+        }
+    }
+
     pub async fn stop(&self) {
+        self.sync_background_work_led(0, false).await;
         self.set_wake_sound_inner(true, true).await;
         self.client.stop().await;
     }
@@ -805,6 +1028,20 @@ async fn sync_follow_up_duration_inner(
 #[async_trait]
 impl LedController for PulsarBridge {
     async fn apply_led_patch(&self, patch: &LedPatch) -> Result<(), LedControlError> {
+        {
+            let mut ov = self.bg_led_overlay.lock().await;
+            if let Some(ref mut snap) = ov.saved_panel {
+                if let Some(on) = patch.on {
+                    snap.on = on;
+                }
+                if let Some(ref fx) = patch.effect {
+                    snap.effect = fx.clone();
+                }
+                if let Some(sp) = patch.led_speed {
+                    snap.led_speed = sp;
+                }
+            }
+        }
         if self.config.mock_mode {
             self.state_store.update_station(|st| {
                 st.led_panel.synced = true;
@@ -962,6 +1199,10 @@ impl StationBridge for PulsarBridge {
         self.set_wake_sound_inner(enabled, false).await;
     }
 
+    async fn sync_background_work_led(&self, active_workers: usize, voice_busy: bool) {
+        PulsarBridge::sync_background_work_led(self, active_workers, voice_busy).await;
+    }
+
     async fn announce(
         &self,
         media_url: &str,
@@ -1073,6 +1314,7 @@ mod tests {
             follow_up_sync_notify: Arc::new(tokio::sync::Notify::new()),
             last_media_player_state: StdRwLock::new(HashMap::new()),
             last_announce_finished_at: Arc::new(StdRwLock::new(None)),
+            bg_led_overlay: Arc::new(Mutex::new(BgLedOverlayState::default())),
         };
 
         // 1. Active voice state ("speaking") must not be overwritten by hardware_mic_mute = false
@@ -1214,6 +1456,7 @@ mod tests {
             follow_up_sync_notify: Arc::new(tokio::sync::Notify::new()),
             last_media_player_state: StdRwLock::new(HashMap::new()),
             last_announce_finished_at: Arc::clone(&last_announce_finished_at),
+            bg_led_overlay: Arc::new(Mutex::new(BgLedOverlayState::default())),
         };
 
         // 1. Initial PLAYING (2) -> PAUSED (3) with !ducking_active forwards pause to bridge
@@ -1638,6 +1881,7 @@ mod tests {
             follow_up_sync_notify: Arc::new(tokio::sync::Notify::new()),
             last_media_player_state: StdRwLock::new(HashMap::new()),
             last_announce_finished_at,
+            bg_led_overlay: Arc::new(Mutex::new(BgLedOverlayState::default())),
         };
 
         // 1. Local "Алиса стоп" on Station -> Pulsar Sendspin PLAYING (2) -> ANNOUNCING (4) -> IDLE (1)
@@ -1778,5 +2022,72 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn bg_work_led_overlay_snapshots_once_respects_voice_and_mute_and_restores() {
+        let store = StateStore::new(false);
+        let media = Arc::new(MediaClient::new(&crate::config::MediaConfig::default()).unwrap());
+        let bridge = PulsarBridge::new(
+            StationConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            store.clone(),
+            media,
+        );
+        store.update_station(|st| {
+            st.led_panel.synced = true;
+            st.led_panel.on = true;
+            st.led_panel.effect = "Lava".to_string();
+            st.led_panel.led_speed = 0.75;
+            st.led_panel.available_effects = vec!["Lava".to_string(), "waves".to_string()];
+        });
+
+        // 0 -> 1 while voice_busy=true snapshots original state without activating overlay yet.
+        bridge.sync_background_work_led(1, true).await;
+        let p = store.led_panel_snapshot(None);
+        assert_eq!(p.effect, "Lava");
+        assert!((p.led_speed - 0.75).abs() < 1e-4);
+
+        // Returning to idle activates Waves at 1.50 (matched case-insensitively to "waves").
+        bridge.sync_background_work_led(1, false).await;
+        let p = store.led_panel_snapshot(None);
+        assert!(p.on);
+        assert_eq!(p.effect, "waves");
+        assert!((p.led_speed - 1.50).abs() < 1e-4);
+
+        // 1 -> 2 must NOT overwrite the original snapshot.
+        bridge.sync_background_work_led(2, false).await;
+        assert_eq!(store.led_panel_snapshot(None).effect, "waves");
+
+        // Voice interaction pauses overlay and restores pre-worker panel temporarily.
+        bridge.sync_background_work_led(2, true).await;
+        let p = store.led_panel_snapshot(None);
+        assert_eq!(p.effect, "Lava");
+        assert!((p.led_speed - 0.75).abs() < 1e-4);
+
+        // Idle again re-activates overlay.
+        bridge.sync_background_work_led(1, false).await;
+        assert_eq!(store.led_panel_snapshot(None).effect, "waves");
+
+        // Mute while worker finishes defers restore until unmuted.
+        store.update_station(|st| {
+            st.mic_muted = true;
+            st.led_state = "red_muted".to_string();
+        });
+        bridge.sync_background_work_led(0, false).await;
+        assert_eq!(store.led_panel_snapshot(None).effect, "waves");
+
+        // Unmute restores original panel cleanly.
+        store.update_station(|st| {
+            st.mic_muted = false;
+            st.led_state = "idle".to_string();
+        });
+        bridge.sync_background_work_led(0, false).await;
+        let p = store.led_panel_snapshot(None);
+        assert!(p.on);
+        assert_eq!(p.effect, "Lava");
+        assert!((p.led_speed - 0.75).abs() < 1e-4);
     }
 }

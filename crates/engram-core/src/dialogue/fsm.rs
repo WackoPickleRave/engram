@@ -573,6 +573,7 @@ pub trait StationBridge: Send + Sync + 'static {
     async fn send_stt_end(&self, text: &str);
     async fn send_run_end(&self);
     async fn set_wake_sound(&self, _enabled: bool) {}
+    async fn sync_background_work_led(&self, _active_workers: usize, _voice_busy: bool) {}
     async fn announce(
         &self,
         media_url: &str,
@@ -634,6 +635,16 @@ const INTERACTIVE_TURN_TIMEOUT_PHRASE_RU: &str =
     "Извини, ответ занял слишком много времени. Попробуй ещё раз.";
 
 const VOICE_THREAD_COMPACT_TIMEOUT_SEC: u64 = 90;
+/// Grace window keeping Station 2's mic stream open during early `Thinking` before `first_token_seen`.
+const EARLY_THINKING_STT_GRACE_MS: u64 = 1_500;
+/// Maximum age for merging an interrupted early-`Thinking` prefix with continued speech.
+const INTERRUPTED_THINKING_MERGE_MAX_AGE: Duration = Duration::from_secs(8);
+/// ~320 ms @ 16 kHz mono PCM16 rolling pre-roll retained while listening for resumed speech in early `Thinking`.
+const EARLY_THINKING_PREROLL_MAX_BYTES: usize = 10_240;
+/// Sustained speech frames (`prob >= threshold`) needed to confirm resumed speech during early `Thinking`.
+const EARLY_THINKING_SPEECH_FRAMES_MIN: u8 = 3;
+/// Short post-delegation follow-up window right after delegation ack when Station media is silent.
+const POST_DELEGATION_FOLLOWUP_SEC: f32 = 3.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VoiceThreadSettings {
@@ -801,6 +812,22 @@ struct FsmInner {
     web_live_session_id: Option<u64>,
     web_live_next_id: u64,
     web_playback_done_tx: Option<tokio::sync::oneshot::Sender<bool>>,
+    web_ptt_held: bool,
+    web_ptt_deferred_finalize: bool,
+    station_stt_end_sent: bool,
+    station_stt_deferred_pending: bool,
+    station_stt_grace_gen: u64,
+    thinking_stt_grace_task: Option<JoinHandle<()>>,
+    thinking_continuation_vad_session: Option<Uuid>,
+    thinking_continuation_buf: Vec<u8>,
+    thinking_continuation_speech_frames: u8,
+    pending_thinking_audio: Option<Vec<u8>>,
+    current_turn_user_msg_id: Option<String>,
+    interrupted_thinking_prefix: Option<(String, Instant, Option<String>)>,
+    deferred_db_user_msg: Option<(NewMessage, ThreadCounterBump)>,
+    superseded_user_msg_ids: VecDeque<String>,
+    voice_front_delegated: bool,
+    post_delegation_followup: bool,
     current_llm_directive: Option<LlmDirective>,
     current_user_act: UserDialogueAct,
     current_is_local_command: bool,
@@ -908,6 +935,7 @@ pub struct DialogueFsm {
     wake_lock: Mutex<()>,
     thread_init_lock: Mutex<()>,
     db_thread_lock: Mutex<()>,
+    db_user_flush_lock: Mutex<()>,
     last_retention_prune: Arc<Mutex<Option<Instant>>>,
     self_ref: std::sync::OnceLock<std::sync::Weak<DialogueFsm>>,
 }
@@ -1058,6 +1086,22 @@ impl DialogueFsm {
                 web_live_session_id: None,
                 web_live_next_id: 0,
                 web_playback_done_tx: None,
+                web_ptt_held: false,
+                web_ptt_deferred_finalize: false,
+                station_stt_end_sent: true,
+                station_stt_deferred_pending: false,
+                station_stt_grace_gen: 0,
+                thinking_stt_grace_task: None,
+                thinking_continuation_vad_session: None,
+                thinking_continuation_buf: Vec::new(),
+                thinking_continuation_speech_frames: 0,
+                pending_thinking_audio: None,
+                current_turn_user_msg_id: None,
+                interrupted_thinking_prefix: None,
+                deferred_db_user_msg: None,
+                superseded_user_msg_ids: VecDeque::new(),
+                voice_front_delegated: false,
+                post_delegation_followup: false,
                 current_llm_directive: None,
                 current_user_act: UserDialogueAct::ConversationalOrConfirmation,
                 current_is_local_command: false,
@@ -1084,6 +1128,7 @@ impl DialogueFsm {
             wake_lock: Mutex::new(()),
             thread_init_lock: Mutex::new(()),
             db_thread_lock: Mutex::new(()),
+            db_user_flush_lock: Mutex::new(()),
             last_retention_prune: Arc::new(Mutex::new(None)),
             self_ref: std::sync::OnceLock::new(),
         });
@@ -1556,7 +1601,33 @@ impl DialogueFsm {
                 .as_ref()
                 .is_some_and(|vf| vf.is_enabled())
         })));
+        if let Some(weak) = self.self_ref.get().cloned() {
+            mgr.set_active_count_changed(Some(Arc::new(move |_count| {
+                if let Some(this) = weak.upgrade() {
+                    tokio::spawn(async move {
+                        this.sync_background_work_led().await;
+                    });
+                }
+            })));
+        }
         *self.task_manager.write().unwrap() = Some(mgr);
+    }
+
+    pub async fn sync_background_work_led(&self) {
+        let active_workers = self
+            .task_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|tm| tm.active_worker_count())
+            .unwrap_or(0);
+        let voice_busy = {
+            let mirror = self.state_mirror.read().unwrap();
+            mirror.state != FsmState::Idle && !mirror.web_live_active
+        };
+        self.station
+            .sync_background_work_led(active_workers, voice_busy)
+            .await;
     }
 
     pub fn set_voice_front(&self, client: Arc<VoiceFrontClient>) {
@@ -3700,8 +3771,152 @@ impl DialogueFsm {
         self.audio_publisher.abort_clip(clip_id).await;
     }
 
+    fn cancel_thinking_stt_grace_locked(g: &mut FsmInner) {
+        g.station_stt_grace_gen = g.station_stt_grace_gen.wrapping_add(1);
+        abort_join_handle_if_not_current(g.thinking_stt_grace_task.take());
+        g.thinking_continuation_vad_session = None;
+        g.thinking_continuation_buf.clear();
+        g.thinking_continuation_speech_frames = 0;
+    }
+
+    fn record_superseded_user_msg_locked(g: &mut FsmInner, msg_id: Option<String>) {
+        if let Some(id) = msg_id.filter(|s| !s.trim().is_empty()) {
+            if !g.superseded_user_msg_ids.iter().any(|prev| prev == &id) {
+                if g.superseded_user_msg_ids.len() >= 16 {
+                    g.superseded_user_msg_ids.pop_front();
+                }
+                g.superseded_user_msg_ids.push_back(id);
+            }
+        }
+    }
+
+    fn merge_interrupted_prefix(prefix: &str, continuation: &str) -> String {
+        let p = prefix.trim();
+        let c = continuation.trim();
+        if p.is_empty() {
+            return c.to_string();
+        }
+        if c.is_empty() {
+            return p.to_string();
+        }
+        let p_low = p.to_lowercase();
+        let c_low = c.to_lowercase();
+        if c_low.starts_with(&p_low) {
+            return c.to_string();
+        }
+        if p_low.ends_with(&c_low) {
+            return p.to_string();
+        }
+        format!("{p} {c}")
+    }
+
+    fn format_front_history_rows(
+        rows: Vec<crate::db::MessageWithToolCalls>,
+        superseded_ids: &VecDeque<String>,
+    ) -> Vec<FrontHistoryMessage> {
+        rows.into_iter()
+            .filter(|m| {
+                matches!(m.message.role.as_str(), "user" | "assistant")
+                    && !matches!(
+                        m.message.kind.as_deref(),
+                        Some("system_notice") | Some("task_event")
+                    )
+                    && !superseded_ids.iter().any(|id| id == &m.message.id)
+            })
+            .map(|m| {
+                let mut content = m.message.content;
+                if m.message.role == "assistant" && !content.trim().is_empty() {
+                    if m.tool_calls.is_empty() {
+                        content.push_str(" [no_tool_called]");
+                    } else {
+                        let mut names: Vec<&str> = Vec::new();
+                        for tc in &m.tool_calls {
+                            let n = tc.name.trim();
+                            if !n.is_empty() && !names.contains(&n) {
+                                names.push(n);
+                                if names.len() >= 4 {
+                                    break;
+                                }
+                            }
+                        }
+                        if names.is_empty() {
+                            content.push_str(" [no_tool_called]");
+                        } else {
+                            content.push_str(&format!(" [tool: {}]", names.join(", ")));
+                        }
+                    }
+                }
+                FrontHistoryMessage {
+                    role: m.message.role,
+                    content,
+                }
+            })
+            .collect()
+    }
+
+    fn spawn_thinking_stt_grace_timer_locked(self: &Arc<Self>, g: &mut FsmInner) -> u64 {
+        g.station_stt_grace_gen = g.station_stt_grace_gen.wrapping_add(1);
+        let gen = g.station_stt_grace_gen;
+        abort_join_handle_if_not_current(g.thinking_stt_grace_task.take());
+        let this = Arc::clone(self);
+        g.thinking_stt_grace_task = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(EARLY_THINKING_STT_GRACE_MS)).await;
+            let should_flush = {
+                let g2 = this.inner.lock().await;
+                g2.station_stt_grace_gen == gen
+                    && g2.state == FsmState::Thinking
+                    && g2.station_stt_deferred_pending
+                    && !g2.station_stt_end_sent
+            };
+            if should_flush {
+                this.flush_deferred_station_stt_end().await;
+            }
+        }));
+        gen
+    }
+
+    async fn flush_deferred_db_user_msg(&self) {
+        let _guard = self.db_user_flush_lock.lock().await;
+        let pending = self.inner.lock().await.deferred_db_user_msg.take();
+        let Some((msg, bump)) = pending else {
+            return;
+        };
+        if let Some(db) = self.db() {
+            if let Err(err) = db.insert_message(msg, Some(bump)).await {
+                warn!("Failed to persist deferred user message to SQLite: {err}");
+            }
+        }
+    }
+
+    async fn flush_deferred_station_stt_end(&self) {
+        let should_send = {
+            let mut g = self.inner.lock().await;
+            Self::cancel_thinking_stt_grace_locked(&mut g);
+            if g.station_stt_deferred_pending && !g.station_stt_end_sent && g.web_live_tx.is_none()
+            {
+                g.station_stt_deferred_pending = false;
+                g.station_stt_end_sent = true;
+                true
+            } else {
+                g.station_stt_deferred_pending = false;
+                false
+            }
+        };
+        if should_send {
+            self.station.send_stt_end("").await;
+        }
+        self.flush_deferred_db_user_msg().await;
+    }
+
     async fn send_station_stt_end(&self, text: &str) {
-        if !self.is_web_live_active().await {
+        let is_web_live = {
+            let mut g = self.inner.lock().await;
+            Self::cancel_thinking_stt_grace_locked(&mut g);
+            g.station_stt_deferred_pending = false;
+            g.station_stt_end_sent = true;
+            g.web_live_tx.is_some()
+        };
+        if !is_web_live {
             self.station.send_stt_end(text).await;
         }
     }
@@ -3839,9 +4054,10 @@ impl DialogueFsm {
         abort_watchdog: bool,
         reason: Option<CloseReason>,
     ) {
-        let (need_rt_idle_teardown, is_web_live) = {
+        let (need_rt_idle_teardown, is_web_live, send_pending_stt_end) = {
             let mut g = self.inner.lock().await;
             Self::cancel_followup_locked(&mut g);
+            Self::cancel_thinking_stt_grace_locked(&mut g);
             if abort_watchdog {
                 Self::cancel_realtime_watchdog_locked(&mut g);
             }
@@ -3891,6 +4107,19 @@ impl DialogueFsm {
             g.followup_started_at = None;
             g.completed_realtime_turn = None;
             g.current_is_local_command = false;
+            g.web_ptt_held = false;
+            g.web_ptt_deferred_finalize = false;
+            let send_stt = g.station_stt_deferred_pending
+                && !g.station_stt_end_sent
+                && g.web_live_tx.is_none();
+            g.station_stt_deferred_pending = false;
+            g.station_stt_end_sent = true;
+            g.pending_thinking_audio = None;
+            g.interrupted_thinking_prefix = None;
+            g.current_turn_user_msg_id = None;
+            g.deferred_db_user_msg = None;
+            g.voice_front_delegated = false;
+            g.post_delegation_followup = false;
             g.session_state.turn_count = 0;
             g.session_state.consecutive_rejected = 0;
             g.session_state.last_assistant_act = None;
@@ -3908,15 +4137,19 @@ impl DialogueFsm {
             {
                 g.realtime_idle_anchor = Instant::now();
             }
-            (false, g.web_live_tx.is_some())
+            (false, g.web_live_tx.is_some(), send_stt)
         };
         let _ = need_rt_idle_teardown;
         self.state_store.clear_active_turn();
+        if send_pending_stt_end {
+            self.station.send_stt_end("").await;
+        }
         if !is_web_live {
             self.set_ducking(false).await;
             self.station.send_run_end().await;
             self.station.set_wake_sound(true).await;
         }
+        self.sync_background_work_led().await;
         if self.state() == FsmState::Idle {
             if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
                 this.schedule_idle_coordinator().await;
@@ -3962,6 +4195,10 @@ impl DialogueFsm {
                 g.realtime_delegation_completed_at = None;
                 g.realtime_filler_turn = false;
                 g.voice_thread_compact_turn_pending = false;
+                g.station_stt_end_sent = g.web_live_tx.is_some();
+                g.station_stt_deferred_pending = false;
+                g.voice_front_delegated = false;
+                g.post_delegation_followup = false;
                 let has_rt = Self::has_active_realtime_locked(&g);
                 if has_rt {
                     Self::clear_realtime_pending_audio_locked(&g);
@@ -3996,16 +4233,69 @@ impl DialogueFsm {
             return if still_valid { Some(0) } else { None };
         }
 
-        let (need_abort, recycle_stale_idle, prev_audio_task, new_session_id, is_awaiting_approval) = {
+        let (
+            need_abort,
+            recycle_stale_idle,
+            prev_audio_task,
+            new_session_id,
+            is_awaiting_approval,
+            preserved_prior_audio,
+        ) = {
             let mut g = self.inner.lock().await;
             Self::cancel_followup_locked(&mut g);
+            Self::cancel_thinking_stt_grace_locked(&mut g);
             Self::cancel_realtime_idle_locked(&mut g);
             Self::cancel_voice_thread_maintenance_locked(&mut g);
             g.voice_thread_compact_turn_pending = false;
+            g.station_stt_deferred_pending = false;
+            g.station_stt_end_sent = g.web_live_tx.is_some();
             self.bump_turn_seq_locked(&mut g);
             let sid = Uuid::new_v4();
             g.session_id = sid;
             let prev_audio = g.process_audio_task.take();
+            let early_thinking_merge = g.state == FsmState::Thinking
+                && !g.first_audio_seen
+                && !g.voice_front_delegated
+                && !g.realtime_turn_active;
+            let mut preserved_audio: Option<Vec<u8>> = None;
+            if early_thinking_merge {
+                let prefix_opt = g
+                    .current_turn_user_text
+                    .take()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let prev_user_msg_id = g.current_turn_user_msg_id.take();
+                let had_deferred_db = g.deferred_db_user_msg.take().is_some();
+                if let Some(prefix) = prefix_opt {
+                    if !had_deferred_db {
+                        // shortcut: db.rs is outside file ownership, so post-grace (>1.5s) wake-word merges filter the superseded row from VoiceFront history instead of running SQL UPDATE
+                        Self::record_superseded_user_msg_locked(&mut g, prev_user_msg_id.clone());
+                    }
+                    let (merged_prefix, merged_msg_id) = match g.interrupted_thinking_prefix.take()
+                    {
+                        Some((old_p, ts, old_id))
+                            if ts.elapsed() <= INTERRUPTED_THINKING_MERGE_MAX_AGE =>
+                        {
+                            (
+                                Self::merge_interrupted_prefix(&old_p, &prefix),
+                                old_id.or(prev_user_msg_id),
+                            )
+                        }
+                        _ => (prefix, prev_user_msg_id),
+                    };
+                    g.interrupted_thinking_prefix =
+                        Some((merged_prefix, Instant::now(), merged_msg_id));
+                    g.pending_thinking_audio = None;
+                } else {
+                    preserved_audio = g.pending_thinking_audio.take();
+                }
+                info!("Early Thinking wake/interrupt: preserving prefix/audio for speech continuation");
+            } else {
+                g.interrupted_thinking_prefix = None;
+                g.pending_thinking_audio = None;
+                g.current_turn_user_msg_id = None;
+                g.deferred_db_user_msg = None;
+            }
             let abort = matches!(g.state, FsmState::Thinking | FsmState::Speaking);
             let mut recycle_stale = false;
             if abort {
@@ -4020,7 +4310,14 @@ impl DialogueFsm {
                 g.realtime_suppress_until_turn_done = false;
                 g.realtime_stale_response_in_flight = false;
             }
-            (abort, recycle_stale, prev_audio, sid, g.state == FsmState::AwaitingApproval)
+            (
+                abort,
+                recycle_stale,
+                prev_audio,
+                sid,
+                g.state == FsmState::AwaitingApproval,
+                preserved_audio,
+            )
         };
 
         abort_and_await_if_not_current(prev_audio_task).await;
@@ -4146,8 +4443,20 @@ impl DialogueFsm {
                 g.session_state.last_close_reason = Some(CloseReason::BargeInReset);
             }
             g.session_state.session_id = new_session_id.to_string();
-            g.audio_buffer.clear();
+            if let Some(mut prior) = preserved_prior_audio {
+                if prior.len() > 1_536_000 {
+                    prior.truncate(1_536_000);
+                }
+                g.audio_buffer = prior;
+            } else {
+                g.audio_buffer.clear();
+            }
             g.utterance_finalized = false;
+            g.web_ptt_deferred_finalize = false;
+            g.station_stt_end_sent = g.web_live_tx.is_some();
+            g.station_stt_deferred_pending = false;
+            g.voice_front_delegated = false;
+            g.post_delegation_followup = false;
             g.utterance_started_at = Some(Instant::now());
             g.response_started_at = None;
             g.pending_stt_ms = None;
@@ -4193,6 +4502,7 @@ impl DialogueFsm {
         }
 
         if !self.is_web_live_active().await {
+            self.sync_background_work_led().await;
             self.set_ducking(true).await;
             if is_wake_word {
                 // Pulsar has already played spotter_start.mp3 on the wake-word; suppress
@@ -4218,6 +4528,8 @@ impl DialogueFsm {
             }
             g.web_live_tx = Some(tx.clone());
             g.web_live_session_id = Some(sid);
+            g.web_ptt_held = false;
+            g.web_ptt_deferred_finalize = false;
             self.state_mirror.write().unwrap().web_live_active = true;
             if let Some(sess) = &g.realtime_session {
                 sess.set_bypass_agc(true);
@@ -4258,6 +4570,8 @@ impl DialogueFsm {
             } else {
                 g.web_live_tx = None;
                 g.web_live_session_id = None;
+                g.web_ptt_held = false;
+                g.web_ptt_deferred_finalize = false;
                 {
                     let mut m = self.state_mirror.write().unwrap();
                     m.web_live_active = false;
@@ -4351,6 +4665,7 @@ impl DialogueFsm {
                     if interrupt_opencode {
                         self.state_store.clear_active_turn();
                     }
+                    self.sync_background_work_led().await;
                     if need_rt_idle && self.state() == FsmState::Idle {
                         self.schedule_idle_coordinator().await;
                     }
@@ -4366,22 +4681,69 @@ impl DialogueFsm {
         session_id: u64,
         pcm16_frame: &[u8],
     ) {
-        let (owned, is_idle) = {
+        let (owned, is_idle, ptt_held) = {
             let g = self.inner.lock().await;
-            (g.web_live_session_id == Some(session_id), g.state == FsmState::Idle)
+            (
+                g.web_live_session_id == Some(session_id),
+                g.state == FsmState::Idle,
+                g.web_ptt_held,
+            )
         };
         if !owned {
             return;
         }
         // If FSM returned to Idle while the user still has the live mic toggle ON,
-        // automatically resume Listening on the first non-silent audio frame above room hum.
+        // automatically resume Listening on the first non-silent audio frame above room hum
+        // (or immediately while PTT is actively held).
         if is_idle {
-            if pcm16_frame_peak(pcm16_frame) < 300 {
+            if !ptt_held && pcm16_frame_peak(pcm16_frame) < 300 {
                 return;
             }
             let _ = self.handle_wake_or_start(false).await;
         }
         self.handle_audio_frame_inner(pcm16_frame).await;
+    }
+
+    /// Track browser Push-to-Talk hold state (`{"type":"ptt_hold","active":bool}`).
+    /// While held, Silero VAD `silence_end` auto-finalization is suppressed (keeping `max_utterance_sec`).
+    /// Releasing PTT after a deferred `silence_end` finalizes the buffered utterance immediately.
+    pub async fn set_web_ptt_held(self: &Arc<Self>, session_id: u64, active: bool) {
+        let finalize_now = {
+            let mut g = self.inner.lock().await;
+            if g.web_live_session_id != Some(session_id) {
+                return;
+            }
+            let was_held = std::mem::replace(&mut g.web_ptt_held, active);
+            if active {
+                g.web_ptt_deferred_finalize = false;
+                None
+            } else {
+                let deferred = std::mem::take(&mut g.web_ptt_deferred_finalize);
+                if was_held
+                    && deferred
+                    && !g.utterance_finalized
+                    && !g.realtime_turn_active
+                    && matches!(g.state, FsmState::Listening | FsmState::FollowUp)
+                {
+                    let raw = std::mem::take(&mut g.audio_buffer);
+                    if raw.len() >= 3200 {
+                        g.utterance_finalized = true;
+                        g.came_from_followup = g.state == FsmState::FollowUp;
+                        Self::cancel_followup_locked(&mut g);
+                        g.response_started_at = Some(Instant::now());
+                        self.transition_locked(&mut g, FsmState::Thinking, None);
+                        Some((raw, g.turn_seq))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some((raw, seq)) = finalize_now {
+            self.spawn_process_recorded_audio(raw, seq).await;
+        }
     }
 
     /// Notify FSM that the browser has finished playing the streamed assistant audio.
@@ -4419,16 +4781,231 @@ impl DialogueFsm {
         self.handle_audio_frame_inner(pcm16_frame).await;
     }
 
+    async fn continue_speech_from_early_thinking(
+        self: &Arc<Self>,
+        expected_grace_gen: u64,
+        cont_sid: Uuid,
+    ) {
+        let (
+            clip_id,
+            audio_task,
+            vf_task,
+            guard_task,
+            tts_task,
+            ann_task,
+            interrupt_target,
+        ) = {
+            let mut g = self.inner.lock().await;
+            if g.station_stt_grace_gen != expected_grace_gen
+                || g.state != FsmState::Thinking
+                || g.first_audio_seen
+                || g.voice_front_delegated
+                || g.station_stt_end_sent
+                || !g.station_stt_deferred_pending
+            {
+                return;
+            }
+            let cont_buf = std::mem::take(&mut g.thinking_continuation_buf);
+            Self::cancel_thinking_stt_grace_locked(&mut g);
+            g.station_stt_deferred_pending = false;
+            g.station_stt_end_sent = false;
+
+            let prefix_opt = g
+                .current_turn_user_text
+                .take()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let prev_user_msg_id = g.current_turn_user_msg_id.take();
+            let had_deferred_db = g.deferred_db_user_msg.take().is_some();
+            let prior_audio = g.pending_thinking_audio.take();
+
+            if let Some(prefix) = prefix_opt {
+                if !had_deferred_db {
+                    Self::record_superseded_user_msg_locked(&mut g, prev_user_msg_id.clone());
+                }
+                let (merged_prefix, merged_msg_id) = match g.interrupted_thinking_prefix.take() {
+                    Some((old_p, ts, old_id))
+                        if ts.elapsed() <= INTERRUPTED_THINKING_MERGE_MAX_AGE =>
+                    {
+                        (
+                            Self::merge_interrupted_prefix(&old_p, &prefix),
+                            old_id.or(prev_user_msg_id),
+                        )
+                    }
+                    _ => (prefix, prev_user_msg_id),
+                };
+                g.interrupted_thinking_prefix =
+                    Some((merged_prefix, Instant::now(), merged_msg_id));
+                g.audio_buffer = cont_buf;
+            } else if let Some(mut prior) = prior_audio {
+                let remaining = 1_536_000usize.saturating_sub(prior.len());
+                if remaining > 0 {
+                    let take = cont_buf.len().min(remaining);
+                    prior.extend_from_slice(&cont_buf[..take]);
+                }
+                g.audio_buffer = prior;
+            } else {
+                g.audio_buffer = cont_buf;
+            }
+
+            self.bump_turn_seq_locked(&mut g);
+            let clip_id = g.active_clip_id.take();
+            let audio_task = g.process_audio_task.take();
+            let vf_task = g.voice_front_task.take();
+            let guard_task = g.turn_guard_task.take();
+            let tts_task = g.tts_worker_task.take();
+            let ann_task = g.announce_task.take();
+            let thread_id = g.voice_thread_id.clone();
+            let turn_id = g.active_turn_id.take();
+            let was_opencode_turn = g.active_opencode_turn_epoch.take().is_some();
+            if was_opencode_turn {
+                g.retire_aborted_opencode_turn_ids(turn_id.as_deref());
+            } else {
+                g.active_opencode_seen_ids.clear();
+            }
+            for handle in [&guard_task, &vf_task, &audio_task, &tts_task, &ann_task]
+                .into_iter()
+                .flatten()
+            {
+                if !is_current_task(handle) {
+                    handle.abort();
+                }
+            }
+            if let Some(tx) = g.phrase_tx.take() {
+                let _ = tx.send(None);
+            }
+            g.session_id = cont_sid;
+            g.session_state.session_id = cont_sid.to_string();
+            g.utterance_finalized = false;
+            g.utterance_started_at = Some(Instant::now());
+            g.response_started_at = None;
+            g.pending_stt_ms = None;
+            g.first_token_seen = false;
+            g.first_audio_seen = false;
+            g.voice_front_delegated = false;
+            g.post_delegation_followup = false;
+            g.assistant_full_text.clear();
+            self.transition_locked(&mut g, FsmState::Listening, None);
+            let interrupt_target = if was_opencode_turn {
+                thread_id.zip(turn_id)
+            } else {
+                None
+            };
+            (
+                clip_id,
+                audio_task,
+                vf_task,
+                guard_task,
+                tts_task,
+                ann_task,
+                interrupt_target,
+            )
+        };
+
+        info!("Resumed speech detected during early Thinking grace window; continuing hands-free without closing Station mic");
+        if let Some(cid) = clip_id {
+            self.publish_stream_abort(&cid).await;
+        }
+        self.state_store.clear_active_turn();
+        self.state_store
+            .update_station(|st| st.led_state = "listening".to_string());
+        abort_and_await_if_not_current(guard_task).await;
+        abort_and_await_if_not_current(vf_task).await;
+        abort_and_await_if_not_current(audio_task).await;
+        abort_and_await_if_not_current(tts_task).await;
+        abort_and_await_if_not_current(ann_task).await;
+        if let Some((tid, _turn_id)) = interrupt_target {
+            if self.opencode.is_connected() {
+                if let Err(err) = self.opencode.interrupt_session(&tid).await {
+                    warn!("Failed to interrupt OpenCode turn during early-Thinking speech continuation: {err}");
+                }
+            }
+        }
+    }
+
     async fn handle_audio_frame_inner(self: &Arc<Self>, pcm16_frame: &[u8]) {
-        let (rt_input_gain, rt_agc_max_gain, rt_noise_gate_peak, local_vad_threshold) = {
+        let (
+            rt_input_gain,
+            rt_agc_max_gain,
+            rt_noise_gate_peak,
+            local_vad_threshold,
+            max_utterance_sec,
+            voice_cfg_snapshot,
+        ) = {
             let vc = self.voice_config.lock().await;
             (
                 vc.realtime_input_gain,
                 vc.realtime_agc_max_gain,
                 vc.realtime_noise_gate_peak,
                 vc.vad_threshold,
+                vc.vad_max_utterance_sec,
+                vc.clone(),
             )
         };
+
+        // Hands-free early-Thinking continuation: while Station mic is kept open during the
+        // 1.5s deferred grace window (before first audio or delegation), monitor incoming
+        // frames for resumed speech so cut-off utterances merge seamlessly without repeating wake word.
+        let early_thinking_probe = {
+            let mut g = self.inner.lock().await;
+            if g.state == FsmState::Thinking
+                && !g.first_audio_seen
+                && !g.voice_front_delegated
+                && !g.station_stt_end_sent
+                && g.station_stt_deferred_pending
+                && !g.realtime_turn_active
+                && g.web_live_tx.is_none()
+            {
+                g.thinking_continuation_buf.extend_from_slice(pcm16_frame);
+                if g.thinking_continuation_speech_frames == 0
+                    && g.thinking_continuation_buf.len() > EARLY_THINKING_PREROLL_MAX_BYTES
+                {
+                    let excess = g.thinking_continuation_buf.len() - EARLY_THINKING_PREROLL_MAX_BYTES;
+                    g.thinking_continuation_buf.drain(0..excess);
+                } else if g.thinking_continuation_buf.len() > 1_536_000 {
+                    let excess = g.thinking_continuation_buf.len() - 1_536_000;
+                    g.thinking_continuation_buf.drain(0..excess);
+                }
+                let cont_sid = *g
+                    .thinking_continuation_vad_session
+                    .get_or_insert_with(Uuid::new_v4);
+                Some((g.station_stt_grace_gen, cont_sid))
+            } else {
+                None
+            }
+        };
+        if let Some((grace_gen, cont_sid)) = early_thinking_probe {
+            let Ok(decision) = self.ml.vad_frame(&cont_sid.to_string(), pcm16_frame).await else {
+                return;
+            };
+            let speech_resumed = {
+                let mut g = self.inner.lock().await;
+                if g.station_stt_grace_gen != grace_gen
+                    || g.state != FsmState::Thinking
+                    || g.first_audio_seen
+                    || g.voice_front_delegated
+                    || g.station_stt_end_sent
+                    || !g.station_stt_deferred_pending
+                {
+                    false
+                } else if decision.state == VadState::Speaking
+                    || decision.speech_prob >= local_vad_threshold
+                {
+                    g.thinking_continuation_speech_frames =
+                        g.thinking_continuation_speech_frames.saturating_add(1);
+                    g.thinking_continuation_speech_frames >= EARLY_THINKING_SPEECH_FRAMES_MIN
+                } else {
+                    g.thinking_continuation_speech_frames = 0;
+                    false
+                }
+            };
+            if speech_resumed {
+                self.continue_speech_from_early_thinking(grace_gen, cont_sid)
+                    .await;
+            }
+            return;
+        }
+
         let (
             snap_seq,
             snap_session,
@@ -4586,8 +5163,16 @@ impl DialogueFsm {
         enum FrameAction {
             ReturnIdle,
             ResetApprovalVad(Uuid),
-            Transcribe(Vec<u8>),
+            ResetHeldPttVad(Uuid),
+            Transcribe {
+                raw: Vec<u8>,
+                defer_stt_end: bool,
+                cont_vad_sid: Option<Uuid>,
+            },
         }
+        let max_utt_exceeded = started_at
+            .is_some_and(|t| t.elapsed().as_secs_f64() > max_utterance_sec)
+            || decision.state == VadState::MaxDurationReached;
         let action = {
             let mut g = self.inner.lock().await;
             if g.turn_seq != snap_seq || g.session_id != snap_session || g.utterance_finalized {
@@ -4604,30 +5189,64 @@ impl DialogueFsm {
             if decision.state == VadState::Speaking && g.state == FsmState::FollowUp {
                 Self::cancel_followup_locked(&mut g);
             }
-            if !decision.should_finalize {
-                return;
-            }
-            g.utterance_finalized = true;
-
-            if decision.state == VadState::NoSpeechTimeout {
-                g.audio_buffer.clear();
-                if g.state == FsmState::AwaitingApproval {
-                    g.utterance_finalized = false;
+            if g.web_ptt_held && !max_utt_exceeded {
+                if !decision.should_finalize {
+                    return;
+                }
+                if decision.state == VadState::NoSpeechTimeout {
                     let sid = Uuid::new_v4();
                     g.session_id = sid;
-                    FrameAction::ResetApprovalVad(sid)
+                    g.session_state.session_id = sid.to_string();
+                    FrameAction::ResetHeldPttVad(sid)
                 } else {
-                    FrameAction::ReturnIdle
+                    // Suppress Silero VAD silence_end while Web PTT is held; finalize on release.
+                    g.web_ptt_deferred_finalize = true;
+                    return;
                 }
+            } else if !decision.should_finalize && !max_utt_exceeded {
+                return;
             } else {
-                let raw = std::mem::take(&mut g.audio_buffer);
-                if g.state != FsmState::AwaitingApproval {
-                    g.came_from_followup = g.state == FsmState::FollowUp;
-                    Self::cancel_followup_locked(&mut g);
-                    g.response_started_at = Some(Instant::now());
-                    self.transition_locked(&mut g, FsmState::Thinking, None);
+                g.utterance_finalized = true;
+                g.web_ptt_deferred_finalize = false;
+
+                if decision.state == VadState::NoSpeechTimeout && !max_utt_exceeded {
+                    g.audio_buffer.clear();
+                    if g.state == FsmState::AwaitingApproval {
+                        g.utterance_finalized = false;
+                        let sid = Uuid::new_v4();
+                        g.session_id = sid;
+                        FrameAction::ResetApprovalVad(sid)
+                    } else {
+                        FrameAction::ReturnIdle
+                    }
+                } else {
+                    let raw = std::mem::take(&mut g.audio_buffer);
+                    let mut defer_stt_end = false;
+                    let mut cont_vad_sid = None;
+                    if g.state != FsmState::AwaitingApproval {
+                        g.came_from_followup = g.state == FsmState::FollowUp;
+                        Self::cancel_followup_locked(&mut g);
+                        g.response_started_at = Some(Instant::now());
+                        self.transition_locked(&mut g, FsmState::Thinking, None);
+                        if g.web_live_tx.is_none() {
+                            defer_stt_end = true;
+                            g.station_stt_deferred_pending = true;
+                            g.station_stt_end_sent = false;
+                            g.pending_thinking_audio = Some(raw.clone());
+                            let csid = Uuid::new_v4();
+                            g.thinking_continuation_vad_session = Some(csid);
+                            g.thinking_continuation_buf.clear();
+                            g.thinking_continuation_speech_frames = 0;
+                            self.spawn_thinking_stt_grace_timer_locked(&mut g);
+                            cont_vad_sid = Some(csid);
+                        }
+                    }
+                    FrameAction::Transcribe {
+                        raw,
+                        defer_stt_end,
+                        cont_vad_sid,
+                    }
                 }
-                FrameAction::Transcribe(raw)
             }
         };
 
@@ -4640,8 +5259,33 @@ impl DialogueFsm {
             FrameAction::ResetApprovalVad(sid) => {
                 let _ = self.ml.vad_reset(&sid.to_string()).await;
             }
-            FrameAction::Transcribe(raw_audio) => {
-                self.send_station_stt_end("").await;
+            FrameAction::ResetHeldPttVad(sid) => {
+                let _ = self
+                    .ml
+                    .vad_reset_with_options(
+                        &sid.to_string(),
+                        Self::listening_vad_options(&voice_cfg_snapshot),
+                    )
+                    .await;
+            }
+            FrameAction::Transcribe {
+                raw: raw_audio,
+                defer_stt_end,
+                cont_vad_sid,
+            } => {
+                if defer_stt_end {
+                    if let Some(csid) = cont_vad_sid {
+                        let _ = self
+                            .ml
+                            .vad_reset_with_options(
+                                &csid.to_string(),
+                                Self::listening_vad_options(&voice_cfg_snapshot),
+                            )
+                            .await;
+                    }
+                } else {
+                    self.send_station_stt_end("").await;
+                }
                 self.spawn_process_recorded_audio(raw_audio, snap_seq).await;
             }
         }
@@ -4667,6 +5311,10 @@ impl DialogueFsm {
                 FsmState::Listening | FsmState::FollowUp | FsmState::AwaitingApproval
             ) || (abort && g.state == FsmState::Thinking);
             if !valid_state {
+                if !abort && g.state == FsmState::Thinking && g.station_stt_deferred_pending {
+                    drop(g);
+                    self.flush_deferred_station_stt_end().await;
+                }
                 return;
             }
             if abort {
@@ -5243,7 +5891,32 @@ impl DialogueFsm {
     }
 
     pub async fn handle_transcribed_text(self: &Arc<Self>, text: &str) {
-        let cleaned = text.trim();
+        let raw_cleaned = text.trim();
+        let fresh_prefix = {
+            let mut g = self.inner.lock().await;
+            g.pending_thinking_audio = None;
+            g.interrupted_thinking_prefix
+                .take()
+                .and_then(|(p, ts, msg_id)| {
+                    (ts.elapsed() <= INTERRUPTED_THINKING_MERGE_MAX_AGE && !p.trim().is_empty())
+                        .then_some((p, msg_id))
+                })
+        };
+
+        let (merged_text, reuse_user_msg_id) = match fresh_prefix {
+            Some((prefix, prev_id)) => {
+                let merged = Self::merge_interrupted_prefix(&prefix, raw_cleaned);
+                info!(
+                    prefix_chars = prefix.chars().count(),
+                    continuation_chars = raw_cleaned.chars().count(),
+                    merged_chars = merged.chars().count(),
+                    "Merged interrupted early-Thinking utterance with continued speech"
+                );
+                (merged, prev_id)
+            }
+            None => (raw_cleaned.to_string(), None),
+        };
+        let cleaned = merged_text.as_str();
         if cleaned.is_empty() {
             if self.handle_tier2_noise_rejection().await {
                 return;
@@ -5324,18 +5997,33 @@ impl DialogueFsm {
             return;
         }
 
-        let user_msg_id = crate::state::new_message_id();
         let user_now_ms = chrono::Utc::now().timestamp_millis();
-        self.state_store.add_transcript_with_meta(
-            Some(user_msg_id.clone()),
-            Some(user_now_ms),
-            "user",
-            cleaned,
-            None,
-        );
+        let user_msg_id = if let Some(prev_id) = reuse_user_msg_id {
+            if !self.state_store.update_transcript_text(&prev_id, cleaned) {
+                self.state_store.add_transcript_with_meta(
+                    Some(prev_id.clone()),
+                    Some(user_now_ms),
+                    "user",
+                    cleaned,
+                    None,
+                );
+            }
+            prev_id
+        } else {
+            let id = crate::state::new_message_id();
+            self.state_store.add_transcript_with_meta(
+                Some(id.clone()),
+                Some(user_now_ms),
+                "user",
+                cleaned,
+                None,
+            );
+            id
+        };
 
         // Tier 3: Fast-Path Closing Intent Engine before OpenCode
         if classification.is_closing {
+            self.flush_deferred_station_stt_end().await;
             let close_reason = if classification.act == UserDialogueAct::ClosingExplicit {
                 CloseReason::ExplicitClosing
             } else {
@@ -5374,6 +6062,7 @@ impl DialogueFsm {
 
         // 2. Local media command interception BEFORE calling OpenCode
         if let Some(local_cmd) = match_local_command(cleaned) {
+            self.flush_deferred_station_stt_end().await;
             info!(
                 "Intercepted local media command: {} ({:?})",
                 local_cmd.action, local_cmd.value
@@ -5509,6 +6198,8 @@ impl DialogueFsm {
         {
             let mut g = self.inner.lock().await;
             g.current_turn_channel = "voice_local";
+            g.current_turn_user_text = Some(cleaned.to_string());
+            g.current_turn_user_msg_id = Some(user_msg_id.clone());
             g.pending_user_msg = Some((user_msg_id, user_now_ms));
             g.session_state.turn_count += 1;
             g.session_state.consecutive_rejected = 0;
@@ -5615,8 +6306,15 @@ impl DialogueFsm {
                 ResponseAudioTarget::None
             };
             g.current_turn_channel = channel;
+            g.current_turn_user_msg_id = Some(user_msg_id.clone());
             g.pending_user_msg = Some((user_msg_id, user_now_ms));
             g.pending_delegation_user = None;
+            Self::cancel_thinking_stt_grace_locked(&mut g);
+            g.station_stt_deferred_pending = false;
+            g.station_stt_end_sent = true;
+            g.interrupted_thinking_prefix = None;
+            g.pending_thinking_audio = None;
+            g.deferred_db_user_msg = None;
             g.turn_audio_target = target;
             g.last_user_audio_target = target;
             g.session_state.turn_count += 1;
@@ -5768,6 +6466,8 @@ impl DialogueFsm {
             g.current_turn_tools.clear();
             g.current_item_has_deltas = false;
             g.voice_front_new_round = false;
+            g.voice_front_delegated = false;
+            g.post_delegation_followup = false;
             let phrase_rx = if speak {
                 let (tx, rx) = mpsc::unbounded_channel();
                 g.phrase_tx = Some(tx);
@@ -5806,16 +6506,25 @@ impl DialogueFsm {
         };
 
         // Persist user message before send_prompt so SQLite `seq` strictly precedes the assistant reply.
-        let pending_user_msg = self.inner.lock().await.pending_user_msg.take();
+        // During early-Thinking grace window, stage it in `deferred_db_user_msg` so a hands-free
+        // speech merge never leaves an orphan fragment row in SQLite.
+        let (pending_user_msg, channel, defer_db_user) = {
+            let mut g = self.inner.lock().await;
+            (
+                g.pending_user_msg.take(),
+                g.current_turn_channel,
+                g.station_stt_deferred_pending,
+            )
+        };
         if let Some(db) = self.db() {
             if let Some(db_thread) = self.ensure_active_db_thread().await {
-                let channel = self.inner.lock().await.current_turn_channel;
                 let (user_msg_id, now_ms) = pending_user_msg.unwrap_or_else(|| {
                     (
                         crate::state::new_message_id(),
                         chrono::Utc::now().timestamp_millis(),
                     )
                 });
+                self.inner.lock().await.current_turn_user_msg_id = Some(user_msg_id.clone());
                 let user_chars = user_text.chars().count() as u64;
                 let msg = NewMessage {
                     id: user_msg_id,
@@ -5840,7 +6549,17 @@ impl DialogueFsm {
                     last_user_turn_at_ms: Some(now_ms),
                     fallback_title: make_thread_title_preview(user_text),
                 };
-                if let Err(err) = db.insert_message(msg, Some(bump)).await {
+                if defer_db_user {
+                    let mut g = self.inner.lock().await;
+                    if g.turn_seq == epoch && g.station_stt_deferred_pending {
+                        g.deferred_db_user_msg = Some((msg, bump));
+                    } else {
+                        drop(g);
+                        if let Err(err) = db.insert_message(msg, Some(bump)).await {
+                            warn!("Failed to persist OpenCode user message to SQLite: {err}");
+                        }
+                    }
+                } else if let Err(err) = db.insert_message(msg, Some(bump)).await {
                     warn!("Failed to persist OpenCode user message to SQLite: {err}");
                 }
             }
@@ -5917,7 +6636,17 @@ impl DialogueFsm {
             let vc = self.voice_config.lock().await;
             (vc.tts_normalization.normalizes_tts(), vc.tts_chunker)
         };
-        let (epoch, phrase_rx, audio_target, turn_channel, pending_user_msg, turn_id, prev_vf_task) = {
+        let (
+            epoch,
+            phrase_rx,
+            audio_target,
+            turn_channel,
+            pending_user_msg,
+            turn_id,
+            prev_vf_task,
+            defer_db_user,
+            superseded_ids,
+        ) = {
             let mut g = self.inner.lock().await;
             Self::cancel_voice_thread_maintenance_locked(&mut g);
             let epoch = self.bump_turn_seq_locked(&mut g);
@@ -5944,6 +6673,8 @@ impl DialogueFsm {
             g.current_turn_tools.clear();
             g.current_item_has_deltas = false;
             g.voice_front_new_round = false;
+            g.voice_front_delegated = false;
+            g.post_delegation_followup = false;
             let phrase_rx = if speak {
                 let (tx, rx) = mpsc::unbounded_channel();
                 g.phrase_tx = Some(tx);
@@ -5968,6 +6699,8 @@ impl DialogueFsm {
                 g.pending_user_msg.take(),
                 turn_id,
                 prev_vf_task,
+                g.station_stt_deferred_pending,
+                g.superseded_user_msg_ids.clone(),
             )
         };
         abort_join_handle_if_not_current(prev_vf_task);
@@ -5986,20 +6719,7 @@ impl DialogueFsm {
         if let Some(db) = self.db() {
             if let Some(db_thread) = self.ensure_active_db_thread().await {
                 if let Ok(rows) = db.get_recent_messages_for_thread(&db_thread.id, 24).await {
-                    recent_history = rows
-                        .into_iter()
-                        .filter(|m| {
-                            matches!(m.message.role.as_str(), "user" | "assistant")
-                                && !matches!(
-                                    m.message.kind.as_deref(),
-                                    Some("system_notice") | Some("task_event")
-                                )
-                        })
-                        .map(|m| FrontHistoryMessage {
-                            role: m.message.role,
-                            content: m.message.content,
-                        })
-                        .collect();
+                    recent_history = Self::format_front_history_rows(rows, &superseded_ids);
                 }
 
                 let (user_msg_id, now_ms) = pending_user_msg.unwrap_or_else(|| {
@@ -6008,6 +6728,7 @@ impl DialogueFsm {
                         chrono::Utc::now().timestamp_millis(),
                     )
                 });
+                self.inner.lock().await.current_turn_user_msg_id = Some(user_msg_id.clone());
                 let user_chars = user_text.chars().count() as u64;
                 let msg = NewMessage {
                     id: user_msg_id,
@@ -6032,7 +6753,17 @@ impl DialogueFsm {
                     last_user_turn_at_ms: Some(now_ms),
                     fallback_title: make_thread_title_preview(user_text),
                 };
-                if let Err(err) = db.insert_message(msg, Some(bump)).await {
+                if defer_db_user {
+                    let mut g = self.inner.lock().await;
+                    if g.turn_seq == epoch && g.station_stt_deferred_pending {
+                        g.deferred_db_user_msg = Some((msg, bump));
+                    } else {
+                        drop(g);
+                        if let Err(err) = db.insert_message(msg, Some(bump)).await {
+                            warn!("Failed to persist VoiceFront user message to SQLite: {err}");
+                        }
+                    }
+                } else if let Err(err) = db.insert_message(msg, Some(bump)).await {
                     warn!("Failed to persist VoiceFront user message to SQLite: {err}");
                 }
             }
@@ -6117,7 +6848,7 @@ impl DialogueFsm {
         if delta.is_empty() {
             return;
         }
-        let clean_delta = {
+        let (clean_delta, flush_stt_end) = {
             let mut g = self.inner.lock().await;
             if g.turn_seq != epoch || g.turn_completed {
                 return;
@@ -6125,8 +6856,10 @@ impl DialogueFsm {
             if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
                 return;
             }
+            let mut flush_stt = false;
             if !g.first_token_seen {
                 g.first_token_seen = true;
+                flush_stt = g.station_stt_deferred_pending;
                 if let Some(started) = g.llm_started_at {
                     let llm_ms = started.elapsed().as_secs_f64() * 1000.0;
                     g.current_turn_llm_ms = Some(llm_ms);
@@ -6148,6 +6881,10 @@ impl DialogueFsm {
             }
             let clean = g.choice_filter.push(&clean);
             if clean.is_empty() {
+                drop(g);
+                if flush_stt {
+                    self.flush_deferred_station_stt_end().await;
+                }
                 return;
             }
             let mut piece = String::new();
@@ -6168,9 +6905,12 @@ impl DialogueFsm {
                     let _ = tx.send(Some(p));
                 }
             }
-            piece
+            (piece, flush_stt)
         };
 
+        if flush_stt_end {
+            self.flush_deferred_station_stt_end().await;
+        }
         self.state_store.update_active_turn(|t| {
             t.phase = "responding".to_string();
             t.partial_reply.push_str(&clean_delta);
@@ -6179,16 +6919,33 @@ impl DialogueFsm {
 
     async fn on_voice_front_tool_event(&self, epoch: u64, ev: ToolCallEvent) {
         let is_finished = ev.finished_at_ms.is_some() || ev.status != "running";
-        let flushed_tail = {
+        let (flushed_tail, flush_stt_end) = {
             let mut g = self.inner.lock().await;
             if g.turn_seq != epoch || g.turn_completed {
                 return;
             }
+            let mut flush_stt = false;
+            if (ev.name == "delegate_to_brain" || ev.name == "control_active_work")
+                && ev.status != "failed"
+            {
+                g.voice_front_delegated = true;
+                flush_stt = g.station_stt_deferred_pending;
+            }
             if ev.name == "delegate_to_brain" {
                 if ev.status == "failed" {
                     g.current_llm_directive = None;
+                    g.post_delegation_followup = false;
                 } else {
-                    g.current_llm_directive = Some(LlmDirective::End);
+                    let allow_post_delegation_fu = g.current_turn_channel == "voice_local"
+                        && g.turn_audio_target == ResponseAudioTarget::Station
+                        && g.policy.mode != DialogueMode::Off
+                        && !self.state_store.is_station_media_audible();
+                    if allow_post_delegation_fu {
+                        g.post_delegation_followup = true;
+                    } else {
+                        g.post_delegation_followup = false;
+                        g.current_llm_directive = Some(LlmDirective::End);
+                    }
                 }
             }
             let mut flushed = String::new();
@@ -6222,8 +6979,11 @@ impl DialogueFsm {
                     summary,
                 });
             }
-            flushed
+            (flushed, flush_stt)
         };
+        if flush_stt_end {
+            self.flush_deferred_station_stt_end().await;
+        }
         if !flushed_tail.is_empty() {
             self.state_store.update_active_turn(|t| {
                 t.partial_reply.push_str(&flushed_tail);
@@ -6238,6 +6998,7 @@ impl DialogueFsm {
             };
             let label = ev.name.clone();
             let detail = ev.args_json.clone();
+            let args_json = ev.args_json.clone();
             self.state_store.update_active_turn(|t| {
                 if t.phase != "responding" {
                     t.phase = "calling_tool".to_string();
@@ -6248,6 +7009,8 @@ impl DialogueFsm {
                         kind: ThinkingStepKind::Tool,
                         label,
                         detail,
+                        args_json,
+                        result_preview: None,
                         status: ThinkingStepStatus::Running,
                         started_at: ev.started_at_ms.max(0) as u64,
                         finished_at: None,
@@ -6261,8 +7024,25 @@ impl DialogueFsm {
                 .result_preview
                 .as_deref()
                 .unwrap_or(ev.status.as_str());
+            let ev_call_id = ev.call_id.clone();
+            let ev_name = ev.name.clone();
+            let ev_args = ev.args_json.clone();
+            let ev_res = ev.result_preview.clone();
             self.state_store.update_active_turn(|t| {
-                complete_thinking_step(&mut t.steps, &ev.name, summary, is_failed);
+                complete_thinking_step(&mut t.steps, &ev_name, summary, is_failed);
+                let idx = (!ev_call_id.is_empty())
+                    .then(|| t.steps.iter().rposition(|s| s.id == ev_call_id))
+                    .flatten()
+                    .or_else(|| t.steps.iter().rposition(|s| s.label == ev_name));
+                if let Some(i) = idx {
+                    let step = &mut t.steps[i];
+                    if ev_args.is_some() {
+                        step.args_json = ev_args;
+                    }
+                    if ev_res.is_some() {
+                        step.result_preview = ev_res;
+                    }
+                }
                 if t.phase == "calling_tool" {
                     t.phase = "thinking".to_string();
                 }
@@ -6348,10 +7128,35 @@ impl DialogueFsm {
             }
             let mut force_exit_followup = false;
             if outcome.delegated_async {
-                // Force immediate un-duck + send_run_end() once the delegation ack finishes playing.
-                g.current_llm_directive = Some(LlmDirective::End);
-                if g.state == FsmState::FollowUp {
-                    force_exit_followup = true;
+                g.voice_front_delegated = true;
+                let allow_post_delegation_fu = g.current_turn_channel == "voice_local"
+                    && g.turn_audio_target == ResponseAudioTarget::Station
+                    && g.policy.mode != DialogueMode::Off
+                    && !self.state_store.is_station_media_audible();
+                if allow_post_delegation_fu {
+                    // Open a short 3.0s follow-up window right after delegation ack so the user
+                    // can add quick clarifications without repeating the wake word.
+                    g.post_delegation_followup = true;
+                    if g.state == FsmState::FollowUp {
+                        let elapsed = g
+                            .followup_started_at
+                            .map(|s| s.elapsed().as_secs_f32())
+                            .unwrap_or(0.0);
+                        let rem = (POST_DELEGATION_FOLLOWUP_SEC - elapsed).max(0.05);
+                        g.followup_window_sec = POST_DELEGATION_FOLLOWUP_SEC;
+                        self.spawn_followup_timeout_locked(
+                            &mut g,
+                            rem,
+                            "Post-delegation follow-up window timed out",
+                        );
+                    }
+                } else {
+                    g.post_delegation_followup = false;
+                    // Force immediate un-duck + send_run_end() when media is playing or non-Station.
+                    g.current_llm_directive = Some(LlmDirective::End);
+                    if g.state == FsmState::FollowUp {
+                        force_exit_followup = true;
+                    }
                 }
             }
             let turn_channel = g.current_turn_channel;
@@ -6442,6 +7247,7 @@ impl DialogueFsm {
                 .await;
             self.after_return_to_idle_realtime().await;
         }
+        self.flush_deferred_station_stt_end().await;
 
         let active_turn_opt = self.state_store.active_turn_snapshot();
         self.state_store.clear_active_turn();
@@ -6533,6 +7339,7 @@ impl DialogueFsm {
         }
 
         if schedule_maintenance && self.state() == FsmState::Idle {
+            self.sync_background_work_led().await;
             if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
                 this.schedule_idle_coordinator().await;
                 this.after_return_to_idle_realtime().await;
@@ -6542,23 +7349,11 @@ impl DialogueFsm {
 
     async fn load_front_prompt_base(&self) -> (Vec<FrontHistoryMessage>, Option<String>, Option<String>, Option<String>) {
         let mut recent_history: Vec<FrontHistoryMessage> = Vec::new();
+        let superseded_ids = self.inner.lock().await.superseded_user_msg_ids.clone();
         if let Some(db) = self.db() {
             if let Some(db_thread) = self.ensure_active_db_thread().await {
                 if let Ok(rows) = db.get_recent_messages_for_thread(&db_thread.id, 24).await {
-                    recent_history = rows
-                        .into_iter()
-                        .filter(|m| {
-                            matches!(m.message.role.as_str(), "user" | "assistant")
-                                && !matches!(
-                                    m.message.kind.as_deref(),
-                                    Some("system_notice") | Some("task_event")
-                                )
-                        })
-                        .map(|m| FrontHistoryMessage {
-                            role: m.message.role,
-                            content: m.message.content,
-                        })
-                        .collect();
+                    recent_history = Self::format_front_history_rows(rows, &superseded_ids);
                 }
             }
         }
@@ -6603,6 +7398,8 @@ impl DialogueFsm {
                 ThinkingStepStatus::Failed => "failed",
                 ThinkingStepStatus::Completed => "completed",
             };
+            let step_args = step.args_json.clone().or_else(|| step.detail.clone());
+            let step_result = step.result_preview.clone().or_else(|| step.detail.clone());
             let start = NewToolCallStart {
                 thread_id: thread_id.to_string(),
                 turn_id: Some(turn_id.to_string()),
@@ -6610,7 +7407,7 @@ impl DialogueFsm {
                 call_id: Some(call_id.clone()),
                 kind: Some(kind.to_string()),
                 name: step.label.clone(),
-                args_json: step.detail.clone(),
+                args_json: step_args.clone(),
                 status: "running".to_string(),
                 started_at_ms: step.started_at as i64,
             };
@@ -6620,8 +7417,8 @@ impl DialogueFsm {
                     turn_id: Some(turn_id.to_string()),
                     call_id: Some(call_id),
                     name: Some(step.label.clone()),
-                    args_json: step.detail.clone(),
-                    result_preview: step.detail.clone(),
+                    args_json: step_args,
+                    result_preview: step_result,
                     status: status.to_string(),
                     finished_at_ms: step.finished_at.unwrap_or(step.started_at) as i64,
                     duration_ms: step.duration_ms.map(|d| d as i64),
@@ -6839,6 +7636,7 @@ impl DialogueFsm {
 
         let _ = self.ml.vad_reset(&new_sid.to_string()).await;
         if eff_target == ResponseAudioTarget::Station {
+            self.sync_background_work_led().await;
             self.set_ducking(true).await;
         }
 
@@ -7124,6 +7922,7 @@ impl DialogueFsm {
         abort_join_handle_if_not_current(prev_vf_task);
 
         if should_speak && eff_target == ResponseAudioTarget::Station {
+            self.sync_background_work_led().await;
             self.set_ducking(true).await;
         }
 
@@ -7322,6 +8121,7 @@ impl DialogueFsm {
                 }
 
                 if schedule_maintenance && self.state() == FsmState::Idle {
+                    self.sync_background_work_led().await;
                     if self.is_web_live_active().await {
                         tokio::spawn(Arc::clone(self).resume_web_live_listening());
                     } else if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade)
@@ -7459,19 +8259,41 @@ impl DialogueFsm {
     }
 
     async fn handle_opencode_turn_error(self: &Arc<Self>, epoch: u64, err_msg: &str) {
-        let (is_current, was_silent_turn, turn_target, web_waiter) = {
+        let (is_current, was_silent_turn, turn_target, turn_channel, web_waiter) = {
             let mut g = self.inner.lock().await;
             let is_cur = g.turn_seq == epoch;
             let silent = !g.current_turn_speak;
             let target = g.turn_audio_target;
+            let channel = g.current_turn_channel;
             let waiter = if is_cur { g.web_reply_waiter.take() } else { None };
-            (is_cur, silent, target, waiter)
+            (is_cur, silent, target, channel, waiter)
         };
         if !is_current {
             info!("Ignoring error from stale turn epoch {epoch}: {err_msg}");
             return;
         }
         warn!("Failed to start OpenCode turn: {err_msg}");
+        self.flush_deferred_station_stt_end().await;
+        let err_snippet = truncate_utf8_bytes(err_msg.trim(), 240);
+        let notice = if err_snippet.is_empty() {
+            "Ошибка ответа модели. Попробуйте повторить запрос.".to_string()
+        } else {
+            format!("Ошибка ответа модели: {err_snippet}")
+        };
+        let err_msg_id = crate::state::new_message_id();
+        let err_now_ms = chrono::Utc::now().timestamp_millis();
+        self.state_store
+            .add_system_notice_with_meta(Some(err_msg_id.clone()), Some(err_now_ms), notice.clone());
+        self.record_non_dialogue_message_with_meta(
+            Some(err_msg_id),
+            Some(err_now_ms),
+            "system",
+            "system_notice",
+            turn_channel,
+            &notice,
+            None,
+        )
+        .await;
         if let Some(tx) = web_waiter {
             let _ = tx.send(Err(err_msg.to_string()));
         }
@@ -7622,6 +8444,8 @@ impl DialogueFsm {
                     kind: info.kind,
                     label: info.label,
                     detail: info.detail,
+                    args_json: None,
+                    result_preview: None,
                     status: ThinkingStepStatus::Running,
                     started_at: unix_ms_now(),
                     finished_at: None,
@@ -7676,6 +8500,8 @@ impl DialogueFsm {
                     kind: ThinkingStepKind::Reasoning,
                     label: "Обдумывание".to_string(),
                     detail: None,
+                    args_json: None,
+                    result_preview: None,
                     status: ThinkingStepStatus::Running,
                     started_at: unix_ms_now(),
                     finished_at: None,
@@ -7721,8 +8547,10 @@ impl DialogueFsm {
             return;
         }
 
+        let mut flush_stt_end = false;
         if !g.first_token_seen {
             g.first_token_seen = true;
+            flush_stt_end = g.station_stt_deferred_pending;
             if let Some(started) = g.llm_started_at {
                 let llm_ms = started.elapsed().as_secs_f64() * 1000.0;
                 g.current_turn_llm_ms = Some(llm_ms);
@@ -7741,6 +8569,10 @@ impl DialogueFsm {
         }
         let clean_delta = g.choice_filter.push(&clean_delta);
         if clean_delta.is_empty() {
+            drop(g);
+            if flush_stt_end {
+                self.flush_deferred_station_stt_end().await;
+            }
             return;
         }
 
@@ -7755,6 +8587,9 @@ impl DialogueFsm {
         }
         g.assistant_full_text.push_str(&clean_delta);
         drop(g);
+        if flush_stt_end {
+            self.flush_deferred_station_stt_end().await;
+        }
         self.state_store.update_active_turn(|t| {
             t.phase = "responding".to_string();
             t.partial_reply.push_str(&clean_delta);
@@ -7817,11 +8652,13 @@ impl DialogueFsm {
             return;
         }
 
+        let mut flush_stt_end = false;
         if !g.current_item_has_deltas {
             if let Some(full_item) = text {
                 if !full_item.is_empty() {
                     if !g.first_token_seen {
                         g.first_token_seen = true;
+                        flush_stt_end = g.station_stt_deferred_pending;
                         if let Some(started) = g.llm_started_at {
                             let llm_ms = started.elapsed().as_secs_f64() * 1000.0;
                             g.current_turn_llm_ms = Some(llm_ms);
@@ -7882,6 +8719,10 @@ impl DialogueFsm {
             }
         }
         g.current_item_has_deltas = false;
+        drop(g);
+        if flush_stt_end {
+            self.flush_deferred_station_stt_end().await;
+        }
     }
 
     async fn on_opencode_tool_progress(&self, thread_id: &str, _turn_id: Option<&str>, label: &str) {
@@ -7935,6 +8776,8 @@ impl DialogueFsm {
                             kind: ThinkingStepKind::Tool,
                             label: label.to_string(),
                             detail: None,
+                            args_json: None,
+                            result_preview: None,
                             status: ThinkingStepStatus::Running,
                             started_at: unix_ms_now(),
                             finished_at: None,
@@ -8031,9 +8874,6 @@ impl DialogueFsm {
         turn_id: Option<&str>,
         ev: ToolCallEvent,
     ) {
-        if self.db().is_none() {
-            return;
-        }
         let resolved_turn_id = {
             let mut g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
@@ -8073,8 +8913,34 @@ impl DialogueFsm {
             }
         };
 
-        self.persist_tool_call_event_to_db(resolved_turn_id, ev)
-            .await;
+        // Mirror args_json and result_preview onto live ActiveTurn ThinkingStep so ConsoleView
+        // renders full tool arguments and output previews before DB reload.
+        if self.state_store.active_turn_snapshot().is_some() {
+            let call_id = ev.call_id.clone();
+            let ev_name = ev.name.clone();
+            let ev_args = ev.args_json.clone();
+            let ev_res = ev.result_preview.clone();
+            self.state_store.update_active_turn(|t| {
+                let idx = (!call_id.is_empty())
+                    .then(|| t.steps.iter().rposition(|s| s.id == call_id))
+                    .flatten()
+                    .or_else(|| t.steps.iter().rposition(|s| s.label == ev_name));
+                if let Some(i) = idx {
+                    let step = &mut t.steps[i];
+                    if ev_args.is_some() {
+                        step.args_json = ev_args;
+                    }
+                    if ev_res.is_some() {
+                        step.result_preview = ev_res;
+                    }
+                }
+            });
+        }
+
+        if self.db().is_some() {
+            self.persist_tool_call_event_to_db(resolved_turn_id, ev)
+                .await;
+        }
     }
 
     async fn on_opencode_turn_completed(&self, thread_id: &str, turn_id: Option<&str>, _params: &Value) {
@@ -8253,6 +9119,7 @@ impl DialogueFsm {
         if let Some(rec) = rec_to_save {
             self.persist_voice_thread_record(&rec).await;
         }
+        self.flush_deferred_station_stt_end().await;
 
         let active_turn_opt = self.state_store.active_turn_snapshot();
         self.state_store.clear_active_turn();
@@ -8474,6 +9341,7 @@ impl DialogueFsm {
                     break;
                 }
                 if clip_id_opt.is_none() {
+                    self.flush_deferred_station_stt_end().await;
                     self.wait_for_hold_cue_clear(epoch).await;
                     if self.inner.lock().await.turn_seq != epoch {
                         break;
@@ -8496,15 +9364,23 @@ impl DialogueFsm {
                         }
                         g.active_clip_id = Some(cid.clone());
                         self.transition_locked(&mut g, FsmState::Speaking, None);
-                        g.policy
-                            .decide_pre_announce(
-                                g.current_user_act,
-                                g.current_llm_directive,
-                                &g.assistant_full_text,
-                                &g.session_state,
-                                g.current_is_local_command,
-                            )
-                            .should_continue
+                        if g.post_delegation_followup
+                            && g.turn_audio_target == ResponseAudioTarget::Station
+                            && g.policy.mode != DialogueMode::Off
+                            && !self.state_store.is_station_media_audible()
+                        {
+                            true
+                        } else {
+                            g.policy
+                                .decide_pre_announce(
+                                    g.current_user_act,
+                                    g.current_llm_directive,
+                                    &g.assistant_full_text,
+                                    &g.session_state,
+                                    g.current_is_local_command,
+                                )
+                                .should_continue
+                        }
                     };
                     let this = Arc::clone(&self);
                     let p_clone = phrase.clone();
@@ -8572,6 +9448,7 @@ impl DialogueFsm {
                 let is_last = next_phrase.is_none();
 
                 if current_clip_id.is_none() {
+                    self.flush_deferred_station_stt_end().await;
                     self.wait_for_hold_cue_clear(epoch).await;
                     if self.inner.lock().await.turn_seq != epoch {
                         break;
@@ -8590,15 +9467,23 @@ impl DialogueFsm {
                     g.active_clip_id = Some(seq_id.clone());
                     self.transition_locked(&mut g, FsmState::Speaking, None);
                     is_last
-                        && g.policy
-                            .decide_pre_announce(
-                                g.current_user_act,
-                                g.current_llm_directive,
-                                &g.assistant_full_text,
-                                &g.session_state,
-                                g.current_is_local_command,
-                            )
-                            .should_continue
+                        && if g.post_delegation_followup
+                            && g.turn_audio_target == ResponseAudioTarget::Station
+                            && g.policy.mode != DialogueMode::Off
+                            && !self.state_store.is_station_media_audible()
+                        {
+                            true
+                        } else {
+                            g.policy
+                                .decide_pre_announce(
+                                    g.current_user_act,
+                                    g.current_llm_directive,
+                                    &g.assistant_full_text,
+                                    &g.session_state,
+                                    g.current_is_local_command,
+                                )
+                                .should_continue
+                        }
                 };
                 if expect_follow_up {
                     self.station.set_wake_sound(false).await;
@@ -8711,6 +9596,7 @@ impl DialogueFsm {
             };
             let was_filler = std::mem::take(&mut g.realtime_filler_turn);
             let delegation_in_flight = g.realtime_delegation_in_flight;
+            let post_delegation_fu = std::mem::take(&mut g.post_delegation_followup);
             let assistant_act = g.policy.classify_assistant_utterance(&assistant_text);
             let mut dec = g.policy.decide_post_turn(
                 g.current_user_act,
@@ -8724,6 +9610,13 @@ impl DialogueFsm {
                 || g.turn_audio_target != ResponseAudioTarget::Station
             {
                 dec.should_continue = false;
+            } else if post_delegation_fu
+                && g.policy.mode != DialogueMode::Off
+                && !self.state_store.is_station_media_audible()
+            {
+                dec.should_continue = true;
+                dec.follow_up_window_sec = POST_DELEGATION_FOLLOWUP_SEC;
+                dec.close_reason = None;
             }
             g.session_state.last_assistant_act = Some(assistant_act);
             g.session_state.last_score = dec.score;
@@ -8863,8 +9756,17 @@ impl DialogueFsm {
             thread_id,
             turn_id,
             was_opencode_turn,
+            send_pending_stt_end,
         ) = {
             let mut g = self.inner.lock().await;
+            Self::cancel_thinking_stt_grace_locked(&mut g);
+            let send_pending_stt_end = g.station_stt_deferred_pending
+                && !g.station_stt_end_sent
+                && g.web_live_tx.is_none();
+            g.station_stt_deferred_pending = false;
+            if send_pending_stt_end {
+                g.station_stt_end_sent = true;
+            }
             self.bump_turn_seq_locked(&mut g);
             let clip_id = g.active_clip_id.take();
             let tts_task = g.tts_worker_task.take();
@@ -8913,9 +9815,13 @@ impl DialogueFsm {
                 thread_id,
                 turn_id,
                 was_opencode_turn,
+                send_pending_stt_end,
             )
         };
 
+        if send_pending_stt_end {
+            self.station.send_stt_end("").await;
+        }
         if let Some(cid) = clip_id {
             self.publish_stream_abort(&cid).await;
         }
@@ -9265,6 +10171,7 @@ impl DialogueFsm {
 
         match prepared {
             PreparedHoldCue::Station { clip_id, url } => {
+                self.flush_deferred_station_stt_end().await;
                 let completed = self
                     .station
                     .announce(&url, THINKING_HOLD_PHRASE_RU, false, play_timeout)
@@ -9364,7 +10271,11 @@ impl DialogueFsm {
         }
         let target = resolved_target;
         let is_station = target == ResponseAudioTarget::Station;
+        if is_station {
+            self.flush_deferred_station_stt_end().await;
+        }
         if entered_speaking && is_station {
+            self.sync_background_work_led().await;
             self.set_ducking(true).await;
         }
 
@@ -9532,6 +10443,8 @@ impl DialogueFsm {
                     kind: ThinkingStepKind::Approval,
                     label: "Ожидание выбора пользователя".to_string(),
                     detail: record.questions.first().map(|q| q.question.clone()),
+                    args_json: None,
+                    result_preview: None,
                     status: ThinkingStepStatus::Running,
                     started_at: unix_ms_now(),
                     finished_at: None,
@@ -9711,6 +10624,8 @@ impl DialogueFsm {
                     kind: ThinkingStepKind::Approval,
                     label: "Ожидает подтверждения".to_string(),
                     detail: Some(req.command.clone()),
+                    args_json: None,
+                    result_preview: None,
                     status: ThinkingStepStatus::Running,
                     started_at: unix_ms_now(),
                     finished_at: None,
@@ -11231,6 +12146,8 @@ impl DialogueFsm {
                                         kind: ThinkingStepKind::Reasoning,
                                         label: "Обдумывание".to_string(),
                                         detail: None,
+                                        args_json: None,
+                                        result_preview: None,
                                         status: ThinkingStepStatus::Running,
                                         started_at: unix_ms_now(),
                                         finished_at: None,

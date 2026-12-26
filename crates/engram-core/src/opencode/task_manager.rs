@@ -13,7 +13,7 @@ use crate::db::{BackgroundTaskRow, ConversationDb, NewMessage};
 use crate::dialogue::fsm::ResponseAudioTarget;
 use crate::opencode::client::{
     describe_started_item, OpenCodeClient, PromptDelivery, PromptOptions, ThreadTokenUsage,
-    AGENT_WORKER,
+    ToolCallEvent, AGENT_WORKER,
 };
 use crate::state::{
     complete_thinking_step, iso_utc, tail_utf8_bytes, truncate_utf8_bytes, unix_ms_now,
@@ -86,6 +86,7 @@ pub type TargetedNotifyCallback =
     Arc<dyn Fn(&str, &str, &str, &str, ResponseAudioTarget) + Send + Sync>;
 pub type CompletionNotifyCallback = Arc<dyn Fn(TaskCompletionPayload) + Send + Sync>;
 pub type SilentCompletionCallback = Arc<dyn Fn(TaskCompletionPayload) + Send + Sync>;
+pub type ActiveCountChangedCallback = Arc<dyn Fn(usize) + Send + Sync>;
 
 const DB_STREAM_THROTTLE: Duration = Duration::from_secs(2);
 const ACTIVE_TASKS_RECENT_WINDOW_MS: i64 = 60_000;
@@ -306,6 +307,7 @@ pub struct BackgroundTaskManager {
     suppress_task_event_fn:
         Arc<std::sync::RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
     active_count: Arc<AtomicUsize>,
+    on_active_count_changed: Arc<std::sync::RwLock<Option<ActiveCountChangedCallback>>>,
     inner: Arc<Mutex<TaskManagerInner>>,
 }
 
@@ -323,6 +325,7 @@ impl BackgroundTaskManager {
             suppress_task_event_transcript: Arc::new(AtomicBool::new(false)),
             suppress_task_event_fn: Arc::new(std::sync::RwLock::new(None)),
             active_count: Arc::new(AtomicUsize::new(0)),
+            on_active_count_changed: Arc::new(std::sync::RwLock::new(None)),
             inner: Arc::new(Mutex::new(TaskManagerInner {
                 workers: HashMap::new(),
                 session_to_task: HashMap::new(),
@@ -438,6 +441,16 @@ impl BackgroundTaskManager {
             }))
             .await;
 
+        let m11 = Arc::clone(&mgr);
+        opencode
+            .on_tool_call_event(Arc::new(move |sid, _turn_id, ev| {
+                let m = Arc::clone(&m11);
+                Box::pin(async move {
+                    m.on_tool_call_event(&sid, ev).await;
+                })
+            }))
+            .await;
+
         mgr
     }
 
@@ -453,8 +466,25 @@ impl BackgroundTaskManager {
         *self.suppress_task_event_fn.write().unwrap() = check;
     }
 
+    pub fn set_active_count_changed(&self, cb: Option<ActiveCountChangedCallback>) {
+        *self.on_active_count_changed.write().unwrap() = cb;
+    }
+
+    pub fn active_worker_count(&self) -> usize {
+        self.active_count.load(Ordering::SeqCst)
+    }
+
     pub fn has_active_tasks(&self) -> bool {
         self.active_count.load(Ordering::SeqCst) > 0
+    }
+
+    fn update_active_count(&self, count: usize) {
+        let prev = self.active_count.swap(count, Ordering::SeqCst);
+        if prev != count {
+            if let Some(cb) = self.on_active_count_changed.read().unwrap().clone() {
+                cb(count);
+            }
+        }
     }
 
     pub async fn primary_worker_session_id(&self) -> Option<String> {
@@ -850,9 +880,19 @@ impl BackgroundTaskManager {
             };
             self.sync_store(&mut worker);
             let st = worker.status.clone();
+            let kind_log = worker.kind.clone();
             g.workers.insert(task_id.clone(), worker);
-            self.active_count
-                .store(g.active_worker_count(), Ordering::SeqCst);
+            let active_now = g.active_worker_count();
+            self.update_active_count(active_now);
+            info!(
+                target: "engram_core::opencode",
+                task_id = %task_id,
+                title = %clean_title,
+                kind = %kind_log,
+                primary = is_primary,
+                active_workers = active_now,
+                "Background worker spawned"
+            );
             let this = Arc::clone(self);
             let tid = task_id.clone();
             let handle = tokio::spawn(async move {
@@ -1064,8 +1104,7 @@ impl BackgroundTaskManager {
             if w.status == "cancelled" {
                 g.spawn_tasks.remove(task_id);
                 g.release_task_slot(task_id);
-                self.active_count
-                    .store(g.active_worker_count(), Ordering::SeqCst);
+                self.update_active_count(g.active_worker_count());
                 drop(g);
                 if !reused_session {
                     self.spawn_delete_worker_session(session_id);
@@ -1145,8 +1184,7 @@ impl BackgroundTaskManager {
                             if w.status == "cancelled" {
                                 g.spawn_tasks.remove(task_id);
                                 g.release_task_slot(task_id);
-                                self.active_count
-                                    .store(g.active_worker_count(), Ordering::SeqCst);
+                                self.update_active_count(g.active_worker_count());
                                 drop(g);
                                 self.spawn_delete_worker_session(fresh_sid);
                                 return;
@@ -1206,8 +1244,7 @@ impl BackgroundTaskManager {
             g.spawn_tasks.remove(task_id);
             g.release_task_slot(task_id);
             let Some(w) = g.workers.get_mut(task_id) else {
-                self.active_count
-                    .store(g.active_worker_count(), Ordering::SeqCst);
+                self.update_active_count(g.active_worker_count());
                 return;
             };
             let finished_ms = chrono::Utc::now().timestamp_millis();
@@ -1249,8 +1286,15 @@ impl BackgroundTaskManager {
                 }
                 delete_sid = Some(s.clone());
             }
-            self.active_count
-                .store(g.active_worker_count(), Ordering::SeqCst);
+            let active_now = g.active_worker_count();
+            self.update_active_count(active_now);
+            info!(
+                target: "engram_core::opencode",
+                task_id = %payload.task_id,
+                error = %err_msg,
+                active_workers = active_now,
+                "Background worker failed to launch"
+            );
             (payload, delete_sid)
         };
         if let Some(sid) = delete_sid {
@@ -1562,8 +1606,14 @@ impl BackgroundTaskManager {
                     g.primary_worker = None;
                 }
             }
-            self.active_count
-                .store(g.active_worker_count(), Ordering::SeqCst);
+            let active_now = g.active_worker_count();
+            self.update_active_count(active_now);
+            info!(
+                target: "engram_core::opencode",
+                task_id = %task_id,
+                active_workers = active_now,
+                "Background worker cancelled"
+            );
             (sid, payload)
         };
 
@@ -1618,6 +1668,8 @@ impl BackgroundTaskManager {
                 kind: ThinkingStepKind::Approval,
                 label: "Ожидает подтверждения".to_string(),
                 detail: Some(action.to_string()),
+                args_json: None,
+                result_preview: None,
                 status: ThinkingStepStatus::Running,
                 started_at: unix_ms_now(),
                 finished_at: None,
@@ -1713,10 +1765,13 @@ impl BackgroundTaskManager {
         w.current_step = Some(match info.kind {
             ThinkingStepKind::Reasoning => "Обдумывает...".to_string(),
             ThinkingStepKind::Tool => format!("MCP: {}", info.label),
-            ThinkingStepKind::Command => format!(
-                "Команда: {}",
-                info.detail.as_deref().unwrap_or(&info.label)
-            ),
+            ThinkingStepKind::Command => {
+                if info.label.starts_with("agent-browser") {
+                    info.label.clone()
+                } else {
+                    format!("Команда: {}", info.detail.as_deref().unwrap_or(&info.label))
+                }
+            }
             ThinkingStepKind::Approval => "Ожидает подтверждения".to_string(),
         });
         let step_id = if info.item_id.is_empty() {
@@ -1730,6 +1785,8 @@ impl BackgroundTaskManager {
                 kind: info.kind,
                 label: info.label,
                 detail: info.detail,
+                args_json: None,
+                result_preview: None,
                 status: ThinkingStepStatus::Running,
                 started_at: unix_ms_now(),
                 finished_at: None,
@@ -1807,6 +1864,140 @@ impl BackgroundTaskManager {
         }
         let is_failed = summary.starts_with("failed");
         complete_thinking_step(&mut w.steps, name, summary, is_failed);
+        self.sync_store(w);
+    }
+
+    async fn on_tool_call_event(&self, session_id: &str, ev: ToolCallEvent) {
+        let mut g = self.inner.lock().await;
+        let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
+            return;
+        };
+        let Some(w) = g.workers.get_mut(&task_id) else {
+            return;
+        };
+        if w.status == "cancelled" {
+            return;
+        }
+        if is_media_playback_tool(&ev.name) {
+            w.is_media_playback = true;
+        }
+        let is_finished = ev.finished_at_ms.is_some() || ev.status != "running";
+        let step_kind = if ev.kind == "command" {
+            ThinkingStepKind::Command
+        } else {
+            ThinkingStepKind::Tool
+        };
+        if !is_finished {
+            info!(
+                target: "engram_core::opencode",
+                task_id = %task_id,
+                call_id = %ev.call_id,
+                tool = %ev.name,
+                "Worker tool started"
+            );
+            if let Some(step) = w.steps.iter_mut().rev().find(|s| s.id == ev.call_id) {
+                if step.label.eq_ignore_ascii_case("execute")
+                    || step.label.eq_ignore_ascii_case("codemode_execute")
+                    || step.label.eq_ignore_ascii_case("mcp_tool")
+                {
+                    step.label = ev.name.clone();
+                    step.kind = step_kind;
+                }
+                if ev.args_json.is_some() {
+                    step.args_json = ev.args_json.clone();
+                }
+            } else {
+                let detail = ev
+                    .args_json
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && s.trim() != "{}")
+                    .map(|s| truncate_utf8_bytes(s.trim(), 160));
+                w.steps.push(ThinkingStep {
+                    id: if ev.call_id.is_empty() {
+                        format!("tool-{}", w.steps.len() + 1)
+                    } else {
+                        ev.call_id.clone()
+                    },
+                    kind: step_kind,
+                    label: ev.name.clone(),
+                    detail,
+                    args_json: ev.args_json.clone(),
+                    result_preview: None,
+                    status: ThinkingStepStatus::Running,
+                    started_at: ev.started_at_ms.max(0) as u64,
+                    finished_at: None,
+                    duration_ms: None,
+                });
+            }
+        } else {
+            info!(
+                target: "engram_core::opencode",
+                task_id = %task_id,
+                call_id = %ev.call_id,
+                tool = %ev.name,
+                status = %ev.status,
+                duration_ms = ev.duration_ms.unwrap_or(0),
+                "Worker tool finished"
+            );
+            let next_status = if ev.status == "failed" {
+                ThinkingStepStatus::Failed
+            } else {
+                ThinkingStepStatus::Completed
+            };
+            let idx = (!ev.call_id.is_empty())
+                .then(|| w.steps.iter().rposition(|s| s.id == ev.call_id))
+                .flatten()
+                .or_else(|| {
+                    w.steps.iter().rposition(|s| {
+                        matches!(s.kind, ThinkingStepKind::Tool | ThinkingStepKind::Command)
+                            && s.label == ev.name
+                    })
+                });
+            if let Some(i) = idx {
+                let step = &mut w.steps[i];
+                if step.label.eq_ignore_ascii_case("execute")
+                    || step.label.eq_ignore_ascii_case("codemode_execute")
+                    || step.label.eq_ignore_ascii_case("mcp_tool")
+                {
+                    step.label = ev.name.clone();
+                    step.kind = step_kind;
+                }
+                if ev.args_json.is_some() {
+                    step.args_json = ev.args_json.clone();
+                }
+                if ev.result_preview.is_some() {
+                    step.result_preview = ev.result_preview.clone();
+                }
+                if step.status == ThinkingStepStatus::Running {
+                    step.status = next_status;
+                    step.finished_at = ev.finished_at_ms.map(|v| v.max(0) as u64);
+                    step.duration_ms = ev.duration_ms.map(|v| v.max(0) as u64);
+                }
+            } else {
+                let detail = ev
+                    .args_json
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && s.trim() != "{}")
+                    .or(ev.result_preview.as_deref())
+                    .map(|s| truncate_utf8_bytes(s.trim(), 160));
+                w.steps.push(ThinkingStep {
+                    id: if ev.call_id.is_empty() {
+                        format!("tool-{}", w.steps.len() + 1)
+                    } else {
+                        ev.call_id.clone()
+                    },
+                    kind: step_kind,
+                    label: ev.name.clone(),
+                    detail,
+                    args_json: ev.args_json,
+                    result_preview: ev.result_preview,
+                    status: next_status,
+                    started_at: ev.started_at_ms.max(0) as u64,
+                    finished_at: ev.finished_at_ms.map(|v| v.max(0) as u64),
+                    duration_ms: ev.duration_ms.map(|v| v.max(0) as u64),
+                });
+            }
+        }
         self.sync_store(w);
     }
 
@@ -1958,8 +2149,17 @@ impl BackgroundTaskManager {
             } else {
                 delete_sid = Some(session_id.to_string());
             }
-            self.active_count
-                .store(g.active_worker_count(), Ordering::SeqCst);
+            let active_now = g.active_worker_count();
+            self.update_active_count(active_now);
+            info!(
+                target: "engram_core::opencode",
+                task_id = %payload.task_id,
+                status = %payload.status,
+                duration_ms = payload.duration_ms.unwrap_or(0.0) as u64,
+                ask_user = payload.ask_user,
+                active_workers = active_now,
+                "Background worker finished"
+            );
             (payload, delete_sid)
         };
 
@@ -2034,7 +2234,15 @@ impl BackgroundTaskManager {
                     });
                 }
             }
-            self.active_count.store(0, Ordering::SeqCst);
+            self.update_active_count(0);
+            for p in &out {
+                info!(
+                    target: "engram_core::opencode",
+                    task_id = %p.task_id,
+                    reason = %reason,
+                    "Background worker failed on OpenCode disconnect"
+                );
+            }
             out
         };
         for payload in failed_notifications {
