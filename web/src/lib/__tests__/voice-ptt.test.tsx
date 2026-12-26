@@ -515,7 +515,7 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
       await flushMicrotasks();
 
       expect(getUserMediaMock).toHaveBeenCalledTimes(1);
-      expect(ws.sentJson()).toEqual([]);
+      expect(ws.sentJson()).toEqual([{ type: "ptt_hold", active: true }]);
       expect(container.querySelector('[data-testid="voice-transmitting"]')?.textContent).toBe("true");
 
       // Emit real captured frames while held
@@ -577,12 +577,19 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
       const playbackSources = audioEnv.bufferSources.slice(beforePlaybackSources);
       expect(playbackSources).toHaveLength(1);
       expect(playbackSources[0].start).toHaveBeenCalledTimes(1);
-      expect(ws.sentJson()).toEqual([]);
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+      ]);
 
       act(() => {
         playbackSources[0].onended?.();
       });
-      expect(ws.sentJson()).toEqual([{ type: "playback_done" }]);
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+        { type: "playback_done" },
+      ]);
       expect(onCompleted).toHaveBeenCalled();
 
       // Server returns to idle -> stays open, sends zero frames
@@ -652,7 +659,12 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
         );
       });
       expect(createdStreams[1].tracks[0].stop).toHaveBeenCalledTimes(1);
-      expect(ws.sentJson()).toEqual([]);
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+      ]);
     } finally {
       cleanup();
     }
@@ -870,8 +882,25 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
       expect(container.querySelector('[data-testid="voice-open"]')?.textContent).toBe("false");
       expect(createdStreams[6].tracks[0].stop).toHaveBeenCalledTimes(1);
       expect(ws.closeCalls).toBe(1);
+      // Every anti-stuck release (1..7) must balance ptt_hold active:true with active:false.
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+      ]);
 
-      // 8) Re-open, hold, and unmount -> stops tracks and closes WS
+      // 8) Re-open, hold, and unmount -> stops tracks, releases ptt_hold, and closes WS
       const openBtn = container.querySelector<HTMLButtonElement>('[data-testid="open-voice"]')!;
       act(() => {
         openBtn.click();
@@ -888,6 +917,10 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
       await flushMicrotasks();
       cleanup();
       expect(createdStreams[7].tracks[0].stop).toHaveBeenCalledTimes(1);
+      expect(ws2.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+      ]);
       expect(ws2.closeCalls).toBe(1);
     } catch (err) {
       cleanup();
@@ -932,7 +965,11 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
       act(() => {
         vi.advanceTimersByTime(80);
       });
-      expect(ws.sent).toHaveLength(0);
+      expect(ws.sentBinary()).toHaveLength(0);
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+      ]);
     } finally {
       cleanup();
     }
@@ -1215,11 +1252,12 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
         emitScriptFrame(scriptNode, 0.0);
       });
 
-      expect(ws.sent).toHaveLength(0);
+      expect(ws.sentBinary()).toHaveLength(0);
+      expect(ws.sentJson()).toEqual([{ type: "ptt_hold", active: true }]);
       expect(gainNode.gain.value).toBe(0.2);
       expect(playSource.stop).not.toHaveBeenCalled();
 
-      // Release -> restores gain to 1.0, AI audio keeps playing, zero WS traffic
+      // Release -> restores gain to 1.0, AI audio keeps playing, releases ptt_hold with zero binary audio
       act(() => {
         window.dispatchEvent(
           new KeyboardEvent("keyup", { code: "Space", key: " ", bubbles: true, cancelable: true })
@@ -1229,7 +1267,11 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
       expect(createdStreams[0].tracks[0].stop).toHaveBeenCalledTimes(1);
       expect(gainNode.gain.value).toBe(1.0);
       expect(playSource.stop).not.toHaveBeenCalled();
-      expect(ws.sent).toHaveLength(0);
+      expect(ws.sentBinary()).toHaveLength(0);
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "ptt_hold", active: false },
+      ]);
     } finally {
       cleanup();
     }
@@ -1264,16 +1306,18 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
         emitScriptFrame(scriptNode, 0.05);  // loud f1 (~1638)
         emitScriptFrame(scriptNode, 0.10);  // loud f2 (~3277)
       });
-      expect(ws.sent).toHaveLength(0);
+      expect(ws.sentBinary()).toHaveLength(0);
+      expect(ws.sentJson()).toEqual([{ type: "ptt_hold", active: true }]);
 
       act(() => {
         emitScriptFrame(scriptNode, 0.15);  // loud f3 (~4915) -> triggers interrupt + FIFO flush
       });
 
-      expect(ws.sent).toHaveLength(5);
-      expect(ws.sent[0]).toBe(JSON.stringify({ type: "interrupt" }));
+      expect(ws.sent).toHaveLength(6);
+      expect(ws.sent[0]).toBe(JSON.stringify({ type: "ptt_hold", active: true }));
+      expect(ws.sent[1]).toBe(JSON.stringify({ type: "interrupt" }));
       const flushedSamples = ws.sent
-        .slice(1)
+        .slice(2)
         .map((buf) => new Int16Array(buf as ArrayBuffer)[0]);
       expect(flushedSamples).toEqual([
         Math.round(0.005 * 32767),
@@ -1286,7 +1330,10 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
       act(() => {
         emitScriptFrame(scriptNode, 0.20);
       });
-      expect(ws.sentJson()).toEqual([{ type: "interrupt" }]);
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "interrupt" },
+      ]);
       expect(ws.sentBinary()).toHaveLength(5);
 
       // Server responds with audio_abort + state:listening
@@ -1303,7 +1350,7 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
       });
       expect(ws.sentBinary()).toHaveLength(6);
 
-      // Release -> stops tracks, restores gain to 1.0, sends 640-byte silence frames
+      // Release -> stops tracks, restores gain to 1.0, sends ptt_hold:false and 640-byte silence frames
       act(() => {
         window.dispatchEvent(
           new KeyboardEvent("keyup", { code: "Space", key: " ", bubbles: true, cancelable: true })
@@ -1319,7 +1366,11 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
       for (const frame of ws.sentBinary().slice(6)) {
         expect(isSilentPcm16Frame(frame)).toBe(true);
       }
-      expect(ws.sentJson()).toEqual([{ type: "interrupt" }]);
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "interrupt" },
+        { type: "ptt_hold", active: false },
+      ]);
     } finally {
       cleanup();
     }
@@ -1346,8 +1397,12 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
         emitScriptFrame(scriptNode, 0.18);
       });
 
-      expect(ws.sentJson()).toEqual([{ type: "interrupt" }]);
-      expect(ws.sent[0]).toBe(JSON.stringify({ type: "interrupt" }));
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "interrupt" },
+      ]);
+      expect(ws.sent[0]).toBe(JSON.stringify({ type: "ptt_hold", active: true }));
+      expect(ws.sent[1]).toBe(JSON.stringify({ type: "interrupt" }));
       expect(ws.sentBinary()).toHaveLength(4);
       expect(
         ws.sentBinary().map((buf) => new Int16Array(buf)[0])
@@ -1358,7 +1413,7 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
         Math.round(0.18 * 32767),
       ]);
 
-      // Release before server echoes state:listening -> once listening arrives, silence frames start for VAD
+      // Release before server echoes state:listening -> releases ptt_hold and once listening arrives, silence frames start for VAD
       act(() => {
         window.dispatchEvent(
           new KeyboardEvent("keyup", { code: "Space", key: " ", bubbles: true, cancelable: true })
@@ -1367,6 +1422,11 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
         vi.advanceTimersByTime(45);
       });
       expect(createdStreams[0].tracks[0].stop).toHaveBeenCalledTimes(1);
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "interrupt" },
+        { type: "ptt_hold", active: false },
+      ]);
       expect(ws.sentBinary()).toHaveLength(6);
       for (const frame of ws.sentBinary().slice(4)) {
         expect(isSilentPcm16Frame(frame)).toBe(true);
@@ -1402,7 +1462,10 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
         emitScriptFrame(scriptNode, 0.15);
         emitScriptFrame(scriptNode, 0.18);
       });
-      expect(ws.sentJson()).toEqual([{ type: "interrupt" }]);
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "interrupt" },
+      ]);
       expect(ws.sentBinary()).toHaveLength(3);
 
       // In-flight audio_start from the interrupted reply arrives while STILL holding
@@ -1421,7 +1484,10 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
         emitScriptFrame(scriptNode, 0.17);
         emitScriptFrame(scriptNode, 0.19);
       });
-      expect(ws.sentJson()).toEqual([{ type: "interrupt" }]);
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "interrupt" },
+      ]);
       expect(ws.sentBinary()).toHaveLength(11);
 
       // Server finishes abort -> listening; releasing sends 640-byte silence frames normally
@@ -1434,7 +1500,11 @@ describe("VoiceCallPanel & useWebVoiceChat Push-to-Talk (frontend gate)", () => 
         vi.advanceTimersByTime(65);
       });
       expect(createdStreams[0].tracks[0].stop).toHaveBeenCalledTimes(1);
-      expect(ws.sentJson()).toEqual([{ type: "interrupt" }]);
+      expect(ws.sentJson()).toEqual([
+        { type: "ptt_hold", active: true },
+        { type: "interrupt" },
+        { type: "ptt_hold", active: false },
+      ]);
       expect(ws.sentBinary()).toHaveLength(14);
       for (const frame of ws.sentBinary().slice(11)) {
         expect(isSilentPcm16Frame(frame)).toBe(true);

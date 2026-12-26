@@ -12470,29 +12470,44 @@ async fn test_voice_front_single_pass_speak_and_async_delegate_persists_db_and_r
     fsm.set_voice_front(Arc::clone(&vf_client));
 
     // Turn 1: voice utterance triggers single-pass speak + async delegate_to_brain.
+    // On Station voice_local with no audible media, delegation ack opens a short ~3.0s FollowUp
+    // window before releasing the Station back to Idle.
     fsm.handle_wake_or_start(true).await;
     fsm.handle_transcribed_text("Открой NYT и посмотри главные новости")
         .await;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let fu_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let has_asst_in_db = db
             .list_thread_messages(&active_thr.id, None, 20)
             .await
             .map(|p| p.messages.iter().any(|m| m.message.role == "assistant"))
             .unwrap_or(false);
-        if fsm.state() == FsmState::Idle
+        if fsm.state() == FsmState::FollowUp
             && !station.announces.lock().await.is_empty()
             && has_asst_in_db
         {
             break;
         }
         assert!(
-            tokio::time::Instant::now() < deadline,
-            "single-pass delegation must speak ack, persist assistant msg, and force Idle without FollowUp (state={:?})",
+            tokio::time::Instant::now() < fu_deadline,
+            "single-pass delegation must speak ack, persist assistant msg, and open short post-delegation FollowUp (state={:?})",
             fsm.state()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if fsm.state() == FsmState::Idle {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < idle_deadline,
+            "post-delegation 3.0s FollowUp window must expire back to Idle (state={:?})",
+            fsm.state()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
     assert_eq!(
@@ -12502,7 +12517,7 @@ async fn test_voice_front_single_pass_speak_and_async_delegate_persists_db_and_r
     );
     assert!(
         station.run_ends.load(Ordering::SeqCst) >= 1,
-        "Station 2 must receive send_run_end() immediately after delegation ack"
+        "Station 2 must receive send_run_end() after post-delegation FollowUp expires"
     );
     assert!(
         publisher.seq.load(Ordering::SeqCst) > 0,
@@ -12563,11 +12578,11 @@ async fn test_voice_front_single_pass_speak_and_async_delegate_persists_db_and_r
     assert!(
         req2.messages.iter().any(|m| {
             m.role == "assistant"
-                && m.content
-                    .as_deref()
-                    .is_some_and(|c| c.contains("Нью-Йорк Таймс"))
+                && m.content.as_deref().is_some_and(|c| {
+                    c.contains("Нью-Йорк Таймс") && c.contains("[tool: delegate_to_brain]")
+                })
         }),
-        "recent engram.db assistant turn must be included in VoiceFront history"
+        "recent engram.db assistant turn must be included in VoiceFront history with tool tag"
     );
 
     task_mgr.stop_all().await;
@@ -13282,7 +13297,8 @@ async fn test_phase4_local_voice_defaults_and_hold_cue_pcm_precache() {
     use engram_core::config::{TtsChunkerSettings, TtsNormalizationMode, VoiceConfig};
 
     let vc = VoiceConfig::default();
-    assert_eq!(vc.vad_silence_end_ms, 520);
+    assert!((vc.vad_threshold - 0.45).abs() < f64::EPSILON);
+    assert_eq!(vc.vad_silence_end_ms, 900);
     assert_eq!(vc.tts_steps, 5);
     assert_eq!(vc.tts_sample_rate, 24000);
     assert_eq!(vc.tts_normalization, TtsNormalizationMode::Tts);
@@ -14175,5 +14191,579 @@ async fn test_gentle_notification_queue_delivers_in_quiet_web_live_listening_and
     assert!(notif.flush_if_ready().await);
     assert_eq!(fsm.state(), FsmState::Idle);
 
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_early_thinking_deferred_stt_end_and_hands_free_speech_merge_avoids_orphan_db_rows() {
+    use engram_core::db::ConversationDb;
+    use engram_core::opencode::voice_front::{
+        MockFrontResponse, MockVoiceFrontBackend, VoiceFrontBackend, VoiceFrontClient,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+    let store = StateStore::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
+            mock_mode: true,
+            ..Default::default()
+        },
+        Some(store.clone()),
+        None,
+    );
+    assert!(opencode.start().await.unwrap());
+
+    // Round 1 is intentionally delayed before its first token so the user can resume speech
+    // inside the 1.5s early-Thinking grace window.
+    let mut delayed_first = MockFrontResponse::text_chunks(["[[D:END]] Не должно прозвучать."]);
+    delayed_first.chunk_delay = Duration::from_secs(2);
+    let mock_vf = MockVoiceFrontBackend::new(vec![
+        delayed_first,
+        MockFrontResponse::text_chunks(["[[D:END]] Хорошо, включаю джаз на кухне."]),
+    ]);
+    let vf_client = Arc::new(VoiceFrontClient::new(
+        Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+        Arc::new(OpenCodeConfig::default),
+    ));
+
+    let ml = FakeMl::new(
+        vec![
+            // First utterance finalizes immediately after buffered PCM >= 3200B.
+            VadDecision {
+                state: VadState::SpeechEnded,
+                speech_prob: 0.05,
+                should_finalize: true,
+                reason: "silence_end".into(),
+            },
+            // 3 consecutive speaking frames during early Thinking trigger hands-free continuation.
+            VadDecision {
+                state: VadState::Speaking,
+                speech_prob: 0.85,
+                should_finalize: false,
+                reason: String::new(),
+            },
+            VadDecision {
+                state: VadState::Speaking,
+                speech_prob: 0.88,
+                should_finalize: false,
+                reason: String::new(),
+            },
+            VadDecision {
+                state: VadState::Speaking,
+                speech_prob: 0.90,
+                should_finalize: false,
+                reason: String::new(),
+            },
+            // Second half finalizes immediately.
+            VadDecision {
+                state: VadState::SpeechEnded,
+                speech_prob: 0.05,
+                should_finalize: true,
+                reason: "silence_end".into(),
+            },
+        ],
+        "Включи пожалуйста",
+    );
+
+    let station = SpyStation::new(Duration::ZERO);
+    let publisher = SpyPublisher::new();
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        Arc::clone(&ml) as Arc<dyn MlBackend>,
+        Arc::clone(&opencode),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+    fsm.set_voice_front(Arc::clone(&vf_client));
+
+    // 1. First half of utterance enters Thinking with deferred SttEnd.
+    fsm.handle_wake_or_start(true).await;
+    fsm.handle_audio_frame(&vec![10u8; 4096]).await;
+    assert_eq!(fsm.state(), FsmState::Thinking);
+    assert_eq!(
+        station.stt_ends.load(Ordering::SeqCst),
+        0,
+        "send_stt_end must be deferred during early-Thinking grace window"
+    );
+
+    // Wait for STT #1 and VoiceFront #1 to start (before first token arrives).
+    let vf1_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if ml.stt_calls.load(Ordering::SeqCst) >= 1 && mock_vf.request_count().await >= 1 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < vf1_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        station.stt_ends.load(Ordering::SeqCst),
+        0,
+        "Station mic must remain open while waiting for first token inside grace window"
+    );
+
+    // Deferred user message must not yet be written to SQLite while inside grace window.
+    let active_thr = db.get_active_thread().await.unwrap().expect("active thread");
+    let db_before_merge = db
+        .list_thread_messages(&active_thr.id, None, 20)
+        .await
+        .unwrap()
+        .messages;
+    assert!(
+        db_before_merge.is_empty(),
+        "first half must stay deferred in memory until grace window closes"
+    );
+
+    // 2. User resumes speaking hands-free during early Thinking -> cancels turn 1 & re-enters Listening.
+    *ml.stt_text.lock().await = "джаз на кухне".to_string();
+    for _ in 0..3 {
+        fsm.handle_audio_frame(&vec![20u8; 1024]).await;
+    }
+    assert_eq!(
+        fsm.state(),
+        FsmState::Listening,
+        "resumed speech during early Thinking must re-enter Listening hands-free"
+    );
+    assert_eq!(
+        station.stt_ends.load(Ordering::SeqCst),
+        0,
+        "hands-free continuation must not send SttEnd"
+    );
+
+    // 3. Second half finalizes -> merged text is sent to VoiceFront and persisted once.
+    fsm.handle_audio_frame(&vec![30u8; 4096]).await;
+
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let msgs = db
+            .list_thread_messages(&active_thr.id, None, 20)
+            .await
+            .unwrap()
+            .messages;
+        if fsm.state() == FsmState::Idle && msgs.iter().any(|m| m.message.role == "assistant") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < done_deadline,
+            "merged turn must complete and return to Idle (state={:?})",
+            fsm.state()
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert!(
+        station.stt_ends.load(Ordering::SeqCst) >= 1,
+        "deferred SttEnd must flush once first token / completion occurs"
+    );
+
+    // VoiceFront request #2 must receive the merged utterance.
+    let reqs = mock_vf.requests.lock().await;
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs[1].messages.iter().any(|m| {
+            m.role == "user" && m.content.as_deref() == Some("Включи пожалуйста джаз на кухне")
+        }),
+        "VoiceFront must receive merged prefix + continuation"
+    );
+    drop(reqs);
+
+    // StateStore transcript must have exactly ONE user entry (updated in place, no duplicate).
+    let snap = store.snapshot(None, None, false);
+    let live_user_entries: Vec<&Value> = snap["dialogue"]["transcript"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["role"] == "user")
+        .collect();
+    assert_eq!(live_user_entries.len(), 1);
+    assert_eq!(
+        live_user_entries[0]["text"],
+        "Включи пожалуйста джаз на кухне"
+    );
+
+    // SQLite must contain exactly ONE user row with the merged text (no orphan fragment row).
+    let db_msgs = db
+        .list_thread_messages(&active_thr.id, None, 20)
+        .await
+        .unwrap()
+        .messages;
+    let db_user_msgs: Vec<_> = db_msgs
+        .iter()
+        .filter(|m| m.message.role == "user")
+        .collect();
+    assert_eq!(db_user_msgs.len(), 1);
+    assert_eq!(db_user_msgs[0].message.content, "Включи пожалуйста джаз на кухне");
+
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_web_ptt_held_suppresses_silero_silence_end_and_finalizes_on_release() {
+    let store = StateStore::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig {
+            mock_mode: true,
+            ..Default::default()
+        },
+        Some(store.clone()),
+        None,
+    );
+    assert!(opencode.start().await.unwrap());
+
+    struct CountingSttMl {
+        decisions: Mutex<Vec<VadDecision>>,
+        stt_bytes: Mutex<Vec<usize>>,
+    }
+    #[async_trait]
+    impl MlBackend for CountingSttMl {
+        async fn healthz(&self) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        async fn readyz(&self) -> anyhow::Result<MlReadyzResponse> {
+            Ok(MlReadyzResponse {
+                ready: true,
+                status: "ok".into(),
+                vad: MlVadHealth { backend: "silero_onnx".into(), ready: true, detail: "ok".into() },
+                stt: MlSttHealth { engine: "fake_stt".into(), model: "v2".into(), available: true, detail: "ok".into() },
+                tts: MlTtsHealth { engine: "fake_tts".into(), speaker: "baya".into(), sample_rate: 24000, available: true, detail: "ok".into() },
+            })
+        }
+        async fn vad_reset(&self, _session_id: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn vad_frame(&self, _session_id: &str, _pcm16: &[u8]) -> anyhow::Result<VadDecision> {
+            let mut q = self.decisions.lock().await;
+            if !q.is_empty() {
+                Ok(q.remove(0))
+            } else {
+                Ok(VadDecision {
+                    state: VadState::SpeechEnded,
+                    speech_prob: 0.0,
+                    should_finalize: true,
+                    reason: "already_finalized".into(),
+                })
+            }
+        }
+        async fn stt_transcribe(&self, pcm16: &[u8], _sample_rate: u32) -> anyhow::Result<SttResult> {
+            self.stt_bytes.lock().await.push(pcm16.len());
+            Ok(SttResult {
+                text: "Привет".into(),
+                engine: "fake_stt".into(),
+                latency_ms: 15.0,
+                language: "ru".into(),
+            })
+        }
+        async fn tts_synthesize(&self, _text: &str) -> anyhow::Result<TtsAudio> {
+            Ok(TtsAudio {
+                pcm16: [1, 0, 2, 0].repeat(64),
+                sample_rate: 24000,
+                engine: "fake_tts".into(),
+                latency_ms: 10.0,
+            })
+        }
+        fn tts_sample_rate(&self) -> u32 {
+            24000
+        }
+    }
+
+    let ml = Arc::new(CountingSttMl {
+        decisions: Mutex::new(vec![
+            VadDecision {
+                state: VadState::Speaking,
+                speech_prob: 0.85,
+                should_finalize: false,
+                reason: String::new(),
+            },
+            VadDecision {
+                state: VadState::SpeechEnded,
+                speech_prob: 0.02,
+                should_finalize: true,
+                reason: "silence_end".into(),
+            },
+        ]),
+        stt_bytes: Mutex::new(Vec::new()),
+    });
+
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        Arc::clone(&ml) as Arc<dyn MlBackend>,
+        Arc::clone(&opencode),
+        SpyStation::new(Duration::ZERO),
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    let (sid, _web_rx) = fsm.start_web_live_session().await;
+    assert_eq!(fsm.state(), FsmState::Listening);
+
+    // Hold PTT -> Silero silence_end must be suppressed without finalizing.
+    fsm.set_web_ptt_held(sid, true).await;
+    fsm.handle_web_audio_frame(sid, &vec![5u8; 2000]).await;
+    fsm.handle_web_audio_frame(sid, &vec![6u8; 2000]).await; // triggers silence_end while held
+    assert_eq!(
+        fsm.state(),
+        FsmState::Listening,
+        "web_ptt_held=true must suppress Silero silence_end auto-finalization"
+    );
+    assert!(
+        ml.stt_bytes.lock().await.is_empty(),
+        "STT must not run while PTT is still held"
+    );
+
+    // Additional speech while still holding PTT is still buffered.
+    fsm.handle_web_audio_frame(sid, &vec![7u8; 1600]).await;
+    assert_eq!(fsm.state(), FsmState::Listening);
+
+    // Release PTT -> finalizes immediately with the full buffered utterance (5600 bytes).
+    fsm.set_web_ptt_held(sid, false).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if !ml.stt_bytes.lock().await.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "releasing PTT after deferred silence_end must finalize immediately"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*ml.stt_bytes.lock().await, vec![5600]);
+
+    fsm.stop_web_live_session(sid).await;
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_worker_codemode_execute_step_preserves_args_and_result_into_db_and_transcript() {
+    use engram_core::db::ConversationDb;
+    use engram_core::dialogue::fsm::ResponseAudioTarget;
+    use engram_core::opencode::voice_front::{
+        MockFrontResponse, MockVoiceFrontBackend, VoiceFrontBackend, VoiceFrontClient,
+    };
+    use engram_core::state::{ThinkingStepKind, ThinkingStepStatus};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+
+    let mock_vf = MockVoiceFrontBackend::new(vec![MockFrontResponse::text_chunks([
+        "[[D:END]] Главная новость NYT уже открыта.",
+    ])]);
+    let vf_client = Arc::new(VoiceFrontClient::new(
+        Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+        Arc::new(OpenCodeConfig::default),
+    ));
+    vf_client.set_task_manager(Arc::clone(&task_mgr));
+
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        SpyStation::new(Duration::ZERO),
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+    fsm.set_task_manager(Arc::clone(&task_mgr));
+    fsm.set_voice_front(Arc::clone(&vf_client));
+
+    // Spawn worker and wait for its session to be registered.
+    let spawned = task_mgr
+        .spawn_with_target(
+            "Открыть NYT",
+            "Открой главную страницу NYT в браузере",
+            None,
+            ResponseAudioTarget::None,
+        )
+        .await;
+    let task_id = spawned["task_id"].as_str().unwrap().to_string();
+
+    let sid_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let worker_sid = loop {
+        if let Some(sid) = task_mgr.primary_worker_session_id().await {
+            break sid;
+        }
+        assert!(tokio::time::Instant::now() < sid_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    // Simulate OpenCode codemode `execute`: pending ({}) -> running (code) -> completed ({}, output).
+    transport
+        .emit_sse(
+            "message.part.updated",
+            json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "part": {
+                        "id": "part_exec_1",
+                        "sessionID": worker_sid,
+                        "callID": "call_exec_1",
+                        "type": "tool",
+                        "tool": "execute",
+                        "state": { "status": "pending", "input": {} }
+                    }
+                }
+            }),
+        )
+        .await;
+    transport
+        .emit_sse(
+            "message.part.updated",
+            json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "part": {
+                        "id": "part_exec_1",
+                        "sessionID": worker_sid,
+                        "callID": "call_exec_1",
+                        "type": "tool",
+                        "tool": "execute",
+                        "state": {
+                            "status": "running",
+                            "input": { "code": "await tools.shell({ command: \"agent-browser open https://nytimes.com\" })" }
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+    transport
+        .emit_sse(
+            "message.part.updated",
+            json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "part": {
+                        "id": "part_exec_1",
+                        "sessionID": worker_sid,
+                        "callID": "call_exec_1",
+                        "type": "tool",
+                        "tool": "execute",
+                        "state": {
+                            "status": "completed",
+                            "input": {},
+                            "output": "Opened NYTimes homepage"
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+
+    // Wait for step completion to propagate into StateStore background task snapshot.
+    let step_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let step = loop {
+        if let Some(task) = store
+            .list_tasks(true)
+            .into_iter()
+            .find(|t| t.task_id == task_id)
+        {
+            if let Some(s) = task
+                .steps
+                .into_iter()
+                .find(|s| s.id == "call_exec_1" && s.status == ThinkingStepStatus::Completed)
+            {
+                break s;
+            }
+        }
+        assert!(tokio::time::Instant::now() < step_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    assert_eq!(step.kind, ThinkingStepKind::Command);
+    assert_eq!(step.label, "agent-browser: open nytimes.com");
+    assert!(
+        step.args_json
+            .as_deref()
+            .is_some_and(|a| a.contains("agent-browser open https://nytimes.com")),
+        "args_json must be preserved across pending->running->completed: {:?}",
+        step.args_json
+    );
+    assert_eq!(
+        step.result_preview.as_deref(),
+        Some("Opened NYTimes homepage")
+    );
+    assert_ne!(
+        step.detail.as_deref(),
+        Some("completed"),
+        "bare 'completed' status must not clobber meaningful detail"
+    );
+
+    // Deliver completion via narration and verify persisted SQLite tool_call keeps args & preview.
+    let completed_payload = engram_core::dialogue::notifications::PendingNotification {
+        task_id: task_id.clone(),
+        title: "Открыть NYT".to_string(),
+        status: "completed".to_string(),
+        summary: "Открыл главную страницу NYT.".to_string(),
+        priority: 0,
+        enqueued_at: Instant::now(),
+        audio_target: ResponseAudioTarget::None,
+        ask_user: false,
+        is_media_playback: false,
+        approval_id: None,
+        approval_action: None,
+        steps: vec![step],
+        reasoning_summary: None,
+        duration_ms: Some(420.0),
+        source: "worker".to_string(),
+    };
+    assert!(
+        fsm.deliver_background_notification_batch(
+            vec![completed_payload],
+            ResponseAudioTarget::None,
+        )
+        .await
+    );
+
+    let active_thr = db.get_active_thread().await.unwrap().expect("active thread");
+    let msgs = db
+        .list_thread_messages(&active_thr.id, None, 20)
+        .await
+        .unwrap()
+        .messages;
+    let narrated = msgs
+        .iter()
+        .find(|m| m.message.role == "assistant")
+        .expect("narrated assistant message persisted");
+    assert_eq!(narrated.tool_calls.len(), 1);
+    let tc = &narrated.tool_calls[0];
+    assert_eq!(tc.name, "agent-browser: open nytimes.com");
+    assert_eq!(tc.kind.as_deref(), Some("command"));
+    assert!(
+        tc.args_json
+            .as_deref()
+            .is_some_and(|a| a.contains("agent-browser open https://nytimes.com")),
+        "SQLite tool_call must preserve args_json: {:?}",
+        tc.args_json
+    );
+    assert_eq!(tc.result_preview.as_deref(), Some("Opened NYTimes homepage"));
+
+    task_mgr.stop_all().await;
     opencode.stop().await;
 }

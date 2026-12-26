@@ -80,29 +80,37 @@ class _StubTTS:
 def test_vad_512_sample_buffering_and_session_isolation_lru() -> None:
     vad = SileroVADEngine(
         models_dir=None,
-        threshold=0.5,
+        threshold=0.45,
         min_speech_ms=150,
-        silence_end_ms=700,
+        silence_end_ms=900,
         no_speech_timeout_sec=6.0,
         max_utterance_sec=45.0,
         max_sessions=3,
     )
 
-    # Arbitrary non-1024B chunk sizes keep remainder properly across calls
+    # Arbitrary non-1024B chunk sizes keep remainder properly across calls.
+    # Speech < 600ms activates the 1100ms early-word silence floor.
     speech = _make_pcm16_tone(256, amplitude=4000)
-    silence = _make_pcm16_tone(768, amplitude=0)
-    combined = speech + silence
+    short_silence = _make_pcm16_tone(928, amplitude=0)
+    extra_silence = _make_pcm16_tone(256, amplitude=0)
 
     vad.reset("sess-1")
     vad.reset("sess-2")
 
-    # Feed sess-1 in awkward 300B pieces until finalized
+    # Under 1100ms trailing silence must NOT finalize yet after < 600ms of speech.
+    prefix = speech + short_silence
+    for i in range(0, len(prefix), 300):
+        dec = vad.process_frame(prefix[i : i + 300], session_id="sess-1")
+        assert dec.should_finalize is False
+
+    # Feeding remaining silence crosses the 1100ms floor in awkward 300B pieces and finalizes.
     finalized = False
-    for i in range(0, len(combined), 300):
-        dec = vad.process_frame(combined[i : i + 300], session_id="sess-1")
+    for i in range(0, len(extra_silence), 300):
+        dec = vad.process_frame(extra_silence[i : i + 300], session_id="sess-1")
         if dec.should_finalize:
             finalized = True
             assert dec.state.value == "speech_ended"
+            assert dec.reason == "silence_end"
             break
     assert finalized
 
@@ -116,6 +124,93 @@ def test_vad_512_sample_buffering_and_session_isolation_lru() -> None:
     vad.reset("sess-4")
     assert len(vad.active_session_ids) == 3
     assert "sess-1" not in vad.active_session_ids
+
+
+def test_vad_dual_threshold_hysteresis_and_onset_grace(monkeypatch: pytest.MonkeyPatch) -> None:
+    vad = SileroVADEngine(
+        models_dir=None,
+        threshold=0.45,
+        min_speech_ms=150,
+        silence_end_ms=900,
+        no_speech_timeout_sec=6.0,
+        max_utterance_sec=45.0,
+        max_sessions=4,
+    )
+    probs: list[float] = []
+    monkeypatch.setattr(vad, "_score_exact_frame", lambda _st, _frame: probs.pop(0))
+    dummy_frame = b"\x00" * FRAME_BYTES
+
+    # 1. Transient onset dip <= 64ms (2 frames) must NOT reset speech_accum_ms:
+    #    3 speech frames (96ms) + 2 dip frames (64ms) + 2 speech frames (64ms -> 160ms >= 150ms) => SPEAKING.
+    vad.reset("onset-ok")
+    probs[:] = [0.60, 0.60, 0.60, 0.10, 0.10, 0.60, 0.60]
+    decisions = [vad.process_frame(dummy_frame, session_id="onset-ok") for _ in range(7)]
+    assert [d.state.value for d in decisions[:-1]] == ["waiting_speech"] * 6
+    assert decisions[-1].state.value == "speaking"
+
+    # 2. Longer onset gap > 64ms (3 frames = 96ms) DOES reset speech_accum_ms:
+    vad.reset("onset-reset")
+    probs[:] = [0.60, 0.60, 0.60, 0.10, 0.10, 0.10, 0.60, 0.60]
+    decisions_reset = [vad.process_frame(dummy_frame, session_id="onset-reset") for _ in range(8)]
+    assert all(d.state.value == "waiting_speech" for d in decisions_reset)
+
+    # 3. Dual-threshold hysteresis: neg_threshold = max(0.15, 0.45 - 0.15) = 0.30.
+    #    After speech_started, frames at 0.35 (below 0.45 but >= 0.30) keep SPEAKING and reset silence.
+    vad.reset("hysteresis")
+    # 20 frames >= 0.45 -> 640ms speech (>= 600ms, so silence_end_ms=900 applies directly).
+    probs[:] = [0.70] * 20
+    for _ in range(20):
+        dec = vad.process_frame(dummy_frame, session_id="hysteresis")
+        assert dec.should_finalize is False
+    # 25 frames of silence (800ms < 900ms), then a soft 0.35 frame (>= 0.30) resets silence_accum_ms!
+    probs[:] = [0.10] * 25 + [0.35] + [0.10] * 25
+    for _ in range(51):
+        dec = vad.process_frame(dummy_frame, session_id="hysteresis")
+        assert dec.state.value == "speaking"
+        assert dec.should_finalize is False
+    # 4 more silent frames (total 29 * 32ms = 928ms >= 900ms) finalize.
+    probs[:] = [0.10] * 4
+    final_dec = None
+    for _ in range(4):
+        final_dec = vad.process_frame(dummy_frame, session_id="hysteresis")
+        if final_dec.should_finalize:
+            break
+    assert final_dec is not None
+    assert final_dec.should_finalize is True
+    assert final_dec.state.value == "speech_ended"
+    assert final_dec.reason == "silence_end"
+
+
+def test_vad_early_word_silence_floor_drops_after_600ms_speech(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vad = SileroVADEngine(
+        models_dir=None,
+        threshold=0.45,
+        min_speech_ms=150,
+        silence_end_ms=900,
+    )
+    probs: list[float] = []
+    monkeypatch.setattr(vad, "_score_exact_frame", lambda _st, _frame: probs.pop(0))
+    dummy_frame = b"\x00" * FRAME_BYTES
+
+    # Short utterance: 6 frames = 192ms (< 600ms) -> 34 silent frames (1088ms) do NOT finalize; 35th (1120ms) DOES.
+    vad.reset("short")
+    probs[:] = [0.80] * 6 + [0.05] * 35
+    for _ in range(6 + 34):
+        assert vad.process_frame(dummy_frame, session_id="short").should_finalize is False
+    dec_short = vad.process_frame(dummy_frame, session_id="short")
+    assert dec_short.should_finalize is True
+    assert dec_short.state.value == "speech_ended"
+
+    # Longer utterance: 19 frames = 608ms (>= 600ms) -> 28 silent frames (896ms) do NOT finalize; 29th (928ms) DOES.
+    vad.reset("long")
+    probs[:] = [0.80] * 19 + [0.05] * 29
+    for _ in range(19 + 28):
+        assert vad.process_frame(dummy_frame, session_id="long").should_finalize is False
+    dec_long = vad.process_frame(dummy_frame, session_id="long")
+    assert dec_long.should_finalize is True
+    assert dec_long.state.value == "speech_ended"
 
 
 @pytest.mark.asyncio

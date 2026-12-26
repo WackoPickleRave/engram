@@ -239,7 +239,7 @@ describe("Worker reasoning collapsible UI", () => {
     expect(el.textContent).toContain("Проверил главную страницу NYT и выделил 3 заголовка.");
   });
 
-  it("excludes running assistant_work from BackgroundTasksPanel unless waiting_approval, while ConsoleView expands live steps", () => {
+  it("includes running assistant_work in BackgroundTasksPanel with Активная работа label and expands live steps in ConsoleView", () => {
     const tasks: BackgroundTask[] = [
       {
         task_id: "worker_cat_1",
@@ -283,11 +283,11 @@ describe("Worker reasoning collapsible UI", () => {
       },
     ];
 
-    expect(isBackgroundPanelTask(tasks[0]!)).toBe(false);
+    expect(isBackgroundPanelTask(tasks[0]!)).toBe(true);
     expect(isBackgroundPanelTask(tasks[1]!)).toBe(true);
     expect(isBackgroundPanelTask(tasks[2]!)).toBe(true);
 
-    // BackgroundTasksPanel shows only waiting_approval + explicit background (count = 2)
+    // Mixed assistant_work + background shows "Фоновые задачи" with count = 3
     const panelEl = mount(
       <BackgroundTasksPanel
         tasks={tasks}
@@ -301,11 +301,12 @@ describe("Worker reasoning collapsible UI", () => {
       />
     );
     expect(panelEl.textContent).toContain("Фоновые задачи");
+    expect(panelEl.textContent).toContain("3");
+    expect(panelEl.textContent).toContain("Открыть картинку кота");
     expect(panelEl.textContent).toContain("Опасная команда");
-    expect(panelEl.textContent).not.toContain("Открыть картинку кота");
 
-    // Running assistant_work alone renders nothing in BackgroundTasksPanel
-    const hiddenPanelEl = mount(
+    // Running assistant_work alone renders "Активная работа" and drops cleanly on completion (no 8s grace)
+    const activeWorkEl = mount(
       <BackgroundTasksPanel
         tasks={[tasks[0]!]}
         t3Watches={[]}
@@ -317,7 +318,25 @@ describe("Worker reasoning collapsible UI", () => {
         onOpenHistory={vi.fn()}
       />
     );
-    expect(hiddenPanelEl.textContent).toBe("");
+    expect(activeWorkEl.textContent).toContain("Активная работа");
+    expect(activeWorkEl.textContent).toContain("Открыть картинку кота");
+
+    const activeWorkRoot = roots[roots.length - 1]!.root;
+    act(() => {
+      activeWorkRoot.render(
+        <BackgroundTasksPanel
+          tasks={[{ ...tasks[0]!, status: "completed" }]}
+          t3Watches={[]}
+          approvals={[]}
+          isDemoActive={false}
+          highlightedTaskId={null}
+          onResolveApproval={vi.fn()}
+          onCancelTask={vi.fn()}
+          onOpenHistory={vi.fn()}
+        />
+      );
+    });
+    expect(activeWorkEl.textContent).toBe("");
 
     // ConsoleView renders assistant_work in first-person live pill, collapsed by default and expandable
     const consoleEl = mount(
@@ -371,5 +390,138 @@ describe("Worker reasoning collapsible UI", () => {
     expect(details!.textContent).toContain("agent-browser open https://cataas.com/cat");
     expect(details!.textContent).toContain("Открыл вкладку, проверяю размеры через tab list.");
     expect(details!.textContent).toContain("t1: cat (960x1280) https://cataas.com/cat");
+  });
+
+  it("shows Работает мозг · N badge, mobile chat dot, and 5s Готовлю ответ… bridge on completion", () => {
+    vi.useFakeTimers();
+    try {
+      const runningTasks: BackgroundTask[] = [
+        {
+          task_id: "worker_wx_1",
+          title: "Погода в Москве",
+          status: "running",
+          kind: "assistant_work",
+          created_at: new Date().toISOString(),
+        },
+        {
+          task_id: "worker_wx_2",
+          title: "Курс доллара",
+          status: "running",
+          kind: "assistant_work",
+          created_at: new Date().toISOString(),
+        },
+      ];
+      const idleSnap = {
+        station: { connected: true, led_state: "idle", mic_muted: false },
+        dialogue: { fsm_state: "idle", fsm_duration_sec: 12 },
+      } as unknown as React.ComponentProps<typeof ConsoleView>["statusSnap"];
+
+      const baseProps = {
+        statusSnap: idleSnap,
+        ledPanel: null,
+        ledCmdStatus: "",
+        activeTurn: null,
+        approvals: [],
+        approvalsInFlight: {},
+        approvalFeedback: {},
+        userInputs: [],
+        userInputsInFlight: {},
+        chatSending: false,
+        chatError: "",
+        t3Watches: [],
+        media: null,
+        isDemoActive: false,
+        rendererRef: { current: null },
+        mobileTab: "media" as const,
+        onMobileTabChange: vi.fn(),
+        onSendLedPatch: vi.fn(),
+        onOpenTasks: vi.fn(),
+        onOpenAccount: vi.fn(),
+        onSendMedia: vi.fn(),
+        onResolveApproval: vi.fn(),
+        onSendChatMessage: vi.fn(async () => true),
+        onRespondUserInput: vi.fn(async () => true),
+        onCancelTask: vi.fn(),
+      };
+
+      const el = mount(
+        <ConsoleView {...baseProps} transcript={[]} tasks={runningTasks} />
+      );
+      const root = roots[roots.length - 1]!.root;
+
+      // Station badge shows "Работает мозг · 2" when idle with active workers
+      expect(el.textContent).toContain("Работает мозг · 2");
+      // Mobile "Чат" tab shows orange pulsing dot while viewing "Медиа"
+      const chatTab = Array.from(el.querySelectorAll('[role="tab"]')).find((b) =>
+        b.textContent?.includes("Чат")
+      );
+      expect(chatTab).toBeTruthy();
+      expect(chatTab!.querySelector(".animate-pulse")).toBeTruthy();
+
+      // Complete both workers without narration message yet -> 5s "Готовлю ответ…" bridge activates
+      const completedTasks: BackgroundTask[] = runningTasks.map((t) => ({
+        ...t,
+        status: "completed",
+      }));
+      act(() => {
+        root.render(
+          <ConsoleView {...baseProps} transcript={[]} tasks={completedTasks} />
+        );
+      });
+      expect(el.textContent).not.toContain("Работает мозг");
+      const bridgePill = el.querySelector('[data-testid="inline-worker-pill"]');
+      expect(bridgePill).toBeTruthy();
+      expect(bridgePill!.textContent).toContain("Готовлю ответ…");
+      // Mobile chat dot remains lit while preparingReply is true
+      expect(chatTab!.querySelector(".animate-pulse")).toBeTruthy();
+
+      // Advances past 5s window -> bridge auto-clears and mobile chat dot disappears
+      act(() => {
+        vi.advanceTimersByTime(5100);
+      });
+      expect(el.querySelector('[data-testid="inline-worker-pill"]')).toBeNull();
+      expect(chatTab!.querySelector(".animate-pulse")).toBeNull();
+
+      // Second cycle: bridge clears immediately once narrated assistant message arrives
+      act(() => {
+        root.render(
+          <ConsoleView {...baseProps} transcript={[]} tasks={[runningTasks[0]!]} />
+        );
+      });
+      act(() => {
+        root.render(
+          <ConsoleView
+            {...baseProps}
+            transcript={[]}
+            tasks={[{ ...runningTasks[0]!, status: "completed" }]}
+          />
+        );
+      });
+      expect(el.querySelector('[data-testid="inline-worker-pill"]')?.textContent).toContain(
+        "Готовлю ответ…"
+      );
+
+      act(() => {
+        root.render(
+          <ConsoleView
+            {...baseProps}
+            transcript={[
+              {
+                id: "msg-wx-final",
+                seq: 10,
+                role: "assistant",
+                text: "В Москве сейчас +14, облачно.",
+                timestamp: new Date().toISOString(),
+              },
+            ]}
+            tasks={[{ ...runningTasks[0]!, status: "completed" }]}
+          />
+        );
+      });
+      expect(el.querySelector('[data-testid="inline-worker-pill"]')).toBeNull();
+      expect(chatTab!.querySelector(".animate-pulse")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
