@@ -122,9 +122,9 @@ class MLWorkerService:
         models_dir = Path(os.environ.get("ENGRAM_MODELS_DIR", "/var/lib/engram/models"))
         vad = SileroVADEngine(
             models_dir=models_dir,
-            threshold=_env_float("VAD_THRESHOLD", 0.5),
+            threshold=_env_float("VAD_THRESHOLD", 0.45),
             min_speech_ms=_env_int("VAD_MIN_SPEECH_MS", 150),
-            silence_end_ms=_env_int("VAD_SILENCE_END_MS", 700),
+            silence_end_ms=_env_int("VAD_SILENCE_END_MS", 900),
             no_speech_timeout_sec=_env_float("VAD_NO_SPEECH_TIMEOUT_SEC", 6.0),
             max_utterance_sec=_env_float("VAD_MAX_UTTERANCE_SEC", 45.0),
             max_sessions=_env_int("VAD_MAX_SESSIONS", 4),
