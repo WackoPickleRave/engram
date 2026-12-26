@@ -431,11 +431,20 @@ impl Default for MediaSubsystemState {
     }
 }
 
+pub const TASK_KIND_BACKGROUND: &str = "background";
+pub const TASK_KIND_ASSISTANT_WORK: &str = "assistant_work";
+
+fn default_task_kind() -> String {
+    TASK_KIND_BACKGROUND.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackgroundTaskRecord {
     pub task_id: String,
     pub title: String,
     pub status: String, // running | waiting_approval | completed | failed | cancelled
+    #[serde(default = "default_task_kind")]
+    pub kind: String, // "background" | "assistant_work"
     pub summary: String,
     pub progress: String,
     pub created_at: String,
@@ -1451,7 +1460,7 @@ impl StateStore {
         choices: Option<TranscriptChoices>,
     ) -> TranscriptEntry {
         let capped_reasoning = reasoning_summary
-            .map(|s| truncate_utf8_bytes(s.trim(), 2048))
+            .map(|s| truncate_utf8_bytes(s.trim(), 8192))
             .filter(|s| !s.is_empty());
         if thinking.len() > 24 {
             let drain_count = thinking.len() - 24;
@@ -1878,6 +1887,11 @@ impl StateStore {
         (ok, cloned_opt, reason)
     }
 
+    pub fn get_approval(&self, approval_id: &str) -> Option<ApprovalRecord> {
+        let g = self.inner.read().unwrap();
+        g.approvals.get(approval_id).cloned()
+    }
+
     pub fn get_pending_approval(&self) -> Option<ApprovalRecord> {
         let g = self.inner.read().unwrap();
         g.approvals
@@ -1971,6 +1985,11 @@ impl StateStore {
                 task_id: row.task_id.clone(),
                 title: row.title.unwrap_or_else(|| row.task_id.clone()),
                 status: row.status,
+                kind: if row.kind.trim().is_empty() {
+                    TASK_KIND_BACKGROUND.to_string()
+                } else {
+                    row.kind
+                },
                 summary: row.summary.unwrap_or_default(),
                 progress: row.progress.unwrap_or_default(),
                 created_at,
@@ -2421,6 +2440,7 @@ impl StateStore {
                 task_id: "worker_a1b2c3".into(),
                 title: "Анализ логов сборки ARM64".into(),
                 status: "running".into(),
+                kind: TASK_KIND_BACKGROUND.into(),
                 summary: "Проверяет зависимости ONNX Runtime".into(),
                 progress: "Шаг 2/4".into(),
                 created_at: iso_utc(Some(now - ChronoDuration::minutes(3))),
@@ -2437,6 +2457,7 @@ impl StateStore {
                 task_id: "worker_d4e5f6".into(),
                 title: "Перезапуск медиа-моста".into(),
                 status: "waiting_approval".into(),
+                kind: TASK_KIND_BACKGROUND.into(),
                 summary: "Ожидает подтверждения пользователя".into(),
                 progress: "Ожидание подтверждения".into(),
                 created_at: iso_utc(Some(now - ChronoDuration::minutes(1))),
@@ -2453,6 +2474,7 @@ impl StateStore {
                 task_id: "worker_g7h8i9".into(),
                 title: "Проверка расписания на завтра".into(),
                 status: "completed".into(),
+                kind: TASK_KIND_BACKGROUND.into(),
                 summary: "Собрано 3 события календаря".into(),
                 progress: "Готово".into(),
                 created_at: iso_utc(Some(now - ChronoDuration::minutes(9))),
@@ -2469,6 +2491,7 @@ impl StateStore {
                 task_id: "worker_j0k1l2".into(),
                 title: "Загрузка веб-страницы с аудио".into(),
                 status: "failed".into(),
+                kind: TASK_KIND_BACKGROUND.into(),
                 summary: "Browser Audio Bridge недоступен".into(),
                 progress: "Ошибка подключения".into(),
                 created_at: iso_utc(Some(now - ChronoDuration::minutes(12))),
@@ -2485,6 +2508,7 @@ impl StateStore {
                 task_id: "worker_m3n4o5".into(),
                 title: "Поиск подкаста".into(),
                 status: "cancelled".into(),
+                kind: TASK_KIND_BACKGROUND.into(),
                 summary: "Отменено голосовой командой".into(),
                 progress: "Отменено".into(),
                 created_at: iso_utc(Some(now - ChronoDuration::minutes(15))),
@@ -2704,6 +2728,7 @@ mod tests {
         // Legacy BackgroundTaskRecord JSON without new fields
         let legacy_task_json = r#"{"task_id":"w1","title":"Test","status":"running","summary":"","progress":"","created_at":"2026-12-03T00:00:00Z","updated_at":"2026-12-03T00:00:00Z","error":null}"#;
         let task: BackgroundTaskRecord = serde_json::from_str(legacy_task_json).unwrap();
+        assert_eq!(task.kind, TASK_KIND_BACKGROUND);
         assert!(task.current_step.is_none());
         assert!(task.steps.is_empty());
         assert!(task.approval_id.is_none());
@@ -2784,6 +2809,7 @@ mod tests {
             task_id: id.to_string(),
             title: id.to_string(),
             status: status.to_string(),
+            kind: TASK_KIND_BACKGROUND.to_string(),
             summary: String::new(),
             progress: String::new(),
             created_at: iso_utc(None),

@@ -1418,6 +1418,162 @@ async fn test_voice_thread_auto_compacts_on_token_threshold_and_falls_back_to_ro
 }
 
 #[tokio::test]
+async fn test_idle_voice_main_compaction_skipped_when_voice_front_enabled() {
+    use engram_core::opencode::voice_front::{
+        FrontCompletion, FrontDeltaCallback, FrontRequest, VoiceFrontBackend, VoiceFrontClient,
+    };
+
+    struct StubVoiceFrontBackend(Arc<std::sync::atomic::AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl VoiceFrontBackend for StubVoiceFrontBackend {
+        fn is_configured(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        async fn stream_completion(
+            &self,
+            _req: FrontRequest,
+            _on_delta: FrontDeltaCallback,
+        ) -> anyhow::Result<FrontCompletion> {
+            Ok(FrontCompletion::default())
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("vault");
+    bootstrap_obsidian_vault(&vault, None).unwrap();
+    let thread_file = dir.path().join("voice_thread.json");
+
+    let backend = MockMemoryOpenCodeBackend::new(false);
+    let oc_cfg = OpenCodeConfig {
+        voice_thread_compact_tokens: 50_000,
+        voice_thread_compact_turns: 20,
+        voice_thread_rotate_max_tokens: 120_000,
+        voice_thread_rotate_max_turns: 60,
+        voice_thread_rotate_max_age_hours: 24,
+        voice_thread_maintenance_idle_sec: 60.0,
+        ..OpenCodeConfig::default()
+    };
+    let opencode = OpenCodeClient::new(
+        oc_cfg,
+        None,
+        Some(Arc::clone(&backend) as Arc<dyn OpenCodeBackend>),
+    );
+    opencode.start().await.expect("start opencode");
+
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        StateStore::new(false),
+        Arc::new(MockMlClient::from_voice_config(&VoiceConfig::default())),
+        Arc::clone(&opencode),
+        Arc::new(NoopStation),
+        Arc::new(NoopPublisher),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    let mem_cfg = MemoryConfig {
+        obsidian_vault_path: vault.clone(),
+        voice_thread_file: thread_file.clone(),
+        ..MemoryConfig::default()
+    };
+    fsm.configure_memory(mem_cfg, HistoryArchiver::new(vault))
+        .await;
+
+    // Attach an enabled VoiceFrontClient
+    let vf_enabled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let vf = Arc::new(VoiceFrontClient::new(
+        Arc::new(StubVoiceFrontBackend(Arc::clone(&vf_enabled))),
+        Arc::new(OpenCodeConfig::default),
+    ));
+    fsm.set_voice_front(vf);
+    assert!(fsm.is_voice_front_enabled());
+
+    let tid = fsm.ensure_voice_thread().await.expect("voice thread");
+    backend.emit_event(
+        "message.updated",
+        json!({
+            "type": "message.updated",
+            "properties": {
+                "sessionID": tid,
+                "info": {
+                    "id": "turn-vf-1",
+                    "sessionID": tid,
+                    "role": "assistant",
+                    "tokens": { "input": 70000, "output": 100, "total": 70100, "cache": { "read": 50000 } }
+                }
+            }
+        }),
+    );
+    backend.emit_event(
+        "session.idle",
+        json!({
+            "type": "session.idle",
+            "properties": { "sessionID": tid }
+        }),
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // With VoiceFront active, idle voice_main compaction MUST be skipped.
+    let skipped = fsm.run_voice_thread_maintenance_now().await;
+    assert!(
+        matches!(skipped, VoiceThreadAction::None),
+        "expected compaction to be skipped when VoiceFront is enabled, got {skipped:?}"
+    );
+
+    // Disable VoiceFront (OpenCode-only fallback) -> compaction runs normally.
+    vf_enabled.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(!fsm.is_voice_front_enabled());
+    let executed = fsm.run_voice_thread_maintenance_now().await;
+    assert!(
+        matches!(executed, VoiceThreadAction::Compact(_)),
+        "expected compaction in OpenCode-only fallback mode, got {executed:?}"
+    );
+
+    opencode.stop().await;
+}
+
+#[test]
+fn test_worker_prompts_and_browser_skill_avoid_screenshot_for_raw_images() {
+    use engram_core::config::render_opencode_config_json;
+    use engram_core::opencode::task_manager::WORKER_INSTRUCTIONS;
+    use std::collections::HashMap;
+
+    let dir = TempDir::new().unwrap();
+    let oc_path = dir.path().join("opencode.json");
+    let cfg = OpenCodeConfig::default();
+    render_opencode_config_json(&cfg, &oc_path, &HashMap::new()).unwrap();
+    let oc_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&oc_path).unwrap()).unwrap();
+    let worker_sys = oc_json["agents"]["engram_worker"]["system"]
+        .as_str()
+        .expect("engram_worker system prompt");
+
+    for (label, text) in [
+        ("worker_base_system", worker_sys),
+        ("WORKER_INSTRUCTIONS", WORKER_INSTRUCTIONS),
+    ] {
+        assert!(
+            text.contains("(empty page)") && text.contains("screenshot") && text.contains("tab list"),
+            "{label} must warn against screenshot verification on raw images and recommend tab list"
+        );
+    }
+
+    let skill_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../core/skills/agent-browser/SKILL.md");
+    let skill_md = std::fs::read_to_string(&skill_path).expect("read agent-browser SKILL.md");
+    assert!(
+        skill_md.contains("(empty page)")
+            && skill_md.contains("Xtigervnc/DRI3")
+            && skill_md.contains("tab list"),
+        "agent-browser SKILL.md must document tab list verification instead of screenshot for raw images"
+    );
+}
+
+#[tokio::test]
 async fn test_phase2_sqlite_realtime_bug_t1_m4_notifications_and_reset_handoff() {
     use engram_core::config::{DialogueRuntimeSettings, VoiceConfig, VoicePipelineMode};
     use engram_core::db::ConversationDb;
@@ -1805,6 +1961,7 @@ async fn test_acceptance_restart_persistence_recovery_hydration_and_cyrillic_fts
             task_id: "worker_running_1".into(),
             title: Some("Анализ логов".into()),
             status: "running".into(),
+            kind: "background".into(),
             summary: None,
             progress: Some("Сканирую".into()),
             error: None,
@@ -1819,6 +1976,7 @@ async fn test_acceptance_restart_persistence_recovery_hydration_and_cyrillic_fts
             task_id: "worker_done_1".into(),
             title: Some("Сводка погоды".into()),
             status: "completed".into(),
+            kind: "background".into(),
             summary: Some("Ясно, +18".into()),
             progress: Some("Готово".into()),
             error: None,

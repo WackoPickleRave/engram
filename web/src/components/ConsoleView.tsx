@@ -2,7 +2,10 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import { Badge, Button, Card, Icon, IconButton, Metric, Screen, Slider, Switch } from "@/andeus";
 import { SimpleMarkdown } from "@/components/ui/markdown";
 import { LedPreviewCanvas } from "@/components/LedBackground";
-import { BackgroundTasksPanel } from "@/components/BackgroundTasksPanel";
+import {
+  BackgroundTasksPanel,
+  isBackgroundPanelTask,
+} from "@/components/BackgroundTasksPanel";
 import { LightSettingsDialog } from "@/components/LightSettingsDialog";
 import {
   ThreadHistoryDialog,
@@ -20,6 +23,7 @@ import {
   fmtDuration,
   formatClock,
   formatCountdown,
+  formatElapsedTimer,
   pluralSteps,
   resolveVoiceMeta,
 } from "@/lib/format";
@@ -192,6 +196,7 @@ export function ConsoleView({
   const [interruptingDialogue, setInterruptingDialogue] = useState(false);
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [expandedToolSteps, setExpandedToolSteps] = useState<Record<string, boolean>>({});
+  const [expandedLiveWorkIds, setExpandedLiveWorkIds] = useState<Record<string, boolean>>({});
   const [showActiveReasoning, setShowActiveReasoning] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
@@ -233,6 +238,16 @@ export function ConsoleView({
     activeThreadId ?? statusSnap?.dialogue?.voice_thread_id ?? null;
   const isViewingArchive = Boolean(viewedThread);
   const displayedTranscript = viewedThread ? viewedThread.messages : transcript;
+  const runningWorkerTasks = useMemo(
+    () => tasks.filter((t) => t.status === "running" || t.status === "waiting_approval"),
+    [tasks]
+  );
+  const [, setWorkerElapsedTick] = useState(0);
+  useEffect(() => {
+    if (viewedThread || runningWorkerTasks.length === 0) return;
+    const id = window.setInterval(() => setWorkerElapsedTick((n) => n + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [viewedThread, runningWorkerTasks.length]);
   const displayedHasMore = viewedThread ? viewedThread.hasMore : liveHasMore;
   const displayedNextBeforeSeq = viewedThread
     ? viewedThread.nextBeforeSeq
@@ -629,9 +644,7 @@ export function ConsoleView({
 
   const jumpToTaskOrHistory = (taskId: string) => {
     const isActiveInPanel = tasks.some(
-      (t) =>
-        t.task_id === taskId &&
-        (t.status === "running" || t.status === "waiting_approval")
+      (t) => t.task_id === taskId && isBackgroundPanelTask(t)
     );
     if (isActiveInPanel) {
       setHighlightedTaskId(taskId);
@@ -2003,6 +2016,158 @@ export function ConsoleView({
                       </div>
                     );
                   })}
+
+                  {/* Compact live inline first-person assistant work pill while actions are running */}
+                  {!isViewingArchive && runningWorkerTasks.length > 0 && (
+                    <div
+                      className="flex flex-col items-start gap-1.5"
+                      data-testid="inline-worker-pill-list"
+                    >
+                      {runningWorkerTasks.map((task) => {
+                        const stepText = (task.current_step || task.progress || "").trim();
+                        const elapsedLabel = task.created_at
+                          ? formatElapsedTimer(task.created_at)
+                          : typeof task.elapsed_sec === "number"
+                            ? fmtDuration(task.elapsed_sec)
+                            : "0:00";
+                        const statusLead =
+                          task.status === "waiting_approval"
+                            ? "Жду подтверждения"
+                            : "Выполняю";
+                        const liveSteps = task.steps ?? [];
+                        const reasoningText = task.reasoning_preview?.trim() || "";
+                        const outputTail = task.output_tail?.trim() || "";
+                        const hasDetails =
+                          liveSteps.length > 0 ||
+                          Boolean(reasoningText) ||
+                          Boolean(outputTail);
+                        const isExpanded = Boolean(expandedLiveWorkIds[task.task_id]);
+
+                        return (
+                          <div
+                            key={task.task_id}
+                            data-testid="inline-worker-pill"
+                            className={`max-w-[95%] border border-white/15 bg-white/[0.045] text-xs text-[var(--screen-ink)] ${
+                              isExpanded ? "w-full rounded-[10px] px-3 py-2" : "inline-flex flex-col rounded-[14px] px-3 py-1.5"
+                            }`}
+                          >
+                            {hasDetails ? (
+                              <button
+                                type="button"
+                                aria-expanded={isExpanded}
+                                onClick={() =>
+                                  setExpandedLiveWorkIds((prev) => ({
+                                    ...prev,
+                                    [task.task_id]: !prev[task.task_id],
+                                  }))
+                                }
+                                className="flex w-full cursor-pointer flex-wrap items-center gap-2 text-left"
+                              >
+                                <span className="relative flex h-2 w-2 shrink-0">
+                                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--screen-orange)] opacity-75" />
+                                  <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--screen-orange)]" />
+                                </span>
+                                <span className="shrink-0 font-medium text-[var(--screen-orange)]">
+                                  {statusLead}:
+                                </span>
+                                <span className="max-w-[220px] truncate font-medium">
+                                  {task.title || task.task_id}
+                                </span>
+                                {stepText && (
+                                  <span className="max-w-[260px] truncate text-[11px] text-[var(--screen-dim)]">
+                                    · {stepText}
+                                  </span>
+                                )}
+                                <span className="tabular ml-auto shrink-0 font-mono text-[11px] text-[var(--screen-dim)]">
+                                  {elapsedLabel}
+                                </span>
+                                <Icon
+                                  name={isExpanded ? "chevron-down" : "chevron-right"}
+                                  size={12}
+                                  color="var(--screen-dim)"
+                                />
+                              </button>
+                            ) : (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="relative flex h-2 w-2 shrink-0">
+                                  <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--screen-orange)] opacity-75" />
+                                  <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--screen-orange)]" />
+                                </span>
+                                <span className="shrink-0 font-medium text-[var(--screen-orange)]">
+                                  {statusLead}:
+                                </span>
+                                <span className="max-w-[220px] truncate font-medium">
+                                  {task.title || task.task_id}
+                                </span>
+                                {stepText && (
+                                  <span className="max-w-[260px] truncate text-[11px] text-[var(--screen-dim)]">
+                                    · {stepText}
+                                  </span>
+                                )}
+                                <span className="tabular shrink-0 font-mono text-[11px] text-[var(--screen-dim)]">
+                                  {elapsedLabel}
+                                </span>
+                              </div>
+                            )}
+
+                            {isExpanded && hasDetails && (
+                              <div
+                                data-testid="inline-worker-pill-details"
+                                className="mt-2 space-y-2 border-t border-white/10 pt-2 text-[11px]"
+                              >
+                                {liveSteps.length > 0 && (
+                                  <div className="ml-1 space-y-1 border-l border-white/15 pl-2.5">
+                                    {liveSteps.slice(-8).map((s, idx) => (
+                                      <div
+                                        key={s.id || idx}
+                                        className="flex items-start justify-between gap-2"
+                                      >
+                                        <span className="flex min-w-0 items-center gap-1.5 text-[var(--screen-ink)]">
+                                          {s.status === "completed" ? (
+                                            <Icon
+                                              name="check"
+                                              size={11}
+                                              color="var(--screen-green)"
+                                            />
+                                          ) : s.status === "failed" ? (
+                                            <Icon
+                                              name="alert"
+                                              size={11}
+                                              color="var(--screen-red)"
+                                            />
+                                          ) : (
+                                            <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-[var(--screen-orange)]" />
+                                          )}
+                                          <span className="truncate">{s.label}</span>
+                                        </span>
+                                        {typeof s.duration_ms === "number" && (
+                                          <span className="tabular shrink-0 text-[10px] text-[var(--screen-dim)]">
+                                            {s.duration_ms} мс
+                                          </span>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {reasoningText && (
+                                  <div className="max-h-36 overflow-auto rounded-[4px] border border-white/10 bg-black/30 px-2.5 py-1.5 leading-relaxed whitespace-pre-wrap break-words text-[var(--screen-dim)]">
+                                    {reasoningText}
+                                  </div>
+                                )}
+
+                                {outputTail && (
+                                  <pre className="max-h-28 overflow-auto rounded-[4px] border border-white/10 bg-black/40 p-2 font-mono text-[10px] whitespace-pre-wrap break-words text-[var(--screen-ink)]">
+                                    {outputTail}
+                                  </pre>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                   </div>
                 </div>
               </Screen>

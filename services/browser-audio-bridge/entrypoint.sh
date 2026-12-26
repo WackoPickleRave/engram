@@ -130,6 +130,7 @@ if command -v Xtigervnc >/dev/null 2>&1; then
     -localhost
     -rfbport 5900
     -SecurityTypes None
+    -UseBlacklist=0
     -AlwaysShared
     -AcceptSetDesktopSize=0
     -AcceptCutText=0

@@ -11617,7 +11617,7 @@ fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
     // engram_voice permissions: denies slow/shell/browser tools, allows fast router tools
     assert_eq!(
         doc["agents"]["engram_voice"]["model"],
-        "qwen/qwen3.8-omni-flash#low"
+        "qwen/qwen3.8-omni-flash#none"
     );
     let voice_rules = doc["agents"]["engram_voice"]["permissions"]
         .as_array()
@@ -11675,6 +11675,12 @@ fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
         "engram_worker must define a lean system prompt to override OpenCode's default build prompt"
     );
     assert!(worker_system.contains("media_play_browser_audio"));
+    assert!(worker_system.contains("agent-browser"));
+    assert!(worker_system.contains("noVNC"));
+    assert!(
+        engram_core::opencode::task_manager::WORKER_INSTRUCTIONS.contains("agent-browser"),
+        "WORKER_INSTRUCTIONS must mandate agent-browser on the shared browser"
+    );
     assert!(
         !worker_system.to_ascii_lowercase().contains("software engineer"),
         "engram_worker system prompt must not contain coding-harness bloat"
@@ -11691,6 +11697,10 @@ fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
         eval_opencode_permission_effect(worker_rules, "websearch"),
         "deny"
     );
+    assert_eq!(
+        eval_opencode_permission_effect(worker_rules, "webfetch"),
+        "allow"
+    );
 
     // engram_consolidator: hidden tool-free agent on -notools model without voice system prompt
     let consolidator = &doc["agents"]["engram_consolidator"];
@@ -11706,7 +11716,9 @@ fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
         "deny"
     );
 
-    // 2. Custom efforts + read-only permission mode
+    // 2. Custom efforts + read-only permission mode (legacy interactive_effort=low still leaves
+    //    front_effort=none unless OPENCODE_FRONT_EFFORT is explicitly set; brain_effort falls back
+    //    to OPENCODE_BACKGROUND_EFFORT).
     let custom_env = HashMap::from([
         ("OPENCODE_WORKSPACE_ID".to_string(), "ws-acc".to_string()),
         ("OPENCODE_INTERACTIVE_EFFORT".to_string(), "low".to_string()),
@@ -11714,6 +11726,8 @@ fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
         ("OPENCODE_PERMISSION_MODE".to_string(), "read-only".to_string()),
     ]);
     let custom_cfg = AppConfig::load_from_map(&custom_env);
+    assert_eq!(custom_cfg.opencode.front_effort, "none");
+    assert_eq!(custom_cfg.opencode.brain_effort, "medium");
     assert!(render_opencode_config_json(&custom_cfg.opencode, &out, &custom_env).unwrap());
     let custom_raw = std::fs::read_to_string(&out).unwrap();
     assert!(!custom_raw.contains("mcp.use"), "read-only config must not use legacy mcp.use");
@@ -11724,7 +11738,7 @@ fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
     );
     assert_eq!(
         custom_doc["agents"]["engram_voice"]["model"],
-        "qwen/qwen3.8-omni-flash#low"
+        "qwen/qwen3.8-omni-flash#none"
     );
     assert_eq!(
         custom_doc["agents"]["engram_worker"]["model"],
@@ -11812,6 +11826,7 @@ fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
         "allow"
     );
     assert_eq!(eval_opencode_permission_effect(ask_worker_rules, "websearch"), "deny");
+    assert_eq!(eval_opencode_permission_effect(ask_worker_rules, "webfetch"), "allow");
 }
 
 #[tokio::test]
@@ -12203,8 +12218,9 @@ async fn test_acceptance_active_tasks_prompt_injection_status_enrichment_and_sil
                     m.get("method").and_then(|v| v.as_str()) == Some("session/prompt")
                         && m.pointer("/params/sessionId").and_then(|v| v.as_str())
                             != Some(voice_sid.as_str())
-                        && m.pointer("/params/sessionId").and_then(|v| v.as_str())
-                            != Some(media_sid.as_str())
+                        && m.pointer("/params/text")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|t| t.contains("Узнай прогноз на завтра"))
                 })
                 .and_then(|m| m.pointer("/params/sessionId").and_then(|v| v.as_str()))
                 .map(ToString::to_string)
@@ -12224,5 +12240,1940 @@ async fn test_acceptance_active_tasks_prompt_injection_status_enrichment_and_sil
 
     task_mgr.stop_all().await;
     server.stop().await;
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_opencode_v267_assistant_message_id_streaming_and_tool_calls_not_dropped() {
+    use engram_core::db::{ConversationDb, NewThread};
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+    let active_thr = db
+        .create_thread(NewThread::new(chrono::Utc::now().timestamp_millis()))
+        .await
+        .unwrap();
+
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+
+    let station = SpyStation::new(Duration::from_millis(120));
+    let publisher = SpyPublisher::new();
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+
+    // POST /api/session/{id}/prompt returns user messageID ("trn_1"), while OpenCode v2.6.7 SSE
+    // events carry distinct assistant messageIDs ("msg_asst_step1", "msg_asst_step2").
+    fsm.handle_wake_or_start(true).await;
+    fsm.handle_transcribed_text("Проверь статус и расскажи новости")
+        .await;
+    let voice_sid = fsm.voice_thread_id().await.expect("voice session created");
+    assert_eq!(fsm.active_turn_id().await.as_deref(), Some("trn_1"));
+
+    transport
+        .emit_sse(
+            "session.reasoning.delta",
+            json!({
+                "type": "session.reasoning.delta",
+                "properties": {
+                    "sessionID": voice_sid,
+                    "messageID": "msg_asst_step1",
+                    "delta": "Проверяю задачу."
+                }
+            }),
+        )
+        .await;
+    transport
+        .emit_sse(
+            "session.tool.called",
+            json!({
+                "type": "session.tool.called",
+                "properties": {
+                    "sessionID": voice_sid,
+                    "messageID": "msg_asst_step1",
+                    "id": "call_v267_1",
+                    "name": "engram-tasks_task_list",
+                    "input": { "include_completed": false }
+                }
+            }),
+        )
+        .await;
+    transport
+        .emit_sse(
+            "session.tool.success",
+            json!({
+                "type": "session.tool.success",
+                "properties": {
+                    "sessionID": voice_sid,
+                    "messageID": "msg_asst_step1",
+                    "id": "call_v267_1",
+                    "name": "engram-tasks_task_list",
+                    "output": "{\"tasks\":[]}"
+                }
+            }),
+        )
+        .await;
+
+    // Stream text delta under a DIFFERENT assistant messageID BEFORE session.idle.
+    transport
+        .emit_sse(
+            "session.text.delta",
+            json!({
+                "type": "session.text.delta",
+                "properties": {
+                    "sessionID": voice_sid,
+                    "messageID": "msg_asst_step2",
+                    "delta": "[[D:END]] Все задачи выполнены, новости готовы для вас. "
+                }
+            }),
+        )
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let chunks_pushed = publisher.seq.load(Ordering::SeqCst) > 0;
+        let active_partial = store
+            .active_turn_snapshot()
+            .map(|t| t.partial_reply)
+            .unwrap_or_default();
+        if chunks_pushed && active_partial.contains("Все задачи выполнены") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "streaming delta with assistant messageID != user messageID must start TTS before session.idle"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Complete turn with session.idle (no messageID -> finalize_turn falls back to prompt user ID).
+    transport
+        .emit_sse(
+            "session.idle",
+            json!({
+                "type": "session.idle",
+                "properties": { "sessionID": voice_sid }
+            }),
+        )
+        .await;
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if fsm.state() == FsmState::Idle {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < done_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let msgs = db
+        .list_thread_messages(&active_thr.id, None, 20)
+        .await
+        .unwrap()
+        .messages;
+    let asst = msgs
+        .iter()
+        .find(|m| m.message.role == "assistant")
+        .expect("assistant message persisted");
+    assert!(asst.message.content.contains("Все задачи выполнены"));
+    assert_eq!(
+        asst.tool_calls.len(),
+        1,
+        "tool_calls with assistant messageID must be persisted and attached to assistant message"
+    );
+    assert_eq!(asst.tool_calls[0].name, "engram-tasks_task_list");
+    assert_eq!(asst.tool_calls[0].status, "completed");
+
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_voice_front_single_pass_speak_and_async_delegate_persists_db_and_releases_station() {
+    use engram_core::db::{ConversationDb, NewThread};
+    use engram_core::opencode::voice_front::{
+        FrontToolCall, FrontToolFunction, MockFrontResponse, MockVoiceFrontBackend,
+        VoiceFrontBackend, VoiceFrontClient,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+    let active_thr = db
+        .create_thread(NewThread::new(chrono::Utc::now().timestamp_millis()))
+        .await
+        .unwrap();
+
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+    let mock_vf = MockVoiceFrontBackend::new(vec![
+        MockFrontResponse::text_and_tools(
+            vec!["[[D:CONT]] Сейчас открою Нью-Йорк Таймс и посмотрю главное. "],
+            vec![FrontToolCall {
+                id: "vf_del_1".to_string(),
+                kind: "function".to_string(),
+                function: FrontToolFunction {
+                    name: "delegate_to_brain".to_string(),
+                    arguments: r#"{"goal":"Открыть NYT и собрать главные новости","mode":"new"}"#
+                        .to_string(),
+                },
+            }],
+        ),
+        MockFrontResponse::text_chunks(["[[D:CONT]] Уже открываю сайт, скоро расскажу."]),
+    ]);
+    let vf_client = Arc::new(VoiceFrontClient::new(
+        Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+        Arc::new(OpenCodeConfig::default),
+    ));
+    vf_client.set_task_manager(Arc::clone(&task_mgr));
+
+    let station = SpyStation::new(Duration::ZERO);
+    let publisher = SpyPublisher::new();
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+    fsm.set_task_manager(Arc::clone(&task_mgr));
+    fsm.set_voice_front(Arc::clone(&vf_client));
+
+    // Turn 1: voice utterance triggers single-pass speak + async delegate_to_brain.
+    fsm.handle_wake_or_start(true).await;
+    fsm.handle_transcribed_text("Открой NYT и посмотри главные новости")
+        .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let has_asst_in_db = db
+            .list_thread_messages(&active_thr.id, None, 20)
+            .await
+            .map(|p| p.messages.iter().any(|m| m.message.role == "assistant"))
+            .unwrap_or(false);
+        if fsm.state() == FsmState::Idle
+            && !station.announces.lock().await.is_empty()
+            && has_asst_in_db
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "single-pass delegation must speak ack, persist assistant msg, and force Idle without FollowUp (state={:?})",
+            fsm.state()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        mock_vf.request_count().await,
+        1,
+        "single-pass speak + delegate_to_brain must make exactly 1 LLM call"
+    );
+    assert!(
+        station.run_ends.load(Ordering::SeqCst) >= 1,
+        "Station 2 must receive send_run_end() immediately after delegation ack"
+    );
+    assert!(
+        publisher.seq.load(Ordering::SeqCst) > 0,
+        "streaming spoken text must reach TTS"
+    );
+
+    // Wait until BackgroundTaskManager spawns the engram_worker session in OpenCode.
+    let worker_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let has_worker = transport.sent.lock().await.iter().any(|m| {
+            m.get("method").and_then(|v| v.as_str()) == Some("session/create")
+                && m.pointer("/params/agent").and_then(|v| v.as_str()) == Some("engram_worker")
+        });
+        if has_worker {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < worker_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Verify clean SQLite persistence of user, assistant, and delegate_to_brain tool_call.
+    let msgs = db
+        .list_thread_messages(&active_thr.id, None, 20)
+        .await
+        .unwrap()
+        .messages;
+    assert!(msgs
+        .iter()
+        .any(|m| m.message.role == "user" && m.message.content.contains("Открой NYT")));
+    let asst = msgs
+        .iter()
+        .find(|m| m.message.role == "assistant")
+        .expect("assistant ack persisted");
+    assert!(asst.message.content.contains("Нью-Йорк Таймс"));
+    assert_eq!(asst.tool_calls.len(), 1);
+    assert_eq!(asst.tool_calls[0].name, "delegate_to_brain");
+    assert_eq!(asst.tool_calls[0].status, "completed");
+
+    // Turn 2 (silent web chat): verifies recent engram.db history + [ACTIVE_WORK] are included.
+    fsm.handle_text_message("Ну как там?", false).await.unwrap();
+    let t2_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if fsm.state() == FsmState::Idle && mock_vf.request_count().await == 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < t2_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let reqs = mock_vf.requests.lock().await;
+    let req2 = &reqs[1];
+    assert_eq!(req2.effort, "none");
+    let sys2 = req2.messages[0].content.as_deref().unwrap();
+    assert!(
+        sys2.contains("[ACTIVE_WORK]"),
+        "active worker must appear in [ACTIVE_WORK] block"
+    );
+    assert!(
+        req2.messages.iter().any(|m| {
+            m.role == "assistant"
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Нью-Йорк Таймс"))
+        }),
+        "recent engram.db assistant turn must be included in VoiceFront history"
+    );
+
+    task_mgr.stop_all().await;
+    opencode.stop().await;
+}
+#[tokio::test]
+async fn test_voice_front_interrupt_cancels_stream_without_stopping_background_workers() {
+    use engram_core::opencode::voice_front::{
+        MockFrontResponse, MockVoiceFrontBackend, VoiceFrontBackend, VoiceFrontClient,
+    };
+
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+    let spawned = task_mgr
+        .spawn("Долгий поиск", "Найди информацию в фоне", None)
+        .await;
+    let worker_tid = spawned["task_id"].as_str().unwrap().to_string();
+
+    let mut slow_resp = MockFrontResponse::text_chunks([
+        "[[D:CONT]] Первая часть ответа. ",
+        "Вторая часть ответа после задержки.",
+    ]);
+    slow_resp.chunk_delay = Duration::from_secs(2);
+    let mock_vf = MockVoiceFrontBackend::new(vec![slow_resp]);
+    let vf_client = Arc::new(VoiceFrontClient::new(
+        Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+        Arc::new(OpenCodeConfig::default),
+    ));
+    vf_client.set_task_manager(Arc::clone(&task_mgr));
+
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        SpyStation::new(Duration::ZERO),
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.set_task_manager(Arc::clone(&task_mgr));
+    fsm.set_voice_front(vf_client);
+
+    fsm.handle_text_message("Расскажи длинную историю", false)
+        .await
+        .unwrap();
+    assert_eq!(fsm.state(), FsmState::Thinking);
+
+    // Interrupt active VoiceFront turn while SSE is in-flight.
+    assert!(fsm.interrupt_active_turn().await);
+    assert_eq!(fsm.state(), FsmState::Idle);
+    assert!(store.active_turn_snapshot().is_none());
+
+    // Running background worker must remain completely untouched.
+    let status = task_mgr.get_status(&worker_tid).await;
+    assert_eq!(status["status"], "running");
+    assert!(
+        !transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/interrupt")),
+        "interrupting VoiceFront must NOT interrupt OpenCode background workers"
+    );
+
+    task_mgr.stop_all().await;
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_gentle_notification_queue_delivers_single_completion_promptly_not_12s() {
+    let fsm_state = Arc::new(std::sync::Mutex::new(FsmState::Idle));
+    let idle_since = Arc::new(std::sync::Mutex::new(Instant::now()));
+    let siblings_running = Arc::new(AtomicBool::new(false));
+
+    let st_ref = Arc::clone(&fsm_state);
+    let idle_ref = Arc::clone(&idle_since);
+    let sib_ref = Arc::clone(&siblings_running);
+    let notif = GentleNotificationQueue::new(
+        Arc::new(move || *st_ref.lock().unwrap()),
+        Arc::new(move || *idle_ref.lock().unwrap()),
+        Arc::new(|_| Box::pin(async { true })),
+        1.5,
+        12.0,
+        8,
+    )
+    .with_active_siblings(Arc::new(move || sib_ref.load(Ordering::SeqCst)));
+
+    let t0 = Instant::now();
+    *idle_since.lock().unwrap() = t0;
+    notif.enqueue("w1", "Новости NYT", "completed", "Три главные новости дня.");
+
+    // At 0.5 s idle (< 1.5 s quiet grace) -> not ready yet
+    assert!(notif.pop_ready_batch(Some(t0 + Duration::from_millis(500))).is_empty());
+
+    // At 1.6 s idle (0 sibling tasks running) -> delivered IMMEDIATELY without waiting 12 s!
+    let batch = notif.pop_ready_batch(Some(t0 + Duration::from_millis(1600)));
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].task_id, "w1");
+    assert_eq!(batch[0].summary, "Три главные новости дня.");
+
+    // When a sibling task IS still running -> brief coalescing (<= 3 s, NOT 12 s)
+    siblings_running.store(true, Ordering::SeqCst);
+    *idle_since.lock().unwrap() = t0 - Duration::from_secs(10);
+    notif.enqueue("w2", "Задача 2", "completed", "Итог 2");
+    assert!(
+        notif.pop_ready_batch(Some(Instant::now() + Duration::from_millis(500))).is_empty(),
+        "should briefly coalesce when sibling worker is running"
+    );
+    let coalesced = notif.pop_ready_batch(Some(Instant::now() + Duration::from_millis(3100)));
+    assert_eq!(coalesced.len(), 1);
+    assert_eq!(coalesced[0].task_id, "w2");
+}
+
+#[tokio::test]
+async fn test_phase3_narration_1500_chars_inline_steps_reasoning_zero_task_event_spam_and_ask_user_followup() {
+    use engram_core::db::{ConversationDb, NewThread};
+    use engram_core::opencode::voice_front::{
+        MockFrontResponse, MockVoiceFrontBackend, VoiceFrontBackend, VoiceFrontClient,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+    let active_thr = db
+        .create_thread(NewThread::new(chrono::Utc::now().timestamp_millis()))
+        .await
+        .unwrap();
+
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+    task_mgr.set_db(Arc::clone(&db));
+
+    let mock_vf = MockVoiceFrontBackend::new(vec![
+        MockFrontResponse::text_chunks([
+            "[[D:END]] В Нью-Йорк Таймс сегодня три главные новости: миссия на Марс, саммит по климату и отчёт по ИИ.",
+        ]),
+        MockFrontResponse::text_chunks([
+            "[[D:ASK]] На SoundCloud просит вход в аккаунт. Включить без входа или подождать авторизацию?",
+        ]),
+    ]);
+    let vf_client = Arc::new(VoiceFrontClient::new(
+        Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+        Arc::new(OpenCodeConfig::default),
+    ));
+    vf_client.set_task_manager(Arc::clone(&task_mgr));
+
+    let station = SpyStation::new(Duration::ZERO);
+    let publisher = SpyPublisher::new();
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+    fsm.set_task_manager(Arc::clone(&task_mgr));
+    fsm.set_voice_front(Arc::clone(&vf_client));
+
+    let fsm_state = Arc::clone(&fsm);
+    let fsm_idle = Arc::clone(&fsm);
+    let fsm_batch = Arc::clone(&fsm);
+    let tm_sib = Arc::clone(&task_mgr);
+    let notif = Arc::new(
+        GentleNotificationQueue::new_with_target(
+            Arc::new(move || fsm_state.state()),
+            Arc::new(move || fsm_idle.idle_since()),
+            Arc::new(|_, _| Box::pin(async { true })),
+            0.0,
+            12.0,
+            8,
+        )
+        .with_active_siblings(Arc::new(move || tm_sib.has_active_tasks()))
+        .with_batch_deliver(Arc::new(move |items, target| {
+            let f = Arc::clone(&fsm_batch);
+            Box::pin(async move { f.deliver_background_notification_batch(items, target).await })
+        })),
+    );
+    let notif_cb = Arc::clone(&notif);
+    task_mgr
+        .set_completion_notify(Arc::new(move |payload| {
+            notif_cb.enqueue_completion(payload);
+        }))
+        .await;
+
+    // 1. Worker produces >1,100-char NYT report, tool step, and >2.5 KB reasoning summary
+    let spawned = task_mgr
+        .spawn("Новости NYT", "Собери заголовки NYT", None)
+        .await;
+    let tid1 = spawned["task_id"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/prompt"))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let long_nyt_summary = format!(
+        "1. Миссия на Марс стартовала успешно. 2. Саммит по климату принял новое соглашение. 3. Отчёт по ИИ: {}",
+        "подробности заголовка ".repeat(50)
+    );
+    assert!(long_nyt_summary.chars().count() > 1100 && long_nyt_summary.chars().count() < 1500);
+    let long_reasoning = "Проверяю главную страницу NYT и отсеиваю баннеры. ".repeat(35);
+    assert!(long_reasoning.len() > 2500 && long_reasoning.len() < 8192);
+
+    transport
+        .emit_sse(
+            "session.tool.called",
+            json!({
+                "type": "session.tool.called",
+                "properties": {
+                    "sessionID": "thr_1",
+                    "messageID": "msg_w1",
+                    "callID": "call_nyt_1",
+                    "tool": "agent-browser",
+                    "args": { "cmd": "open https://nytimes.com" }
+                }
+            }),
+        )
+        .await;
+    transport
+        .emit_sse(
+            "session.reasoning.delta",
+            json!({
+                "type": "session.reasoning.delta",
+                "properties": {
+                    "sessionID": "thr_1",
+                    "messageID": "msg_w1",
+                    "delta": long_reasoning
+                }
+            }),
+        )
+        .await;
+    transport
+        .emit_sse(
+            "session.tool.result",
+            json!({
+                "type": "session.tool.result",
+                "properties": {
+                    "sessionID": "thr_1",
+                    "messageID": "msg_w1",
+                    "callID": "call_nyt_1",
+                    "tool": "agent-browser",
+                    "output": "NYT loaded"
+                }
+            }),
+        )
+        .await;
+    transport.emit_delta("thr_1", "trn_1", &long_nyt_summary).await;
+    transport.emit_completed("thr_1", "trn_1", None).await;
+
+    let q_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if notif.pending_count() == 1 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < q_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        task_mgr.get_status(&tid1).await["summary"].as_str().unwrap(),
+        long_nyt_summary.trim()
+    );
+    assert!(notif.flush_if_ready().await);
+
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if fsm.state() == FsmState::Idle && !station.announces.lock().await.is_empty() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < done_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Verify VoiceFrontClient received the intact >1,100-char [BRAIN_RESULT] summary
+    {
+        let reqs = mock_vf.requests.lock().await;
+        assert_eq!(reqs.len(), 1);
+        let user_prompt = reqs[0].messages.last().unwrap().content.as_deref().unwrap();
+        assert!(user_prompt.contains("[BRAIN_RESULT"));
+        assert!(user_prompt.contains("Отчёт по ИИ:"));
+    }
+
+    // Verify engram.db has ONE role="assistant" bubble with inline reasoning_summary & worker steps,
+    // consolidate_eligible=true, and ZERO detached system task_event spam!
+    let msgs = db
+        .list_thread_messages(&active_thr.id, None, 20)
+        .await
+        .unwrap()
+        .messages;
+    assert!(
+        !msgs.iter().any(|m| m.message.kind.as_deref() == Some("task_event")),
+        "detached system task_event spam must be suppressed when VoiceFront narration is active"
+    );
+    let asst = msgs
+        .iter()
+        .find(|m| m.message.role == "assistant")
+        .expect("narrated assistant bubble persisted");
+    assert!(asst.message.content.contains("Нью-Йорк Таймс"));
+    assert!(asst.message.consolidate_eligible);
+    let persisted_reasoning = asst
+        .message
+        .reasoning_summary
+        .as_deref()
+        .expect("worker reasoning_summary attached inline");
+    assert!(persisted_reasoning.len() > 2500);
+    assert!(
+        !asst.tool_calls.is_empty(),
+        "worker steps must be attached inline as tool_calls on the narrated assistant message"
+    );
+
+    // Also verify live StateStore carries >2.5 KB reasoning_summary (not chopped at 2048!) and steps
+    let snap = store.snapshot(None, None, false);
+    let live_transcript = snap["dialogue"]["transcript"].as_array().unwrap();
+    assert!(!live_transcript.iter().any(|e| e["kind"] == "task_event"));
+    let live_asst = live_transcript
+        .iter()
+        .find(|e| e["role"] == "assistant")
+        .expect("live narrated assistant bubble");
+    assert!(live_asst["reasoning_summary"].as_str().unwrap().len() > 2500);
+    assert!(!live_asst["thinking"].as_array().unwrap().is_empty());
+
+    // 2. [ASK_USER] completion -> narrates question and opens Station 2 FOLLOW_UP mic!
+    let _t_ask = task_mgr
+        .spawn("SoundCloud вход", "Открой SoundCloud", None)
+        .await;
+    let ask_prompt_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let prompt_count = transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .filter(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/prompt"))
+            .count();
+        if prompt_count >= 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < ask_prompt_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    transport
+        .emit_delta(
+            "thr_1",
+            "trn_2",
+            "[ASK_USER] На SoundCloud требуется вход. Включить без входа?",
+        )
+        .await;
+    transport.emit_completed("thr_1", "trn_2", None).await;
+
+    let q2_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if notif.pending_count() == 1 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < q2_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(notif.flush_if_ready().await);
+
+    let fu_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if fsm.state() == FsmState::FollowUp && station.announces.lock().await.len() >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < fu_deadline,
+            "AskUser narration must transition DialogueFsm into FollowUp (state={:?})",
+            fsm.state()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let last_ann = station.announces.lock().await.last().cloned().unwrap();
+    assert!(
+        last_ann.2,
+        "AskUser narration must open Station 2 mic with start_conversation=true"
+    );
+    let reqs = mock_vf.requests.lock().await;
+    assert!(reqs[1]
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .as_deref()
+        .unwrap()
+        .contains("[ASK_USER"));
+
+    task_mgr.stop_all().await;
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_phase3_hands_free_background_approval_opens_station_mic_and_resolves_by_voice() {
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+    let station = SpyStation::new(Duration::ZERO);
+    let publisher = SpyPublisher::new();
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.set_task_manager(Arc::clone(&task_mgr));
+
+    let tm_req = Arc::clone(&task_mgr);
+    let tm_res = Arc::clone(&task_mgr);
+    fsm.set_background_approval_hooks(
+        Some(Arc::new(move |sid, action, aid| {
+            let tm = Arc::clone(&tm_req);
+            Box::pin(async move { tm.mark_waiting_approval(&sid, &action, Some(&aid)).await })
+        })),
+        Some(Arc::new(move |sid, approved| {
+            let tm = Arc::clone(&tm_res);
+            Box::pin(async move {
+                tm.mark_approval_resolved(&sid, approved).await;
+            })
+        })),
+    )
+    .await;
+
+    let fsm_state = Arc::clone(&fsm);
+    let fsm_idle = Arc::clone(&fsm);
+    let fsm_batch = Arc::clone(&fsm);
+    let notif = Arc::new(
+        GentleNotificationQueue::new_with_target(
+            Arc::new(move || fsm_state.state()),
+            Arc::new(move || fsm_idle.idle_since()),
+            Arc::new(|_, _| Box::pin(async { true })),
+            0.0,
+            12.0,
+            8,
+        )
+        .with_batch_deliver(Arc::new(move |items, target| {
+            let f = Arc::clone(&fsm_batch);
+            Box::pin(async move { f.deliver_background_notification_batch(items, target).await })
+        })),
+    );
+    let notif_cb = Arc::clone(&notif);
+    task_mgr
+        .set_completion_notify(Arc::new(move |payload| {
+            notif_cb.enqueue_completion(payload);
+        }))
+        .await;
+
+    // Launch a worker so session "thr_1" is tracked by BackgroundTaskManager
+    let _ = task_mgr
+        .spawn("Очистка кэша", "Удали временные файлы", None)
+        .await;
+    let prompt_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/prompt"))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < prompt_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Trigger permission.asked for the background worker
+    let fsm_appr = Arc::clone(&fsm);
+    let appr_task = tokio::spawn(async move {
+        fsm_appr
+            .handle_approval_request(engram_core::opencode::client::OpenCodeApprovalRequest {
+                request_id: "perm-1".to_string(),
+                session_id: "thr_1".to_string(),
+                turn_id: Some("trn_1".to_string()),
+                command: "rm -rf /tmp/engram-cache".to_string(),
+                reason: "Clean cache".to_string(),
+                raw_params: json!({}),
+            })
+            .await
+    });
+
+    let q_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if notif.pending_count() == 1 && store.get_pending_approval().is_some() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < q_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert!(notif.flush_if_ready().await);
+    assert_eq!(
+        fsm.state(),
+        FsmState::AwaitingApproval,
+        "background approval announcement must transition DialogueFsm into AwaitingApproval"
+    );
+    let announces = station.announces.lock().await.clone();
+    assert_eq!(announces.len(), 1);
+    assert!(
+        announces[0].2,
+        "background approval announcement on Station 2 must pass start_conversation=true"
+    );
+
+    // Hands-free voice confirmation resolves the background worker approval and returns FSM to Idle!
+    fsm.handle_transcribed_text("подтверждаю").await;
+    let decision = tokio::time::timeout(Duration::from_secs(2), appr_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(decision.approved);
+    assert_eq!(decision.reason, "approved");
+    assert_eq!(fsm.state(), FsmState::Idle);
+    assert!(station.run_ends.load(Ordering::SeqCst) >= 1);
+
+    task_mgr.stop_all().await;
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_phase3_silent_media_completion_skips_narration_and_marks_non_consolidate_eligible() {
+    use engram_core::db::{ConversationDb, NewThread};
+    use engram_core::opencode::voice_front::{
+        MockFrontResponse, MockVoiceFrontBackend, VoiceFrontBackend, VoiceFrontClient,
+    };
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+    let active_thr = db
+        .create_thread(NewThread::new(chrono::Utc::now().timestamp_millis()))
+        .await
+        .unwrap();
+
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+    task_mgr.set_db(Arc::clone(&db));
+
+    let mock_vf = MockVoiceFrontBackend::new(vec![MockFrontResponse::text_chunks([
+        "[[D:END]] Не должно вызываться.",
+    ])]);
+    let vf_client = Arc::new(VoiceFrontClient::new(
+        Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+        Arc::new(OpenCodeConfig::default),
+    ));
+
+    let station = SpyStation::new(Duration::ZERO);
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.configure_db(Arc::clone(&db)).await;
+    fsm.set_task_manager(Arc::clone(&task_mgr));
+    fsm.set_voice_front(Arc::clone(&vf_client));
+
+    let notif = Arc::new(GentleNotificationQueue::new(
+        Arc::new(|| FsmState::Idle),
+        Arc::new(|| Instant::now() - Duration::from_secs(10)),
+        Arc::new(|_| Box::pin(async { true })),
+        0.0,
+        12.0,
+        8,
+    ));
+    let notif_cb = Arc::clone(&notif);
+    task_mgr
+        .set_completion_notify(Arc::new(move |payload| {
+            notif_cb.enqueue_completion(payload);
+        }))
+        .await;
+    let fsm_silent = Arc::clone(&fsm);
+    task_mgr
+        .set_silent_completion(Arc::new(move |payload| {
+            let f = Arc::clone(&fsm_silent);
+            tokio::spawn(async move {
+                f.record_silent_worker_completion(payload).await;
+            });
+        }))
+        .await;
+
+    let _ = task_mgr
+        .spawn(
+            "Включить YouTube Music",
+            "Открой YouTube Music и вызови media_play_browser_audio(action=\"start\")",
+            None,
+        )
+        .await;
+    let prompt_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if transport
+            .sent
+            .lock()
+            .await
+            .iter()
+            .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/prompt"))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < prompt_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Station 2 media is already audible before worker finishes
+    store.update_media(|m| {
+        m.browser_streaming = true;
+        m.playback_state = "playing".to_string();
+    });
+    transport
+        .emit_delta("thr_1", "trn_1", "Включил часовой minimal techno сет на YouTube Music.")
+        .await;
+    transport.emit_completed("thr_1", "trn_1", None).await;
+
+    let db_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let msgs = db
+            .list_thread_messages(&active_thr.id, None, 20)
+            .await
+            .unwrap()
+            .messages;
+        if msgs.iter().any(|m| m.message.role == "assistant") {
+            let asst = msgs.iter().find(|m| m.message.role == "assistant").unwrap();
+            assert!(asst.message.content.contains("minimal techno"));
+            assert!(
+                !asst.message.consolidate_eligible,
+                "silent media completion must set consolidate_eligible=false"
+            );
+            assert!(
+                !msgs.iter().any(|m| m.message.kind.as_deref() == Some("task_event")),
+                "no detached task_event spam"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < db_deadline);
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert_eq!(notif.pending_count(), 0);
+    assert_eq!(mock_vf.request_count().await, 0);
+    assert!(
+        station.announces.lock().await.is_empty(),
+        "audible Station 2 media must NOT be interrupted by spoken completion narration"
+    );
+
+    task_mgr.stop_all().await;
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_phase4_local_voice_defaults_and_hold_cue_pcm_precache() {
+    use engram_core::config::{TtsChunkerSettings, TtsNormalizationMode, VoiceConfig};
+
+    let vc = VoiceConfig::default();
+    assert_eq!(vc.vad_silence_end_ms, 520);
+    assert_eq!(vc.tts_steps, 5);
+    assert_eq!(vc.tts_sample_rate, 24000);
+    assert_eq!(vc.tts_normalization, TtsNormalizationMode::Tts);
+
+    let chunker = TtsChunkerSettings::default();
+    assert_eq!(chunker.min_first_chars, 18);
+    assert_eq!(chunker.min_first_words, 3);
+
+    let store = StateStore::new(false);
+    let opencode = OpenCodeClient::new(OpenCodeConfig::default(), Some(store.clone()), None);
+    let ml = FakeMl::new(vec![], "");
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store,
+        Arc::clone(&ml) as Arc<dyn MlBackend>,
+        opencode,
+        SpyStation::new(Duration::ZERO),
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    assert!(fsm.prewarm_hold_cue().await);
+    assert_eq!(ml.spoken.lock().await.as_slice(), &["Секунду…"]);
+
+    // Second prewarm with unchanged voice signature hits RAM cache -> zero extra TTS calls
+    assert!(fsm.prewarm_hold_cue().await);
+    assert_eq!(ml.spoken.lock().await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_notification_queue_preserves_mixed_approvals_completions_and_requeues_on_barge_in() {
+    use engram_core::dialogue::fsm::ResponseAudioTarget;
+    use engram_core::dialogue::notifications::PendingNotification;
+    use engram_core::opencode::task_manager::TaskCompletionPayload;
+    use engram_core::opencode::voice_front::{
+        MockFrontResponse, MockVoiceFrontBackend, VoiceFrontBackend, VoiceFrontClient,
+    };
+
+    // Part A: Queue pops ONE delivery unit per tick and re-enqueues on deliver() == false
+    let delivered_batches: Arc<Mutex<Vec<(Vec<String>, ResponseAudioTarget)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let fail_once = Arc::new(AtomicBool::new(true));
+    let batches_ref = Arc::clone(&delivered_batches);
+    let fail_ref = Arc::clone(&fail_once);
+
+    let notif = GentleNotificationQueue::new_with_target(
+        Arc::new(|| FsmState::Idle),
+        Arc::new(|| Instant::now() - Duration::from_secs(10)),
+        Arc::new(|_, _| Box::pin(async { true })),
+        0.0,
+        0.0,
+        8,
+    )
+    .with_batch_deliver(Arc::new(move |items: Vec<PendingNotification>, target| {
+        let batches = Arc::clone(&batches_ref);
+        let fail = Arc::clone(&fail_ref);
+        Box::pin(async move {
+            if fail.swap(false, Ordering::SeqCst) {
+                return false;
+            }
+            let ids = items.into_iter().map(|i| i.task_id).collect();
+            batches.lock().await.push((ids, target));
+            true
+        })
+    }));
+
+    notif.enqueue_completion(TaskCompletionPayload {
+        task_id: "appr_1".to_string(),
+        title: "Команда 1".to_string(),
+        status: "waiting_approval".to_string(),
+        summary: "Нужно подтверждение 1".to_string(),
+        audio_target: ResponseAudioTarget::Station,
+        is_media_playback: false,
+        ask_user: false,
+        approval_id: Some("a1".to_string()),
+        approval_action: Some("rm -rf /tmp/1".to_string()),
+        steps: Vec::new(),
+        reasoning_summary: None,
+        duration_ms: None,
+    });
+    notif.enqueue_completion(TaskCompletionPayload {
+        task_id: "appr_2".to_string(),
+        title: "Команда 2".to_string(),
+        status: "waiting_approval".to_string(),
+        summary: "Нужно подтверждение 2".to_string(),
+        audio_target: ResponseAudioTarget::Station,
+        is_media_playback: false,
+        ask_user: false,
+        approval_id: Some("a2".to_string()),
+        approval_action: Some("rm -rf /tmp/2".to_string()),
+        steps: Vec::new(),
+        reasoning_summary: None,
+        duration_ms: None,
+    });
+    notif.enqueue_completion(TaskCompletionPayload {
+        task_id: "done_station".to_string(),
+        title: "Итог Station".to_string(),
+        status: "completed".to_string(),
+        summary: "Готово на станции".to_string(),
+        audio_target: ResponseAudioTarget::Station,
+        is_media_playback: false,
+        ask_user: false,
+        approval_id: None,
+        approval_action: None,
+        steps: Vec::new(),
+        reasoning_summary: None,
+        duration_ms: None,
+    });
+    notif.enqueue_completion(TaskCompletionPayload {
+        task_id: "done_web".to_string(),
+        title: "Итог Web".to_string(),
+        status: "completed".to_string(),
+        summary: "Готово в вебе".to_string(),
+        audio_target: ResponseAudioTarget::WebLive(42),
+        is_media_playback: false,
+        ask_user: false,
+        approval_id: None,
+        approval_action: None,
+        steps: Vec::new(),
+        reasoning_summary: None,
+        duration_ms: None,
+    });
+
+    // Tick 1 fails -> re-enqueues appr_1 with zero loss (all 4 remain queued)
+    assert!(!notif.flush_if_ready().await);
+    assert_eq!(notif.pending_count(), 4);
+
+    // Ticks 2..=5 deliver each unit cleanly without dropping approvals[1..], completions, or target 2+
+    for _ in 0..4 {
+        assert!(notif.flush_if_ready().await);
+    }
+    assert_eq!(notif.pending_count(), 0);
+    let seen = delivered_batches.lock().await.clone();
+    assert_eq!(seen.len(), 4);
+    assert_eq!(seen[0].0.len(), 1);
+    assert_eq!(seen[1].0.len(), 1);
+    let appr_ids: Vec<&str> = vec![seen[0].0[0].as_str(), seen[1].0[0].as_str()];
+    assert!(appr_ids.contains(&"appr_1") && appr_ids.contains(&"appr_2"));
+    let remaining_targets: Vec<(&str, ResponseAudioTarget)> = seen[2..]
+        .iter()
+        .map(|(ids, t)| (ids[0].as_str(), *t))
+        .collect();
+    assert!(remaining_targets.contains(&("done_station", ResponseAudioTarget::Station)));
+    assert!(remaining_targets.contains(&("done_web", ResponseAudioTarget::WebLive(42))));
+
+    // Part B: End-to-end barge-in during narrate_background_items re-enqueues instead of losing result
+    let store = StateStore::new(false);
+    let opencode = OpenCodeClient::new(OpenCodeConfig::default(), Some(store.clone()), None);
+    let mut slow_narr = MockFrontResponse::text_chunks(["[[D:END]] Готово."]);
+    slow_narr.chunk_delay = Duration::from_millis(250);
+    let mock_vf = MockVoiceFrontBackend::new(vec![
+        slow_narr,
+        MockFrontResponse::text_chunks(["[[D:END]] Результат доставлен со второй попытки."]),
+    ]);
+    let vf_client = Arc::new(VoiceFrontClient::new(
+        Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+        Arc::new(OpenCodeConfig::default),
+    ));
+    let station = SpyStation::new(Duration::ZERO);
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        opencode,
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.set_voice_front(vf_client);
+
+    let f_st = Arc::clone(&fsm);
+    let f_id = Arc::clone(&fsm);
+    let f_bt = Arc::clone(&fsm);
+    let q = Arc::new(
+        GentleNotificationQueue::new_with_target(
+            Arc::new(move || f_st.state()),
+            Arc::new(move || f_id.idle_since()),
+            Arc::new(|_, _| Box::pin(async { true })),
+            0.0,
+            0.0,
+            8,
+        )
+        .with_batch_deliver(Arc::new(move |items, target| {
+            let f = Arc::clone(&f_bt);
+            Box::pin(async move { f.deliver_background_notification_batch(items, target).await })
+        })),
+    );
+    q.enqueue("w_barge", "Анализ", "completed", "Важный результат.");
+
+    let q_flush = Arc::clone(&q);
+    let flush_task = tokio::spawn(async move { q_flush.flush_if_ready().await });
+    let wait_thinking = tokio::time::Instant::now() + Duration::from_secs(2);
+    while fsm.state() != FsmState::Thinking {
+        assert!(tokio::time::Instant::now() < wait_thinking);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Barge-in aborts narration -> res_rx returns Err -> flush returns false & re-enqueues item!
+    fsm.handle_stop(true).await;
+    assert!(!flush_task.await.unwrap());
+    assert_eq!(q.pending_count(), 1, "barge-in interrupted result must be re-enqueued");
+
+    // Next flush succeeds and speaks the result
+    assert!(q.flush_if_ready().await);
+    assert_eq!(q.pending_count(), 0);
+    let done_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while station.announces.lock().await.is_empty() {
+        assert!(tokio::time::Instant::now() < done_dl);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn test_hands_free_approval_reopens_mic_closes_on_race_and_ask_user_fallback_enters_followup() {
+    use engram_core::dialogue::fsm::ResponseAudioTarget;
+    use engram_core::opencode::task_manager::TaskCompletionPayload;
+    use engram_core::opencode::voice_front::{
+        MockFrontResponse, MockVoiceFrontBackend, VoiceFrontBackend, VoiceFrontClient,
+    };
+
+    // Part A: Unrecognized speech & empty STT in AwaitingApproval reopen Station 2 mic hands-free
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+    let station = SpyStation::new(Duration::ZERO);
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.set_task_manager(Arc::clone(&task_mgr));
+    let tm_req = Arc::clone(&task_mgr);
+    let tm_res = Arc::clone(&task_mgr);
+    fsm.set_background_approval_hooks(
+        Some(Arc::new(move |sid, action, aid| {
+            let tm = Arc::clone(&tm_req);
+            Box::pin(async move { tm.mark_waiting_approval(&sid, &action, Some(&aid)).await })
+        })),
+        Some(Arc::new(move |sid, approved| {
+            let tm = Arc::clone(&tm_res);
+            Box::pin(async move {
+                tm.mark_approval_resolved(&sid, approved).await;
+            })
+        })),
+    )
+    .await;
+
+    let f_st = Arc::clone(&fsm);
+    let f_id = Arc::clone(&fsm);
+    let f_bt = Arc::clone(&fsm);
+    let notif = Arc::new(
+        GentleNotificationQueue::new_with_target(
+            Arc::new(move || f_st.state()),
+            Arc::new(move || f_id.idle_since()),
+            Arc::new(|_, _| Box::pin(async { true })),
+            0.0,
+            0.0,
+            8,
+        )
+        .with_batch_deliver(Arc::new(move |items, target| {
+            let f = Arc::clone(&f_bt);
+            Box::pin(async move { f.deliver_background_notification_batch(items, target).await })
+        })),
+    );
+    let n_cb = Arc::clone(&notif);
+    task_mgr
+        .set_completion_notify(Arc::new(move |p| n_cb.enqueue_completion(p)))
+        .await;
+
+    let _ = task_mgr.spawn("Очистка", "Удали кэш", None).await;
+    let pdl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !transport
+        .sent
+        .lock()
+        .await
+        .iter()
+        .any(|m| m.get("method").and_then(|v| v.as_str()) == Some("session/prompt"))
+    {
+        assert!(tokio::time::Instant::now() < pdl);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let fsm_a = Arc::clone(&fsm);
+    let appr_task = tokio::spawn(async move {
+        fsm_a
+            .handle_approval_request(engram_core::opencode::client::OpenCodeApprovalRequest {
+                request_id: "p1".to_string(),
+                session_id: "thr_1".to_string(),
+                turn_id: Some("trn_1".to_string()),
+                command: "rm -rf /tmp/test".to_string(),
+                reason: "clean".to_string(),
+                raw_params: json!({}),
+            })
+            .await
+    });
+    let qdl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while notif.pending_count() == 0 || store.get_pending_approval().is_none() {
+        assert!(tokio::time::Instant::now() < qdl);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(notif.flush_if_ready().await);
+    assert_eq!(fsm.state(), FsmState::AwaitingApproval);
+    assert_eq!(station.announces.lock().await.len(), 1);
+
+    // Unrelated utterance and empty STT must reopen Station 2 mic (silent WAV with start_conversation=true)
+    fsm.handle_transcribed_text("а что это было").await;
+    assert_eq!(fsm.state(), FsmState::AwaitingApproval);
+    assert_eq!(station.announces.lock().await.len(), 2);
+    assert!(station.announces.lock().await[1].2);
+
+    fsm.handle_transcribed_text("").await;
+    assert_eq!(fsm.state(), FsmState::AwaitingApproval);
+    assert_eq!(station.announces.lock().await.len(), 3);
+    assert!(station.announces.lock().await[2].2);
+
+    fsm.handle_transcribed_text("подтверждаю").await;
+    let dec = tokio::time::timeout(Duration::from_secs(2), appr_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(dec.approved);
+    assert_eq!(fsm.state(), FsmState::Idle);
+
+    // Part B: Web resolve during slow approval announce must close Station 2 mic after announce completes
+    let slow_station = SpyStation::new(Duration::from_millis(100));
+    let store_b = StateStore::new(false);
+    let opencode_b = OpenCodeClient::new(OpenCodeConfig::default(), Some(store_b.clone()), None);
+    let fsm_b = DialogueFsm::new(
+        DialogueConfig::default(),
+        store_b.clone(),
+        FakeMl::new(vec![], ""),
+        opencode_b,
+        Arc::clone(&slow_station) as Arc<dyn StationBridge>,
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    let (rec, _rx) = store_b.create_approval("rm -rf /tmp/race", "bg", 30.0, Some("appr-race".into()));
+    let f_race = Arc::clone(&fsm_b);
+    let aid_race = rec.approval_id.clone();
+    let ann_task = tokio::spawn(async move {
+        f_race
+            .deliver_background_notification_batch(
+                vec![engram_core::dialogue::notifications::PendingNotification {
+                    task_id: "w_race".to_string(),
+                    title: "Race task".to_string(),
+                    status: "waiting_approval".to_string(),
+                    summary: "wait".to_string(),
+                    priority: 0,
+                    enqueued_at: Instant::now(),
+                    audio_target: ResponseAudioTarget::Station,
+                    ask_user: false,
+                    is_media_playback: false,
+                    approval_id: Some(aid_race),
+                    approval_action: Some("rm -rf /tmp/race".to_string()),
+                    steps: Vec::new(),
+                    reasoning_summary: None,
+                    duration_ms: None,
+                    source: "worker".to_string(),
+                }],
+                ResponseAudioTarget::Station,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    store_b.resolve_approval(&rec.approval_id, true, "web", false);
+    assert!(ann_task.await.unwrap());
+    assert_eq!(
+        fsm_b.state(),
+        FsmState::Idle,
+        "resolved approval during announce must return FSM to Idle"
+    );
+    assert!(
+        slow_station.run_ends.load(Ordering::SeqCst) >= 1,
+        "Station 2 mic must receive send_run_end() when approval resolves mid-announce"
+    );
+
+    // Part C: [ASK_USER] narration-error fallback must transition cleanly into FollowUp without killing its own mic
+    let mock_err_vf = MockVoiceFrontBackend::new(vec![MockFrontResponse {
+        chunks: Vec::new(),
+        tool_calls: Vec::new(),
+        chunk_delay: Duration::ZERO,
+        error: Some("503 upstream failure".to_string()),
+    }]);
+    let vf_err = Arc::new(VoiceFrontClient::new(
+        Arc::clone(&mock_err_vf) as Arc<dyn VoiceFrontBackend>,
+        Arc::new(OpenCodeConfig::default),
+    ));
+    let ask_station = SpyStation::new(Duration::ZERO);
+    let ask_store = StateStore::new(false);
+    let ask_oc = OpenCodeClient::new(OpenCodeConfig::default(), Some(ask_store.clone()), None);
+    let ask_fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        ask_store,
+        FakeMl::new(vec![], ""),
+        ask_oc,
+        Arc::clone(&ask_station) as Arc<dyn StationBridge>,
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    ask_fsm.set_voice_front(vf_err);
+    let f_s = Arc::clone(&ask_fsm);
+    let f_i = Arc::clone(&ask_fsm);
+    let f_b = Arc::clone(&ask_fsm);
+    let ask_q = GentleNotificationQueue::new_with_target(
+        Arc::new(move || f_s.state()),
+        Arc::new(move || f_i.idle_since()),
+        Arc::new(|_, _| Box::pin(async { true })),
+        0.0,
+        0.0,
+        8,
+    )
+    .with_batch_deliver(Arc::new(move |items, target| {
+        let f = Arc::clone(&f_b);
+        Box::pin(async move { f.deliver_background_notification_batch(items, target).await })
+    }));
+    ask_q.enqueue_completion(TaskCompletionPayload {
+        task_id: "w_ask_fb".to_string(),
+        title: "SoundCloud".to_string(),
+        status: "completed".to_string(),
+        summary: "Включить без входа?".to_string(),
+        audio_target: ResponseAudioTarget::Station,
+        is_media_playback: false,
+        ask_user: true,
+        approval_id: None,
+        approval_action: None,
+        steps: Vec::new(),
+        reasoning_summary: None,
+        duration_ms: None,
+    });
+    let run_ends_before = ask_station.run_ends.load(Ordering::SeqCst);
+    assert!(ask_q.flush_if_ready().await);
+    assert_eq!(
+        ask_fsm.state(),
+        FsmState::FollowUp,
+        "[ASK_USER] narration-error fallback must transition into FollowUp"
+    );
+    let ask_anns = ask_station.announces.lock().await.clone();
+    assert_eq!(ask_anns.len(), 1);
+    assert!(ask_anns[0].2, "fallback announce must open Station 2 mic");
+    assert_eq!(
+        ask_station.run_ends.load(Ordering::SeqCst),
+        run_ends_before + 1,
+        "only pre-fallback cleanup return_to_idle should run_end; post-speak must NOT kill FollowUp mic"
+    );
+
+    task_mgr.stop_all().await;
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_handle_stop_abort_during_thinking_aborts_voice_front_before_delegation() {
+    use engram_core::opencode::voice_front::{
+        FrontToolCall, FrontToolFunction, MockFrontResponse, MockVoiceFrontBackend,
+        VoiceFrontBackend, VoiceFrontClient,
+    };
+
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+
+    let mut delayed_delegate = MockFrontResponse::text_and_tools(
+        vec!["[[D:END]] Запускаю задачу."],
+        vec![FrontToolCall {
+            id: "vf_abort_1".to_string(),
+            kind: "function".to_string(),
+            function: FrontToolFunction {
+                name: "delegate_to_brain".to_string(),
+                arguments: r#"{"goal":"Не должна запуститься","mode":"new"}"#.to_string(),
+            },
+        }],
+    );
+    delayed_delegate.chunk_delay = Duration::from_millis(120);
+    let mock_vf = MockVoiceFrontBackend::new(vec![delayed_delegate]);
+    let vf_client = Arc::new(VoiceFrontClient::new(
+        Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+        Arc::new(OpenCodeConfig::default),
+    ));
+    vf_client.set_task_manager(Arc::clone(&task_mgr));
+
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store,
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        SpyStation::new(Duration::ZERO),
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.set_task_manager(Arc::clone(&task_mgr));
+    fsm.set_voice_front(vf_client);
+
+    fsm.handle_wake_or_start(true).await;
+    fsm.handle_transcribed_text("Запусти долгую задачу").await;
+    assert_eq!(fsm.state(), FsmState::Thinking);
+
+    fsm.handle_stop(true).await;
+    assert_eq!(fsm.state(), FsmState::Idle);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        task_mgr.list_tasks(true).is_empty(),
+        "handle_stop(true) during Thinking must abort voice_front_task before delegate_to_brain executes"
+    );
+
+    task_mgr.stop_all().await;
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_voice_front_multi_round_resets_directive_and_inserts_whitespace_separator() {
+    use engram_core::opencode::voice_front::{
+        FrontToolCall, FrontToolFunction, MockFrontResponse, MockVoiceFrontBackend,
+        VoiceFrontBackend, VoiceFrontClient,
+    };
+
+    let store = StateStore::new(false);
+    let opencode = OpenCodeClient::new(OpenCodeConfig::default(), Some(store.clone()), None);
+    // Round 0 emits [[D:END]] + text + memory_recall (which needs Round 1).
+    // Round 1 emits no tag and asks a direct question -> must NOT re-latch Round 0's [[D:END]]!
+    let mock_vf = MockVoiceFrontBackend::new(vec![
+        MockFrontResponse::text_and_tools(
+            vec!["[[D:END]] Сейчас проверю."],
+            vec![FrontToolCall {
+                id: "call_mr_1".to_string(),
+                kind: "function".to_string(),
+                function: FrontToolFunction {
+                    name: "memory_recall".to_string(),
+                    arguments: r#"{"query":"музыка"}"#.to_string(),
+                },
+            }],
+        ),
+        MockFrontResponse::text_chunks(["Нашёл пару вариантов. Включить первый?"]),
+    ]);
+    let vf_client = Arc::new(VoiceFrontClient::new(
+        Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+        Arc::new(OpenCodeConfig::default),
+    ));
+
+    let station = SpyStation::new(Duration::ZERO);
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        opencode,
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.set_voice_front(vf_client);
+
+    fsm.handle_wake_or_start(true).await;
+    fsm.handle_transcribed_text("Что я обычно слушаю?").await;
+
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while fsm.state() != FsmState::FollowUp {
+        assert!(
+            tokio::time::Instant::now() < dl,
+            "Round 1 question must enter FollowUp instead of re-latching Round 0 [[D:END]] (state={:?})",
+            fsm.state()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let snap = store.snapshot(None, None, false);
+    let asst_text = snap["dialogue"]["transcript"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["role"] == "assistant")
+        .unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        asst_text.contains("Сейчас проверю. Нашёл пару вариантов."),
+        "multi-round text must insert whitespace separator, got: {asst_text:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_live_credentials_update_dynamically_toggles_task_event_suppression() {
+    use engram_core::opencode::voice_front::VoiceFrontClient;
+
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    // Cold boot without workspace_id or base_url -> VoiceFrontClient starts disabled
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+    let vf_client = VoiceFrontClient::http_for_opencode(
+        Arc::clone(&opencode),
+        Some(Arc::clone(&task_mgr)),
+        None,
+        None,
+    );
+    assert!(!vf_client.is_enabled());
+
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        FakeMl::new(vec![], ""),
+        Arc::clone(&opencode),
+        SpyStation::new(Duration::ZERO),
+        SpyPublisher::new(),
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+    fsm.set_task_manager(Arc::clone(&task_mgr));
+    fsm.set_voice_front(Arc::clone(&vf_client));
+
+    // Before live credentials: VoiceFront disabled -> task_event row IS emitted
+    let _ = task_mgr.spawn("До ключей", "Проверка 1", None).await;
+    let before_events = store.snapshot(None, None, false)["dialogue"]["transcript"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "task_event")
+        .count();
+    assert!(before_events >= 1);
+
+    // Live credential setup via Web UI flips VoiceFrontClient::is_enabled() -> true dynamically
+    opencode.update_credentials(Some("sk-live-test".to_string()), Some("ws-live-1".to_string()));
+    assert!(vf_client.is_enabled());
+
+    let _ = task_mgr.spawn("После ключей", "Проверка 2", None).await;
+    let after_events = store.snapshot(None, None, false)["dialogue"]["transcript"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "task_event")
+        .count();
+    assert_eq!(
+        after_events, before_events,
+        "enabling VoiceFront live via update_credentials must suppress new detached task_event rows"
+    );
+
+    task_mgr.stop_all().await;
+    opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_gentle_notification_queue_delivers_in_quiet_web_live_listening_and_waits_during_speech()
+{
+    use engram_core::dialogue::fsm::{ResponseAudioTarget, WebVoiceOutEvent};
+    use engram_core::opencode::task_manager::TaskCompletionPayload;
+    use engram_core::opencode::voice_front::{
+        MockFrontResponse, MockVoiceFrontBackend, VoiceFrontBackend, VoiceFrontClient,
+    };
+
+    let store = StateStore::new(false);
+    let transport = TestOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(
+        OpenCodeConfig::default(),
+        Some(store.clone()),
+        Some(Arc::clone(&transport) as Arc<dyn OpenCodeBackend>),
+    );
+    assert!(opencode.start().await.unwrap());
+
+    // Frame 1: user actively speaking (VadState::Speaking, not finalized yet)
+    // Frame 2: quiet room frame (VadState::WaitingSpeech, prob 0.05)
+    let ml = FakeMl::new(
+        vec![
+            VadDecision {
+                state: VadState::Speaking,
+                speech_prob: 0.92,
+                should_finalize: false,
+                reason: "speaking".to_string(),
+            },
+            VadDecision {
+                state: VadState::WaitingSpeech,
+                speech_prob: 0.05,
+                should_finalize: false,
+                reason: "quiet".to_string(),
+            },
+        ],
+        "",
+    );
+    let station = SpyStation::new(Duration::ZERO);
+    let publisher = SpyPublisher::new();
+    let fsm = DialogueFsm::new(
+        DialogueConfig::default(),
+        store.clone(),
+        ml,
+        Arc::clone(&opencode),
+        Arc::clone(&station) as Arc<dyn StationBridge>,
+        Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
+        None,
+        None,
+        None,
+        true,
+    )
+    .await;
+
+    let mock_vf = MockVoiceFrontBackend::new(vec![
+        MockFrontResponse::text_chunks([
+            "[[D:END]] На Нью-Йорк Таймс сегодня главная тема — саммит по искусственному интеллекту.",
+        ]),
+        MockFrontResponse::text_chunks([
+            "[[D:END]] Вторая задача тоже завершена в режиме ожидания.",
+        ]),
+    ]);
+    let vf_client = Arc::new(VoiceFrontClient::new(
+        Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+        Arc::new(OpenCodeConfig::default),
+    ));
+    fsm.set_voice_front(Arc::clone(&vf_client));
+
+    let f_state = Arc::clone(&fsm);
+    let f_idle = Arc::clone(&fsm);
+    let f_ready = Arc::clone(&fsm);
+    let f_batch = Arc::clone(&fsm);
+    let notif = Arc::new(
+        GentleNotificationQueue::new_with_target(
+            Arc::new(move || f_state.state()),
+            Arc::new(move || f_idle.idle_since()),
+            Arc::new(|_, _| Box::pin(async { true })),
+            0.05, // 50 ms quiet grace window
+            12.0,
+            8,
+        )
+        .with_delivery_ready(Arc::new(move || {
+            f_ready.can_deliver_background_notification()
+        }))
+        .with_batch_deliver(Arc::new(move |items, target| {
+            let f = Arc::clone(&f_batch);
+            Box::pin(async move { f.deliver_background_notification_batch(items, target).await })
+        })),
+    );
+
+    // 1. Start Web Live Voice -> FSM sits in Listening (quiet)
+    let (sid, mut web_rx) = fsm.start_web_live_session().await;
+    assert_eq!(fsm.state(), FsmState::Listening);
+    assert!(
+        fsm.can_deliver_background_notification(),
+        "quiet Web Live Listening must allow background delivery"
+    );
+
+    notif.enqueue_completion(TaskCompletionPayload {
+        task_id: "worker_nyt_live".to_string(),
+        title: "Новости NYT".to_string(),
+        status: "completed".to_string(),
+        summary: "Главная тема дня — саммит по искусственному интеллекту.".to_string(),
+        audio_target: ResponseAudioTarget::WebLive(sid),
+        is_media_playback: false,
+        ask_user: false,
+        approval_id: None,
+        approval_action: None,
+        steps: Vec::new(),
+        reasoning_summary: None,
+        duration_ms: Some(1200.0),
+    });
+
+    // 2. Active user speech during Web Live Listening MUST defer notification delivery
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    fsm.handle_web_audio_frame(sid, &[0u8; 640]).await;
+    assert_eq!(fsm.state(), FsmState::Listening);
+    assert!(
+        !fsm.can_deliver_background_notification(),
+        "active VAD speech in Web Live Listening must block background delivery"
+    );
+    assert!(
+        !notif.flush_if_ready().await,
+        "notification must stay queued while user is speaking in Web Live"
+    );
+    assert_eq!(notif.pending_count(), 1);
+
+    // 3. Once back in quiet Web Live Listening past the grace window -> delivers proactively!
+    fsm.interrupt_web_live_session(sid).await;
+    fsm.handle_web_audio_frame(sid, &[0u8; 640]).await;
+    assert_eq!(fsm.state(), FsmState::Listening);
+    assert!(fsm.can_deliver_background_notification());
+
+    // Immediately before 50 ms quiet grace window -> still waits
+    assert!(
+        notif
+            .pop_ready_batch(Some(fsm.idle_since() + Duration::from_millis(10)))
+            .is_empty(),
+        "must respect quiet grace window in Web Live Listening"
+    );
+
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert!(
+        notif.flush_if_ready().await,
+        "notification must deliver during quiet Web Live Listening"
+    );
+    assert_eq!(notif.pending_count(), 0);
+
+    // Confirm audio streamed to Web Live channel (never Station 2) and auto-resumes Listening
+    let mut saw_audio_end = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(150), web_rx.recv()).await {
+            Ok(Some(WebVoiceOutEvent::AudioEnd)) => {
+                saw_audio_end = true;
+                break;
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(saw_audio_end, "narrated notification must stream audio to Web Live");
+    assert!(
+        station.announces.lock().await.is_empty(),
+        "Web Live notification must never leak to Station 2"
+    );
+
+    fsm.notify_web_playback_done(sid).await;
+    let mut resumed = false;
+    for _ in 0..40 {
+        if fsm.state() == FsmState::Listening && fsm.can_deliver_background_notification() {
+            resumed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        resumed,
+        "Web Live must cleanly auto-resume quiet Listening after narrated notification"
+    );
+
+    // 4. Existing Idle behavior remains intact once Web Live stops
+    fsm.stop_web_live_session(sid).await;
+    assert_eq!(fsm.state(), FsmState::Idle);
+    assert!(fsm.can_deliver_background_notification());
+    notif.enqueue_completion(TaskCompletionPayload {
+        task_id: "worker_idle_check".to_string(),
+        title: "Проверка Idle".to_string(),
+        status: "completed".to_string(),
+        summary: "Готово в режиме ожидания.".to_string(),
+        audio_target: ResponseAudioTarget::None,
+        is_media_playback: false,
+        ask_user: false,
+        approval_id: None,
+        approval_action: None,
+        steps: Vec::new(),
+        reasoning_summary: None,
+        duration_ms: Some(500.0),
+    });
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert!(notif.flush_if_ready().await);
+    assert_eq!(fsm.state(), FsmState::Idle);
+
     opencode.stop().await;
 }

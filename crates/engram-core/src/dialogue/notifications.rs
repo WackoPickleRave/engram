@@ -10,12 +10,20 @@ use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::dialogue::fsm::{FsmState, ResponseAudioTarget};
+use crate::opencode::task_manager::TaskCompletionPayload;
+use crate::state::ThinkingStep;
 
 pub type SpeakFuture = Pin<Box<dyn Future<Output = bool> + Send>>;
 pub type SpeakFn = Arc<dyn Fn(String) -> SpeakFuture + Send + Sync>;
 pub type TargetedSpeakFn = Arc<dyn Fn(String, ResponseAudioTarget) -> SpeakFuture + Send + Sync>;
+pub type BatchDeliverFn =
+    Arc<dyn Fn(Vec<PendingNotification>, ResponseAudioTarget) -> SpeakFuture + Send + Sync>;
+pub type ActiveSiblingsFn = Arc<dyn Fn() -> bool + Send + Sync>;
+pub type DeliveryReadyFn = Arc<dyn Fn() -> bool + Send + Sync>;
 pub type FsmStateGetter = Arc<dyn Fn() -> FsmState + Send + Sync>;
 pub type IdleSinceGetter = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+const MULTI_COALESCE_CAP: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub struct PendingNotification {
@@ -23,9 +31,17 @@ pub struct PendingNotification {
     pub title: String,
     pub status: String,
     pub summary: String,
-    pub priority: u8, // 0 = urgent (failed / waiting_approval), 1 = normal
+    pub priority: u8, // 0 = urgent (failed / waiting_approval / ask_user), 1 = normal
     pub enqueued_at: Instant,
     pub audio_target: ResponseAudioTarget,
+    pub ask_user: bool,
+    pub is_media_playback: bool,
+    pub approval_id: Option<String>,
+    pub approval_action: Option<String>,
+    pub steps: Vec<ThinkingStep>,
+    pub reasoning_summary: Option<String>,
+    pub duration_ms: Option<f64>,
+    pub source: String,
 }
 
 struct QueueState {
@@ -37,6 +53,9 @@ pub struct GentleNotificationQueue {
     get_fsm_state: FsmStateGetter,
     get_idle_since: IdleSinceGetter,
     speak_fn: TargetedSpeakFn,
+    batch_deliver_fn: Option<BatchDeliverFn>,
+    has_active_siblings: Option<ActiveSiblingsFn>,
+    can_deliver_fsm: Option<DeliveryReadyFn>,
     idle_silence: Duration,
     coalesce_window: Duration,
     max_queue_size: usize,
@@ -79,6 +98,9 @@ impl GentleNotificationQueue {
             get_fsm_state,
             get_idle_since,
             speak_fn,
+            batch_deliver_fn: None,
+            has_active_siblings: None,
+            can_deliver_fsm: None,
             idle_silence: Duration::from_secs_f64(idle_silence_sec.max(0.0)),
             coalesce_window: Duration::from_secs_f64(coalesce_window_sec.max(0.0)),
             max_queue_size: max_queue_size.max(1),
@@ -90,6 +112,28 @@ impl GentleNotificationQueue {
             stop_flag: Arc::new(AtomicBool::new(false)),
             wake_notify: Arc::new(Notify::new()),
             worker: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn with_batch_deliver(mut self, cb: BatchDeliverFn) -> Self {
+        self.batch_deliver_fn = Some(cb);
+        self
+    }
+
+    pub fn with_active_siblings(mut self, check: ActiveSiblingsFn) -> Self {
+        self.has_active_siblings = Some(check);
+        self
+    }
+
+    pub fn with_delivery_ready(mut self, check: DeliveryReadyFn) -> Self {
+        self.can_deliver_fsm = Some(check);
+        self
+    }
+
+    fn is_fsm_ready_for_delivery(&self) -> bool {
+        match &self.can_deliver_fsm {
+            Some(check) => check(),
+            None => (self.get_fsm_state)() == FsmState::Idle,
         }
     }
 
@@ -144,12 +188,56 @@ impl GentleNotificationQueue {
             priority,
             enqueued_at: now,
             audio_target,
+            ask_user: false,
+            is_media_playback: false,
+            approval_id: None,
+            approval_action: None,
+            steps: Vec::new(),
+            reasoning_summary: None,
+            duration_ms: None,
+            source: "generic".to_string(),
         };
+        self.enqueue_item(item);
+    }
 
+    pub fn enqueue_completion(&self, payload: TaskCompletionPayload) {
+        let now = Instant::now();
+        let priority = if payload.status == "failed"
+            || payload.status == "waiting_approval"
+            || payload.ask_user
+        {
+            0
+        } else {
+            1
+        };
+        let item = PendingNotification {
+            task_id: payload.task_id,
+            title: payload.title,
+            status: payload.status,
+            summary: payload.summary,
+            priority,
+            enqueued_at: now,
+            audio_target: payload.audio_target,
+            ask_user: payload.ask_user,
+            is_media_playback: payload.is_media_playback,
+            approval_id: payload.approval_id,
+            approval_action: payload.approval_action,
+            steps: payload.steps,
+            reasoning_summary: payload.reasoning_summary,
+            duration_ms: payload.duration_ms,
+            source: "worker".to_string(),
+        };
+        self.enqueue_item(item);
+    }
+
+    fn enqueue_item(&self, item: PendingNotification) {
+        let now = item.enqueued_at;
+        let task_id = item.task_id.clone();
+        let priority = item.priority;
         {
             let mut g = self.inner.lock().unwrap();
-            if g.items.contains_key(task_id) {
-                g.items.insert(task_id.to_string(), item);
+            if g.items.contains_key(&task_id) {
+                g.items.insert(task_id, item);
             } else {
                 if g.items.len() >= self.max_queue_size
                     && !Self::evict_lowest_priority_oldest(&mut g.items, priority)
@@ -157,7 +245,7 @@ impl GentleNotificationQueue {
                     debug!("Dropping normal notification '{task_id}': queue full of urgent items.");
                     return;
                 }
-                g.items.insert(task_id.to_string(), item);
+                g.items.insert(task_id, item);
                 if g.batch_started_at.is_none() {
                     g.batch_started_at = Some(now);
                 }
@@ -192,7 +280,7 @@ impl GentleNotificationQueue {
         if g.items.is_empty() {
             return false;
         }
-        if (self.get_fsm_state)() != FsmState::Idle {
+        if !self.is_fsm_ready_for_delivery() {
             return false;
         }
         let idle_since = (self.get_idle_since)();
@@ -202,8 +290,18 @@ impl GentleNotificationQueue {
         if g.items.values().any(|item| item.priority == 0) {
             return true;
         }
+        let siblings_running = self
+            .has_active_siblings
+            .as_ref()
+            .is_some_and(|check| check());
+        // Single normal completion with no running sibling tasks delivers immediately once
+        // DialogueFsm is idle past the quiet grace window — avoiding the 12 s stall.
+        if g.items.len() == 1 && !siblings_running {
+            return true;
+        }
         let started = g.batch_started_at.unwrap_or(now);
-        now.saturating_duration_since(started) >= self.coalesce_window
+        let effective_coalesce = self.coalesce_window.min(MULTI_COALESCE_CAP);
+        now.saturating_duration_since(started) >= effective_coalesce
     }
 
     pub fn pop_ready_batch(&self, now_override: Option<Instant>) -> Vec<PendingNotification> {
@@ -280,51 +378,104 @@ impl GentleNotificationQueue {
         format!("{}.", parts.join(". "))
     }
 
+    fn pop_next_delivery_unit(
+        &self,
+    ) -> Option<(Vec<PendingNotification>, ResponseAudioTarget, Option<Instant>)> {
+        let now = Instant::now();
+        let mut g = self.inner.lock().unwrap();
+        if !self.can_deliver_now(&g, now) {
+            return None;
+        }
+        let mut sorted: Vec<&PendingNotification> = g.items.values().collect();
+        sorted.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.enqueued_at.cmp(&b.enqueued_at))
+        });
+
+        // Deliver one unit per tick so approvals, [ASK_USER] questions, and distinct audio
+        // targets never crowd out or drop sibling items when FSM leaves Idle.
+        let (selected_ids, target) =
+            if let Some(appr) = sorted.iter().find(|n| n.status == "waiting_approval") {
+                (vec![appr.task_id.clone()], appr.audio_target)
+            } else if let Some(ask) = sorted.iter().find(|n| n.ask_user) {
+                (vec![ask.task_id.clone()], ask.audio_target)
+            } else {
+                let first_target = sorted[0].audio_target;
+                let ids = sorted
+                    .iter()
+                    .filter(|n| {
+                        n.audio_target == first_target
+                            && n.status != "waiting_approval"
+                            && !n.ask_user
+                    })
+                    .map(|n| n.task_id.clone())
+                    .collect();
+                (ids, first_target)
+            };
+
+        let prev_batch_started = g.batch_started_at;
+        let mut unit = Vec::with_capacity(selected_ids.len());
+        for tid in selected_ids {
+            if let Some(item) = g.items.remove(&tid) {
+                unit.push(item);
+            }
+        }
+        g.batch_started_at = g.items.values().map(|i| i.enqueued_at).min();
+        if unit.is_empty() {
+            return None;
+        }
+        Some((unit, target, prev_batch_started))
+    }
+
+    fn requeue_items(&self, items: Vec<PendingNotification>, prev_batch_started: Option<Instant>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap();
+        let mut earliest = items.iter().map(|i| i.enqueued_at).min();
+        if let Some(prev) = prev_batch_started {
+            earliest = Some(match earliest {
+                Some(e) => e.min(prev),
+                None => prev,
+            });
+        }
+        for item in items {
+            g.items.entry(item.task_id.clone()).or_insert(item);
+        }
+        if let Some(e) = earliest {
+            g.batch_started_at = Some(match g.batch_started_at {
+                Some(cur) => cur.min(e),
+                None => e,
+            });
+        }
+    }
+
     pub async fn flush_if_ready(&self) -> bool {
-        let prev_batch_started = self.inner.lock().unwrap().batch_started_at;
-        let batch = self.pop_ready_batch(None);
-        if batch.is_empty() {
+        let Some((unit, target, prev_batch_started)) = self.pop_next_delivery_unit() else {
+            return false;
+        };
+        if !self.is_fsm_ready_for_delivery() {
+            self.requeue_items(unit, prev_batch_started);
             return false;
         }
-        let phrase = Self::format_batch_phrase(&batch);
-        if phrase.is_empty() {
+        let delivered = if let Some(ref deliver) = self.batch_deliver_fn {
+            deliver(unit.clone(), target).await
+        } else {
+            let phrase = Self::format_batch_phrase(&unit);
+            if !phrase.is_empty() {
+                // Legacy speak_fn records transcript before speaking and returns false when
+                // audio is intentionally suppressed (e.g. Web Chat / disconnected WebLive).
+                let _ = (self.speak_fn)(phrase, target).await;
+            }
+            true
+        };
+        if !delivered {
+            self.requeue_items(unit, prev_batch_started);
             return false;
         }
-        if (self.get_fsm_state)() != FsmState::Idle {
-            let mut g = self.inner.lock().unwrap();
-            let mut earliest = batch.iter().map(|i| i.enqueued_at).min();
-            if let Some(prev) = prev_batch_started {
-                earliest = Some(match earliest {
-                    Some(e) => e.min(prev),
-                    None => prev,
-                });
-            }
-            for item in batch {
-                g.items.entry(item.task_id.clone()).or_insert(item);
-            }
-            if let Some(e) = earliest {
-                g.batch_started_at = Some(match g.batch_started_at {
-                    Some(cur) => cur.min(e),
-                    None => e,
-                });
-            }
-            return false;
-        }
-        let mut target_order: Vec<ResponseAudioTarget> = Vec::new();
-        let mut by_target: HashMap<ResponseAudioTarget, Vec<PendingNotification>> = HashMap::new();
-        for item in batch {
-            if !by_target.contains_key(&item.audio_target) {
-                target_order.push(item.audio_target);
-            }
-            by_target.entry(item.audio_target).or_default().push(item);
-        }
-        for target in target_order {
-            if let Some(items) = by_target.remove(&target) {
-                let phrase = Self::format_batch_phrase(&items);
-                if !phrase.is_empty() {
-                    let _ = (self.speak_fn)(phrase, target).await;
-                }
-            }
+        if self.pending_count() > 0 {
+            self.wake_notify.notify_one();
         }
         true
     }

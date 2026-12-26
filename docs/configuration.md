@@ -94,7 +94,7 @@ make check-config
 | --- | --- | --- | --- | --- |
 | `voice.vad.threshold` | `VAD_THRESHOLD` | `0.5` | float `0–1` | Порог вероятности речи. Выше — меньше ложных срабатываний на шум, но тихая речь может обрезаться. |
 | `voice.vad.min_speech_ms` | `VAD_MIN_SPEECH_MS` | `150` | int `>= 1` | Минимальная длительность речи (мс), чтобы считать её началом высказывания. |
-| `voice.vad.silence_end_ms` | `VAD_SILENCE_END_MS` | `700` | int `>= 1` | Пауза тишины (мс), после которой фраза считается завершённой. |
+| `voice.vad.silence_end_ms` | `VAD_SILENCE_END_MS` | `520` | int `>= 1` | Пауза тишины (мс), после которой фраза считается завершённой. |
 | `voice.vad.no_speech_timeout_sec` | `VAD_NO_SPEECH_TIMEOUT_SEC` | `6.0` | float `>= 0.5` | Сколько ждать начала речи после активации, прежде чем закрыть окно. |
 | `voice.vad.max_utterance_sec` | `VAD_MAX_UTTERANCE_SEC` | `45.0` | float `>= 1` | Максимальная длительность одной непрерывной реплики пользователя. |
 | `voice.vad.max_sessions` | `VAD_MAX_SESSIONS` | `4` | int `>= 1` | Лимит одновременных VAD-сессий в `ml-worker`. |
@@ -119,6 +119,9 @@ make check-config
 | `voice.tts.steps` | `TTS_SUPERTONIC_STEPS` | `5` | int `1–100` | Число шагов диффузии Supertonic 3 (`5` — быстрый CPU-баланс, `8–12` — выше качество). |
 | `voice.tts.num_threads` | `TTS_NUM_THREADS` | `null` | int `>= 1` или `null` | Число CPU-потоков для TTS (`null` = авто, `min(4, cpu_count)`). |
 | `voice.tts.streaming_single_http` | `TTS_STREAMING_SINGLE_HTTP` | `true` | bool | Стримить ответ по предложениям в рамках одного HTTP-соединения для снижения задержки первого слова. |
+| `voice.tts.normalization` | `TTS_NORMALIZATION` | `"tts"` | `none`, `tts`, `chat_and_tts` | Нормализация текста для озвучки (числа, единицы измерения, латиница). |
+| `voice.tts.chunker.min_first_chars` | `TTS_CHUNKER_MIN_FIRST_CHARS` | `18` | int `10–150` | Минимальная длина первого фрагмента до раннего разбиения по клаузе. |
+| `voice.tts.chunker.min_first_words` | `TTS_CHUNKER_MIN_FIRST_WORDS` | `3` | int `1–12` | Минимальное число слов в первом фрагменте до раннего разбиения. |
 
 ### `voice.realtime` — Qwen 3.8 Omni Realtime (прямой WebSocket, без WebRTC/Opus)
 
@@ -155,7 +158,7 @@ make check-config
 
 ## `opencode` — OpenCode V2 (`opencode serve`), Qwen 3.8 Omni и скиллы
 
-`engram-core` общается с `opencode serve` по HTTP REST + SSE (`127.0.0.1:4096`). В генерируемый `opencode.json` подставляется ключ через `{env:OPENCODE_PROVIDER_API_KEY}`, регистрируются MCP-серверы `engram-media-mcp`, `engram-tasks-mcp`, `engram-memory-mcp` (`mcp.servers.*`), а для чата, инструментов, делегирования и задач используется `qwen3.8-omni-flash` через `/compatible-mode/v1/chat/completions` (`stream: true`, `reasoning_effort: "low"`, `tool_choice: "auto"`; вариант `-notools` без `tool_choice` используется для фоновой консолидации памяти). Статус и перезагрузка доступны через `/api/opencode/status`, `/api/opencode/reload`, `/api/opencode/reload-status`.
+`engram-core` общается с `opencode serve` по HTTP REST + SSE (`127.0.0.1:4096`), а быстрые разговорные ответы и озвучку итогов выполняет через `VoiceFrontClient` напрямую поверх OpenAI-совместимого `/chat/completions`. В генерируемый `opencode.json` подставляется ключ через `{env:OPENCODE_PROVIDER_API_KEY}`, регистрируются MCP-серверы `engram-media-mcp`, `engram-tasks-mcp`, `engram-memory-mcp` (`mcp.servers.*`), а для агентов `engram_voice` и `engram_worker` поддерживаются раздельные модели и `reasoning_effort` (`front_model`/`front_effort` по умолчанию `working_model` + `"none"`, `brain_model`/`brain_effort` по умолчанию `working_model` + `"low"`; вариант `-notools` без `tool_choice` используется для фоновой консолидации памяти). Статус и перезагрузка доступны через `/api/opencode/status`, `/api/opencode/reload`, `/api/opencode/reload-status`.
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
@@ -173,9 +176,13 @@ make check-config
 | `opencode.region` | `OPENCODE_REGION` | `"ap-southeast-1"` | string | Регион Alibaba Cloud Model Studio (например, `ap-southeast-1`, `cn-beijing`, `us-east-1`), используется вместе с `workspace_id` для автовывода `base_url` и `voice.realtime.ws_url`. |
 | `opencode.workspace_id` | `OPENCODE_WORKSPACE_ID` | `""` | string | Идентификатор workspace в Alibaba Cloud Model Studio. Требуется для автоматического вывода `opencode.base_url` и `voice.realtime.ws_url` из `opencode.region` (если URL не заданы явно). |
 | `opencode.base_url` | `OPENCODE_BASE_URL` | `""` | string (URL) | OpenAI-совместимый HTTP endpoint провайдера Alibaba Cloud Model Studio (например, `https://{workspace_id}.{region}.maas.aliyuncs.com/compatible-mode/v1`). Если пусто — выводится из `opencode.workspace_id` и `opencode.region`. (Для адреса локального `opencode serve` используйте `opencode.server_url`.) |
-| `opencode.working_model` | `OPENCODE_WORKING_MODEL` | `"qwen3.8-omni-flash"` | string | Основная агентская модель OpenCode (чат, инструменты, локальный голос, фоновые задачи и делегирование из `realtime`). |
-| `opencode.interactive_effort` | `OPENCODE_INTERACTIVE_EFFORT` | `"low"` | `none`, `low`, `medium`, `high` | Уровень `reasoning_effort` для интерактивных ответов `engram_voice` (по умолчанию `"low"`; `"none"` отключает thinking для минимальной задержки). |
-| `opencode.background_effort` | `OPENCODE_BACKGROUND_EFFORT` | `"low"` | `none`, `low`, `medium`, `high` | Уровень `reasoning_effort` для фоновых воркеров `engram_worker` (по умолчанию `"low"`). |
+| `opencode.working_model` | `OPENCODE_WORKING_MODEL` | `"qwen3.8-omni-flash"` | string | Базовая модель OpenCode по умолчанию (используется как fallback для `front_model` и `brain_model`, а также для консолидации `-notools` и делегирования из `realtime`). |
+| `opencode.front_model` | `OPENCODE_FRONT_MODEL` | `""` | string | Опциональная быстрая разговорная модель для `VoiceFrontClient` и агента `engram_voice`. Если пусто — используется `opencode.working_model`. |
+| `opencode.front_effort` | `OPENCODE_FRONT_EFFORT` | `"none"` | `none`, `low`, `medium`, `high` | Уровень `reasoning_effort` для `VoiceFrontClient` и `engram_voice` (по умолчанию `"none"` — отключает thinking для минимальной задержки первого слова; для моделей Qwen также передаёт `enable_thinking: false`). |
+| `opencode.brain_model` | `OPENCODE_BRAIN_MODEL` | `""` | string | Опциональная модель фонового исполнителя `engram_worker` (инструменты, браузер, многошаговые задачи). Если пусто — используется `opencode.working_model`. |
+| `opencode.brain_effort` | `OPENCODE_BRAIN_EFFORT` | `"low"` | `none`, `low`, `medium`, `high` | Уровень `reasoning_effort` для фоновых воркеров `engram_worker` (по умолчанию `"low"`; если пусто — наследует `opencode.background_effort`). |
+| `opencode.interactive_effort` | `OPENCODE_INTERACTIVE_EFFORT` | `"low"` | `none`, `low`, `medium`, `high` | Уровень `reasoning_effort` для прямых интерактивных вызовов OpenCode (fallback, когда `VoiceFrontClient` отключён). |
+| `opencode.background_effort` | `OPENCODE_BACKGROUND_EFFORT` | `"low"` | `none`, `low`, `medium`, `high` | Устаревший алиас / fallback для `opencode.brain_effort` (уровень `reasoning_effort` фоновых воркеров `engram_worker`, по умолчанию `"low"`). |
 | `opencode.tool_choice` | `OPENCODE_TOOL_CHOICE` | `"auto"` | string (`auto`, `required`, `none`) | Режим выбора MCP и встроенных инструментов моделью (по умолчанию `"auto"`). |
 | `opencode.reasoning_summary` | `OPENCODE_REASONING_SUMMARY` | `"concise"` | `none`, `concise`, `auto`, `detailed` | Формат краткого резюме рассуждений агента. |
 | `opencode.permission_mode` | `OPENCODE_PERMISSION_MODE` | `"allow"` | `allow`, `ask`, `read-only` | Политика выполнения инструментов/команд OpenCode (`allow` — без подтверждения, `ask` — запрашивать подтверждение, `read-only` — только чтение). |

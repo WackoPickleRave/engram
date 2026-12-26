@@ -327,6 +327,14 @@ pub struct OpenCodeYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub working_model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub front_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub front_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brain_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brain_effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub interactive_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_effort: Option<String>,
@@ -810,6 +818,10 @@ impl YamlConfig {
             put_str(&mut map, "OPENCODE_WORKSPACE_ID", &oc.workspace_id);
             put_str(&mut map, "OPENCODE_BASE_URL", &oc.base_url);
             put_str(&mut map, "OPENCODE_WORKING_MODEL", &oc.working_model);
+            put_str(&mut map, "OPENCODE_FRONT_MODEL", &oc.front_model);
+            put_str(&mut map, "OPENCODE_FRONT_EFFORT", &oc.front_effort);
+            put_str(&mut map, "OPENCODE_BRAIN_MODEL", &oc.brain_model);
+            put_str(&mut map, "OPENCODE_BRAIN_EFFORT", &oc.brain_effort);
             put_str(&mut map, "OPENCODE_INTERACTIVE_EFFORT", &oc.interactive_effort);
             put_str(&mut map, "OPENCODE_BACKGROUND_EFFORT", &oc.background_effort);
             put_str(&mut map, "OPENCODE_TOOL_CHOICE", &oc.tool_choice);
@@ -1511,8 +1523,9 @@ mod tests {
         assert_eq!(env_map.get("TTS_SPEED").map(String::as_str), Some("1.05"));
         assert_eq!(env_map.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("5"));
         assert_eq!(env_map.get("TTS_NORMALIZATION").map(String::as_str), Some("tts"));
-        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_CHARS").map(String::as_str), Some("28"));
-        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str), Some("4"));
+        assert_eq!(env_map.get("VAD_SILENCE_END_MS").map(String::as_str), Some("520"));
+        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_CHARS").map(String::as_str), Some("18"));
+        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str), Some("3"));
         assert_eq!(env_map.get("TTS_CHUNKER_MIN_NEXT_CHARS").map(String::as_str), Some("12"));
         assert_eq!(env_map.get("TTS_CHUNKER_CLAUSE_SPLIT_CHARS").map(String::as_str), Some("80"));
         assert_eq!(

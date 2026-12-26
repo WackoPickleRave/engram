@@ -130,6 +130,7 @@ export interface BackgroundTask {
   task_id: string;
   title: string;
   status: "running" | "waiting_approval" | "completed" | "failed" | "cancelled" | string;
+  kind?: "background" | "assistant_work" | string;
   created_at?: string;
   updated_at?: string;
   progress?: string;
@@ -139,6 +140,7 @@ export interface BackgroundTask {
   steps?: ThinkingStep[];
   output_tail?: string;
   approval_id?: string;
+  elapsed_sec?: number | null;
   error?: string;
 }
 

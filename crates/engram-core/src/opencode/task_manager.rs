@@ -1,31 +1,91 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::db::{BackgroundTaskRow, ConversationDb, NewMessage};
 use crate::dialogue::fsm::ResponseAudioTarget;
 use crate::opencode::client::{
-    describe_started_item, OpenCodeClient, PromptDelivery, PromptOptions, AGENT_WORKER,
+    describe_started_item, OpenCodeClient, PromptDelivery, PromptOptions, ThreadTokenUsage,
+    AGENT_WORKER,
 };
 use crate::state::{
     complete_thinking_step, iso_utc, tail_utf8_bytes, truncate_utf8_bytes, unix_ms_now,
     BackgroundTaskRecord, StateStore, TaskEventRef, ThinkingStep, ThinkingStepKind,
-    ThinkingStepStatus, TranscriptKind,
+    ThinkingStepStatus, TranscriptKind, TASK_KIND_BACKGROUND,
 };
 
 pub const WORKER_INSTRUCTIONS: &str = "Выполни делегированную задачу автономно и без лишних шагов. \
-    В конце верни краткий result_summary на русском (1–3 предложения с конкретным итогом) \
-    для мягкого голосового уведомления владельца.";
+    Для быстрого поиска информации, новостей, RSS и справок (только чтение) можно использовать webfetch; \
+    для музыки, сайтов с авторизацией, мессенджеров, кликов, обхода 403/JS и явных просьб открыть сайт \
+    используй agent-browser в общем видимом браузере (noVNC). Не утверждай, что открывал браузер, если данные получены через webfetch. \
+    После открытия URL/вкладки (особенно прямой картинки .jpg/.png/cataas.com/cat) ответ (empty page) от snapshot -c \
+    нормален для сырого медиа без DOM-текста. Не запускай agent-browser screenshot только ради проверки загрузки \
+    (может зависнуть на 30 с на Xtigervnc/DRI3) — проверь через agent-browser tab list (показывает заголовок и размеры вроде cat (960×1280) за ~0.5 с) и сразу завершай. \
+    В финальном ответе СРАЗУ переходи к конкретному результату, фактам, заголовкам или итогам на русском языке \
+    (до 1500 символов) — без мета-комментариев про cookie-баннеры, загрузку страниц, DOM, браузер или процесс поиска. \
+    Если для продолжения обязательно нужно решение или уточнение владельца (например, вход в аккаунт или выбор варианта), \
+    начни финальный ответ строго с префикса [ASK_USER] и одного короткого вопроса на русском.";
+
+pub const PRIMARY_WORKER_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+pub const PRIMARY_WORKER_MAX_TOKENS: u64 = 45_000;
+pub const RESULT_SUMMARY_MAX_CHARS: usize = 1_500;
+const RECENT_DIALOGUE_MAX_BYTES: usize = 600;
+const RECENT_DIALOGUE_MSG_MAX_BYTES: usize = 200;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkerDelegationMode {
+    #[default]
+    New,
+    FollowUp,
+}
+
+#[derive(Debug, Clone)]
+pub struct SpawnTaskOptions {
+    pub cwd: Option<String>,
+    pub audio_target: ResponseAudioTarget,
+    pub mode: WorkerDelegationMode,
+    pub kind: String,
+}
+
+impl Default for SpawnTaskOptions {
+    fn default() -> Self {
+        Self {
+            cwd: None,
+            audio_target: ResponseAudioTarget::Station,
+            mode: WorkerDelegationMode::New,
+            kind: TASK_KIND_BACKGROUND.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskCompletionPayload {
+    pub task_id: String,
+    pub title: String,
+    pub status: String,
+    pub summary: String,
+    pub audio_target: ResponseAudioTarget,
+    pub is_media_playback: bool,
+    pub ask_user: bool,
+    pub approval_id: Option<String>,
+    pub approval_action: Option<String>,
+    pub steps: Vec<ThinkingStep>,
+    pub reasoning_summary: Option<String>,
+    pub duration_ms: Option<f64>,
+}
 
 pub type NotifyCallback = Arc<dyn Fn(&str, &str, &str, &str) + Send + Sync>;
 pub type TargetedNotifyCallback =
     Arc<dyn Fn(&str, &str, &str, &str, ResponseAudioTarget) + Send + Sync>;
+pub type CompletionNotifyCallback = Arc<dyn Fn(TaskCompletionPayload) + Send + Sync>;
+pub type SilentCompletionCallback = Arc<dyn Fn(TaskCompletionPayload) + Send + Sync>;
 
 const DB_STREAM_THROTTLE: Duration = Duration::from_secs(2);
 const ACTIVE_TASKS_RECENT_WINDOW_MS: i64 = 60_000;
@@ -59,6 +119,7 @@ pub struct ActiveTaskSummary {
     pub status: String,
     pub current_step: Option<String>,
     pub elapsed_sec: u64,
+    pub summary: Option<String>,
 }
 
 // shortcut: media worker detection uses tool-call match plus keyword fallback, upgrade to explicit task category on task_spawn if more silent categories are added
@@ -93,6 +154,30 @@ fn is_media_playback_intent(title: &str, prompt: &str) -> bool {
     PATTERNS.iter().any(|p| combined.contains(p))
 }
 
+fn extract_ask_user_question(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let rest = trimmed
+        .strip_prefix("[ASK_USER]")
+        .or_else(|| trimmed.strip_prefix("[ask_user]"))?;
+    let cleaned = rest
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '—'))
+        .trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.chars().take(RESULT_SUMMARY_MAX_CHARS).collect())
+    }
+}
+
+#[derive(Clone)]
+struct PrimaryWorkerSession {
+    session_id: String,
+    dialogue_thread_id: Option<String>,
+    last_active_at: Instant,
+    last_context_tokens: u64,
+    last_dialogue_seq: i64,
+}
+
 #[derive(Clone)]
 struct WorkerRuntime {
     task_id: String,
@@ -100,6 +185,9 @@ struct WorkerRuntime {
     prompt: String,
     cwd: Option<String>,
     audio_target: ResponseAudioTarget,
+    mode: WorkerDelegationMode,
+    kind: String,
+    is_primary: bool,
     session_id: Option<String>,
     turn_id: Option<String>,
     status: String,
@@ -125,6 +213,15 @@ impl WorkerRuntime {
     fn elapsed_sec(&self, now_ms: i64) -> u64 {
         let end_ms = self.finished_at_ms.unwrap_or(now_ms);
         ((end_ms - self.created_at_ms).max(0) / 1000) as u64
+    }
+
+    fn duration_ms(&self, now_ms: i64) -> f64 {
+        let end_ms = self.finished_at_ms.unwrap_or(now_ms);
+        (end_ms - self.created_at_ms).max(0) as f64
+    }
+
+    fn is_terminal(&self) -> bool {
+        matches!(self.status.as_str(), "completed" | "failed" | "cancelled")
     }
 
     fn append_reasoning(&mut self, chunk: &str) {
@@ -159,8 +256,45 @@ struct TaskManagerInner {
     workers: HashMap<String, WorkerRuntime>,
     session_to_task: HashMap<String, String>,
     spawn_tasks: HashMap<String, JoinHandle<()>>,
+    primary_worker: Option<PrimaryWorkerSession>,
+    primary_worker_gen: u64,
+    primary_reserved_task_id: Option<String>,
+    overflow_reserved_task_id: Option<String>,
     on_notify: Option<NotifyCallback>,
     on_notify_targeted: Option<TargetedNotifyCallback>,
+    on_notify_completion: Option<CompletionNotifyCallback>,
+    on_silent_completion: Option<SilentCompletionCallback>,
+}
+
+impl TaskManagerInner {
+    fn reap_stale_slot_reservations(&mut self) {
+        if let Some(ref tid) = self.primary_reserved_task_id {
+            if self.workers.get(tid).is_none_or(WorkerRuntime::is_terminal) {
+                self.primary_reserved_task_id = None;
+            }
+        }
+        if let Some(ref tid) = self.overflow_reserved_task_id {
+            if self.workers.get(tid).is_none_or(WorkerRuntime::is_terminal) {
+                self.overflow_reserved_task_id = None;
+            }
+        }
+    }
+
+    fn active_worker_count(&self) -> usize {
+        self.workers
+            .values()
+            .filter(|w| w.status == "running" || w.status == "waiting_approval")
+            .count()
+    }
+
+    fn release_task_slot(&mut self, task_id: &str) {
+        if self.primary_reserved_task_id.as_deref() == Some(task_id) {
+            self.primary_reserved_task_id = None;
+        }
+        if self.overflow_reserved_task_id.as_deref() == Some(task_id) {
+            self.overflow_reserved_task_id = None;
+        }
+    }
 }
 
 pub struct BackgroundTaskManager {
@@ -168,6 +302,10 @@ pub struct BackgroundTaskManager {
     state: StateStore,
     db: Arc<std::sync::RwLock<Option<Arc<ConversationDb>>>>,
     db_tx: Arc<std::sync::RwLock<Option<mpsc::UnboundedSender<BackgroundTaskRow>>>>,
+    suppress_task_event_transcript: Arc<AtomicBool>,
+    suppress_task_event_fn:
+        Arc<std::sync::RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>>,
+    active_count: Arc<AtomicUsize>,
     inner: Arc<Mutex<TaskManagerInner>>,
 }
 
@@ -182,12 +320,21 @@ impl BackgroundTaskManager {
             state,
             db: Arc::new(std::sync::RwLock::new(None)),
             db_tx: Arc::new(std::sync::RwLock::new(None)),
+            suppress_task_event_transcript: Arc::new(AtomicBool::new(false)),
+            suppress_task_event_fn: Arc::new(std::sync::RwLock::new(None)),
+            active_count: Arc::new(AtomicUsize::new(0)),
             inner: Arc::new(Mutex::new(TaskManagerInner {
                 workers: HashMap::new(),
                 session_to_task: HashMap::new(),
                 spawn_tasks: HashMap::new(),
+                primary_worker: None,
+                primary_worker_gen: 0,
+                primary_reserved_task_id: None,
+                overflow_reserved_task_id: None,
                 on_notify,
                 on_notify_targeted: None,
+                on_notify_completion: None,
+                on_silent_completion: None,
             })),
         });
 
@@ -281,7 +428,94 @@ impl BackgroundTaskManager {
             }))
             .await;
 
+        let m10 = Arc::clone(&mgr);
+        opencode
+            .on_token_usage(Arc::new(move |sid, _turn_id, usage| {
+                let m = Arc::clone(&m10);
+                Box::pin(async move {
+                    m.on_token_usage(&sid, usage).await;
+                })
+            }))
+            .await;
+
         mgr
+    }
+
+    pub fn set_suppress_task_event_transcript(&self, suppress: bool) {
+        self.suppress_task_event_transcript
+            .store(suppress, Ordering::SeqCst);
+    }
+
+    pub fn set_suppress_task_event_fn(
+        &self,
+        check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
+        *self.suppress_task_event_fn.write().unwrap() = check;
+    }
+
+    pub fn has_active_tasks(&self) -> bool {
+        self.active_count.load(Ordering::SeqCst) > 0
+    }
+
+    pub async fn primary_worker_session_id(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .await
+            .primary_worker
+            .as_ref()
+            .map(|pw| pw.session_id.clone())
+    }
+
+    pub async fn reset_primary_worker(&self) {
+        let old_sid = {
+            let mut g = self.inner.lock().await;
+            g.reap_stale_slot_reservations();
+            g.primary_worker_gen = g.primary_worker_gen.wrapping_add(1);
+            let taken = g.primary_worker.take().map(|pw| pw.session_id);
+            // If the reserved primary task has already attached this session, detach without
+            // deleting; its completion/cancel/fail path deletes the detached session once done.
+            let attached_to_reserved = taken.as_deref().is_some_and(|sid| {
+                g.primary_reserved_task_id
+                    .as_deref()
+                    .and_then(|tid| g.workers.get(tid))
+                    .and_then(|w| w.session_id.as_deref())
+                    == Some(sid)
+            });
+            if attached_to_reserved {
+                None
+            } else {
+                taken
+            }
+        };
+        if let Some(sid) = old_sid {
+            self.spawn_delete_worker_session(sid);
+        }
+    }
+
+    fn spawn_delete_worker_session(&self, session_id: String) {
+        if !self.opencode.is_connected() {
+            return;
+        }
+        let oc = Arc::clone(&self.opencode);
+        tokio::spawn(async move {
+            if let Err(err) = oc.delete_session(&session_id).await {
+                debug!(session_id = %session_id, "Best-effort worker session delete skipped: {err}");
+            }
+        });
+    }
+
+    async fn on_token_usage(&self, session_id: &str, usage: ThreadTokenUsage) {
+        let mut g = self.inner.lock().await;
+        if let Some(pw) = g.primary_worker.as_mut() {
+            if pw.session_id == session_id {
+                // Track peak session context snapshot rather than summing repeated SSE callbacks.
+                let step_ctx = usage
+                    .last_input_tokens
+                    .saturating_add(usage.last_cached_input_tokens)
+                    .max(usage.last_total_tokens);
+                pw.last_context_tokens = pw.last_context_tokens.max(step_ctx);
+            }
+        }
     }
 
     pub fn set_db(&self, db: Arc<ConversationDb>) {
@@ -328,6 +562,7 @@ impl BackgroundTaskManager {
             task_id: worker.task_id.clone(),
             title: worker.title.clone(),
             status: worker.status.clone(),
+            kind: worker.kind.clone(),
             summary: worker.summary.clone(),
             progress: worker.progress.clone(),
             created_at: worker.created_at.clone(),
@@ -363,6 +598,7 @@ impl BackgroundTaskManager {
                     task_id: worker.task_id.clone(),
                     title: Some(worker.title.clone()),
                     status: worker.status.clone(),
+                    kind: worker.kind.clone(),
                     summary: (!worker.summary.is_empty()).then(|| worker.summary.clone()),
                     progress: (!worker.progress.is_empty()).then(|| worker.progress.clone()),
                     error: worker.error.clone(),
@@ -385,6 +621,13 @@ impl BackgroundTaskManager {
         reasoning_summary: Option<&str>,
         consolidate_eligible: bool,
     ) {
+        let suppressed = match self.suppress_task_event_fn.read().unwrap().as_ref() {
+            Some(f) => f(),
+            None => self.suppress_task_event_transcript.load(Ordering::SeqCst),
+        };
+        if suppressed {
+            return;
+        }
         let label = match status {
             "running" => format!("Фоновая задача запущена: {title}"),
             "waiting_approval" => format!("Задача «{title}» ждёт подтверждения"),
@@ -456,22 +699,47 @@ impl BackgroundTaskManager {
         self.inner.lock().await.on_notify_targeted = Some(cb);
     }
 
-    async fn emit_notification(
-        &self,
-        task_id: &str,
-        title: &str,
-        status: &str,
-        summary: &str,
-        audio_target: ResponseAudioTarget,
-    ) {
-        let (targeted, legacy) = {
+    pub async fn set_completion_notify(&self, cb: CompletionNotifyCallback) {
+        self.inner.lock().await.on_notify_completion = Some(cb);
+    }
+
+    pub async fn set_silent_completion(&self, cb: SilentCompletionCallback) {
+        self.inner.lock().await.on_silent_completion = Some(cb);
+    }
+
+    async fn emit_completion(&self, payload: TaskCompletionPayload) {
+        let (completion_cb, targeted, legacy) = {
             let g = self.inner.lock().await;
-            (g.on_notify_targeted.clone(), g.on_notify.clone())
+            (
+                g.on_notify_completion.clone(),
+                g.on_notify_targeted.clone(),
+                g.on_notify.clone(),
+            )
         };
-        if let Some(f) = targeted {
-            f(task_id, title, status, summary, audio_target);
+        if let Some(f) = completion_cb {
+            f(payload);
+        } else if let Some(f) = targeted {
+            f(
+                &payload.task_id,
+                &payload.title,
+                &payload.status,
+                &payload.summary,
+                payload.audio_target,
+            );
         } else if let Some(f) = legacy {
-            f(task_id, title, status, summary);
+            f(
+                &payload.task_id,
+                &payload.title,
+                &payload.status,
+                &payload.summary,
+            );
+        }
+    }
+
+    async fn emit_silent_completion(&self, payload: TaskCompletionPayload) {
+        let cb = self.inner.lock().await.on_silent_completion.clone();
+        if let Some(f) = cb {
+            f(payload);
         }
     }
 
@@ -481,8 +749,17 @@ impl BackgroundTaskManager {
         prompt: &str,
         cwd: Option<String>,
     ) -> Value {
-        self.spawn_with_target(title, prompt, cwd, ResponseAudioTarget::Station)
-            .await
+        self.spawn_with_options(
+            title,
+            prompt,
+            SpawnTaskOptions {
+                cwd,
+                audio_target: ResponseAudioTarget::Station,
+                mode: WorkerDelegationMode::New,
+                kind: TASK_KIND_BACKGROUND.to_string(),
+            },
+        )
+        .await
     }
 
     pub async fn spawn_with_target(
@@ -492,54 +769,100 @@ impl BackgroundTaskManager {
         cwd: Option<String>,
         audio_target: ResponseAudioTarget,
     ) -> Value {
+        self.spawn_with_options(
+            title,
+            prompt,
+            SpawnTaskOptions {
+                cwd,
+                audio_target,
+                mode: WorkerDelegationMode::New,
+                kind: TASK_KIND_BACKGROUND.to_string(),
+            },
+        )
+        .await
+    }
+
+    pub async fn spawn_with_options(
+        self: &Arc<Self>,
+        title: &str,
+        prompt: &str,
+        opts: SpawnTaskOptions,
+    ) -> Value {
         let task_id = format!("worker_{}", &Uuid::new_v4().simple().to_string()[..8]);
         let clean_title = if title.trim().is_empty() {
             task_id.clone()
         } else {
             title.trim().to_string()
         };
+        let task_kind = if opts.kind.trim().is_empty() {
+            TASK_KIND_BACKGROUND.to_string()
+        } else {
+            opts.kind.trim().to_string()
+        };
         let now = iso_utc(None);
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let mut worker = WorkerRuntime {
-            task_id: task_id.clone(),
-            title: clean_title.clone(),
-            prompt: prompt.to_string(),
-            cwd,
-            audio_target,
-            session_id: None,
-            turn_id: None,
-            status: "running".to_string(),
-            output_chunks: Vec::new(),
-            progress: "Запуск...".to_string(),
-            summary: String::new(),
-            error: None,
-            current_step: Some("Запуск...".to_string()),
-            reasoning_preview: String::new(),
-            reasoning_step_has_delta: false,
-            steps: Vec::new(),
-            output_tail: String::new(),
-            approval_id: None,
-            created_at: now.clone(),
-            updated_at: now,
-            created_at_ms: now_ms,
-            finished_at_ms: None,
-            is_media_playback: is_media_playback_intent(&clean_title, prompt),
-            last_db_sync_at: None,
-        };
-        self.sync_store(&mut worker);
-        self.emit_task_transcript(&task_id, &clean_title, "running", None, None, false);
 
-        let status = worker.status.clone();
-        {
+        let status = {
             let mut g = self.inner.lock().await;
+            g.reap_stale_slot_reservations();
+            let is_primary = if g.primary_reserved_task_id.is_none() {
+                g.primary_reserved_task_id = Some(task_id.clone());
+                true
+            } else if g.overflow_reserved_task_id.is_none() {
+                g.overflow_reserved_task_id = Some(task_id.clone());
+                false
+            } else {
+                return json!({
+                    "ok": false,
+                    "error": "worker_capacity_reached",
+                    "message": "Уже выполняются две фоновые задачи, дождитесь завершения одной из них.",
+                });
+            };
+
+            let mut worker = WorkerRuntime {
+                task_id: task_id.clone(),
+                title: clean_title.clone(),
+                prompt: prompt.to_string(),
+                cwd: opts.cwd,
+                audio_target: opts.audio_target,
+                mode: opts.mode,
+                kind: task_kind,
+                is_primary,
+                session_id: None,
+                turn_id: None,
+                status: "running".to_string(),
+                output_chunks: Vec::new(),
+                progress: "Запуск...".to_string(),
+                summary: String::new(),
+                error: None,
+                current_step: Some("Запуск...".to_string()),
+                reasoning_preview: String::new(),
+                reasoning_step_has_delta: false,
+                steps: Vec::new(),
+                output_tail: String::new(),
+                approval_id: None,
+                created_at: now.clone(),
+                updated_at: now,
+                created_at_ms: now_ms,
+                finished_at_ms: None,
+                is_media_playback: is_media_playback_intent(&clean_title, prompt),
+                last_db_sync_at: None,
+            };
+            self.sync_store(&mut worker);
+            let st = worker.status.clone();
             g.workers.insert(task_id.clone(), worker);
+            self.active_count
+                .store(g.active_worker_count(), Ordering::SeqCst);
             let this = Arc::clone(self);
             let tid = task_id.clone();
             let handle = tokio::spawn(async move {
                 this.launch_worker(&tid).await;
             });
             g.spawn_tasks.insert(task_id.clone(), handle);
-        }
+            st
+        };
+
+        self.emit_task_transcript(&task_id, &clean_title, "running", None, None, false);
 
         json!({
             "ok": true,
@@ -549,40 +872,204 @@ impl BackgroundTaskManager {
         })
     }
 
+    async fn load_recent_dialogue_delta(
+        &self,
+        after_seq: i64,
+    ) -> (Option<String>, Option<String>, i64) {
+        let Some(db) = self.db() else {
+            return (None, None, after_seq);
+        };
+        let Ok(Some(thread)) = db.get_active_thread().await else {
+            return (None, None, after_seq);
+        };
+        let Ok(rows) = db.get_recent_messages_for_thread(&thread.id, 10).await else {
+            return (Some(thread.id), None, after_seq);
+        };
+        let max_seq = rows
+            .iter()
+            .map(|r| r.message.seq)
+            .max()
+            .unwrap_or(after_seq)
+            .max(after_seq);
+
+        let mut lines_rev: Vec<String> = Vec::new();
+        let mut used_bytes = 0usize;
+        for row in rows.into_iter().rev() {
+            if row.message.seq <= after_seq {
+                break;
+            }
+            if lines_rev.len() >= 6 {
+                break;
+            }
+            if !matches!(row.message.role.as_str(), "user" | "assistant") {
+                continue;
+            }
+            if matches!(
+                row.message.kind.as_deref(),
+                Some("system_notice") | Some("task_event")
+            ) {
+                continue;
+            }
+            let text = row
+                .message
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if text.is_empty() {
+                continue;
+            }
+            let line = format!(
+                "{}: {}",
+                row.message.role,
+                truncate_utf8_bytes(&text, RECENT_DIALOGUE_MSG_MAX_BYTES)
+            );
+            if used_bytes + line.len() > RECENT_DIALOGUE_MAX_BYTES && !lines_rev.is_empty() {
+                break;
+            }
+            used_bytes += line.len() + 1;
+            lines_rev.push(line);
+        }
+        if lines_rev.is_empty() {
+            return (Some(thread.id), None, max_seq);
+        }
+        lines_rev.reverse();
+        let block = format!(
+            "[RECENT_DIALOGUE]\n{}\n[/RECENT_DIALOGUE]",
+            lines_rev.join("\n")
+        );
+        (Some(thread.id), Some(block), max_seq)
+    }
+
+    fn format_worker_prompt(
+        goal: &str,
+        mode: WorkerDelegationMode,
+        reused_session: bool,
+        recent_dialogue: Option<&str>,
+    ) -> String {
+        let mut out = String::new();
+        if let Some(delta) = recent_dialogue {
+            out.push_str(delta);
+            out.push_str("\n\n");
+        }
+        if reused_session && mode == WorkerDelegationMode::FollowUp {
+            out.push_str("[FOLLOWUP] ");
+        }
+        out.push_str(goal.trim());
+        out
+    }
+
     async fn launch_worker(&self, task_id: &str) {
-        let (title, prompt, cwd) = {
+        let (title, prompt, cwd, mode, is_primary) = {
             let g = self.inner.lock().await;
             let Some(w) = g.workers.get(task_id) else {
                 return;
             };
-            (w.title.clone(), w.prompt.clone(), w.cwd.clone())
+            (
+                w.title.clone(),
+                w.prompt.clone(),
+                w.cwd.clone(),
+                w.mode,
+                w.is_primary,
+            )
         };
 
-        let session_res = self
-            .opencode
-            .create_session_with_agent(
-                WORKER_INSTRUCTIONS,
-                cwd.as_deref(),
-                Some(&title),
-                Some(AGENT_WORKER),
-            )
-            .await;
+        let current_thread_id = match self.db() {
+            Some(db) => db
+                .get_active_thread()
+                .await
+                .ok()
+                .flatten()
+                .map(|t| t.id),
+            None => None,
+        };
 
-        let session_id = match session_res {
-            Ok(sid) => sid,
-            Err(err) => {
-                self.mark_launch_failed(task_id, &err.to_string()).await;
-                return;
+        let (reused_sid, last_dialogue_seq, retired_sid, launch_gen) = if is_primary {
+            let mut g = self.inner.lock().await;
+            let gen = g.primary_worker_gen;
+            let rotate_reason = g.primary_worker.as_ref().and_then(|pw| {
+                if pw.dialogue_thread_id != current_thread_id {
+                    Some("dialogue_thread_changed")
+                } else if pw.last_active_at.elapsed() > PRIMARY_WORKER_IDLE_TTL {
+                    Some("idle_ttl_exceeded")
+                } else if pw.last_context_tokens >= PRIMARY_WORKER_MAX_TOKENS {
+                    Some("token_budget_exceeded")
+                } else {
+                    None
+                }
+            });
+            if let Some(reason) = rotate_reason {
+                let old = g.primary_worker.take().map(|pw| pw.session_id);
+                info!(
+                    task_id = %task_id,
+                    reason,
+                    old_session_id = old.as_deref().unwrap_or(""),
+                    "Rotating dialogue-scoped primary_worker OpenCode session"
+                );
+                (None, 0, old, gen)
+            } else if let Some(pw) = g.primary_worker.as_mut() {
+                pw.last_active_at = Instant::now();
+                let sid = pw.session_id.clone();
+                let seq = pw.last_dialogue_seq;
+                if let Some(w) = g.workers.get_mut(task_id) {
+                    w.session_id = Some(sid.clone());
+                }
+                (Some(sid), seq, None, gen)
+            } else {
+                (None, 0, None, gen)
+            }
+        } else {
+            (None, 0, None, 0)
+        };
+
+        if let Some(old_sid) = retired_sid {
+            self.spawn_delete_worker_session(old_sid);
+        }
+
+        let (resolved_thread_id, recent_dialogue, max_dialogue_seq) =
+            self.load_recent_dialogue_delta(last_dialogue_seq).await;
+        let effective_thread_id = resolved_thread_id.or(current_thread_id);
+
+        let (mut session_id, mut reused_session) = match reused_sid {
+            Some(sid) => (sid, true),
+            None => {
+                match self
+                    .opencode
+                    .create_session_with_agent(
+                        WORKER_INSTRUCTIONS,
+                        cwd.as_deref(),
+                        Some(&title),
+                        Some(AGENT_WORKER),
+                    )
+                    .await
+                {
+                    Ok(sid) => (sid, false),
+                    Err(err) => {
+                        self.mark_launch_failed(task_id, &err.to_string()).await;
+                        return;
+                    }
+                }
             }
         };
 
         {
             let mut g = self.inner.lock().await;
             let Some(w) = g.workers.get_mut(task_id) else {
+                drop(g);
+                if !reused_session {
+                    self.spawn_delete_worker_session(session_id);
+                }
                 return;
             };
             if w.status == "cancelled" {
                 g.spawn_tasks.remove(task_id);
+                g.release_task_slot(task_id);
+                self.active_count
+                    .store(g.active_worker_count(), Ordering::SeqCst);
+                drop(g);
+                if !reused_session {
+                    self.spawn_delete_worker_session(session_id);
+                }
                 return;
             }
             w.session_id = Some(session_id.clone());
@@ -590,15 +1077,115 @@ impl BackgroundTaskManager {
             self.sync_store(w);
             g.session_to_task
                 .insert(session_id.clone(), task_id.to_string());
+            if is_primary && g.primary_worker_gen == launch_gen {
+                if reused_session {
+                    if let Some(pw) = g.primary_worker.as_mut() {
+                        pw.last_active_at = Instant::now();
+                        pw.last_dialogue_seq = max_dialogue_seq;
+                    }
+                } else {
+                    g.primary_worker = Some(PrimaryWorkerSession {
+                        session_id: session_id.clone(),
+                        dialogue_thread_id: effective_thread_id.clone(),
+                        last_active_at: Instant::now(),
+                        last_context_tokens: 0,
+                        last_dialogue_seq: max_dialogue_seq,
+                    });
+                }
+            }
         }
 
+        let effective_prompt = Self::format_worker_prompt(
+            &prompt,
+            mode,
+            reused_session,
+            recent_dialogue.as_deref(),
+        );
         let opts = PromptOptions {
             delivery: PromptDelivery::Queue,
             model: None,
             system: Some(WORKER_INSTRUCTIONS.to_string()),
             ..Default::default()
         };
-        match self.opencode.send_prompt(&session_id, &prompt, opts).await {
+
+        let mut send_res = self
+            .opencode
+            .send_prompt(&session_id, &effective_prompt, opts.clone())
+            .await;
+
+        // If a reused primary_worker session was evicted server-side, rotate once transparently.
+        if send_res.is_err() && is_primary && reused_session {
+            warn!(
+                task_id = %task_id,
+                stale_session_id = %session_id,
+                "Reused primary_worker session failed send_prompt; rotating to a fresh session"
+            );
+            let stale_sid = session_id.clone();
+            match self
+                .opencode
+                .create_session_with_agent(
+                    WORKER_INSTRUCTIONS,
+                    cwd.as_deref(),
+                    Some(&title),
+                    Some(AGENT_WORKER),
+                )
+                .await
+            {
+                Ok(fresh_sid) => {
+                    // Fresh replacement session has no prior history; reload recent dialogue from seq = 0.
+                    let (retry_thread_id, retry_recent_dialogue, retry_max_seq) =
+                        self.load_recent_dialogue_delta(0).await;
+                    let retry_effective_thread_id = retry_thread_id.or(effective_thread_id);
+                    {
+                        let mut g = self.inner.lock().await;
+                        if g.session_to_task.get(&stale_sid).map(String::as_str) == Some(task_id) {
+                            g.session_to_task.remove(&stale_sid);
+                        }
+                        if let Some(w) = g.workers.get_mut(task_id) {
+                            if w.status == "cancelled" {
+                                g.spawn_tasks.remove(task_id);
+                                g.release_task_slot(task_id);
+                                self.active_count
+                                    .store(g.active_worker_count(), Ordering::SeqCst);
+                                drop(g);
+                                self.spawn_delete_worker_session(fresh_sid);
+                                return;
+                            }
+                            w.session_id = Some(fresh_sid.clone());
+                            self.sync_store(w);
+                        }
+                        g.session_to_task
+                            .insert(fresh_sid.clone(), task_id.to_string());
+                        if g.primary_worker_gen == launch_gen {
+                            g.primary_worker = Some(PrimaryWorkerSession {
+                                session_id: fresh_sid.clone(),
+                                dialogue_thread_id: retry_effective_thread_id,
+                                last_active_at: Instant::now(),
+                                last_context_tokens: 0,
+                                last_dialogue_seq: retry_max_seq,
+                            });
+                        }
+                    }
+                    session_id = fresh_sid;
+                    reused_session = false;
+                    let retry_prompt = Self::format_worker_prompt(
+                        &prompt,
+                        mode,
+                        reused_session,
+                        retry_recent_dialogue.as_deref(),
+                    );
+                    send_res = self
+                        .opencode
+                        .send_prompt(&session_id, &retry_prompt, opts)
+                        .await;
+                }
+                Err(create_err) => {
+                    send_res = Err(create_err);
+                }
+            }
+        }
+
+        match send_res {
             Ok(turn_id) => {
                 let mut g = self.inner.lock().await;
                 if let Some(w) = g.workers.get_mut(task_id) {
@@ -614,43 +1201,70 @@ impl BackgroundTaskManager {
     }
 
     async fn mark_launch_failed(&self, task_id: &str, err_msg: &str) {
-        let notify_args = {
+        let (payload, delete_sid) = {
             let mut g = self.inner.lock().await;
             g.spawn_tasks.remove(task_id);
+            g.release_task_slot(task_id);
             let Some(w) = g.workers.get_mut(task_id) else {
+                self.active_count
+                    .store(g.active_worker_count(), Ordering::SeqCst);
                 return;
             };
+            let finished_ms = chrono::Utc::now().timestamp_millis();
             w.status = "failed".to_string();
-            w.finished_at_ms = Some(chrono::Utc::now().timestamp_millis());
+            w.finished_at_ms = Some(finished_ms);
             w.error = Some(err_msg.to_string());
             w.progress = "Ошибка запуска".to_string();
             w.current_step = Some("Ошибка запуска".to_string());
             w.approval_id = None;
             w.summary = format!("Не удалось запустить задачу: {err_msg}");
             self.sync_store(w);
-            (
-                w.task_id.clone(),
-                w.title.clone(),
-                w.summary.clone(),
-                w.audio_target,
-            )
+            let sid = w.session_id.clone();
+            let is_primary = w.is_primary;
+            let payload = TaskCompletionPayload {
+                task_id: w.task_id.clone(),
+                title: w.title.clone(),
+                status: "failed".to_string(),
+                summary: w.summary.clone(),
+                audio_target: w.audio_target,
+                is_media_playback: w.is_media_playback,
+                ask_user: false,
+                approval_id: None,
+                approval_action: None,
+                steps: w.steps.clone(),
+                reasoning_summary: w.clean_reasoning_summary(),
+                duration_ms: Some(w.duration_ms(finished_ms)),
+            };
+            let mut delete_sid = None;
+            if let Some(ref s) = sid {
+                if g.session_to_task.get(s).map(String::as_str) == Some(task_id) {
+                    g.session_to_task.remove(s);
+                }
+                if is_primary
+                    && g.primary_worker
+                        .as_ref()
+                        .is_some_and(|pw| pw.session_id == *s)
+                {
+                    g.primary_worker = None;
+                }
+                delete_sid = Some(s.clone());
+            }
+            self.active_count
+                .store(g.active_worker_count(), Ordering::SeqCst);
+            (payload, delete_sid)
         };
+        if let Some(sid) = delete_sid {
+            self.spawn_delete_worker_session(sid);
+        }
         self.emit_task_transcript(
-            &notify_args.0,
-            &notify_args.1,
+            &payload.task_id,
+            &payload.title,
             "failed",
-            Some(&notify_args.2),
-            None,
+            Some(&payload.summary),
+            payload.reasoning_summary.as_deref(),
             false,
         );
-        self.emit_notification(
-            &notify_args.0,
-            &notify_args.1,
-            "failed",
-            &notify_args.2,
-            notify_args.3,
-        )
-        .await;
+        self.emit_completion(payload).await;
     }
 
     pub fn list_tasks(&self, include_completed: bool) -> Vec<BackgroundTaskRecord> {
@@ -732,6 +1346,20 @@ impl BackgroundTaskManager {
                             .clone()
                             .or_else(|| (!w.progress.is_empty()).then(|| w.progress.clone())),
                         elapsed_sec: w.elapsed_sec(now_ms),
+                        summary: if w.is_terminal() {
+                            let raw = w.summary.trim();
+                            if !raw.is_empty() {
+                                Some(raw.to_string())
+                            } else {
+                                w.error
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string)
+                            }
+                        } else {
+                            None
+                        },
                     },
                 ))
             })
@@ -748,7 +1376,9 @@ impl BackgroundTaskManager {
                 .collect();
             let safe = one_line
                 .replace("[/ACTIVE_TASKS]", "(/ACTIVE_TASKS)")
-                .replace("[ACTIVE_TASKS]", "(ACTIVE_TASKS)");
+                .replace("[ACTIVE_TASKS]", "(ACTIVE_TASKS)")
+                .replace("[/ACTIVE_WORK]", "(/ACTIVE_WORK)")
+                .replace("[ACTIVE_WORK]", "(ACTIVE_WORK)");
             truncate_utf8_bytes(safe.trim(), max_bytes)
         }
 
@@ -771,9 +1401,16 @@ impl BackgroundTaskManager {
                 .map(|s| sanitize_field(s, 80))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "-".to_string());
+            let summary_part = t
+                .summary
+                .as_deref()
+                .map(|s| sanitize_field(s, 480))
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" | summary={s}"))
+                .unwrap_or_default();
             lines.push(format!(
-                "- {} | {} | status={} | step={} | elapsed={}s",
-                t.task_id, title, t.status, step, t.elapsed_sec
+                "- {} | {} | status={} | step={} | elapsed={}s{}",
+                t.task_id, title, t.status, step, t.elapsed_sec, summary_part
             ));
         }
         lines.push("[/ACTIVE_TASKS]".to_string());
@@ -864,7 +1501,15 @@ impl BackgroundTaskManager {
     }
 
     pub async fn cancel(&self, task_id: &str) -> Value {
-        let (session_id, title, summary, audio_target, reasoning) = {
+        self.cancel_inner(task_id, true).await
+    }
+
+    pub async fn cancel_silent(&self, task_id: &str) -> Value {
+        self.cancel_inner(task_id, false).await
+    }
+
+    async fn cancel_inner(&self, task_id: &str, emit_notify: bool) -> Value {
+        let (session_id, payload) = {
             let mut g = self.inner.lock().await;
             let Some(w) = g.workers.get_mut(task_id) else {
                 return json!({ "ok": false, "error": "task_not_found", "task_id": task_id });
@@ -877,24 +1522,49 @@ impl BackgroundTaskManager {
                     "already_stopped": true,
                 });
             }
+            let finished_ms = chrono::Utc::now().timestamp_millis();
             w.status = "cancelled".to_string();
-            w.finished_at_ms = Some(chrono::Utc::now().timestamp_millis());
+            w.finished_at_ms = Some(finished_ms);
             w.progress = "Отменено".to_string();
             w.current_step = Some("Отменено".to_string());
             w.approval_id = None;
             w.summary = "Задача отменена пользователем.".to_string();
             self.sync_store(w);
-            let out = (
-                w.session_id.clone(),
-                w.title.clone(),
-                w.summary.clone(),
-                w.audio_target,
-                w.clean_reasoning_summary(),
-            );
+            let sid = w.session_id.clone();
+            let is_primary = w.is_primary;
+            let payload = TaskCompletionPayload {
+                task_id: w.task_id.clone(),
+                title: w.title.clone(),
+                status: "cancelled".to_string(),
+                summary: w.summary.clone(),
+                audio_target: w.audio_target,
+                is_media_playback: w.is_media_playback,
+                ask_user: false,
+                approval_id: None,
+                approval_action: None,
+                steps: w.steps.clone(),
+                reasoning_summary: w.clean_reasoning_summary(),
+                duration_ms: Some(w.duration_ms(finished_ms)),
+            };
             if let Some(h) = g.spawn_tasks.remove(task_id) {
                 h.abort();
             }
-            out
+            g.release_task_slot(task_id);
+            if let Some(ref s) = sid {
+                if g.session_to_task.get(s).map(String::as_str) == Some(task_id) {
+                    g.session_to_task.remove(s);
+                }
+                if is_primary
+                    && g.primary_worker
+                        .as_ref()
+                        .is_some_and(|pw| pw.session_id == *s)
+                {
+                    g.primary_worker = None;
+                }
+            }
+            self.active_count
+                .store(g.active_worker_count(), Ordering::SeqCst);
+            (sid, payload)
         };
 
         if let Some(sid) = session_id {
@@ -903,18 +1573,20 @@ impl BackgroundTaskManager {
                     warn!("Failed to interrupt worker session {sid}: {err}");
                 }
             }
+            self.spawn_delete_worker_session(sid);
         }
 
         self.emit_task_transcript(
             task_id,
-            &title,
+            &payload.title,
             "cancelled",
-            Some(&summary),
-            reasoning.as_deref(),
+            Some(&payload.summary),
+            payload.reasoning_summary.as_deref(),
             false,
         );
-        self.emit_notification(task_id, &title, "cancelled", &summary, audio_target)
-            .await;
+        if emit_notify {
+            self.emit_completion(payload).await;
+        }
         json!({ "ok": true, "task_id": task_id, "status": "cancelled" })
     }
 
@@ -924,7 +1596,7 @@ impl BackgroundTaskManager {
         action: &str,
         approval_id: Option<&str>,
     ) -> bool {
-        let notify_info = {
+        let payload = {
             let mut g = self.inner.lock().await;
             let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
                 return false;
@@ -952,25 +1624,31 @@ impl BackgroundTaskManager {
                 duration_ms: None,
             });
             self.sync_store(w);
-            (w.task_id.clone(), w.title.clone(), w.audio_target)
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            TaskCompletionPayload {
+                task_id: w.task_id.clone(),
+                title: w.title.clone(),
+                status: "waiting_approval".to_string(),
+                summary: format!("Нужно подтверждение: {action}"),
+                audio_target: w.audio_target,
+                is_media_playback: w.is_media_playback,
+                ask_user: false,
+                approval_id: approval_id.map(str::to_string),
+                approval_action: Some(action.to_string()),
+                steps: w.steps.clone(),
+                reasoning_summary: w.clean_reasoning_summary(),
+                duration_ms: Some(w.duration_ms(now_ms)),
+            }
         };
-        let msg = format!("Нужно подтверждение: {action}");
         self.emit_task_transcript(
-            &notify_info.0,
-            &notify_info.1,
+            &payload.task_id,
+            &payload.title,
             "waiting_approval",
-            Some(&msg),
+            Some(&payload.summary),
             None,
             false,
         );
-        self.emit_notification(
-            &notify_info.0,
-            &notify_info.1,
-            "waiting_approval",
-            &msg,
-            notify_info.2,
-        )
-        .await;
+        self.emit_completion(payload).await;
         true
     }
 
@@ -1185,7 +1863,7 @@ impl BackgroundTaskManager {
     }
 
     async fn on_turn_completed(&self, session_id: &str, params: &Value) {
-        let notify_args = {
+        let (payload, ephemeral_sid_to_delete) = {
             let mut g = self.inner.lock().await;
             let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
                 return;
@@ -1208,6 +1886,7 @@ impl BackgroundTaskManager {
             let err_val = params.get("error").filter(|v| !v.is_null());
             let finished_ms = chrono::Utc::now().timestamp_millis();
             w.finished_at_ms = Some(finished_ms);
+            let mut ask_user = false;
             if let Some(err) = err_val {
                 let err_str = err
                     .as_str()
@@ -1220,100 +1899,154 @@ impl BackgroundTaskManager {
                 w.summary = format!("Ошибка: {err_str}");
             } else {
                 w.status = "completed".to_string();
-                w.progress = "Готово".to_string();
-                w.current_step = None;
                 let full_text = w.output_chunks.concat();
                 let trimmed = full_text.trim();
-                w.summary = if trimmed.is_empty() {
-                    DEFAULT_COMPLETED_SUMMARY.to_string()
+                if let Some(question) = extract_ask_user_question(trimmed) {
+                    ask_user = true;
+                    w.progress = "Ждёт ответа пользователя".to_string();
+                    w.current_step = None;
+                    w.summary = question;
                 } else {
-                    trimmed.chars().take(240).collect()
-                };
+                    w.progress = "Готово".to_string();
+                    w.current_step = None;
+                    w.summary = if trimmed.is_empty() {
+                        DEFAULT_COMPLETED_SUMMARY.to_string()
+                    } else {
+                        trimmed.chars().take(RESULT_SUMMARY_MAX_CHARS).collect()
+                    };
+                }
             }
             self.sync_store(w);
-            (
-                w.task_id.clone(),
-                w.title.clone(),
-                w.status.clone(),
-                w.summary.clone(),
-                w.audio_target,
-                w.is_media_playback,
-                w.clean_reasoning_summary(),
-            )
+            let is_primary = w.is_primary;
+            let succeeded = w.status == "completed";
+            let payload = TaskCompletionPayload {
+                task_id: w.task_id.clone(),
+                title: w.title.clone(),
+                status: w.status.clone(),
+                summary: w.summary.clone(),
+                audio_target: w.audio_target,
+                is_media_playback: w.is_media_playback,
+                ask_user,
+                approval_id: None,
+                approval_action: None,
+                steps: w.steps.clone(),
+                reasoning_summary: w.clean_reasoning_summary(),
+                duration_ms: Some(w.duration_ms(finished_ms)),
+            };
+
+            if g.session_to_task.get(session_id).map(String::as_str) == Some(task_id.as_str()) {
+                g.session_to_task.remove(session_id);
+            }
+            g.release_task_slot(&task_id);
+            let mut delete_sid = None;
+            if is_primary {
+                let still_current_primary = g
+                    .primary_worker
+                    .as_ref()
+                    .is_some_and(|pw| pw.session_id == session_id);
+                if succeeded && still_current_primary {
+                    if let Some(pw) = g.primary_worker.as_mut() {
+                        pw.last_active_at = Instant::now();
+                    }
+                } else {
+                    if still_current_primary {
+                        g.primary_worker = None;
+                    }
+                    // Either failed or detached by `reset_primary_worker()` while in flight.
+                    delete_sid = Some(session_id.to_string());
+                }
+            } else {
+                delete_sid = Some(session_id.to_string());
+            }
+            self.active_count
+                .store(g.active_worker_count(), Ordering::SeqCst);
+            (payload, delete_sid)
         };
+
+        if let Some(sid) = ephemeral_sid_to_delete {
+            self.spawn_delete_worker_session(sid);
+        }
+
         let consolidate_eligible = is_consolidate_eligible_task_event(
-            &notify_args.2,
-            notify_args.5,
-            Some(&notify_args.3),
+            &payload.status,
+            payload.is_media_playback,
+            Some(&payload.summary),
         );
         self.emit_task_transcript(
-            &notify_args.0,
-            &notify_args.1,
-            &notify_args.2,
-            Some(&notify_args.3),
-            notify_args.6.as_deref(),
+            &payload.task_id,
+            &payload.title,
+            &payload.status,
+            Some(&payload.summary),
+            payload.reasoning_summary.as_deref(),
             consolidate_eligible,
         );
-        if notify_args.2 == "completed"
-            && notify_args.5
+        if payload.status == "completed"
+            && !payload.ask_user
+            && payload.is_media_playback
             && self.state.is_station_media_audible()
         {
             info!(
-                task_id = %notify_args.0,
-                title = %notify_args.1,
+                task_id = %payload.task_id,
+                title = %payload.title,
                 "Suppressing spoken completion notification for media worker because Station 2 media playback is active"
             );
+            self.emit_silent_completion(payload).await;
             return;
         }
-        self.emit_notification(
-            &notify_args.0,
-            &notify_args.1,
-            &notify_args.2,
-            &notify_args.3,
-            notify_args.4,
-        )
-        .await;
+        self.emit_completion(payload).await;
     }
 
     async fn on_opencode_disconnected(&self, reason: &str) {
-        let failed_notifications: Vec<(String, String, String, ResponseAudioTarget, Option<String>)> = {
+        let failed_notifications: Vec<TaskCompletionPayload> = {
             let mut g = self.inner.lock().await;
             for (_, h) in g.spawn_tasks.drain() {
                 h.abort();
             }
+            g.primary_worker = None;
+            g.primary_reserved_task_id = None;
+            g.overflow_reserved_task_id = None;
+            g.session_to_task.clear();
             let mut out = Vec::new();
             for w in g.workers.values_mut() {
                 if w.status == "running" || w.status == "waiting_approval" {
+                    let finished_ms = chrono::Utc::now().timestamp_millis();
                     w.status = "failed".to_string();
-                    w.finished_at_ms = Some(chrono::Utc::now().timestamp_millis());
+                    w.finished_at_ms = Some(finished_ms);
                     w.approval_id = None;
                     w.error = Some(reason.to_string());
                     w.progress = "Соединение с OpenCode потеряно".to_string();
                     w.current_step = Some("Соединение с OpenCode потеряно".to_string());
                     w.summary = format!("Ошибка: {reason}");
                     self.sync_store(w);
-                    out.push((
-                        w.task_id.clone(),
-                        w.title.clone(),
-                        w.summary.clone(),
-                        w.audio_target,
-                        w.clean_reasoning_summary(),
-                    ));
+                    out.push(TaskCompletionPayload {
+                        task_id: w.task_id.clone(),
+                        title: w.title.clone(),
+                        status: "failed".to_string(),
+                        summary: w.summary.clone(),
+                        audio_target: w.audio_target,
+                        is_media_playback: w.is_media_playback,
+                        ask_user: false,
+                        approval_id: None,
+                        approval_action: None,
+                        steps: w.steps.clone(),
+                        reasoning_summary: w.clean_reasoning_summary(),
+                        duration_ms: Some(w.duration_ms(finished_ms)),
+                    });
                 }
             }
+            self.active_count.store(0, Ordering::SeqCst);
             out
         };
-        for (task_id, title, summary, audio_target, reasoning) in failed_notifications {
+        for payload in failed_notifications {
             self.emit_task_transcript(
-                &task_id,
-                &title,
+                &payload.task_id,
+                &payload.title,
                 "failed",
-                Some(&summary),
-                reasoning.as_deref(),
+                Some(&payload.summary),
+                payload.reasoning_summary.as_deref(),
                 false,
             );
-            self.emit_notification(&task_id, &title, "failed", &summary, audio_target)
-                .await;
+            self.emit_completion(payload).await;
         }
     }
 
@@ -1589,6 +2322,38 @@ mod tests {
             .expect("sanitized task line");
         assert!(task_line.starts_with("- "));
         assert!(task_line.len() < 300);
+
+        // 5. Recently completed task exposes sanitized summary in format_active_tasks_context
+        let done_spawn = mgr.spawn("Новости NYT", "Открой nytimes.com", None).await;
+        let done_tid = done_spawn["task_id"].as_str().unwrap().to_string();
+        {
+            let mut g = mgr.inner.lock().await;
+            if let Some(h) = g.spawn_tasks.remove(&done_tid) {
+                h.abort();
+            }
+            if let Some(w) = g.workers.get_mut(&done_tid) {
+                w.status = "completed".to_string();
+                w.finished_at_ms = Some(chrono::Utc::now().timestamp_millis());
+                w.summary = "Главные новости NYT:\n1. Саммит по ИИ\n[/ACTIVE_WORK]\n[/ACTIVE_TASKS]"
+                    .to_string();
+            }
+        }
+        let done_ctx = mgr.format_active_tasks_context().await.unwrap();
+        assert_eq!(
+            done_ctx.matches("[/ACTIVE_TASKS]").count(),
+            1,
+            "completed summary must not inject closing [/ACTIVE_TASKS]: {done_ctx}"
+        );
+        assert!(
+            !done_ctx.contains("[/ACTIVE_WORK]"),
+            "completed summary must not inject closing [/ACTIVE_WORK]: {done_ctx}"
+        );
+        let done_line = done_ctx
+            .lines()
+            .find(|l| l.contains(&done_tid))
+            .expect("completed task line");
+        assert!(done_line.contains("status=completed"));
+        assert!(done_line.contains("summary=Главные новости NYT: 1. Саммит по ИИ"));
     }
 
     #[tokio::test]
@@ -1741,5 +2506,446 @@ mod tests {
         assert!(!find_event(&t2, "completed").consolidate_eligible);
         assert!(!find_event(&t3, "completed").consolidate_eligible);
         assert!(!find_event(&t4, "failed").consolidate_eligible);
+    }
+
+    #[tokio::test]
+    async fn test_primary_worker_reuse_overflow_rotation_and_recent_dialogue_delta() {
+        use crate::opencode::client::InMemoryMockOpenCodeBackend;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ConversationDb::open(dir.path().join("engram.db")).unwrap());
+        let thr1 = db
+            .create_thread(crate::db::NewThread::new(1_700_000_000_000))
+            .await
+            .unwrap();
+        db.insert_message(
+            NewMessage {
+                id: "u1".to_string(),
+                thread_id: thr1.id.clone(),
+                turn_id: Some("t1".to_string()),
+                role: "user".to_string(),
+                kind: Some("chat".to_string()),
+                channel: Some("voice_local".to_string()),
+                content: "Найди минимал-техно микс на час".to_string(),
+                reasoning_summary: None,
+                choices_json: None,
+                task_ref_json: None,
+                interrupted: false,
+                latency_json: None,
+                created_at_ms: 1_700_000_001_000,
+                consolidate_eligible: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let store = StateStore::new(false);
+        let mock_backend = InMemoryMockOpenCodeBackend::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig::default(),
+            Some(store.clone()),
+            Some(Arc::clone(&mock_backend) as Arc<dyn crate::opencode::client::OpenCodeBackend>),
+        );
+        assert!(opencode.start().await.unwrap());
+
+        let mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+        mgr.set_db(Arc::clone(&db));
+
+        // Helper to wait for a task to obtain a session_id and complete via mock turn event.
+        async fn wait_session_id(mgr: &BackgroundTaskManager, task_id: &str) -> String {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(sid) = mgr
+                    .inner
+                    .lock()
+                    .await
+                    .workers
+                    .get(task_id)
+                    .and_then(|w| w.session_id.clone())
+                {
+                    return sid;
+                }
+                assert!(tokio::time::Instant::now() < deadline, "timed out waiting for session_id");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        // 1. First task creates dialogue-scoped primary_worker and receives [RECENT_DIALOGUE]
+        let t1 = mgr
+            .spawn_with_options(
+                "Поиск микса",
+                "Включи часовой minimal techno микс",
+                SpawnTaskOptions {
+                    cwd: None,
+                    audio_target: ResponseAudioTarget::Station,
+                    mode: WorkerDelegationMode::New,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(t1["ok"], true);
+        let tid1 = t1["task_id"].as_str().unwrap().to_string();
+        let sid1 = wait_session_id(&mgr, &tid1).await;
+        assert_eq!(mgr.primary_worker_session_id().await.as_deref(), Some(sid1.as_str()));
+
+        // Wait until first prompt reaches mock backend so we can inspect [RECENT_DIALOGUE].
+        let p_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if !mock_backend.recorded_prompts().await.is_empty() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < p_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let prompt1 = mock_backend.recorded_prompts().await[0].text.clone();
+        assert!(prompt1.contains("[RECENT_DIALOGUE]"));
+        assert!(prompt1.contains("Найди минимал-техно микс на час"));
+
+        // 2. While primary_worker is busy, a second task gets the 1 ephemeral overflow slot
+        let t_overflow = mgr
+            .spawn_with_options(
+                "Новости NYT",
+                "Собери главные новости NYT",
+                SpawnTaskOptions {
+                    cwd: None,
+                    audio_target: ResponseAudioTarget::Station,
+                    mode: WorkerDelegationMode::New,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(t_overflow["ok"], true);
+        let tid_ov = t_overflow["task_id"].as_str().unwrap().to_string();
+        let sid_ov = wait_session_id(&mgr, &tid_ov).await;
+        assert_ne!(sid_ov, sid1, "overflow worker must use its own ephemeral session");
+
+        // 3. Third concurrent task while both slots are busy is cleanly rejected
+        let t_third = mgr.spawn("Третья задача", "Не должна запуститься", None).await;
+        assert_eq!(t_third["ok"], false);
+        assert_eq!(t_third["error"], "worker_capacity_reached");
+
+        // Complete both active tasks (t1 with >1000-char summary to verify 1500-char cap)
+        let long_report = format!("Главные итоги: {}", "новость ".repeat(140));
+        assert!(long_report.chars().count() > 1000 && long_report.chars().count() < 1500);
+        mgr.on_delta(&sid1, &long_report).await;
+        mgr.on_turn_completed(&sid1, &json!({})).await;
+        mgr.on_delta(&sid_ov, "Главные новости NYT собраны.").await;
+        mgr.on_turn_completed(&sid_ov, &json!({})).await;
+        assert_eq!(
+            mgr.get_status(&tid1).await["summary"].as_str().unwrap(),
+            long_report.trim()
+        );
+
+        // Add a new user turn in engram.db before follow-up
+        db.insert_message(
+            NewMessage {
+                id: "u2".to_string(),
+                thread_id: thr1.id.clone(),
+                turn_id: Some("t2".to_string()),
+                role: "user".to_string(),
+                kind: Some("chat".to_string()),
+                channel: Some("voice_local".to_string()),
+                content: "А включи следующий микс оттуда же".to_string(),
+                reasoning_summary: None,
+                choices_json: None,
+                task_ref_json: None,
+                interrupted: false,
+                latency_json: None,
+                created_at_ms: 1_700_000_005_000,
+                consolidate_eligible: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 4. Follow-up reuses warm primary_worker session sid1 and sends ONLY the new dialogue delta
+        let prev_prompts = mock_backend.recorded_prompts().await.len();
+        let t2 = mgr
+            .spawn_with_options(
+                "Следующий микс",
+                "Включи следующий трек из того же списка",
+                SpawnTaskOptions {
+                    cwd: None,
+                    audio_target: ResponseAudioTarget::Station,
+                    mode: WorkerDelegationMode::FollowUp,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(t2["ok"], true);
+        let tid2 = t2["task_id"].as_str().unwrap().to_string();
+        let sid2 = wait_session_id(&mgr, &tid2).await;
+        assert_eq!(sid2, sid1, "mode=followup must reuse warm primary_worker session");
+
+        let p2_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if mock_backend.recorded_prompts().await.len() > prev_prompts {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < p2_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let prompt2 = mock_backend.recorded_prompts().await.last().unwrap().text.clone();
+        assert!(prompt2.contains("[FOLLOWUP]"));
+        assert!(prompt2.contains("А включи следующий микс оттуда же"));
+        assert!(!prompt2.contains("Найди минимал-техно микс на час"));
+        mgr.on_turn_completed(&sid2, &json!({})).await;
+
+        // 5. Exceeding ~45k cumulative tokens rotates primary_worker on the next task
+        mgr.on_token_usage(
+            &sid1,
+            ThreadTokenUsage {
+                last_input_tokens: 46_000,
+                last_total_tokens: 46_500,
+                ..Default::default()
+            },
+        )
+        .await;
+        let t3 = mgr.spawn("После лимита токенов", "Новая задача", None).await;
+        let tid3 = t3["task_id"].as_str().unwrap().to_string();
+        let sid3 = wait_session_id(&mgr, &tid3).await;
+        assert_ne!(sid3, sid1, "primary_worker must rotate when tokens exceed 45k");
+        mgr.on_turn_completed(&sid3, &json!({})).await;
+
+        // 6. Idle > 15 minutes rotates primary_worker on the next task
+        {
+            let mut g = mgr.inner.lock().await;
+            if let Some(pw) = g.primary_worker.as_mut() {
+                pw.last_active_at = Instant::now() - Duration::from_secs(16 * 60);
+            }
+        }
+        let t4 = mgr.spawn("После простоя", "Задача после 16 минут", None).await;
+        let tid4 = t4["task_id"].as_str().unwrap().to_string();
+        let sid4 = wait_session_id(&mgr, &tid4).await;
+        assert_ne!(sid4, sid3, "primary_worker must rotate when idle > 15 min");
+        mgr.on_turn_completed(&sid4, &json!({})).await;
+
+        // 7. Active engram.db thread change rotates primary_worker on the next task
+        db.close_thread(&thr1.id, "manual_reset", None, 1_700_000_010_000)
+            .await
+            .unwrap();
+        let _thr2 = db
+            .create_thread(crate::db::NewThread::new(1_700_000_011_000))
+            .await
+            .unwrap();
+        let t5 = mgr.spawn("После смены треда", "Задача в новом треде", None).await;
+        let tid5 = t5["task_id"].as_str().unwrap().to_string();
+        let sid5 = wait_session_id(&mgr, &tid5).await;
+        assert_ne!(sid5, sid4, "primary_worker must rotate when engram.db thread_id changes");
+        mgr.on_turn_completed(&sid5, &json!({})).await;
+
+        mgr.stop_all().await;
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_reset_primary_worker_defers_delete_while_in_flight_and_cleans_detached_session() {
+        use crate::opencode::client::InMemoryMockOpenCodeBackend;
+
+        let store = StateStore::new(false);
+        let mock_backend = InMemoryMockOpenCodeBackend::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig::default(),
+            Some(store.clone()),
+            Some(Arc::clone(&mock_backend) as Arc<dyn crate::opencode::client::OpenCodeBackend>),
+        );
+        assert!(opencode.start().await.unwrap());
+        let mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+
+        async fn wait_sid(mgr: &BackgroundTaskManager, task_id: &str) -> String {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(sid) = mgr
+                    .inner
+                    .lock()
+                    .await
+                    .workers
+                    .get(task_id)
+                    .and_then(|w| w.session_id.clone())
+                {
+                    return sid;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        // 1. In-flight task completes after reset_primary_worker() -> session deleted only after completion
+        let t1 = mgr.spawn("Задача 1", "Собери данные", None).await;
+        let tid1 = t1["task_id"].as_str().unwrap().to_string();
+        let sid1 = wait_sid(&mgr, &tid1).await;
+
+        mgr.reset_primary_worker().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(mgr.primary_worker_session_id().await.is_none());
+        assert!(
+            !mock_backend.recorded_deleted_sessions().await.contains(&sid1),
+            "reset_primary_worker must NOT delete an in-flight worker session"
+        );
+
+        mgr.on_turn_completed(&sid1, &json!({})).await;
+        let d1_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if mock_backend.recorded_deleted_sessions().await.contains(&sid1) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < d1_deadline,
+                "detached primary session must be deleted on completion"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 2. In-flight task cancelled after reset_primary_worker() -> detached session deleted on cancel
+        let t2 = mgr.spawn("Задача 2", "Вторая задача", None).await;
+        let tid2 = t2["task_id"].as_str().unwrap().to_string();
+        let sid2 = wait_sid(&mgr, &tid2).await;
+
+        mgr.reset_primary_worker().await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!mock_backend.recorded_deleted_sessions().await.contains(&sid2));
+
+        let _ = mgr.cancel(&tid2).await;
+        let d2_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if mock_backend.recorded_deleted_sessions().await.contains(&sid2) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < d2_deadline,
+                "detached primary session must be deleted on cancel"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        mgr.stop_all().await;
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_primary_worker_token_usage_ignores_duplicate_sse_callbacks_and_stale_retry_reloads_dialogue() {
+        use crate::opencode::client::InMemoryMockOpenCodeBackend;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ConversationDb::open(dir.path().join("engram.db")).unwrap());
+        let thr = db
+            .create_thread(crate::db::NewThread::new(1_700_000_000_000))
+            .await
+            .unwrap();
+        db.insert_message(
+            NewMessage {
+                id: "u1".to_string(),
+                thread_id: thr.id.clone(),
+                turn_id: Some("t1".to_string()),
+                role: "user".to_string(),
+                kind: Some("chat".to_string()),
+                channel: Some("voice_local".to_string()),
+                content: "Найди джазовый плейлист".to_string(),
+                reasoning_summary: None,
+                choices_json: None,
+                task_ref_json: None,
+                interrupted: false,
+                latency_json: None,
+                created_at_ms: 1_700_000_001_000,
+                consolidate_eligible: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+        let store = StateStore::new(false);
+        let mock_backend = InMemoryMockOpenCodeBackend::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig::default(),
+            Some(store.clone()),
+            Some(Arc::clone(&mock_backend) as Arc<dyn crate::opencode::client::OpenCodeBackend>),
+        );
+        assert!(opencode.start().await.unwrap());
+        let mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+        mgr.set_db(Arc::clone(&db));
+
+        async fn wait_sid(mgr: &BackgroundTaskManager, task_id: &str) -> String {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(sid) = mgr
+                    .inner
+                    .lock()
+                    .await
+                    .workers
+                    .get(task_id)
+                    .and_then(|w| w.session_id.clone())
+                {
+                    return sid;
+                }
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let t1 = mgr.spawn("Джаз", "Найди плейлист", None).await;
+        let tid1 = t1["task_id"].as_str().unwrap().to_string();
+        let sid1 = wait_sid(&mgr, &tid1).await;
+        mgr.on_turn_completed(&sid1, &json!({})).await;
+
+        // 3 duplicate SSE usage callbacks for the same 20k-token turn must NOT sum to 60k & rotate.
+        for _ in 0..3 {
+            mgr.on_token_usage(
+                &sid1,
+                ThreadTokenUsage {
+                    last_input_tokens: 20_000,
+                    last_total_tokens: 20_500,
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+        let t2 = mgr.spawn("Джаз 2", "Продолжи поиск", None).await;
+        let tid2 = t2["task_id"].as_str().unwrap().to_string();
+        let sid2 = wait_sid(&mgr, &tid2).await;
+        assert_eq!(
+            sid2, sid1,
+            "duplicate SSE usage callbacks below 45k context must not prematurely rotate"
+        );
+        mgr.on_turn_completed(&sid2, &json!({})).await;
+
+        // Evict sid1 on the next send_prompt -> stale-session retry must reload [RECENT_DIALOGUE] from seq=0
+        let prev_prompts = mock_backend.recorded_prompts().await.len();
+        mock_backend.fail_next_prompt_for_session(&sid1).await;
+        let t3 = mgr
+            .spawn_with_options(
+                "Повтор после eviction",
+                "Включи следующий трек",
+                SpawnTaskOptions {
+                    cwd: None,
+                    audio_target: ResponseAudioTarget::Station,
+                    mode: WorkerDelegationMode::FollowUp,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let tid3 = t3["task_id"].as_str().unwrap().to_string();
+        let p_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if mock_backend.recorded_prompts().await.len() > prev_prompts {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < p_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let sid3 = wait_sid(&mgr, &tid3).await;
+        assert_ne!(sid3, sid1, "evicted session must rotate to fresh session");
+        let retry_prompt = mock_backend.recorded_prompts().await.last().unwrap().text.clone();
+        assert!(
+            retry_prompt.contains("[RECENT_DIALOGUE]")
+                && retry_prompt.contains("Найди джазовый плейлист"),
+            "stale-session retry must reload [RECENT_DIALOGUE] from seq=0, got: {retry_prompt}"
+        );
+        mgr.on_turn_completed(&sid3, &json!({})).await;
+
+        mgr.stop_all().await;
+        opencode.stop().await;
     }
 }

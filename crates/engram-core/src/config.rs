@@ -248,6 +248,8 @@ impl ServerConfig {
 pub const DEFAULT_OPENCODE_PROVIDER: &str = "qwen";
 pub const DEFAULT_OPENCODE_REGION: &str = "ap-southeast-1";
 pub const DEFAULT_OPENCODE_WORKING_MODEL: &str = "qwen3.8-omni-flash";
+pub const DEFAULT_OPENCODE_FRONT_EFFORT: &str = "none";
+pub const DEFAULT_OPENCODE_BRAIN_EFFORT: &str = "low";
 pub const DEFAULT_OPENCODE_INTERACTIVE_EFFORT: &str = "low";
 pub const DEFAULT_OPENCODE_BACKGROUND_EFFORT: &str = "low";
 pub const VALID_OPENCODE_EFFORTS: &[&str] = &["none", "low", "medium", "high"];
@@ -349,6 +351,14 @@ pub struct OpenCodeConfig {
     /// HTTP Chat Completions model for interactive sessions, tool use, realtime delegation,
     /// and background tasks. Defaults to `"qwen3.8-omni-flash"`.
     pub working_model: String,
+    /// Optional fast conversational front model (empty falls back to `working_model`).
+    pub front_model: String,
+    /// Reasoning effort for `voice_front` / `engram_voice` (defaults to `"none"`).
+    pub front_effort: String,
+    /// Optional heavier brain/worker model (empty falls back to `working_model`).
+    pub brain_model: String,
+    /// Reasoning effort for `engram_worker` (falls back to `background_effort`, default `"low"`).
+    pub brain_effort: String,
     pub interactive_effort: String,
     pub background_effort: String,
     pub tool_choice: String,
@@ -396,6 +406,10 @@ impl Default for OpenCodeConfig {
             workspace_id: String::new(),
             base_url: String::new(),
             working_model: DEFAULT_OPENCODE_WORKING_MODEL.to_string(),
+            front_model: String::new(),
+            front_effort: DEFAULT_OPENCODE_FRONT_EFFORT.to_string(),
+            brain_model: String::new(),
+            brain_effort: DEFAULT_OPENCODE_BRAIN_EFFORT.to_string(),
             interactive_effort: DEFAULT_OPENCODE_INTERACTIVE_EFFORT.to_string(),
             background_effort: DEFAULT_OPENCODE_BACKGROUND_EFFORT.to_string(),
             tool_choice: "auto".to_string(),
@@ -436,14 +450,58 @@ impl OpenCodeConfig {
         }
     }
 
-    pub fn full_working_model_id(&self) -> String {
-        let provider = if self.provider.trim().is_empty() {
+    pub fn resolved_provider(&self) -> &str {
+        let provider = self.provider.trim();
+        if provider.is_empty() {
             DEFAULT_OPENCODE_PROVIDER
         } else {
-            self.provider.trim()
-        };
+            provider
+        }
+    }
+
+    pub fn resolved_front_model(&self) -> String {
+        let raw = self.front_model.trim();
+        if raw.is_empty() {
+            normalize_opencode_working_model(&self.working_model)
+        } else {
+            normalize_opencode_working_model(raw)
+        }
+    }
+
+    pub fn resolved_front_effort(&self) -> String {
+        normalize_effort(&self.front_effort, DEFAULT_OPENCODE_FRONT_EFFORT)
+    }
+
+    pub fn resolved_brain_model(&self) -> String {
+        let raw = self.brain_model.trim();
+        if raw.is_empty() {
+            normalize_opencode_working_model(&self.working_model)
+        } else {
+            normalize_opencode_working_model(raw)
+        }
+    }
+
+    pub fn resolved_brain_effort(&self) -> String {
+        let fallback = normalize_effort(&self.background_effort, DEFAULT_OPENCODE_BRAIN_EFFORT);
+        if self.brain_effort.trim().is_empty() {
+            fallback
+        } else {
+            normalize_effort(&self.brain_effort, &fallback)
+        }
+    }
+
+    pub fn full_working_model_id(&self) -> String {
+        let provider = self.resolved_provider();
         let model = normalize_opencode_working_model(&self.working_model);
         format!("{provider}/{model}")
+    }
+
+    pub fn full_front_model_id(&self) -> String {
+        format!("{}/{}", self.resolved_provider(), self.resolved_front_model())
+    }
+
+    pub fn full_brain_model_id(&self) -> String {
+        format!("{}/{}", self.resolved_provider(), self.resolved_brain_model())
     }
 
     /// Model variant configured without `tool_choice` in `opencode.json` for tool-free calls
@@ -539,8 +597,8 @@ pub struct TtsChunkerSettings {
 impl Default for TtsChunkerSettings {
     fn default() -> Self {
         Self {
-            min_first_chars: 28,
-            min_first_words: 4,
+            min_first_chars: 18,
+            min_first_words: 3,
             min_next_chars: 12,
             clause_split_chars: 80,
             short_message_max_chars: 60,
@@ -674,7 +732,7 @@ impl Default for VoiceConfig {
             models_dir: PathBuf::from("/var/lib/engram/models"),
             vad_threshold: 0.5,
             vad_min_speech_ms: 150,
-            vad_silence_end_ms: 700,
+            vad_silence_end_ms: 520,
             vad_no_speech_timeout_sec: 6.0,
             vad_max_utterance_sec: 45.0,
             stt_engine: "gigaam_onnx".to_string(),
@@ -1568,6 +1626,36 @@ impl AppConfig {
                     "OPENCODE_WORKING_MODEL",
                     DEFAULT_OPENCODE_WORKING_MODEL,
                 )),
+                front_model: get("OPENCODE_FRONT_MODEL")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(normalize_opencode_working_model)
+                    .unwrap_or_default(),
+                front_effort: normalize_effort(
+                    &get_str("OPENCODE_FRONT_EFFORT", DEFAULT_OPENCODE_FRONT_EFFORT),
+                    DEFAULT_OPENCODE_FRONT_EFFORT,
+                ),
+                brain_model: get("OPENCODE_BRAIN_MODEL")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(normalize_opencode_working_model)
+                    .unwrap_or_default(),
+                brain_effort: {
+                    let bg_fallback = normalize_effort(
+                        &get_str(
+                            "OPENCODE_BACKGROUND_EFFORT",
+                            DEFAULT_OPENCODE_BACKGROUND_EFFORT,
+                        ),
+                        DEFAULT_OPENCODE_BACKGROUND_EFFORT,
+                    );
+                    match get("OPENCODE_BRAIN_EFFORT")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(raw) => normalize_effort(raw, &bg_fallback),
+                        None => bg_fallback,
+                    }
+                },
                 interactive_effort: normalize_effort(
                     &get_str(
                         "OPENCODE_INTERACTIVE_EFFORT",
@@ -1632,7 +1720,7 @@ impl AppConfig {
                 models_dir: PathBuf::from(get_str("ENGRAM_MODELS_DIR", "/var/lib/engram/models")),
                 vad_threshold: get_f64("VAD_THRESHOLD", 0.5),
                 vad_min_speech_ms: get_u32("VAD_MIN_SPEECH_MS", 150),
-                vad_silence_end_ms: get_u32("VAD_SILENCE_END_MS", 700),
+                vad_silence_end_ms: get_u32("VAD_SILENCE_END_MS", 520),
                 vad_no_speech_timeout_sec: get_f64("VAD_NO_SPEECH_TIMEOUT_SEC", 6.0),
                 vad_max_utterance_sec: get_f64("VAD_MAX_UTTERANCE_SEC", 45.0),
                 stt_engine: get_str("STT_ENGINE", "gigaam_onnx"),
@@ -1957,14 +2045,14 @@ pub fn render_opencode_config_json(
         cfg.provider.trim().to_string()
     };
     let working_model = normalize_opencode_working_model(&cfg.working_model);
+    let front_model = cfg.resolved_front_model();
+    let front_effort = cfg.resolved_front_effort();
+    let brain_model = cfg.resolved_brain_model();
+    let brain_effort = cfg.resolved_brain_effort();
     let notools_model = format!("{working_model}-notools");
     let interactive_effort = normalize_effort(
         &cfg.interactive_effort,
         DEFAULT_OPENCODE_INTERACTIVE_EFFORT,
-    );
-    let background_effort = normalize_effort(
-        &cfg.background_effort,
-        DEFAULT_OPENCODE_BACKGROUND_EFFORT,
     );
     let tool_choice = if cfg.tool_choice.trim().is_empty() {
         "auto".to_string()
@@ -2002,22 +2090,37 @@ pub fn render_opencode_config_json(
 
     let mut models = serde_json::Map::new();
     // Model 1: default working model with per-effort variants (never pass `thinking_budget` with `reasoning_effort`).
-    models.insert(
-        working_model.clone(),
+    let build_tool_model = |model_id: &str, default_effort: &str| {
         serde_json::json!({
-            "name": working_model,
-            "modelID": working_model,
+            "name": model_id,
+            "modelID": model_id,
             "settings": {
-                "reasoningEffort": interactive_effort,
+                "reasoningEffort": default_effort,
             },
             "body": {
-                "reasoning_effort": interactive_effort,
-                "enable_thinking": interactive_effort != "none",
+                "reasoning_effort": default_effort,
+                "enable_thinking": default_effort != "none",
                 "tool_choice": tool_choice,
             },
             "variants": variants,
-        }),
+        })
+    };
+    models.insert(
+        working_model.clone(),
+        build_tool_model(&working_model, &interactive_effort),
     );
+    if !models.contains_key(&front_model) {
+        models.insert(
+            front_model.clone(),
+            build_tool_model(&front_model, &front_effort),
+        );
+    }
+    if !models.contains_key(&brain_model) {
+        models.insert(
+            brain_model.clone(),
+            build_tool_model(&brain_model, &brain_effort),
+        );
+    }
     // Model 2: tool-free alias (`-notools`) without `tool_choice` to avoid HTTP 400 on tool-free calls.
     // Uses OpenCode v2 `modelID` (camelCase) so upstream receives the real DashScope model name.
     models.insert(
@@ -2047,7 +2150,9 @@ pub fn render_opencode_config_json(
     );
 
     // OpenCode V2 evaluates permission rules sequentially (last match wins).
-    // Built-in `websearch` is always denied (live lookups use `agent-browser` or direct HTTP).
+    // Built-in `websearch` is always denied; `webfetch` stays allowed in `allow`/`ask` modes
+    // for fast read-only information lookup (news, RSS, docs) while interactive sites, media,
+    // logins, and explicit "open in browser" requests use `agent-browser` (visible in noVNC).
     let permissions = match cfg.permission_mode.as_str() {
         "allow" => serde_json::json!([
             { "action": "*", "resource": "*", "effect": "allow" },
@@ -2056,6 +2161,7 @@ pub fn render_opencode_config_json(
         "ask" => serde_json::json!([
             { "action": "*", "resource": "*", "effect": "ask" },
             { "action": "read", "resource": "*", "effect": "allow" },
+            { "action": "webfetch", "resource": "*", "effect": "allow" },
             { "action": "engram-media_*", "resource": "*", "effect": "allow" },
             { "action": "engram-tasks_*", "resource": "*", "effect": "allow" },
             { "action": "engram-memory_*", "resource": "*", "effect": "allow" },
@@ -2066,7 +2172,8 @@ pub fn render_opencode_config_json(
             { "action": "read", "resource": "*", "effect": "allow" },
             { "action": "engram-memory_memory_search", "resource": "*", "effect": "allow" },
             { "action": "engram-memory_memory_get_node", "resource": "*", "effect": "allow" },
-            { "action": "websearch", "resource": "*", "effect": "deny" }
+            { "action": "websearch", "resource": "*", "effect": "deny" },
+            { "action": "webfetch", "resource": "*", "effect": "deny" }
         ]),
         _ => unreachable!("validated above"),
     };
@@ -2098,15 +2205,27 @@ pub fn render_opencode_config_json(
     };
 
     let voice_base_system = "\
-Ты ENGRAM — быстрый персональный голосовой ассистент и маршрутизатор. \
+Ты ENGRAM — быстрый персональный голосовой ассистент. \
+Всегда говори строго от первого лица как единый помощник, который сам всё делает («Я сейчас открою, подожди», «Проверяю, скоро вернусь»). \
+НИКОГДА не упоминай «фонового агента», «фонового исполнителя», «фоновую задачу», «воркера» или «делегирование». \
+Когда владелец говорит «в браузере», «открой в браузере» или «покажи в браузере», это ВСЕГДА встроенный общий видимый браузер (noVNC / agent-browser) — не спрашивай «в каком браузере». \
 Отвечай кратко, естественно и по-русски для озвучки вслух без Markdown-таблиц, ссылок и сырых URL. \
-Прямой диалог, поиск/запись в память, мгновенное управление воспроизведением и проверку статуса задач выполняй сразу. \
-Любые задачи с браузером, воспроизведением музыки в режиме browser, проверкой мессенджеров, исследованием, T3 Code, shell или несколькими шагами немедленно делегируй фоновому воркеру через task_spawn с полной целью и кратко подтверди в одном предложении.";
+Прямой диалог, поиск/запись в память, мгновенное управление воспроизведением и проверку статуса выполняй сразу. \
+Любые задачи с браузером, воспроизведением музыки в режиме browser, проверкой мессенджеров, исследованием, T3 Code, shell или несколькими шагами запускай через task_spawn с полной целью (если просят «в браузере», обязательно укажи «открой в общем видимом браузере через agent-browser») и кратко подтверди от первого лица в одном предложении.";
 
     let worker_base_system = "\
 Ты автономный фоновый воркер ENGRAM, а не интерактивная сессия программиста. \
 Ты выполняешь делегированные задачи без ожидания ответов пользователя: браузер через agent-browser, \
 воспроизведение медиа, проверка мессенджеров, поиск и исследование, задачи T3 Code, файлы и shell. \
+Для быстрого поиска информации, новостей, RSS, статей и справок (только чтение, без входа и кликов) \
+можно использовать webfetch — так значительно быстрее. \
+Для музыки (YouTube, SoundCloud), сайтов с авторизацией, мессенджеров, интерактивных действий, обхода 403/JS \
+и когда владелец явно просит открыть/показать сайт, используй agent-browser в общем видимом браузере (noVNC). \
+После открытия URL или вкладки (особенно прямой картинки .jpg/.png/cataas.com/cat) ответ (empty page) от snapshot -c \
+нормален для сырого медиа без DOM-текста. НИКОГДА не запускай agent-browser screenshot только ради проверки, \
+что страница или картинка загрузилась (screenshot может зависнуть на 30 с на Xtigervnc/DRI3) — проверь через \
+agent-browser tab list (показывает заголовок и размеры вроде cat (960×1280) за ~0.5 с) и сразу завершай задачу. \
+Честно указывай источник: не пиши, что открывал страницу в браузере, если данные получены через webfetch или RSS. \
 Действуй прагматично и без перфекционизма: в бытовых задачах (музыка, плейлисты, поиск в браузере) \
 выбирай первый достойный подходящий результат и сразу запускай — не перебирай по 3–5 плейлистов и не пиши \
 кастомные JS-скрипты для прокрутки и аудита всех треков, если пользователь явно не просил строгую проверку. \
@@ -2117,14 +2236,14 @@ pub fn render_opencode_config_json(
         "engram_voice": {
             "description": "Fast primary conversational voice router for ENGRAM",
             "mode": "primary",
-            "model": format!("{provider}/{working_model}#{interactive_effort}"),
+            "model": format!("{provider}/{front_model}#{front_effort}"),
             "system": voice_base_system,
             "permissions": voice_permissions,
         },
         "engram_worker": {
             "description": "Autonomous background worker agent for ENGRAM",
             "mode": "primary",
-            "model": format!("{provider}/{working_model}#{background_effort}"),
+            "model": format!("{provider}/{brain_model}#{brain_effort}"),
             "system": worker_base_system,
             "permissions": permissions.clone(),
         },
@@ -2708,6 +2827,10 @@ mod tests {
         );
         let cfg = AppConfig::load_from_map(&env);
         assert_eq!(cfg.opencode.working_model, "qwen3.8-omni-flash");
+        assert_eq!(cfg.opencode.resolved_front_model(), "qwen3.8-omni-flash");
+        assert_eq!(cfg.opencode.front_effort, "none");
+        assert_eq!(cfg.opencode.resolved_brain_model(), "qwen3.8-omni-flash");
+        assert_eq!(cfg.opencode.brain_effort, "low");
         assert_eq!(cfg.opencode.interactive_effort, "low");
         assert_eq!(cfg.opencode.background_effort, "low");
         assert_eq!(normalize_effort("NONE", "low"), "none");
@@ -2773,7 +2896,7 @@ mod tests {
 
         assert_eq!(
             parsed["agents"]["engram_voice"]["model"],
-            "qwen/qwen3.8-omni-flash#low"
+            "qwen/qwen3.8-omni-flash#none"
         );
         assert!(parsed["agents"]["engram_voice"]["system"]
             .as_str()
@@ -2791,6 +2914,8 @@ mod tests {
             .expect("engram_worker system prompt");
         assert!(!worker_sys.is_empty());
         assert!(worker_sys.contains("media_play_browser_audio"));
+        assert!(worker_sys.contains("agent-browser"));
+        assert!(worker_sys.contains("noVNC"));
         assert_eq!(parsed["mcp"]["servers"]["engram-media"]["type"], "local");
         assert_eq!(parsed["mcp"]["servers"]["engram-media"]["disabled"], false);
         assert_eq!(parsed["mcp"]["servers"]["engram-media"]["codemode"], false);
@@ -2806,6 +2931,10 @@ mod tests {
                 { "action": "websearch", "resource": "*", "effect": "deny" }
             ])
         );
+        assert_eq!(
+            parsed["agents"]["engram_worker"]["permissions"],
+            parsed["permissions"]
+        );
 
         for mode in ["ask", "read-only"] {
             let mut mode_cfg = cfg.opencode.clone();
@@ -2813,15 +2942,55 @@ mod tests {
             assert!(render_opencode_config_json(&mode_cfg, &out_json, &env).unwrap());
             let mode_parsed: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
-            assert_eq!(
-                mode_parsed["permissions"].as_array().and_then(|a| a.last()),
-                Some(&serde_json::json!({
-                    "action": "websearch",
-                    "resource": "*",
-                    "effect": "deny"
-                }))
-            );
+            let rules = mode_parsed["permissions"].as_array().unwrap();
+            assert!(rules.contains(&serde_json::json!({
+                "action": "websearch",
+                "resource": "*",
+                "effect": "deny"
+            })));
+            let expected_webfetch = if mode == "read-only" { "deny" } else { "allow" };
+            assert!(rules.contains(&serde_json::json!({
+                "action": "webfetch",
+                "resource": "*",
+                "effect": expected_webfetch
+            })));
         }
+
+        // Distinct front_model & brain_model registration + effort split
+        let split_env = HashMap::from([
+            ("OPENCODE_WORKSPACE_ID".to_string(), "ws-split".to_string()),
+            (
+                "OPENCODE_WORKING_MODEL".to_string(),
+                "qwen3.8-omni-flash".to_string(),
+            ),
+            ("OPENCODE_INTERACTIVE_EFFORT".to_string(), "low".to_string()),
+            ("OPENCODE_BACKGROUND_EFFORT".to_string(), "medium".to_string()),
+            (
+                "OPENCODE_BRAIN_MODEL".to_string(),
+                "qwen3.8-omni-plus".to_string(),
+            ),
+        ]);
+        let split_cfg = AppConfig::load_from_map(&split_env);
+        assert_eq!(split_cfg.opencode.resolved_front_model(), "qwen3.8-omni-flash");
+        assert_eq!(split_cfg.opencode.resolved_front_effort(), "none");
+        assert_eq!(split_cfg.opencode.resolved_brain_model(), "qwen3.8-omni-plus");
+        assert_eq!(split_cfg.opencode.resolved_brain_effort(), "medium");
+        assert!(render_opencode_config_json(&split_cfg.opencode, &out_json, &split_env).unwrap());
+        let split_raw = fs::read_to_string(&out_json).unwrap();
+        assert!(!split_raw.contains("thinking_budget"));
+        let split_parsed: serde_json::Value = serde_json::from_str(&split_raw).unwrap();
+        assert_eq!(
+            split_parsed["providers"]["qwen"]["models"]["qwen3.8-omni-plus"]["modelID"],
+            "qwen3.8-omni-plus"
+        );
+        assert_eq!(
+            split_parsed["agents"]["engram_voice"]["model"],
+            "qwen/qwen3.8-omni-flash#none"
+        );
+        assert_eq!(
+            split_parsed["agents"]["engram_worker"]["model"],
+            "qwen/qwen3.8-omni-plus#medium"
+        );
     }
 
     #[test]

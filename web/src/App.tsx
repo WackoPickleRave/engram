@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Button, Icon, IconButton } from "@/andeus";
 import { LedBackground } from "@/components/LedBackground";
 import { AppShellHeader } from "@/components/AppShellHeader";
+import { isBackgroundPanelTask } from "@/components/BackgroundTasksPanel";
 import { ConsoleView } from "@/components/ConsoleView";
 import { TasksView } from "@/components/TasksView";
 import { MemoryView } from "@/components/MemoryView";
@@ -195,9 +196,7 @@ export function App() {
     void core.fetchStatus({ forceActivity: true });
   };
 
-  const activeTasksCount = core.tasks.filter(
-    (t) => t.status === "running" || t.status === "waiting_approval"
-  ).length;
+  const activeTasksCount = core.tasks.filter(isBackgroundPanelTask).length;
 
   const systemNeedsAttention =
     core.authRequiredBanner ||

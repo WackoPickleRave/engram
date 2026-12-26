@@ -373,6 +373,10 @@ class DeploymentTopologyTests(unittest.TestCase):
             self.assertEqual(oc["provider"], "qwen")
             self.assertEqual(oc["region"], "ap-southeast-1")
             self.assertEqual(oc["working_model"], "qwen3.8-omni-flash")
+            self.assertEqual(oc["front_model"], "")
+            self.assertEqual(oc["front_effort"], "none")
+            self.assertEqual(oc["brain_model"], "")
+            self.assertEqual(oc["brain_effort"], "low")
             self.assertEqual(oc["interactive_effort"], "medium")
             self.assertEqual(oc["background_effort"], "low")
             self.assertEqual(oc["tool_choice"], "auto")
@@ -425,6 +429,8 @@ class DeploymentTopologyTests(unittest.TestCase):
             parsed = load_yaml_file(cfg)
             self.assertEqual(parsed["opencode"]["interactive_effort"], "low")
             self.assertEqual(parsed["opencode"]["background_effort"], "medium")
+            self.assertEqual(parsed["opencode"]["front_effort"], "none")
+            self.assertEqual(parsed["opencode"]["brain_effort"], "medium")
 
     def test_hybrid_host_core_env_linux_and_macos(self) -> None:
         linux_x64 = HostInfo(os_name="linux", arch="x86_64", docker_arch="amd64", is_ubuntu_debian=True)
@@ -620,12 +626,22 @@ class DeploymentTopologyTests(unittest.TestCase):
         example = load_yaml_file(repo_root / "engram.example.yaml")
         schema = json.loads((repo_root / "engram.schema.json").read_text(encoding="utf-8"))
 
+        self.assertEqual(example["opencode"]["front_model"], "")
+        self.assertEqual(example["opencode"]["front_effort"], "none")
+        self.assertEqual(example["opencode"]["brain_model"], "")
+        self.assertEqual(example["opencode"]["brain_effort"], "low")
         self.assertEqual(example["opencode"]["interactive_effort"], "low")
         self.assertEqual(example["opencode"]["background_effort"], "low")
         self.assertEqual(example["media"]["playback_mode"], "link")
         self.assertEqual(example["voice"]["pipeline_mode"], "realtime")
 
         oc_props = schema["properties"]["opencode"]["properties"]
+        self.assertEqual(oc_props["front_model"]["default"], "")
+        self.assertEqual(oc_props["front_effort"]["default"], "none")
+        self.assertEqual(oc_props["front_effort"]["enum"], ["none", "low", "medium", "high"])
+        self.assertEqual(oc_props["brain_model"]["default"], "")
+        self.assertEqual(oc_props["brain_effort"]["default"], "low")
+        self.assertEqual(oc_props["brain_effort"]["enum"], ["none", "low", "medium", "high"])
         self.assertEqual(oc_props["interactive_effort"]["default"], "low")
         self.assertEqual(oc_props["interactive_effort"]["enum"], ["none", "low", "medium", "high"])
         self.assertEqual(oc_props["background_effort"]["default"], "low")

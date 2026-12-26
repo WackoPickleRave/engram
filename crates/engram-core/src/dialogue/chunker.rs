@@ -19,7 +19,7 @@ fn is_closing_quote(ch: char) -> bool {
     matches!(ch, '"' | '»' | ')' | ']')
 }
 
-const MIN_FIRST_CLAUSE_WORDS: usize = 4;
+const MIN_FIRST_CLAUSE_WORDS: usize = 3;
 
 fn is_clause_break(ch: char) -> bool {
     matches!(ch, ',' | ';' | ':' | '—' | '–' | '|' | '•' | ')')

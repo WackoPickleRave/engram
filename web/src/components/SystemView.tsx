@@ -53,7 +53,7 @@ const DEFAULT_VOICE_LOCAL: VoiceLocalSettings = {
   vad: {
     threshold: 0.5,
     min_speech_ms: 150,
-    silence_end_ms: 700,
+    silence_end_ms: 520,
     no_speech_timeout_sec: 6.0,
     max_utterance_sec: 45.0,
   },

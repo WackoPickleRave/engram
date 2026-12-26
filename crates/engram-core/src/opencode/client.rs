@@ -178,6 +178,21 @@ pub const AGENT_VOICE: &str = "engram_voice";
 pub const AGENT_WORKER: &str = "engram_worker";
 pub const AGENT_CONSOLIDATOR: &str = "engram_consolidator";
 
+fn expected_model_for_agent(cfg: &OpenCodeConfig, agent: &str) -> Option<String> {
+    match agent {
+        AGENT_VOICE => {
+            let eff = cfg.resolved_front_effort();
+            Some(format!("{}#{eff}", cfg.full_front_model_id()))
+        }
+        AGENT_WORKER => {
+            let eff = cfg.resolved_brain_effort();
+            Some(format!("{}#{eff}", cfg.full_brain_model_id()))
+        }
+        AGENT_CONSOLIDATOR => Some(cfg.full_notools_model_id()),
+        _ => None,
+    }
+}
+
 #[async_trait]
 pub trait OpenCodeBackend: Send + Sync + 'static {
     async fn start(&self) -> Result<OpenCodeServerInfo>;
@@ -626,6 +641,16 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
         let session_id = extract_session_id(&raw)
             .ok_or_else(|| anyhow!("Unexpected /api/session response: {raw}"))?;
 
+        if let Some(expected) = agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|ag| expected_model_for_agent(&self.config, ag))
+        {
+            self.session_models
+                .lock()
+                .await
+                .insert(session_id.clone(), expected);
+        }
         if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
             let _ = self.set_instructions(&session_id, sys).await;
         }
@@ -737,7 +762,12 @@ impl OpenCodeBackend for ManagedHttpOpenCodeBackend {
         let url = format!("{}/api/session/{session_id}", self.base_url());
         let resp = self.apply_auth(self.http.get(&url)).send().await?;
         let raw = Self::parse_json_response(resp).await?;
-        Ok(unwrap_data(&raw).clone())
+        let data = unwrap_data(&raw).clone();
+        if let Some(spec) = extract_session_model_spec(&data) {
+            let sid = extract_session_id(&data).unwrap_or_else(|| session_id.to_string());
+            self.session_models.lock().await.insert(sid, spec);
+        }
+        Ok(data)
     }
 
     async fn delete_session(&self, session_id: &str) -> Result<()> {
@@ -1042,6 +1072,7 @@ struct MockBackendState {
     messages: HashMap<String, Vec<Value>>,
     skills: Value,
     next_reply: Option<String>,
+    fail_next_prompt_session: Option<String>,
     event_tx: Option<mpsc::UnboundedSender<OpenCodeSseEvent>>,
 }
 
@@ -1109,6 +1140,14 @@ impl InMemoryMockOpenCodeBackend {
 
     pub async fn recorded_form_replies(&self) -> Vec<(String, String, HashMap<String, Vec<String>>)> {
         self.state.lock().await.form_replies.clone()
+    }
+
+    pub async fn recorded_deleted_sessions(&self) -> Vec<String> {
+        self.state.lock().await.deleted_sessions.clone()
+    }
+
+    pub async fn fail_next_prompt_for_session(&self, session_id: impl Into<String>) {
+        self.state.lock().await.fail_next_prompt_session = Some(session_id.into());
     }
 }
 
@@ -1218,6 +1257,15 @@ impl OpenCodeBackend for InMemoryMockOpenCodeBackend {
         let turn_id = format!("msg_mock_{}", self.seq.fetch_add(1, Ordering::SeqCst));
         let (tx_opt, reply_text) = {
             let mut g = self.state.lock().await;
+            if g.fail_next_prompt_session.as_deref() == Some(session_id) {
+                g.fail_next_prompt_session = None;
+                return Err(OpenCodeError {
+                    status: 404,
+                    message: format!("Session evicted: {session_id}"),
+                    data: None,
+                }
+                .into());
+            }
             g.prompts.push(RecordedMockPrompt {
                 session_id: session_id.to_string(),
                 text: text.to_string(),
@@ -1387,6 +1435,7 @@ pub struct OpenCodeClient {
     account_info: Arc<std::sync::RwLock<String>>,
     extra_env: std::sync::RwLock<HashMap<String, String>>,
     session_instructions: Mutex<HashMap<String, String>>,
+    session_models: Mutex<HashMap<String, String>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveSessionTurn>>>,
     execution_finalized_sessions: Arc<Mutex<HashSet<String>>>,
     known_assistant_ids: Arc<Mutex<HashMap<String, HashSet<String>>>>,
@@ -1434,6 +1483,7 @@ impl OpenCodeClient {
             account_info: Arc::new(std::sync::RwLock::new(String::new())),
             extra_env: std::sync::RwLock::new(HashMap::new()),
             session_instructions: Mutex::new(HashMap::new()),
+            session_models: Mutex::new(HashMap::new()),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             execution_finalized_sessions: Arc::new(Mutex::new(HashSet::new())),
             known_assistant_ids: Arc::new(Mutex::new(HashMap::new())),
@@ -1766,30 +1816,21 @@ impl OpenCodeClient {
                 .await
                 .insert(session_id.clone(), s.to_string());
         }
+        if let Some(expected) = agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|ag| expected_model_for_agent(&self.config, ag))
+        {
+            self.session_models
+                .lock()
+                .await
+                .insert(session_id.clone(), expected);
+        }
         Ok(session_id)
     }
 
     fn expected_model_for_agent(&self, agent: &str) -> Option<String> {
-        match agent {
-            AGENT_VOICE => {
-                let eff = self.config.interactive_effort.trim();
-                if eff.is_empty() {
-                    Some(self.config.full_working_model_id())
-                } else {
-                    Some(format!("{}#{eff}", self.config.full_working_model_id()))
-                }
-            }
-            AGENT_WORKER => {
-                let eff = self.config.background_effort.trim();
-                if eff.is_empty() {
-                    Some(self.config.full_working_model_id())
-                } else {
-                    Some(format!("{}#{eff}", self.config.full_working_model_id()))
-                }
-            }
-            AGENT_CONSOLIDATOR => Some(self.config.full_notools_model_id()),
-            _ => None,
-        }
+        expected_model_for_agent(&self.config, agent)
     }
 
     pub async fn resume_session(&self, session_id: &str, instructions: &str) -> Result<String> {
@@ -1817,22 +1858,30 @@ impl OpenCodeClient {
                     );
                 }
             }
-            if let (Some(current_model), Some(expected_model)) = (
-                extract_session_model_spec(&raw),
-                self.expected_model_for_agent(target_agent),
-            ) {
-                if current_model != expected_model {
-                    if let Err(err) = backend.set_model(&resolved_id, &expected_model).await {
-                        warn!(
-                            session_id = %resolved_id,
-                            agent = %target_agent,
-                            current_model = %current_model,
-                            expected_model = %expected_model,
-                            "Failed to sync resumed OpenCode session model override: {err}"
-                        );
+            if let Some(expected_model) = self.expected_model_for_agent(target_agent) {
+                if let Some(current_model) = extract_session_model_spec(&raw) {
+                    if current_model != expected_model {
+                        if let Err(err) = backend.set_model(&resolved_id, &expected_model).await {
+                            warn!(
+                                session_id = %resolved_id,
+                                agent = %target_agent,
+                                current_model = %current_model,
+                                expected_model = %expected_model,
+                                "Failed to sync resumed OpenCode session model override: {err}"
+                            );
+                        }
                     }
                 }
+                self.session_models
+                    .lock()
+                    .await
+                    .insert(resolved_id.clone(), expected_model);
             }
+        } else if let Some(current_model) = extract_session_model_spec(&raw) {
+            self.session_models
+                .lock()
+                .await
+                .insert(resolved_id.clone(), current_model);
         }
         let trimmed_instructions = instructions.trim();
         if !trimmed_instructions.is_empty() {
@@ -1850,6 +1899,7 @@ impl OpenCodeClient {
     pub async fn delete_session(&self, session_id: &str) -> Result<()> {
         let backend = self.active_backend().await?;
         self.session_instructions.lock().await.remove(session_id);
+        self.session_models.lock().await.remove(session_id);
         self.active_turns.lock().await.remove(session_id);
         self.execution_finalized_sessions
             .lock()
@@ -1867,7 +1917,10 @@ impl OpenCodeClient {
     ) -> Result<String> {
         let backend = self.active_backend().await?;
         if opts.model.as_deref().map(str::trim).is_none_or(str::is_empty) {
-            opts.model = Some(self.config.full_working_model_id());
+            // Preserve the session's agent/resumed model (e.g. distinct front_model or brain_model)
+            // instead of overwriting it back to working_model.
+            let session_model = self.session_models.lock().await.get(session_id).cloned();
+            opts.model = Some(session_model.unwrap_or_else(|| self.config.full_working_model_id()));
         }
         if opts.system.is_none() {
             opts.system = self.session_instructions.lock().await.get(session_id).cloned();
@@ -5078,6 +5131,132 @@ mod tests {
         assert_eq!(
             recorded.iter().find(|(k, _)| k == "instructions").unwrap().1["value"],
             "Updated voice prompt"
+        );
+
+        client.stop().await;
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn distinct_front_and_brain_models_not_overwritten_on_resumed_or_created_sessions() {
+        use axum::{
+            http::StatusCode,
+            routing::{get, post, put},
+            Json, Router,
+        };
+
+        let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let c_model = Arc::clone(&calls);
+        let c_prompt = Arc::clone(&calls);
+
+        let app = Router::new()
+            .route(
+                "/api/info",
+                get(|| async { Json(json!({ "version": "2.6.7", "pid": 1 })) }),
+            )
+            .route(
+                "/api/session",
+                post(|| async { Json(json!({ "data": { "id": "ses_voice_new" } })) }),
+            )
+            .route(
+                "/api/session/ses_brain_1",
+                get(|| async {
+                    Json(json!({
+                        "data": {
+                            "id": "ses_brain_1",
+                            "agent": "engram_worker",
+                            "model": {
+                                "providerID": "qwen",
+                                "id": "qwen3.8-omni-flash",
+                                "variant": "low"
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/session/{id}/model",
+                post(move |Json(body): Json<Value>| {
+                    let c = Arc::clone(&c_model);
+                    async move {
+                        c.lock().await.push(("model".to_string(), body));
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .route(
+                "/api/experimental/session/{id}/instructions/entries/engram_system",
+                put(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/api/session/{id}/message",
+                get(|| async { Json(json!({ "data": [] })) }),
+            )
+            .route(
+                "/api/session/{id}/prompt",
+                post(move |Json(body): Json<Value>| {
+                    let c = Arc::clone(&c_prompt);
+                    async move {
+                        c.lock().await.push(("prompt".to_string(), body));
+                        Json(json!({ "data": { "id": "msg_1" } }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = OpenCodeConfig {
+            transport: "http".to_string(),
+            server_url: format!("http://{addr}"),
+            working_model: "qwen3.8-omni-flash".to_string(),
+            front_model: "qwen3.8-omni-turbo".to_string(),
+            front_effort: "none".to_string(),
+            brain_model: "qwen3.8-omni-plus".to_string(),
+            brain_effort: "medium".to_string(),
+            ..OpenCodeConfig::default()
+        };
+        let backend = Arc::new(ManagedHttpOpenCodeBackend::new(cfg.clone(), HashMap::new()));
+        let client = OpenCodeClient::new(cfg, None, Some(backend as Arc<dyn OpenCodeBackend>));
+        client.start().await.unwrap();
+
+        // 1. Resumed worker session syncs to brain_model and send_prompt(model=None) preserves it
+        client
+            .resume_session_with_agent("ses_brain_1", "Worker instr", Some(AGENT_WORKER))
+            .await
+            .unwrap();
+        client
+            .send_prompt("ses_brain_1", "Run check", PromptOptions::default())
+            .await
+            .unwrap();
+
+        // 2. Fresh voice session keeps front_model without any overwrite back to working_model
+        let voice_sid = client
+            .create_session_with_agent("Voice instr", Some("/ws"), Some("voice"), Some(AGENT_VOICE))
+            .await
+            .unwrap();
+        client
+            .send_prompt(&voice_sid, "Привет", PromptOptions::default())
+            .await
+            .unwrap();
+
+        let recorded = calls.lock().await.clone();
+        let model_calls: Vec<_> = recorded.iter().filter(|(k, _)| k == "model").collect();
+        assert_eq!(
+            model_calls.len(),
+            1,
+            "send_prompt must never overwrite distinct front_model/brain_model back to working_model: {model_calls:?}"
+        );
+        assert_eq!(
+            model_calls[0].1.pointer("/model/id"),
+            Some(&json!("qwen3.8-omni-plus"))
+        );
+        assert_eq!(
+            model_calls[0].1.pointer("/model/variant"),
+            Some(&json!("medium"))
         );
 
         client.stop().await;

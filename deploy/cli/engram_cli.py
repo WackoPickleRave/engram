@@ -304,10 +304,18 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
     cur_working_model = str(
         _dig_yaml(data, "opencode", "working_model", default="qwen3.8-omni-flash") or "qwen3.8-omni-flash"
     )
-    raw_interactive_effort = str(_dig_yaml(data, "opencode", "interactive_effort", default="low") or "low").strip().lower()
-    cur_interactive_effort = raw_interactive_effort if raw_interactive_effort in {"none", "low", "medium", "high"} else "low"
+    cur_front_model = str(_dig_yaml(data, "opencode", "front_model", default="") or "")
+    raw_front_effort = str(_dig_yaml(data, "opencode", "front_effort", default="none") or "none").strip().lower()
+    cur_front_effort = raw_front_effort if raw_front_effort in {"none", "low", "medium", "high"} else "none"
+    cur_brain_model = str(_dig_yaml(data, "opencode", "brain_model", default="") or "")
     raw_background_effort = str(_dig_yaml(data, "opencode", "background_effort", default="low") or "low").strip().lower()
     cur_background_effort = raw_background_effort if raw_background_effort in {"none", "low", "medium", "high"} else "low"
+    raw_brain_effort = str(
+        _dig_yaml(data, "opencode", "brain_effort", default=cur_background_effort) or cur_background_effort
+    ).strip().lower()
+    cur_brain_effort = raw_brain_effort if raw_brain_effort in {"none", "low", "medium", "high"} else cur_background_effort
+    raw_interactive_effort = str(_dig_yaml(data, "opencode", "interactive_effort", default="low") or "low").strip().lower()
+    cur_interactive_effort = raw_interactive_effort if raw_interactive_effort in {"none", "low", "medium", "high"} else "low"
     cur_tool_choice = str(_dig_yaml(data, "opencode", "tool_choice", default="auto") or "auto")
     raw_permission_mode = str(_dig_yaml(data, "opencode", "permission_mode", default="allow") or "allow")
     cur_permission_mode = raw_permission_mode if raw_permission_mode in {"allow", "ask", "read-only"} else "allow"
@@ -445,22 +453,36 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
     )
     working_model = _prompt_field(
         "OpenCode working model (opencode.working_model)",
-        "Model used for the OpenCode agent session, MCP tools, memory, and background tasks.",
+        "Default model fallback used for voice front, brain worker, and memory consolidation.",
         "qwen3.8-omni-flash",
         cur_working_model,
     )
-    interactive_effort = _prompt_field(
-        "Interactive reasoning effort (opencode.interactive_effort)",
-        "Reasoning effort level for interactive voice and chat turns.",
+    front_model = _prompt_field(
+        "Voice front model override (opencode.front_model, optional)",
+        "Optional fast conversational front model; leave empty to use opencode.working_model.",
+        "leave empty to use working_model",
+        cur_front_model,
+        allow_clear=True,
+    )
+    front_effort = _prompt_field(
+        "Voice front reasoning effort (opencode.front_effort)",
+        "Reasoning effort for the fast conversational voice front (none disables thinking for low latency).",
         "none",
-        cur_interactive_effort,
+        cur_front_effort,
         choices=("none", "low", "medium", "high"),
     )
-    background_effort = _prompt_field(
-        "Background worker reasoning effort (opencode.background_effort)",
-        "Reasoning effort level for autonomous background tasks.",
+    brain_model = _prompt_field(
+        "Brain worker model override (opencode.brain_model, optional)",
+        "Optional stronger model for autonomous OpenCode worker tasks; leave empty to use opencode.working_model.",
+        "leave empty to use working_model",
+        cur_brain_model,
+        allow_clear=True,
+    )
+    brain_effort = _prompt_field(
+        "Brain worker reasoning effort (opencode.brain_effort)",
+        "Reasoning effort level for autonomous background brain worker tasks.",
         "low",
-        cur_background_effort,
+        cur_brain_effort,
         choices=("none", "low", "medium", "high"),
     )
     tool_choice = _prompt_field(
@@ -525,8 +547,12 @@ def _run_yaml_config_wizard(config_path: Path) -> None:
         ("opencode", "workspace_id"): workspace_id,
         ("opencode", "base_url"): base_url,
         ("opencode", "working_model"): working_model,
-        ("opencode", "interactive_effort"): interactive_effort,
-        ("opencode", "background_effort"): background_effort,
+        ("opencode", "front_model"): front_model,
+        ("opencode", "front_effort"): front_effort,
+        ("opencode", "brain_model"): brain_model,
+        ("opencode", "brain_effort"): brain_effort,
+        ("opencode", "interactive_effort"): cur_interactive_effort,
+        ("opencode", "background_effort"): brain_effort,
         ("opencode", "tool_choice"): tool_choice,
         ("opencode", "permission_mode"): permission_mode,
         ("media", "music_assistant", "player_name"): player_name,
@@ -1253,12 +1279,18 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     oc_transport = str(_dig_yaml(yaml_data, "opencode", "transport", default="managed") or "managed")
     oc_model = str(_dig_yaml(yaml_data, "opencode", "working_model", default="qwen3.8-omni-flash") or "qwen3.8-omni-flash")
+    oc_front_model = str(_dig_yaml(yaml_data, "opencode", "front_model", default="") or "").strip() or oc_model
+    oc_front_effort = str(_dig_yaml(yaml_data, "opencode", "front_effort", default="none") or "none").strip().lower()
+    oc_brain_model = str(_dig_yaml(yaml_data, "opencode", "brain_model", default="") or "").strip() or oc_model
+    oc_bg_effort = str(_dig_yaml(yaml_data, "opencode", "background_effort", default="low") or "low").strip().lower()
+    oc_brain_effort = str(_dig_yaml(yaml_data, "opencode", "brain_effort", default=oc_bg_effort) or oc_bg_effort).strip().lower()
     oc_region = str(_dig_yaml(yaml_data, "opencode", "region", default="ap-southeast-1") or "ap-southeast-1")
     pipeline_mode = str(_dig_yaml(yaml_data, "voice", "pipeline_mode", default="realtime") or "realtime")
     api_key_state = "configured" if has_opencode_api_key(yaml_data) else "missing"
     print(
-        f"\nOpenCode: transport={oc_transport}, model={oc_model}, region={oc_region}, "
-        f"api_key={api_key_state}, voice.pipeline_mode={pipeline_mode}"
+        f"\nOpenCode: transport={oc_transport}, model={oc_model}, "
+        f"front={oc_front_model}#{oc_front_effort}, brain={oc_brain_model}#{oc_brain_effort}, "
+        f"region={oc_region}, api_key={api_key_state}, voice.pipeline_mode={pipeline_mode}"
     )
     return 0
 

@@ -1,8 +1,8 @@
 import type { TtsChunkerSettings } from "@/types/engram";
 
 export const DEFAULT_TTS_CHUNKER_SETTINGS: TtsChunkerSettings = {
-  min_first_chars: 28,
-  min_first_words: 4,
+  min_first_chars: 18,
+  min_first_words: 3,
   min_next_chars: 12,
   clause_split_chars: 80,
   short_message_max_chars: 60,

@@ -468,44 +468,6 @@ async fn main() -> anyhow::Result<()> {
         .set_led_controller(Arc::clone(&pulsar) as Arc<dyn LedController>)
         .await;
 
-    let fsm_for_state = Arc::clone(&fsm);
-    let fsm_for_idle = Arc::clone(&fsm);
-    let fsm_for_speak = Arc::clone(&fsm);
-    let store_for_speak = state_store.clone();
-    let notifications = Arc::new(GentleNotificationQueue::new_with_target(
-        Arc::new(move || fsm_for_state.state()),
-        Arc::new(move || fsm_for_idle.idle_since()),
-        Arc::new(move |phrase, target| {
-            let f = Arc::clone(&fsm_for_speak);
-            let st = store_for_speak.clone();
-            Box::pin(async move {
-                let msg_id = engram_core::state::new_message_id();
-                let now_ms = chrono::Utc::now().timestamp_millis();
-                st.add_transcript_with_meta(
-                    Some(msg_id.clone()),
-                    Some(now_ms),
-                    "assistant",
-                    &phrase,
-                    None,
-                );
-                f.record_non_dialogue_message_with_meta(
-                    Some(msg_id),
-                    Some(now_ms),
-                    "assistant",
-                    "system_notice",
-                    "notification",
-                    &phrase,
-                    None,
-                )
-                .await;
-                f.speak_one_shot_for_target(&phrase, false, target).await
-            })
-        }),
-        config.dialogue.notify_idle_silence_sec,
-        config.dialogue.notify_coalesce_window_sec,
-        config.dialogue.notify_max_queue_size,
-    ));
-
     let bark_settings_file = config
         .voice
         .voice_settings_file
@@ -533,8 +495,6 @@ async fn main() -> anyhow::Result<()> {
     let admin_ui_url = config.server.admin_ui_public_url();
     fsm.configure_phone_notifier(Arc::clone(&phone_notifier), admin_ui_url);
 
-    let notif_for_tasks = Arc::clone(&notifications);
-    let phone_for_tasks = Arc::clone(&phone_notifier);
     let task_manager = BackgroundTaskManager::new(
         Arc::clone(&opencode),
         state_store.clone(),
@@ -542,13 +502,72 @@ async fn main() -> anyhow::Result<()> {
     )
     .await;
     task_manager.set_db(Arc::clone(&conversation_db));
+
+    let fsm_for_state = Arc::clone(&fsm);
+    let fsm_for_idle = Arc::clone(&fsm);
+    let fsm_for_ready = Arc::clone(&fsm);
+    let fsm_for_speak = Arc::clone(&fsm);
+    let fsm_for_batch = Arc::clone(&fsm);
+    let store_for_speak = state_store.clone();
+    let tm_for_siblings = Arc::clone(&task_manager);
+    let notifications = Arc::new(
+        GentleNotificationQueue::new_with_target(
+            Arc::new(move || fsm_for_state.state()),
+            Arc::new(move || fsm_for_idle.idle_since()),
+            Arc::new(move |phrase, target| {
+                let f = Arc::clone(&fsm_for_speak);
+                let st = store_for_speak.clone();
+                Box::pin(async move {
+                    let msg_id = engram_core::state::new_message_id();
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    st.add_transcript_with_meta(
+                        Some(msg_id.clone()),
+                        Some(now_ms),
+                        "assistant",
+                        &phrase,
+                        None,
+                    );
+                    f.record_non_dialogue_message_with_meta(
+                        Some(msg_id),
+                        Some(now_ms),
+                        "assistant",
+                        "system_notice",
+                        "notification",
+                        &phrase,
+                        None,
+                    )
+                    .await;
+                    f.speak_one_shot_for_target(&phrase, false, target).await
+                })
+            }),
+            config.dialogue.notify_idle_silence_sec,
+            config.dialogue.notify_coalesce_window_sec,
+            config.dialogue.notify_max_queue_size,
+        )
+        .with_delivery_ready(Arc::new(move || {
+            fsm_for_ready.can_deliver_background_notification()
+        }))
+        .with_active_siblings(Arc::new(move || tm_for_siblings.has_active_tasks()))
+        .with_batch_deliver(Arc::new(move |items, target| {
+            let f = Arc::clone(&fsm_for_batch);
+            Box::pin(async move { f.deliver_background_notification_batch(items, target).await })
+        })),
+    );
+
+    let notif_for_tasks = Arc::clone(&notifications);
+    let phone_for_tasks = Arc::clone(&phone_notifier);
     task_manager
-        .set_targeted_notify(Arc::new(move |tid, title, status, summary, target| {
-            notif_for_tasks.enqueue_with_target(tid, title, status, summary, target);
+        .set_completion_notify(Arc::new(move |payload| {
+            let phone_title = payload.title.clone();
+            let phone_status = payload.status.clone();
+            let phone_summary = payload.summary.clone();
+            notif_for_tasks.enqueue_completion(payload);
             if phone_for_tasks.is_configured() && phone_for_tasks.notify_background_tasks() {
                 let notifier = Arc::clone(&phone_for_tasks);
                 let msg = engram_core::notify::format_task_phone_notification(
-                    title, status, summary,
+                    &phone_title,
+                    &phone_status,
+                    &phone_summary,
                 );
                 tokio::spawn(async move {
                     if let Err(err) = notifier.send(&msg).await {
@@ -556,6 +575,16 @@ async fn main() -> anyhow::Result<()> {
                     }
                 });
             }
+        }))
+        .await;
+
+    let fsm_for_silent = Arc::clone(&fsm);
+    task_manager
+        .set_silent_completion(Arc::new(move |payload| {
+            let f = Arc::clone(&fsm_for_silent);
+            tokio::spawn(async move {
+                f.record_silent_worker_completion(payload).await;
+            });
         }))
         .await;
 
@@ -579,6 +608,15 @@ async fn main() -> anyhow::Result<()> {
         .set_task_manager(Arc::clone(&task_manager))
         .await;
     fsm.set_task_manager(Arc::clone(&task_manager));
+    if !config.opencode.mock_mode {
+        let voice_front = engram_core::opencode::voice_front::VoiceFrontClient::http_for_opencode(
+            Arc::clone(&opencode),
+            Some(Arc::clone(&task_manager)),
+            Some(Arc::clone(&media_client)),
+            Some(Arc::clone(&memory_store)),
+        );
+        fsm.set_voice_front(voice_front);
+    }
     http_server.set_opencode_client(Arc::clone(&opencode)).await;
     fsm.configure_skills_dir(config.opencode.skills_dir.clone());
 
@@ -659,8 +697,14 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // Initial voice health probe
+    // Initial voice health probe + best-effort non-blocking hold-cue PCM pre-cache
     poll_ml_worker_once(&ml, &state_store).await;
+    {
+        let fsm_prewarm = Arc::clone(&fsm);
+        tokio::spawn(async move {
+            let _ = fsm_prewarm.prewarm_hold_cue().await;
+        });
+    }
 
     http_server.start().await?;
     pulsar.start().await;

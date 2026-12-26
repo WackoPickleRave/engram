@@ -5,6 +5,16 @@ import type { Approval, BackgroundTask, T3Watch } from "@/types/engram";
 
 const GRACE_DURATION_MS = 8000;
 
+/**
+ * Only explicit background tasks and any task awaiting user approval belong in
+ * the BackgroundTasksPanel and its badge count; ordinary inline assistant work
+ * stays strictly in the chat transcript/live work pill.
+ */
+export function isBackgroundPanelTask(task: BackgroundTask): boolean {
+  if (task.status === "waiting_approval") return true;
+  return task.status === "running" && task.kind !== "assistant_work";
+}
+
 interface PanelItem {
   id: string;
   kind: "task" | "t3";
@@ -51,7 +61,7 @@ export function BackgroundTasksPanel({
   const activeItems = useMemo<PanelItem[]>(() => {
     const out: PanelItem[] = [];
     for (const t of tasks) {
-      if (t.status === "running" || t.status === "waiting_approval") {
+      if (isBackgroundPanelTask(t)) {
         const appr = approvals.find(
           (a) =>
             a.status === "pending" &&
@@ -122,7 +132,7 @@ export function BackgroundTasksPanel({
           }
         } else {
           const t = tasks.find((x) => x.task_id === id);
-          if (t) {
+          if (t && t.status !== "running") {
             completed.push({
               id: t.task_id,
               kind: "task",

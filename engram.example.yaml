@@ -63,7 +63,7 @@ voice:
   vad:
     threshold: 0.5
     min_speech_ms: 150
-    silence_end_ms: 700
+    silence_end_ms: 520
     no_speech_timeout_sec: 6.0
     max_utterance_sec: 45.0
   stt:
@@ -80,8 +80,8 @@ voice:
     streaming_single_http: true
     normalization: "tts"    # none | tts | chat_and_tts
     chunker:
-      min_first_chars: 28         # 10..150; min chars before first TTS chunk splits
-      min_first_words: 4          # 1..12; min words in first TTS chunk before early clause split
+      min_first_chars: 18         # 10..150; min chars before first TTS chunk splits
+      min_first_words: 3          # 1..12; min words in first TTS chunk before early clause split
       min_next_chars: 12          # 10..250; min chars for subsequent TTS chunks
       clause_split_chars: 80      # 30..350; split long subsequent chunks on clause breaks past this length
       short_message_max_chars: 60 # 20..300; web "Озвучить" keeps messages <= this length in one chunk
@@ -125,9 +125,13 @@ opencode:
   region: "ap-southeast-1"
   workspace_id: ""          # Model Studio workspace ID (derives base_url and voice.realtime.ws_url)
   base_url: ""              # empty = https://<workspace_id>.<region>.maas.aliyuncs.com/compatible-mode/v1
-  working_model: "qwen3.8-omni-flash"  # HTTP Chat Completions model (threads, tools, local voice & realtime delegation)
-  interactive_effort: "low"            # none | low | medium | high (engram_voice primary router)
-  background_effort: "low"             # none | low | medium | high (engram_worker background tasks)
+  working_model: "qwen3.8-omni-flash"  # HTTP Chat Completions model (default fallback for front & brain)
+  front_model: ""                      # Optional fast voice-front model (empty = working_model)
+  front_effort: "none"                 # none | low | medium | high (voice_front conversational router; default none)
+  brain_model: ""                      # Optional stronger brain/worker model (empty = working_model)
+  brain_effort: "low"                  # none | low | medium | high (engram_worker; falls back to background_effort)
+  interactive_effort: "low"            # none | low | medium | high (legacy interactive setting)
+  background_effort: "low"             # none | low | medium | high (legacy fallback for brain_effort)
   tool_choice: "auto"
   reasoning_summary: "concise"         # none | concise | auto | detailed
   permission_mode: "allow"             # allow | ask | read-only

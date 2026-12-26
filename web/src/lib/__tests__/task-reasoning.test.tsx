@@ -2,7 +2,10 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BackgroundTasksPanel } from "@/components/BackgroundTasksPanel";
+import {
+  BackgroundTasksPanel,
+  isBackgroundPanelTask,
+} from "@/components/BackgroundTasksPanel";
 import { ConsoleView } from "@/components/ConsoleView";
 import type { BackgroundTask, TranscriptEntry } from "@/types/engram";
 
@@ -138,5 +141,235 @@ describe("Worker reasoning collapsible UI", () => {
     });
     expect(reasoningBtn!.getAttribute("aria-expanded")).toBe("true");
     expect(el.textContent).toContain("Проанализировал логи и нашёл утечку сокетов.");
+  });
+
+  it("renders inline worker progress pill while running and removes it once narrated assistant reply lands", () => {
+    const runningTasks: BackgroundTask[] = [
+      {
+        task_id: "worker_nyt_1",
+        title: "Сводка новостей NYT",
+        status: "running",
+        current_step: "MCP: browser/open",
+        elapsed_sec: 12,
+        created_at: new Date(Date.now() - 12_000).toISOString(),
+      },
+    ];
+
+    const baseProps = {
+      statusSnap: null,
+      ledPanel: null,
+      ledCmdStatus: "",
+      activeTurn: null,
+      approvals: [],
+      approvalsInFlight: {},
+      approvalFeedback: {},
+      userInputs: [],
+      userInputsInFlight: {},
+      chatSending: false,
+      chatError: "",
+      t3Watches: [],
+      media: null,
+      isDemoActive: false,
+      rendererRef: { current: null },
+      onSendLedPatch: vi.fn(),
+      onOpenTasks: vi.fn(),
+      onOpenAccount: vi.fn(),
+      onSendMedia: vi.fn(),
+      onResolveApproval: vi.fn(),
+      onSendChatMessage: vi.fn(async () => true),
+      onRespondUserInput: vi.fn(async () => true),
+      onCancelTask: vi.fn(),
+    };
+
+    const el = mount(
+      <ConsoleView {...baseProps} transcript={[]} tasks={runningTasks} />
+    );
+
+    const pill = el.querySelector('[data-testid="inline-worker-pill"]');
+    expect(pill).toBeTruthy();
+    expect(pill!.textContent).toContain("Сводка новостей NYT");
+    expect(pill!.textContent).toContain("MCP: browser/open");
+
+    // Re-render once worker completes and narrated assistant bubble arrives with worker steps + reasoning
+    const completedTasks: BackgroundTask[] = [
+      { ...runningTasks[0], status: "completed", current_step: undefined },
+    ];
+    const narratedTranscript: TranscriptEntry[] = [
+      {
+        id: "msg-narr-1",
+        seq: 50,
+        role: "assistant",
+        text: "В New York Times сегодня три главные новости.",
+        timestamp: new Date().toISOString(),
+        latency_ms: 14200,
+        reasoning_summary: "Проверил главную страницу NYT и выделил 3 заголовка.",
+        thinking: [
+          {
+            id: "step-1",
+            kind: "tool",
+            label: "agent-browser open nytimes.com",
+            status: "completed",
+            duration_ms: 2100,
+          },
+        ],
+      },
+    ];
+
+    const latestRoot = roots[roots.length - 1]!.root;
+    act(() => {
+      latestRoot.render(
+        <ConsoleView
+          {...baseProps}
+          transcript={narratedTranscript}
+          tasks={completedTasks}
+        />
+      );
+    });
+
+    expect(el.querySelector('[data-testid="inline-worker-pill"]')).toBeNull();
+    expect(el.textContent).toContain("В New York Times сегодня три главные новости.");
+    const thinkBtn = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Думал · 1 шаг")
+    );
+    expect(thinkBtn).toBeTruthy();
+    act(() => {
+      thinkBtn!.click();
+    });
+    expect(el.textContent).toContain("agent-browser open nytimes.com");
+    expect(el.textContent).toContain("Проверил главную страницу NYT и выделил 3 заголовка.");
+  });
+
+  it("excludes running assistant_work from BackgroundTasksPanel unless waiting_approval, while ConsoleView expands live steps", () => {
+    const tasks: BackgroundTask[] = [
+      {
+        task_id: "worker_cat_1",
+        title: "Открыть картинку кота",
+        status: "running",
+        kind: "assistant_work",
+        current_step: "agent-browser open cataas.com/cat",
+        created_at: new Date(Date.now() - 4_000).toISOString(),
+        steps: [
+          {
+            id: "s-1",
+            kind: "tool",
+            label: "agent-browser open https://cataas.com/cat",
+            status: "completed",
+            duration_ms: 480,
+          },
+          {
+            id: "s-2",
+            kind: "tool",
+            label: "agent-browser tab list",
+            status: "running",
+          },
+        ],
+        reasoning_preview: "Открыл вкладку, проверяю размеры через tab list.",
+        output_tail: "t1: cat (960x1280) https://cataas.com/cat",
+      },
+      {
+        task_id: "worker_appr_1",
+        title: "Опасная команда",
+        status: "waiting_approval",
+        kind: "assistant_work",
+        current_step: "Ждёт подтверждения",
+        created_at: new Date().toISOString(),
+      },
+      {
+        task_id: "worker_bg_1",
+        title: "Фоновый аудит репозитория",
+        status: "running",
+        kind: "background",
+        created_at: new Date().toISOString(),
+      },
+    ];
+
+    expect(isBackgroundPanelTask(tasks[0]!)).toBe(false);
+    expect(isBackgroundPanelTask(tasks[1]!)).toBe(true);
+    expect(isBackgroundPanelTask(tasks[2]!)).toBe(true);
+
+    // BackgroundTasksPanel shows only waiting_approval + explicit background (count = 2)
+    const panelEl = mount(
+      <BackgroundTasksPanel
+        tasks={tasks}
+        t3Watches={[]}
+        approvals={[]}
+        isDemoActive={false}
+        highlightedTaskId={null}
+        onResolveApproval={vi.fn()}
+        onCancelTask={vi.fn()}
+        onOpenHistory={vi.fn()}
+      />
+    );
+    expect(panelEl.textContent).toContain("Фоновые задачи");
+    expect(panelEl.textContent).toContain("Опасная команда");
+    expect(panelEl.textContent).not.toContain("Открыть картинку кота");
+
+    // Running assistant_work alone renders nothing in BackgroundTasksPanel
+    const hiddenPanelEl = mount(
+      <BackgroundTasksPanel
+        tasks={[tasks[0]!]}
+        t3Watches={[]}
+        approvals={[]}
+        isDemoActive={false}
+        highlightedTaskId={null}
+        onResolveApproval={vi.fn()}
+        onCancelTask={vi.fn()}
+        onOpenHistory={vi.fn()}
+      />
+    );
+    expect(hiddenPanelEl.textContent).toBe("");
+
+    // ConsoleView renders assistant_work in first-person live pill, collapsed by default and expandable
+    const consoleEl = mount(
+      <ConsoleView
+        statusSnap={null}
+        ledPanel={null}
+        ledCmdStatus=""
+        transcript={[]}
+        activeTurn={null}
+        approvals={[]}
+        approvalsInFlight={{}}
+        approvalFeedback={{}}
+        userInputs={[]}
+        userInputsInFlight={{}}
+        chatSending={false}
+        chatError=""
+        tasks={[tasks[0]!]}
+        t3Watches={[]}
+        media={null}
+        isDemoActive={false}
+        rendererRef={{ current: null }}
+        onSendLedPatch={vi.fn()}
+        onOpenTasks={vi.fn()}
+        onOpenAccount={vi.fn()}
+        onSendMedia={vi.fn()}
+        onResolveApproval={vi.fn()}
+        onSendChatMessage={vi.fn(async () => true)}
+        onRespondUserInput={vi.fn(async () => true)}
+        onCancelTask={vi.fn()}
+      />
+    );
+
+    const pill = consoleEl.querySelector('[data-testid="inline-worker-pill"]');
+    expect(pill).toBeTruthy();
+    expect(pill!.textContent).toContain("Выполняю:");
+    expect(pill!.textContent).toContain("Открыть картинку кота");
+    expect(pill!.textContent).not.toContain("воркер");
+    expect(pill!.textContent).not.toContain("фоновая задача");
+    expect(consoleEl.querySelector('[data-testid="inline-worker-pill-details"]')).toBeNull();
+
+    const toggleBtn = pill!.querySelector("button");
+    expect(toggleBtn).toBeTruthy();
+    expect(toggleBtn!.getAttribute("aria-expanded")).toBe("false");
+    act(() => {
+      toggleBtn!.click();
+    });
+
+    expect(toggleBtn!.getAttribute("aria-expanded")).toBe("true");
+    const details = consoleEl.querySelector('[data-testid="inline-worker-pill-details"]');
+    expect(details).toBeTruthy();
+    expect(details!.textContent).toContain("agent-browser open https://cataas.com/cat");
+    expect(details!.textContent).toContain("Открыл вкладку, проверяю размеры через tab list.");
+    expect(details!.textContent).toContain("t1: cat (960x1280) https://cataas.com/cat");
   });
 });

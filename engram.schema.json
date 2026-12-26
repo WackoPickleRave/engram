@@ -107,7 +107,7 @@
           "properties": {
             "threshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.5 },
             "min_speech_ms": { "type": "integer", "minimum": 1, "default": 150 },
-            "silence_end_ms": { "type": "integer", "minimum": 1, "default": 700 },
+            "silence_end_ms": { "type": "integer", "minimum": 1, "default": 520 },
             "no_speech_timeout_sec": { "type": "number", "minimum": 0.5, "default": 6.0 },
             "max_utterance_sec": { "type": "number", "minimum": 1, "default": 45.0 },
             "max_sessions": { "type": "integer", "minimum": 1, "default": 4 }
@@ -145,8 +145,8 @@
               "additionalProperties": false,
               "description": "TTS buffering and sentence/clause splitting thresholds (live-applied in engram-core and web TTS).",
               "properties": {
-                "min_first_chars": { "type": "integer", "minimum": 10, "maximum": 150, "default": 28 },
-                "min_first_words": { "type": "integer", "minimum": 1, "maximum": 12, "default": 4 },
+                "min_first_chars": { "type": "integer", "minimum": 10, "maximum": 150, "default": 18 },
+                "min_first_words": { "type": "integer", "minimum": 1, "maximum": 12, "default": 3 },
                 "min_next_chars": { "type": "integer", "minimum": 10, "maximum": 250, "default": 12 },
                 "clause_split_chars": { "type": "integer", "minimum": 30, "maximum": 350, "default": 80 },
                 "short_message_max_chars": { "type": "integer", "minimum": 20, "maximum": 300, "default": 60 }
@@ -216,6 +216,10 @@
         "workspace_id": { "type": "string", "default": "" },
         "base_url": { "type": "string", "default": "" },
         "working_model": { "type": "string", "default": "qwen3.8-omni-flash" },
+        "front_model": { "type": "string", "default": "" },
+        "front_effort": { "type": "string", "enum": ["none", "low", "medium", "high"], "default": "none" },
+        "brain_model": { "type": "string", "default": "" },
+        "brain_effort": { "type": "string", "enum": ["none", "low", "medium", "high"], "default": "low" },
         "interactive_effort": { "type": "string", "enum": ["none", "low", "medium", "high"], "default": "low" },
         "background_effort": { "type": "string", "enum": ["none", "low", "medium", "high"], "default": "low" },
         "tool_choice": { "type": "string", "default": "auto" },

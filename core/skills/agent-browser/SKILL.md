@@ -81,6 +81,7 @@ When a DOM snapshot is not enough (canvas/player UI, layout checks, unlabeled ic
 agent-browser --session work-1 screenshot --annotate /tmp/engram-page.png
 ```
 
+- **Direct images / opened tab verification:** After opening a URL or direct image (`.jpg`, `.png`, `cataas.com/cat`, etc.), `snapshot -c` returning `(empty page)` is expected for raw media without DOM text. Do **not** run `agent-browser screenshot` just to verify a page or image loaded (it can hang ~30 s on Xtigervnc/DRI3); verify with `agent-browser --session <id> tab list` (shows title & dimensions such as `cat (960×1280)` in ~0.5 s) and finish immediately.
 - Pass `--full` for scrollable pages or a selector before the path to capture a single element.
 - If coordinate interaction is needed after inspecting the image, use `agent-browser --session work-1 mouse move <x> <y>`, `mouse down`, `mouse up`, and `mouse wheel <dy> [dx]`.
 - Do **not** screenshot login/password forms after `fill_failed` or while sensitive unmasked input may be visible (follow [browser-workflow](../browser-workflow/SKILL.md)).

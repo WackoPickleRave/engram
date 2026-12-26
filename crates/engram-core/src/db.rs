@@ -13,7 +13,7 @@ use crate::memory::{
     TOOL_ARGS_MAX_BYTES, TOOL_RESULT_HEAD_BYTES, TOOL_RESULT_TAIL_BYTES,
 };
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const READ_POOL_SIZE: usize = 2;
 const ERROR_PREVIEW_MAX_BYTES: usize = 2048;
 
@@ -95,6 +95,7 @@ CREATE TABLE IF NOT EXISTS background_tasks (
     task_id TEXT PRIMARY KEY,
     title TEXT,
     status TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'background',
     summary TEXT,
     progress TEXT,
     error TEXT,
@@ -307,6 +308,8 @@ pub struct BackgroundTaskRow {
     pub task_id: String,
     pub title: Option<String>,
     pub status: String,
+    #[serde(default = "default_background_task_kind")]
+    pub kind: String,
     pub summary: Option<String>,
     pub progress: Option<String>,
     pub error: Option<String>,
@@ -314,6 +317,10 @@ pub struct BackgroundTaskRow {
     pub output_tail: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+}
+
+fn default_background_task_kind() -> String {
+    "background".to_string()
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -426,9 +433,31 @@ fn migrate_schema(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction().context("failed to start schema v1 migration")?;
         tx.execute_batch(SCHEMA_V1_SQL)
             .context("failed to apply schema v1 DDL")?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .context("failed to update PRAGMA user_version")?;
+        tx.pragma_update(None, "user_version", 1)
+            .context("failed to update PRAGMA user_version to 1")?;
         tx.commit().context("failed to commit schema v1 migration")?;
+    }
+    if current < 2 {
+        let tx = conn.transaction().context("failed to start schema v2 migration")?;
+        let has_kind: bool = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(background_tasks)")
+                .context("failed to inspect background_tasks columns")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            cols.iter().any(|c| c == "kind")
+        };
+        if !has_kind {
+            tx.execute(
+                "ALTER TABLE background_tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'background'",
+                [],
+            )
+            .context("failed to add kind column to background_tasks")?;
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .context("failed to update PRAGMA user_version to 2")?;
+        tx.commit().context("failed to commit schema v2 migration")?;
     }
     Ok(())
 }
@@ -517,13 +546,14 @@ fn row_to_background_task(row: &Row<'_>) -> rusqlite::Result<BackgroundTaskRow> 
         task_id: row.get(0)?,
         title: row.get(1)?,
         status: row.get(2)?,
-        summary: row.get(3)?,
-        progress: row.get(4)?,
-        error: row.get(5)?,
-        steps_json: row.get(6)?,
-        output_tail: row.get(7)?,
-        created_at_ms: row.get(8)?,
-        updated_at_ms: row.get(9)?,
+        kind: row.get(3)?,
+        summary: row.get(4)?,
+        progress: row.get(5)?,
+        error: row.get(6)?,
+        steps_json: row.get(7)?,
+        output_tail: row.get(8)?,
+        created_at_ms: row.get(9)?,
+        updated_at_ms: row.get(10)?,
     })
 }
 
@@ -1378,14 +1408,21 @@ impl ConversationDb {
             let steps_json = redact_opt(task.steps_json.as_deref());
             let output_tail = sanitize_tool_result(task.output_tail.as_deref());
 
+            let kind = if task.kind.trim().is_empty() {
+                "background"
+            } else {
+                task.kind.trim()
+            };
+
             conn.execute(
                 "INSERT INTO background_tasks (
-                    task_id, title, status, summary, progress, error,
+                    task_id, title, status, kind, summary, progress, error,
                     steps_json, output_tail, created_at_ms, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(task_id) DO UPDATE SET
                     title = excluded.title,
                     status = excluded.status,
+                    kind = excluded.kind,
                     summary = excluded.summary,
                     progress = excluded.progress,
                     error = excluded.error,
@@ -1396,6 +1433,7 @@ impl ConversationDb {
                     task.task_id,
                     title,
                     task.status,
+                    kind,
                     summary,
                     progress,
                     error,
@@ -1415,8 +1453,9 @@ impl ConversationDb {
         let cap = limit.clamp(1, 500) as i64;
         self.with_reader(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT task_id, title, status, summary, progress, error,
-                        steps_json, output_tail, created_at_ms, updated_at_ms
+                "SELECT task_id, title, status, COALESCE(NULLIF(kind, ''), 'background'),
+                        summary, progress, error, steps_json, output_tail,
+                        created_at_ms, updated_at_ms
                  FROM background_tasks
                  ORDER BY updated_at_ms DESC
                  LIMIT ?1",
@@ -1743,6 +1782,7 @@ mod tests {
             task_id: "bg-1".to_string(),
             title: Some("Long task".to_string()),
             status: "running".to_string(),
+            kind: "background".to_string(),
             summary: None,
             progress: Some("step 1".to_string()),
             error: None,
@@ -1906,5 +1946,61 @@ mod tests {
         assert_eq!(content_hits.len(), 1);
         assert!(content_hits[0].snippet.contains("[REDACTED]"));
         assert!(content_hits[0].snippet.contains("\u{E000}скрыт\u{E001}"));
+    }
+
+    #[tokio::test]
+    async fn migrates_v1_background_tasks_kind_and_persists_assistant_work() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_v1.db");
+
+        // Create a legacy v1 SQLite database without background_tasks.kind
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE background_tasks (
+                    task_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    status TEXT NOT NULL,
+                    summary TEXT,
+                    progress TEXT,
+                    error TEXT,
+                    steps_json TEXT,
+                    output_tail TEXT,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO background_tasks (task_id, title, status, created_at_ms, updated_at_ms)
+                VALUES ('legacy-1', 'Legacy task', 'completed', 1000, 2000);
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let db = ConversationDb::open(&db_path).unwrap();
+        let migrated = db.list_background_tasks(10).await.unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].task_id, "legacy-1");
+        assert_eq!(migrated[0].kind, "background");
+
+        // Upsert an assistant_work task and verify kind persists cleanly
+        db.upsert_background_task(BackgroundTaskRow {
+            task_id: "aw-1".to_string(),
+            title: Some("Открыть кота".to_string()),
+            status: "running".to_string(),
+            kind: "assistant_work".to_string(),
+            summary: None,
+            progress: Some("Открываю...".to_string()),
+            error: None,
+            steps_json: None,
+            output_tail: None,
+            created_at_ms: 3000,
+            updated_at_ms: 3100,
+        })
+        .await
+        .unwrap();
+
+        let rows = db.list_background_tasks(10).await.unwrap();
+        let aw = rows.iter().find(|r| r.task_id == "aw-1").unwrap();
+        assert_eq!(aw.kind, "assistant_work");
     }
 }

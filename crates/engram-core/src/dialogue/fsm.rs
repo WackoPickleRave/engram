@@ -22,7 +22,11 @@ use crate::opencode::client::{
     describe_started_item, ApprovalDecision, OpenCodeApprovalRequest, OpenCodeClient,
     OpenCodeUserInputRequest, PromptOptions, ThreadTokenUsage, ToolCallEvent, AGENT_VOICE,
 };
-use crate::opencode::task_manager::BackgroundTaskManager;
+use crate::opencode::task_manager::{BackgroundTaskManager, TaskCompletionPayload};
+use crate::opencode::voice_front::{
+    format_front_media_hint, BrainNarrationEvent, FrontHistoryMessage, FrontPromptContext,
+    FrontTurnOutcome, VoiceFrontClient,
+};
 use crate::opencode::realtime_ws::{
     apply_soft_gain, normalize_local_tts_pcm16_in_place, RealtimeEvent, RealtimeWsConfig,
     RealtimeWsSession, DEFAULT_WS_CONNECT_TIMEOUT, NON_SILENCE_PEAK_THRESHOLD,
@@ -37,6 +41,7 @@ use crate::dialogue::chunker::SentenceChunker;
 use crate::dialogue::local_commands::{
     classify_approval_utterance, match_local_command, LocalCommandMatch,
 };
+use crate::dialogue::notifications::{GentleNotificationQueue, PendingNotification};
 use crate::dialogue::policy::{
     ChoiceBlockFilter, CloseReason, ClosingAckMode, DialogueContinuationPolicy,
     DialogueDirectiveFilter, DialogueMode, DialogueSessionState, LlmDirective, UserDialogueAct,
@@ -52,8 +57,8 @@ use crate::memory::{
 };
 use crate::ml_client::{MlBackend, VadResetOptions, VadState};
 use crate::state::{
-    complete_thinking_step, unix_ms_now, ActiveTurnSnapshot, StateStore, ThinkingStep,
-    ThinkingStepKind, ThinkingStepStatus, TranscriptChoices,
+    complete_thinking_step, truncate_utf8_bytes, unix_ms_now, ActiveTurnSnapshot, StateStore,
+    ThinkingStep, ThinkingStepKind, ThinkingStepStatus, TranscriptChoices,
 };
 
 pub const SYSTEM_VOICE_INSTRUCTIONS: &str = "Ты ENGRAM — персональный голосовой ассистент. \
@@ -709,11 +714,16 @@ struct FsmInner {
     realtime_user_ts_ms: Option<i64>,
     realtime_user_msg_id: Option<String>,
     active_turn_id: Option<String>,
+    active_opencode_turn_epoch: Option<u64>,
+    active_opencode_seen_ids: Vec<String>,
+    aborted_opencode_turn_ids: VecDeque<String>,
     active_clip_id: Option<String>,
     active_approval_id: Option<String>,
+    bg_approval_target: Option<ResponseAudioTarget>,
     turn_completed: bool,
     audio_buffer: Vec<u8>,
     utterance_finalized: bool,
+    local_vad_speech_active: bool,
     utterance_started_at: Option<Instant>,
     response_started_at: Option<Instant>,
     llm_started_at: Option<Instant>,
@@ -730,7 +740,9 @@ struct FsmInner {
     current_turn_reasoning: Vec<String>,
     current_turn_tools: Vec<ToolCallSummary>,
     current_item_has_deltas: bool,
+    voice_front_new_round: bool,
     tts_worker_task: Option<JoinHandle<()>>,
+    voice_front_task: Option<JoinHandle<()>>,
     announce_task: Option<JoinHandle<()>>,
     turn_guard_task: Option<JoinHandle<()>>,
     followup_task: Option<JoinHandle<()>>,
@@ -801,6 +813,69 @@ struct FsmInner {
     last_realtime_turn_done: Option<(u64, String)>,
 }
 
+impl FsmInner {
+    fn accepts_opencode_turn_event(&mut self, incoming_turn_id: Option<&str>) -> bool {
+        if self.active_opencode_turn_epoch != Some(self.turn_seq) || self.turn_completed {
+            return false;
+        }
+        if let Some(incoming) = incoming_turn_id.map(str::trim).filter(|s| !s.is_empty()) {
+            // OpenCode v2.6.7 returns user messageID from POST /prompt while SSE emits assistant
+            // messageID(s), so scope by active session + turn_seq epoch and reject only aborted IDs.
+            if self.active_turn_id.as_deref() != Some(incoming)
+                && self.aborted_opencode_turn_ids.iter().any(|id| id == incoming)
+            {
+                return false;
+            }
+            if !self.active_opencode_seen_ids.iter().any(|id| id == incoming) {
+                self.active_opencode_seen_ids.push(incoming.to_string());
+            }
+        }
+        true
+    }
+
+    fn retire_aborted_opencode_turn_ids(&mut self, active_turn_id: Option<&str>) {
+        let mut to_retire = std::mem::take(&mut self.active_opencode_seen_ids);
+        if let Some(tid) = active_turn_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if !to_retire.iter().any(|id| id == tid) {
+                to_retire.push(tid.to_string());
+            }
+        }
+        for id in to_retire {
+            if !self.aborted_opencode_turn_ids.iter().any(|prev| prev == &id) {
+                if self.aborted_opencode_turn_ids.len() >= 32 {
+                    self.aborted_opencode_turn_ids.pop_front();
+                }
+                self.aborted_opencode_turn_ids.push_back(id);
+            }
+        }
+    }
+}
+
+struct CachedHoldCue {
+    voice_signature: String,
+    audio: crate::ml_client::TtsAudio,
+}
+
+fn hold_cue_voice_signature(cfg: &VoiceConfig) -> String {
+    format!(
+        "{}:{}:{}:{}:{:.3}:{}",
+        cfg.tts_engine,
+        cfg.tts_voice,
+        cfg.tts_speaker,
+        cfg.tts_sample_rate,
+        cfg.tts_speed,
+        cfg.tts_steps
+    )
+}
+
+struct FsmStateMirror {
+    state: FsmState,
+    idle_since: Instant,
+    web_live_active: bool,
+    web_live_speech_active: bool,
+    quiet_listening_since: Instant,
+}
+
 pub struct DialogueFsm {
     config: DialogueConfig,
     dialogue_settings: Arc<std::sync::RwLock<DialogueRuntimeSettings>>,
@@ -813,6 +888,7 @@ pub struct DialogueFsm {
     phone_notifier: Arc<std::sync::RwLock<Option<Arc<dyn crate::notify::PhoneNotifier>>>>,
     admin_ui_url: Arc<std::sync::RwLock<Option<String>>>,
     task_manager: Arc<std::sync::RwLock<Option<Arc<BackgroundTaskManager>>>>,
+    voice_front: Arc<std::sync::RwLock<Option<Arc<VoiceFrontClient>>>>,
     state_store: StateStore,
     ml: Arc<dyn MlBackend>,
     opencode: Arc<OpenCodeClient>,
@@ -823,10 +899,11 @@ pub struct DialogueFsm {
     on_earcon: Option<EarconCallback>,
     streaming_single_http: bool,
     inner: Arc<Mutex<FsmInner>>,
-    state_mirror: Arc<std::sync::RwLock<(FsmState, Instant)>>,
+    state_mirror: Arc<std::sync::RwLock<FsmStateMirror>>,
     turn_seq_mirror: Arc<AtomicU64>,
     hold_cue_active: Arc<AtomicBool>,
     hold_cue_notify: Arc<tokio::sync::Notify>,
+    hold_cue_cache: Arc<Mutex<Option<CachedHoldCue>>>,
     turn_guard_notify: Arc<tokio::sync::Notify>,
     wake_lock: Mutex<()>,
     thread_init_lock: Mutex<()>,
@@ -864,6 +941,7 @@ impl DialogueFsm {
             phone_notifier: Arc::new(std::sync::RwLock::new(None)),
             admin_ui_url: Arc::new(std::sync::RwLock::new(None)),
             task_manager: Arc::new(std::sync::RwLock::new(None)),
+            voice_front: Arc::new(std::sync::RwLock::new(None)),
             state_store,
             ml,
             opencode: Arc::clone(&opencode),
@@ -894,11 +972,16 @@ impl DialogueFsm {
                 realtime_user_ts_ms: None,
                 realtime_user_msg_id: None,
                 active_turn_id: None,
+                active_opencode_turn_epoch: None,
+                active_opencode_seen_ids: Vec::new(),
+                aborted_opencode_turn_ids: VecDeque::new(),
                 active_clip_id: None,
                 active_approval_id: None,
+                bg_approval_target: None,
                 turn_completed: false,
                 audio_buffer: Vec::new(),
                 utterance_finalized: false,
+                local_vad_speech_active: false,
                 utterance_started_at: None,
                 response_started_at: None,
                 llm_started_at: None,
@@ -915,7 +998,9 @@ impl DialogueFsm {
                 current_turn_reasoning: Vec::new(),
                 current_turn_tools: Vec::new(),
                 current_item_has_deltas: false,
+                voice_front_new_round: false,
                 tts_worker_task: None,
+                voice_front_task: None,
                 announce_task: None,
                 turn_guard_task: None,
                 followup_task: None,
@@ -984,10 +1069,17 @@ impl DialogueFsm {
                 completed_realtime_turn: None,
                 last_realtime_turn_done: None,
             })),
-            state_mirror: Arc::new(std::sync::RwLock::new((FsmState::Idle, now))),
+            state_mirror: Arc::new(std::sync::RwLock::new(FsmStateMirror {
+                state: FsmState::Idle,
+                idle_since: now,
+                web_live_active: false,
+                web_live_speech_active: false,
+                quiet_listening_since: now,
+            })),
             turn_seq_mirror: Arc::new(AtomicU64::new(0)),
             hold_cue_active: Arc::new(AtomicBool::new(false)),
             hold_cue_notify: Arc::new(tokio::sync::Notify::new()),
+            hold_cue_cache: Arc::new(Mutex::new(None)),
             turn_guard_notify: Arc::new(tokio::sync::Notify::new()),
             wake_lock: Mutex::new(()),
             thread_init_lock: Mutex::new(()),
@@ -1455,7 +1547,36 @@ impl DialogueFsm {
     }
 
     pub fn set_task_manager(&self, mgr: Arc<BackgroundTaskManager>) {
+        let vf_ref = Arc::clone(&self.voice_front);
+        // Derive dynamically so live credential updates via Web UI toggle suppression immediately.
+        mgr.set_suppress_task_event_fn(Some(Arc::new(move || {
+            vf_ref
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|vf| vf.is_enabled())
+        })));
         *self.task_manager.write().unwrap() = Some(mgr);
+    }
+
+    pub fn set_voice_front(&self, client: Arc<VoiceFrontClient>) {
+        *self.voice_front.write().unwrap() = Some(client);
+    }
+
+    pub fn voice_front(&self) -> Option<Arc<VoiceFrontClient>> {
+        self.voice_front.read().unwrap().clone()
+    }
+
+    fn active_voice_front(&self) -> Option<Arc<VoiceFrontClient>> {
+        self.voice_front
+            .read()
+            .unwrap()
+            .clone()
+            .filter(|vf| vf.is_enabled())
+    }
+
+    pub fn is_voice_front_enabled(&self) -> bool {
+        self.active_voice_front().is_some()
     }
 
     pub fn configure_phone_notifier(
@@ -1934,7 +2055,7 @@ impl DialogueFsm {
     }
 
     pub fn state(&self) -> FsmState {
-        self.state_mirror.read().unwrap().0
+        self.state_mirror.read().unwrap().state
     }
 
     pub fn turn_seq(&self) -> u64 {
@@ -1948,7 +2069,37 @@ impl DialogueFsm {
     }
 
     pub fn idle_since(&self) -> Instant {
-        self.state_mirror.read().unwrap().1
+        let m = self.state_mirror.read().unwrap();
+        if m.state == FsmState::Listening && m.web_live_active {
+            m.quiet_listening_since
+        } else {
+            m.idle_since
+        }
+    }
+
+    /// True when the FSM is quiet enough for a background notification or narration:
+    /// either `Idle`, or Web Live Voice sitting quietly in `Listening` with no user speech active.
+    pub fn can_deliver_background_notification(&self) -> bool {
+        let m = self.state_mirror.read().unwrap();
+        m.state == FsmState::Idle
+            || (m.state == FsmState::Listening && m.web_live_active && !m.web_live_speech_active)
+    }
+
+    fn can_deliver_background_notification_locked(g: &FsmInner) -> bool {
+        if g.state == FsmState::Idle {
+            return true;
+        }
+        g.state == FsmState::Listening
+            && g.web_live_tx.is_some()
+            && !g.utterance_finalized
+            && !g.local_vad_speech_active
+            && !g.realtime_speech_detected
+            && !g.realtime_response_started
+            && g.realtime_user_transcript.trim().is_empty()
+    }
+
+    fn mark_web_live_speech_active(&self, active: bool) {
+        self.state_mirror.write().unwrap().web_live_speech_active = active;
     }
 
     pub async fn voice_thread_id(&self) -> Option<String> {
@@ -2039,6 +2190,8 @@ impl DialogueFsm {
             g.voice_thread_compacting = false;
             g.voice_thread_compact_turn_pending = false;
             g.voice_thread_compact_started_at = None;
+            g.active_opencode_turn_epoch = None;
+            g.active_opencode_seen_ids.clear();
             g.pending_delegation_user = None;
             g.realtime_user_ts_ms = None;
             g.realtime_user_msg_id = None;
@@ -2104,6 +2257,11 @@ impl DialogueFsm {
 
         if let Some(old_sid) = old_sid_to_delete {
             self.spawn_delete_opencode_session(old_sid);
+        }
+
+        let tm_opt = self.task_manager.read().unwrap().clone();
+        if let Some(mgr) = tm_opt {
+            mgr.reset_primary_worker().await;
         }
 
         if trigger_consolidation {
@@ -2187,6 +2345,7 @@ impl DialogueFsm {
             ) || g.active_turn_id.is_some()
                 || g.active_clip_id.is_some()
                 || g.tts_worker_task.is_some()
+                || g.voice_front_task.is_some()
                 || g.announce_task.is_some()
                 || g.turn_guard_task.is_some()
                 || g.process_audio_task.is_some()
@@ -2248,8 +2407,8 @@ impl DialogueFsm {
         VoiceThreadSettings {
             playback,
             pipeline_mode,
-            working_model: cfg.working_model.trim().to_string(),
-            interactive_effort: cfg.interactive_effort.trim().to_string(),
+            working_model: cfg.resolved_front_model(),
+            interactive_effort: cfg.resolved_front_effort(),
             reasoning_summary: cfg.reasoning_summary.trim().to_string(),
         }
     }
@@ -2915,7 +3074,13 @@ impl DialogueFsm {
                 self.opencode.is_connected() && self.opencode.is_authenticated();
 
             if let Some(ref state_snap) = lifecycle_state {
-                let action = evaluate_voice_thread_action(state_snap, policy, now_sec);
+                // Skip legacy OpenCode voice_main compaction while VoiceFrontClient handles dialogue turns.
+                let action = match evaluate_voice_thread_action(state_snap, policy, now_sec) {
+                    VoiceThreadAction::Compact(_) if self.is_voice_front_enabled() => {
+                        VoiceThreadAction::None
+                    }
+                    other => other,
+                };
                 match action {
                     VoiceThreadAction::Rotate(
                         crate::dialogue::thread_lifecycle::VoiceThreadMaintenanceReason::IdleAccumulated { .. }
@@ -3094,6 +3259,10 @@ impl DialogueFsm {
                 .or_else(|| fresh_db_row.as_ref().and_then(|r| r.opencode_session_id.clone()));
 
             if matches!(action, VoiceThreadAction::Compact(_)) {
+                if self.is_voice_front_enabled() {
+                    debug!("Skipping idle OpenCode voice_main compaction while VoiceFront is active");
+                    return VoiceThreadAction::None;
+                }
                 if tid_opt.is_none()
                     || !self.opencode.is_connected()
                     || !self.opencode.is_authenticated()
@@ -3361,20 +3530,29 @@ impl DialogueFsm {
     fn transition_locked(&self, g: &mut FsmInner, new_state: FsmState, turn_id: Option<String>) {
         let prev = g.state;
         g.state = new_state;
+        let now = Instant::now();
         if new_state == FsmState::Idle {
-            g.idle_since = Instant::now();
+            g.idle_since = now;
             g.active_turn_id = None;
+            g.local_vad_speech_active = false;
         } else {
             Self::cancel_idle_coordinator_locked(g);
+            if new_state == FsmState::Listening {
+                g.local_vad_speech_active = false;
+            }
             if let Some(tid) = turn_id {
                 g.active_turn_id = Some(tid);
             }
         }
         {
             let mut mirror = self.state_mirror.write().unwrap();
-            mirror.0 = new_state;
+            mirror.state = new_state;
             if new_state == FsmState::Idle {
-                mirror.1 = g.idle_since;
+                mirror.idle_since = g.idle_since;
+                mirror.web_live_speech_active = false;
+            } else if new_state == FsmState::Listening {
+                mirror.quiet_listening_since = now;
+                mirror.web_live_speech_active = false;
             }
         }
         self.state_store.set_fsm_state(
@@ -3679,6 +3857,9 @@ impl DialogueFsm {
             if g.tts_worker_task.as_ref().is_some_and(|h| h.is_finished()) {
                 g.tts_worker_task = None;
             }
+            if g.voice_front_task.as_ref().is_some_and(|h| h.is_finished()) {
+                g.voice_front_task = None;
+            }
             abort_join_handle_if_not_current(g.turn_guard_task.take());
             let was_local_fallback = g.realtime_local_fallback_active;
             g.realtime_turn_active = false;
@@ -3687,6 +3868,8 @@ impl DialogueFsm {
                 Self::refresh_post_fallback_suppression_locked(&mut g, Instant::now());
             }
             g.phrase_tx = None;
+            g.active_opencode_turn_epoch = None;
+            g.active_opencode_seen_ids.clear();
             g.realtime_response_started = false;
             g.realtime_speech_detected = false;
             g.realtime_last_speech_at = None;
@@ -4035,6 +4218,7 @@ impl DialogueFsm {
             }
             g.web_live_tx = Some(tx.clone());
             g.web_live_session_id = Some(sid);
+            self.state_mirror.write().unwrap().web_live_active = true;
             if let Some(sess) = &g.realtime_session {
                 sess.set_bypass_agc(true);
             }
@@ -4074,6 +4258,11 @@ impl DialogueFsm {
             } else {
                 g.web_live_tx = None;
                 g.web_live_session_id = None;
+                {
+                    let mut m = self.state_mirror.write().unwrap();
+                    m.web_live_active = false;
+                    m.web_live_speech_active = false;
+                }
                 if let Some(sess) = &g.realtime_session {
                     sess.set_bypass_agc(false);
                 }
@@ -4231,12 +4420,13 @@ impl DialogueFsm {
     }
 
     async fn handle_audio_frame_inner(self: &Arc<Self>, pcm16_frame: &[u8]) {
-        let (rt_input_gain, rt_agc_max_gain, rt_noise_gate_peak) = {
+        let (rt_input_gain, rt_agc_max_gain, rt_noise_gate_peak, local_vad_threshold) = {
             let vc = self.voice_config.lock().await;
             (
                 vc.realtime_input_gain,
                 vc.realtime_agc_max_gain,
                 vc.realtime_noise_gate_peak,
+                vc.vad_threshold,
             )
         };
         let (
@@ -4283,6 +4473,7 @@ impl DialogueFsm {
                 ) {
                     g.realtime_speech_detected = true;
                     g.realtime_last_speech_at = Some(Instant::now());
+                    self.mark_web_live_speech_active(true);
                     if !g.realtime_stale_response_in_flight
                         && g.realtime_suppress_until_turn_done
                     {
@@ -4402,6 +4593,14 @@ impl DialogueFsm {
             if g.turn_seq != snap_seq || g.session_id != snap_session || g.utterance_finalized {
                 return;
             }
+            if decision.state == VadState::Speaking || decision.should_finalize {
+                g.local_vad_speech_active = true;
+                self.mark_web_live_speech_active(true);
+            } else if decision.state == VadState::WaitingSpeech {
+                let active =
+                    g.local_vad_speech_active || decision.speech_prob >= local_vad_threshold;
+                self.mark_web_live_speech_active(active);
+            }
             if decision.state == VadState::Speaking && g.state == FsmState::FollowUp {
                 Self::cancel_followup_locked(&mut g);
             }
@@ -4453,6 +4652,8 @@ impl DialogueFsm {
             action,
             prev_audio_task,
             prev_tts_task,
+            prev_vf_task,
+            prev_guard_task,
             rt_clip_to_abort,
             rt_ann_to_abort,
             keep_rt_warm,
@@ -4471,8 +4672,39 @@ impl DialogueFsm {
             if abort {
                 let prev_task = g.process_audio_task.take();
                 let prev_tts = g.tts_worker_task.take();
+                let is_awaiting_approval = g.state == FsmState::AwaitingApproval;
+                let prev_vf = if is_awaiting_approval {
+                    None
+                } else {
+                    g.voice_front_task.take()
+                };
+                let prev_guard = if is_awaiting_approval {
+                    None
+                } else {
+                    g.turn_guard_task.take()
+                };
+                let clip_to_abort = g.active_clip_id.take();
+                let ann_to_abort = g.announce_task.take();
+                // Abort background tasks synchronously before closing phrase_tx so a cancelled
+                // VoiceFront turn can never fire delegate_to_brain / control_active_work / media tools.
+                for handle in [&prev_guard, &prev_vf, &prev_task, &prev_tts, &ann_to_abort]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !is_current_task(handle) {
+                        handle.abort();
+                    }
+                }
                 if let Some(tx) = g.phrase_tx.take() {
                     let _ = tx.send(None);
+                }
+                if !is_awaiting_approval {
+                    if let Some(waiter) = g.web_reply_waiter.take() {
+                        let _ = waiter.send(Err("interrupted".to_string()));
+                    }
+                    if let Some(done_tx) = g.web_playback_done_tx.take() {
+                        let _ = done_tx.send(false);
+                    }
                 }
                 let has_active_rt = Self::has_active_realtime_locked(&g);
                 let has_connect_task = g
@@ -4490,22 +4722,37 @@ impl DialogueFsm {
                     || has_reconnect_task
                     || g.realtime_turn_active
                     || was_delegation_in_flight;
-                let hard_reset = g.state != FsmState::AwaitingApproval
+                let hard_reset = !is_awaiting_approval
                     && rt_involved
                     && (g.realtime_audio_frames > 0
                         || !g.realtime_pending_audio.is_empty()
                         || has_connect_task
                         || g.realtime_connecting
                         || was_delegation_in_flight);
+                let (turn_id, was_opencode_turn) = if is_awaiting_approval {
+                    (None, false)
+                } else {
+                    (
+                        g.active_turn_id.take(),
+                        g.active_opencode_turn_epoch.take().is_some(),
+                    )
+                };
                 let interrupt_target = if (hard_reset && was_delegation_in_flight)
-                    || (g.state == FsmState::Thinking && g.active_turn_id.is_some())
+                    || (g.state == FsmState::Thinking && turn_id.is_some())
                 {
                     g.voice_thread_id
                         .clone()
-                        .map(|tid| (tid, g.active_turn_id.clone()))
+                        .map(|tid| (tid, turn_id.clone()))
                 } else {
                     None
                 };
+                if !is_awaiting_approval {
+                    if was_opencode_turn {
+                        g.retire_aborted_opencode_turn_ids(turn_id.as_deref());
+                    } else {
+                        g.active_opencode_seen_ids.clear();
+                    }
+                }
                 let keep_warm = !hard_reset && (has_active_rt || g.realtime_connecting);
                 let had_rt_turn = g.realtime_response_started || g.realtime_turn_active;
                 // Strictly BEFORE releasing the lock: on hard_reset atomically detach all
@@ -4554,14 +4801,14 @@ impl DialogueFsm {
                     None
                 };
                 g.audio_buffer.clear();
-                let clip_to_abort = g.active_clip_id.take();
-                let ann_to_abort = g.announce_task.take();
-                if g.state == FsmState::AwaitingApproval {
+                if is_awaiting_approval {
                     g.utterance_finalized = false;
                     (
                         StopAction::Noop,
                         prev_task,
                         prev_tts,
+                        prev_vf,
+                        prev_guard,
                         clip_to_abort,
                         ann_to_abort,
                         keep_warm,
@@ -4576,6 +4823,8 @@ impl DialogueFsm {
                         StopAction::Idle,
                         prev_task,
                         prev_tts,
+                        prev_vf,
+                        prev_guard,
                         clip_to_abort,
                         ann_to_abort,
                         keep_warm,
@@ -4610,6 +4859,8 @@ impl DialogueFsm {
                         None,
                         None,
                         None,
+                        None,
+                        None,
                         false,
                         None,
                         g.turn_seq,
@@ -4618,7 +4869,9 @@ impl DialogueFsm {
                 } else if g.state == FsmState::AwaitingApproval {
                     g.utterance_finalized = false;
                     (
-                        StopAction::Noop,
+                        StopAction::ReopenApprovalMic,
+                        None,
+                        None,
                         None,
                         None,
                         None,
@@ -4635,6 +4888,8 @@ impl DialogueFsm {
                         None,
                         None,
                         None,
+                        None,
+                        None,
                         false,
                         None,
                         g.turn_seq,
@@ -4644,6 +4899,8 @@ impl DialogueFsm {
             }
         };
 
+        abort_and_await_if_not_current(prev_guard_task).await;
+        abort_and_await_if_not_current(prev_vf_task).await;
         abort_join_handle_if_not_current(prev_audio_task);
         abort_join_handle_if_not_current(prev_tts_task);
         abort_join_handle_if_not_current(rt_ann_to_abort);
@@ -4653,6 +4910,9 @@ impl DialogueFsm {
 
         match action {
             StopAction::Noop => {}
+            StopAction::ReopenApprovalMic => {
+                self.reopen_approval_mic_if_station().await;
+            }
             StopAction::Idle => {
                 if let Some(detached) = detached_rt {
                     self.finish_detached_realtime_shutdown(detached, None, true)
@@ -4728,24 +4988,19 @@ impl DialogueFsm {
             Ok(r) => r,
             Err(err) => {
                 warn!("STT transcribe error: {err}");
-                let (still_current, reset_vad_sid) = {
-                    let mut g = self.inner.lock().await;
+                let (still_current, is_awaiting) = {
+                    let g = self.inner.lock().await;
                     if g.turn_seq != expected_seq {
-                        (false, None)
+                        (false, false)
                     } else if g.state == FsmState::AwaitingApproval {
-                        g.utterance_finalized = false;
-                        g.audio_buffer.clear();
-                        let sid = Uuid::new_v4();
-                        g.session_id = sid;
-                        (false, Some(sid))
+                        (false, true)
                     } else {
-                        (true, None)
+                        (true, false)
                     }
                 };
-                if let Some(sid) = reset_vad_sid {
-                    let _ = self.ml.vad_reset(&sid.to_string()).await;
-                }
-                if still_current {
+                if is_awaiting {
+                    self.reopen_approval_mic_if_station().await;
+                } else if still_current {
                     self.return_to_idle().await;
                     self.after_return_to_idle_realtime().await;
                 }
@@ -4777,6 +5032,60 @@ impl DialogueFsm {
         let mut g = self.inner.lock().await;
         if g.active_clip_id.as_deref() == Some(clip_id.as_str()) {
             g.active_clip_id = None;
+        }
+    }
+
+    fn is_approval_still_pending(&self, aid: &str) -> bool {
+        match self.state_store.get_approval(aid) {
+            Some(rec) => rec.status == "pending",
+            None => true,
+        }
+    }
+
+    async fn close_orphaned_station_mic_if_idle(&self) {
+        let should_close = {
+            let g = self.inner.lock().await;
+            g.state == FsmState::Idle && Self::current_web_live_target_locked(&g).is_none()
+        };
+        if should_close {
+            self.set_ducking(false).await;
+            self.station.send_run_end().await;
+            self.station.set_wake_sound(true).await;
+        }
+    }
+
+    async fn reopen_approval_mic_if_station(&self) {
+        let (should_reopen, reset_sid) = {
+            let mut g = self.inner.lock().await;
+            if g.state != FsmState::AwaitingApproval {
+                (false, None)
+            } else {
+                let still_pending = g
+                    .active_approval_id
+                    .as_deref()
+                    .is_none_or(|aid| self.is_approval_still_pending(aid));
+                if !still_pending {
+                    (false, None)
+                } else {
+                    g.utterance_finalized = false;
+                    g.audio_buffer.clear();
+                    let sid = Uuid::new_v4();
+                    g.session_id = sid;
+                    let is_station = g
+                        .bg_approval_target
+                        .unwrap_or(g.last_user_audio_target)
+                        == ResponseAudioTarget::Station
+                        && Self::current_web_live_target_locked(&g).is_none();
+                    (is_station, Some(sid))
+                }
+            }
+        };
+        if let Some(sid) = reset_sid {
+            let _ = self.ml.vad_reset(&sid.to_string()).await;
+        }
+        if should_reopen {
+            self.reopen_followup_mic_silent_wav().await;
+            self.close_orphaned_station_mic_if_idle().await;
         }
     }
 
@@ -4939,22 +5248,10 @@ impl DialogueFsm {
             if self.handle_tier2_noise_rejection().await {
                 return;
             }
-            let (is_awaiting, reset_sid) = {
-                let mut g = self.inner.lock().await;
-                if g.state == FsmState::AwaitingApproval {
-                    g.utterance_finalized = false;
-                    g.audio_buffer.clear();
-                    let sid = Uuid::new_v4();
-                    g.session_id = sid;
-                    (true, Some(sid))
-                } else {
-                    (false, None)
-                }
-            };
-            if let Some(sid) = reset_sid {
-                let _ = self.ml.vad_reset(&sid.to_string()).await;
-            }
-            if !is_awaiting {
+            let is_awaiting = self.inner.lock().await.state == FsmState::AwaitingApproval;
+            if is_awaiting {
+                self.reopen_approval_mic_if_station().await;
+            } else {
                 Self::clear_realtime_pending_audio_locked(&*self.inner.lock().await);
                 self.return_to_idle_with_reason(Some(CloseReason::NoiseRejected))
                     .await;
@@ -4963,7 +5260,7 @@ impl DialogueFsm {
             return;
         }
 
-        // 1. Approval confirmation path (checked before Tier 2/3 so short "да"/"ок" resolves approvals)
+        // 1. Approval confirmation path (checked before Tier 2/3 so explicit approval/denial phrases resolve approvals)
         let approval_id = {
             let g = self.inner.lock().await;
             if g.state == FsmState::AwaitingApproval {
@@ -5002,21 +5299,7 @@ impl DialogueFsm {
                         "Unrecognized utterance '{}' while AwaitingApproval; keeping approval pending",
                         cleaned
                     );
-                    let reset_sid = {
-                        let mut g = self.inner.lock().await;
-                        if g.state == FsmState::AwaitingApproval {
-                            g.utterance_finalized = false;
-                            g.audio_buffer.clear();
-                            let sid = Uuid::new_v4();
-                            g.session_id = sid;
-                            Some(sid)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(sid) = reset_sid {
-                        let _ = self.ml.vad_reset(&sid.to_string()).await;
-                    }
+                    self.reopen_approval_mic_if_station().await;
                 }
             }
             return;
@@ -5451,6 +5734,11 @@ impl DialogueFsm {
     }
 
     async fn start_opencode_turn_with_speak(self: &Arc<Self>, user_text: &str, speak: bool) {
+        if let Some(vf) = self.active_voice_front() {
+            self.start_voice_front_turn_with_speak(vf, user_text, speak)
+                .await;
+            return;
+        }
         let (norm_tts, chunker_cfg) = {
             let vc = self.voice_config.lock().await;
             (vc.tts_normalization.normalizes_tts(), vc.tts_chunker)
@@ -5460,6 +5748,8 @@ impl DialogueFsm {
             Self::cancel_voice_thread_maintenance_locked(&mut g);
             let epoch = self.bump_turn_seq_locked(&mut g);
             g.turn_completed = false;
+            g.active_opencode_turn_epoch = Some(epoch);
+            g.active_opencode_seen_ids.clear();
             g.current_turn_speak = speak;
             if Self::has_active_realtime_locked(&g) {
                 g.realtime_local_fallback_active = true;
@@ -5477,6 +5767,7 @@ impl DialogueFsm {
             g.current_turn_reasoning.clear();
             g.current_turn_tools.clear();
             g.current_item_has_deltas = false;
+            g.voice_front_new_round = false;
             let phrase_rx = if speak {
                 let (tx, rx) = mpsc::unbounded_channel();
                 g.phrase_tx = Some(tx);
@@ -5589,6 +5880,7 @@ impl DialogueFsm {
                     if g.turn_seq != epoch {
                         true
                     } else {
+                        g.aborted_opencode_turn_ids.retain(|id| id != &turn_id);
                         self.transition_locked(&mut g, FsmState::Thinking, Some(turn_id.clone()));
                         false
                     }
@@ -5611,6 +5903,1557 @@ impl DialogueFsm {
             }
             Err(err) => {
                 self.handle_opencode_turn_error(epoch, &err.to_string()).await;
+            }
+        }
+    }
+
+    async fn start_voice_front_turn_with_speak(
+        self: &Arc<Self>,
+        voice_front: Arc<VoiceFrontClient>,
+        user_text: &str,
+        speak: bool,
+    ) {
+        let (norm_tts, chunker_cfg) = {
+            let vc = self.voice_config.lock().await;
+            (vc.tts_normalization.normalizes_tts(), vc.tts_chunker)
+        };
+        let (epoch, phrase_rx, audio_target, turn_channel, pending_user_msg, turn_id, prev_vf_task) = {
+            let mut g = self.inner.lock().await;
+            Self::cancel_voice_thread_maintenance_locked(&mut g);
+            let epoch = self.bump_turn_seq_locked(&mut g);
+            let prev_vf_task = g.voice_front_task.take();
+            g.turn_completed = false;
+            g.active_opencode_turn_epoch = None;
+            g.active_opencode_seen_ids.clear();
+            g.current_turn_speak = speak;
+            if Self::has_active_realtime_locked(&g) {
+                g.realtime_local_fallback_active = true;
+            }
+            let turn_id = format!("vf-turn-{epoch}");
+            self.transition_locked(&mut g, FsmState::Thinking, Some(turn_id.clone()));
+            g.chunker.reset();
+            g.chunker.set_normalize(norm_tts);
+            g.chunker.set_settings(chunker_cfg);
+            g.directive_filter = DialogueDirectiveFilter::new();
+            g.choice_filter = ChoiceBlockFilter::new();
+            g.current_turn_native_choices = None;
+            g.current_llm_directive = None;
+            g.assistant_full_text.clear();
+            g.current_turn_user_text = Some(user_text.to_string());
+            g.current_turn_reasoning.clear();
+            g.current_turn_tools.clear();
+            g.current_item_has_deltas = false;
+            g.voice_front_new_round = false;
+            let phrase_rx = if speak {
+                let (tx, rx) = mpsc::unbounded_channel();
+                g.phrase_tx = Some(tx);
+                Some(rx)
+            } else {
+                g.phrase_tx = None;
+                None
+            };
+            if g.response_started_at.is_none() {
+                g.response_started_at = Some(Instant::now());
+            }
+            g.current_turn_stt_ms = g.pending_stt_ms.take();
+            g.current_turn_llm_ms = None;
+            g.llm_started_at = Some(Instant::now());
+            g.first_token_seen = false;
+            g.first_audio_seen = false;
+            (
+                epoch,
+                phrase_rx,
+                g.turn_audio_target,
+                g.current_turn_channel,
+                g.pending_user_msg.take(),
+                turn_id,
+                prev_vf_task,
+            )
+        };
+        abort_join_handle_if_not_current(prev_vf_task);
+
+        self.state_store.set_active_turn(Some(ActiveTurnSnapshot {
+            turn_id,
+            phase: "thinking".to_string(),
+            started_at: unix_ms_now(),
+            reasoning_text: String::new(),
+            steps: Vec::new(),
+            partial_reply: String::new(),
+        }));
+
+        // Load clean dialogue history BEFORE inserting the current user message so it is never duplicated.
+        let mut recent_history: Vec<FrontHistoryMessage> = Vec::new();
+        if let Some(db) = self.db() {
+            if let Some(db_thread) = self.ensure_active_db_thread().await {
+                if let Ok(rows) = db.get_recent_messages_for_thread(&db_thread.id, 24).await {
+                    recent_history = rows
+                        .into_iter()
+                        .filter(|m| {
+                            matches!(m.message.role.as_str(), "user" | "assistant")
+                                && !matches!(
+                                    m.message.kind.as_deref(),
+                                    Some("system_notice") | Some("task_event")
+                                )
+                        })
+                        .map(|m| FrontHistoryMessage {
+                            role: m.message.role,
+                            content: m.message.content,
+                        })
+                        .collect();
+                }
+
+                let (user_msg_id, now_ms) = pending_user_msg.unwrap_or_else(|| {
+                    (
+                        crate::state::new_message_id(),
+                        chrono::Utc::now().timestamp_millis(),
+                    )
+                });
+                let user_chars = user_text.chars().count() as u64;
+                let msg = NewMessage {
+                    id: user_msg_id,
+                    thread_id: db_thread.id.clone(),
+                    turn_id: Some(format!("turn-{epoch}")),
+                    role: "user".to_string(),
+                    kind: Some("chat".to_string()),
+                    channel: Some(turn_channel.to_string()),
+                    content: user_text.to_string(),
+                    reasoning_summary: None,
+                    choices_json: None,
+                    task_ref_json: None,
+                    interrupted: false,
+                    latency_json: None,
+                    created_at_ms: now_ms,
+                    consolidate_eligible: true,
+                };
+                let bump = ThreadCounterBump {
+                    dialogue_turns_delta: 0,
+                    turns_since_compact_delta: 0,
+                    transcript_chars_delta: user_chars,
+                    last_user_turn_at_ms: Some(now_ms),
+                    fallback_title: make_thread_title_preview(user_text),
+                };
+                if let Err(err) = db.insert_message(msg, Some(bump)).await {
+                    warn!("Failed to persist VoiceFront user message to SQLite: {err}");
+                }
+            }
+        }
+
+        if let Some(phrase_rx) = phrase_rx {
+            let this = Arc::clone(self);
+            let handle = tokio::spawn(async move {
+                this.run_tts_pipeline(phrase_rx, epoch).await;
+            });
+            self.inner.lock().await.tts_worker_task = Some(handle);
+        }
+
+        self.spawn_interactive_turn_guard(epoch).await;
+
+        let profile_excerpt = {
+            let mem_cfg = self.memory_config.lock().await.clone();
+            mem_cfg
+                .as_ref()
+                .and_then(|cfg| load_profile_instructions(&cfg.obsidian_vault_path))
+        };
+        let active_work_block = {
+            let mgr_opt = self.task_manager.read().unwrap().clone();
+            if let Some(mgr) = mgr_opt {
+                mgr.format_active_tasks_context().await
+            } else {
+                None
+            }
+        };
+        let media_hint = Some(format_front_media_hint(
+            self.state_store.media_playback_settings(),
+        ));
+        let prompt_ctx = FrontPromptContext {
+            profile_excerpt,
+            active_work_block,
+            media_hint,
+            recent_history,
+            user_text: Some(user_text.to_string()),
+            brain_event: None,
+        };
+
+        let this = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let fsm_delta = Arc::clone(&this);
+            let on_delta = Arc::new(move |delta: String| {
+                let f = Arc::clone(&fsm_delta);
+                Box::pin(async move {
+                    f.on_voice_front_delta(epoch, &delta).await;
+                }) as Pin<Box<dyn Future<Output = ()> + Send>>
+            });
+            let fsm_tool = Arc::clone(&this);
+            let on_tool = Arc::new(move |ev: ToolCallEvent| {
+                let f = Arc::clone(&fsm_tool);
+                Box::pin(async move {
+                    f.on_voice_front_tool_event(epoch, ev).await;
+                }) as Pin<Box<dyn Future<Output = ()> + Send>>
+            });
+
+            match voice_front
+                .run_turn(&prompt_ctx, audio_target, on_delta, Some(on_tool))
+                .await
+            {
+                Ok(outcome) => {
+                    this.finish_voice_front_turn(epoch, outcome).await;
+                }
+                Err(err) => {
+                    this.handle_opencode_turn_error(epoch, &err.to_string())
+                        .await;
+                }
+            }
+        });
+
+        let mut g = self.inner.lock().await;
+        if g.turn_seq == epoch {
+            g.voice_front_task = Some(handle);
+        } else {
+            handle.abort();
+        }
+    }
+
+    async fn on_voice_front_delta(&self, epoch: u64, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let clean_delta = {
+            let mut g = self.inner.lock().await;
+            if g.turn_seq != epoch || g.turn_completed {
+                return;
+            }
+            if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
+                return;
+            }
+            if !g.first_token_seen {
+                g.first_token_seen = true;
+                if let Some(started) = g.llm_started_at {
+                    let llm_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    g.current_turn_llm_ms = Some(llm_ms);
+                    self.state_store.set_turn_latencies(
+                        g.current_turn_stt_ms,
+                        Some(llm_ms),
+                        None,
+                        None,
+                    );
+                }
+            }
+            if g.voice_front_new_round {
+                g.current_llm_directive = None;
+                g.voice_front_new_round = false;
+            }
+            let clean = g.directive_filter.push(delta);
+            if let Some(dir) = g.directive_filter.directive() {
+                g.current_llm_directive = Some(dir);
+            }
+            let clean = g.choice_filter.push(&clean);
+            if clean.is_empty() {
+                return;
+            }
+            let mut piece = String::new();
+            if !g.current_item_has_deltas {
+                if !g.assistant_full_text.is_empty()
+                    && !g.assistant_full_text.ends_with(char::is_whitespace)
+                    && !clean.starts_with(char::is_whitespace)
+                {
+                    piece.push(' ');
+                }
+                g.current_item_has_deltas = true;
+            }
+            piece.push_str(&clean);
+            g.assistant_full_text.push_str(&piece);
+            let phrases = g.chunker.feed(&piece);
+            if let Some(tx) = &g.phrase_tx {
+                for p in phrases {
+                    let _ = tx.send(Some(p));
+                }
+            }
+            piece
+        };
+
+        self.state_store.update_active_turn(|t| {
+            t.phase = "responding".to_string();
+            t.partial_reply.push_str(&clean_delta);
+        });
+    }
+
+    async fn on_voice_front_tool_event(&self, epoch: u64, ev: ToolCallEvent) {
+        let is_finished = ev.finished_at_ms.is_some() || ev.status != "running";
+        let flushed_tail = {
+            let mut g = self.inner.lock().await;
+            if g.turn_seq != epoch || g.turn_completed {
+                return;
+            }
+            if ev.name == "delegate_to_brain" {
+                if ev.status == "failed" {
+                    g.current_llm_directive = None;
+                } else {
+                    g.current_llm_directive = Some(LlmDirective::End);
+                }
+            }
+            let mut flushed = String::new();
+            if is_finished {
+                // Flush and reset the directive filter between tool rounds so Round N+1 cannot
+                // re-latch Round N's directive and always gets a whitespace separator.
+                let rem = g.directive_filter.finish();
+                if !rem.is_empty() {
+                    let clean_rem = g.choice_filter.push(&rem);
+                    if !clean_rem.is_empty() {
+                        g.assistant_full_text.push_str(&clean_rem);
+                        let phrases = g.chunker.feed(&clean_rem);
+                        if let Some(tx) = &g.phrase_tx {
+                            for p in phrases {
+                                let _ = tx.send(Some(p));
+                            }
+                        }
+                        flushed = clean_rem;
+                    }
+                }
+                g.directive_filter = DialogueDirectiveFilter::new();
+                g.current_item_has_deltas = false;
+                g.voice_front_new_round = true;
+
+                let summary = ev
+                    .result_preview
+                    .clone()
+                    .unwrap_or_else(|| ev.status.clone());
+                g.current_turn_tools.push(ToolCallSummary {
+                    name: ev.name.clone(),
+                    summary,
+                });
+            }
+            flushed
+        };
+        if !flushed_tail.is_empty() {
+            self.state_store.update_active_turn(|t| {
+                t.partial_reply.push_str(&flushed_tail);
+            });
+        }
+
+        if !is_finished {
+            let step_id = if ev.call_id.is_empty() {
+                format!("vf-tool-{}", unix_ms_now())
+            } else {
+                ev.call_id.clone()
+            };
+            let label = ev.name.clone();
+            let detail = ev.args_json.clone();
+            self.state_store.update_active_turn(|t| {
+                if t.phase != "responding" {
+                    t.phase = "calling_tool".to_string();
+                }
+                if !t.steps.iter().any(|s| s.id == step_id) {
+                    t.steps.push(ThinkingStep {
+                        id: step_id,
+                        kind: ThinkingStepKind::Tool,
+                        label,
+                        detail,
+                        status: ThinkingStepStatus::Running,
+                        started_at: ev.started_at_ms.max(0) as u64,
+                        finished_at: None,
+                        duration_ms: None,
+                    });
+                }
+            });
+        } else {
+            let is_failed = ev.status == "failed";
+            let summary = ev
+                .result_preview
+                .as_deref()
+                .unwrap_or(ev.status.as_str());
+            self.state_store.update_active_turn(|t| {
+                complete_thinking_step(&mut t.steps, &ev.name, summary, is_failed);
+                if t.phase == "calling_tool" {
+                    t.phase = "thinking".to_string();
+                }
+            });
+        }
+
+        self.persist_tool_call_event_to_db(format!("turn-{epoch}"), ev)
+            .await;
+    }
+
+    async fn persist_tool_call_event_to_db(&self, resolved_turn_id: String, ev: ToolCallEvent) {
+        let Some(db) = self.db() else {
+            return;
+        };
+        let Some(db_thread) = self.ensure_active_db_thread().await else {
+            return;
+        };
+        let call_id_opt = (!ev.call_id.trim().is_empty()).then_some(ev.call_id.clone());
+        let is_finished = ev.finished_at_ms.is_some() || ev.status != "running";
+        if !is_finished {
+            let start = NewToolCallStart {
+                thread_id: db_thread.id,
+                turn_id: Some(resolved_turn_id),
+                message_seq: None,
+                call_id: call_id_opt,
+                kind: Some(ev.kind),
+                name: ev.name,
+                args_json: ev.args_json,
+                status: ev.status,
+                started_at_ms: ev.started_at_ms,
+            };
+            if let Err(err) = db.upsert_tool_call_start(start).await {
+                warn!("Failed to persist tool call start to SQLite: {err}");
+            }
+        } else {
+            let finished_at = ev.finished_at_ms.unwrap_or(ev.started_at_ms);
+            let finish = ToolCallFinish {
+                thread_id: db_thread.id.clone(),
+                turn_id: Some(resolved_turn_id.clone()),
+                call_id: call_id_opt.clone(),
+                name: Some(ev.name.clone()),
+                args_json: ev.args_json.clone(),
+                result_preview: ev.result_preview.clone(),
+                status: ev.status.clone(),
+                finished_at_ms: finished_at,
+                duration_ms: ev.duration_ms,
+            };
+            match db.finish_tool_call(finish.clone()).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let start = NewToolCallStart {
+                        thread_id: db_thread.id,
+                        turn_id: Some(resolved_turn_id),
+                        message_seq: None,
+                        call_id: call_id_opt,
+                        kind: Some(ev.kind),
+                        name: ev.name,
+                        args_json: ev.args_json,
+                        status: "running".to_string(),
+                        started_at_ms: ev.started_at_ms,
+                    };
+                    if db.upsert_tool_call_start(start).await.is_ok() {
+                        let _ = db.finish_tool_call(finish).await;
+                    }
+                }
+                Err(err) => {
+                    warn!("Failed to persist tool call finish to SQLite: {err}");
+                }
+            }
+        }
+    }
+
+    async fn finish_voice_front_turn(
+        self: &Arc<Self>,
+        epoch: u64,
+        outcome: FrontTurnOutcome,
+    ) {
+        let norm_mode = self.tts_normalization_mode().await;
+        let (transcript_info, schedule_maintenance, force_exit_followup) = {
+            let mut g = self.inner.lock().await;
+            if g.turn_seq != epoch || g.turn_completed {
+                return;
+            }
+            let mut force_exit_followup = false;
+            if outcome.delegated_async {
+                // Force immediate un-duck + send_run_end() once the delegation ack finishes playing.
+                g.current_llm_directive = Some(LlmDirective::End);
+                if g.state == FsmState::FollowUp {
+                    force_exit_followup = true;
+                }
+            }
+            let turn_channel = g.current_turn_channel;
+            g.turn_completed = true;
+            g.active_turn_id = None;
+            abort_join_handle_if_not_current(g.turn_guard_task.take());
+            self.state_store.set_fsm_state(g.state.as_str(), Some(None));
+
+            let rem = g.directive_filter.finish();
+            if !outcome.delegated_async {
+                if let Some(dir) = g.directive_filter.directive() {
+                    g.current_llm_directive = Some(dir);
+                }
+            }
+            let mut rem = g.choice_filter.push(&rem);
+            rem.push_str(&g.choice_filter.finish());
+            if !rem.is_empty() {
+                g.assistant_full_text.push_str(&rem);
+                let extra = g.chunker.feed(&rem);
+                if let Some(tx) = &g.phrase_tx {
+                    for p in extra {
+                        let _ = tx.send(Some(p));
+                    }
+                }
+            }
+            let tails = g.chunker.flush();
+            if let Some(tx) = g.phrase_tx.take() {
+                for tail in tails {
+                    let _ = tx.send(Some(tail));
+                }
+                let _ = tx.send(None);
+            }
+            g.current_item_has_deltas = false;
+
+            let choices = g
+                .current_turn_native_choices
+                .take()
+                .or_else(|| g.choice_filter.choices());
+            let was_silent_turn = !g.current_turn_speak;
+            // Fallback to `outcome.text` if an ultra-fast announcement returned to Idle and
+            // cleared `g.assistant_full_text` before `finish_voice_front_turn` ran.
+            let raw_full = if g.assistant_full_text.trim().is_empty() && !outcome.text.trim().is_empty() {
+                let mut df = DialogueDirectiveFilter::new();
+                let mut c = df.push(&outcome.text);
+                c.push_str(&df.finish());
+                let mut cf = ChoiceBlockFilter::new();
+                let mut clean = cf.push(&c);
+                clean.push_str(&cf.finish());
+                clean
+            } else {
+                g.assistant_full_text.clone()
+            };
+            let full = Self::format_assistant_chat_text(&raw_full, norm_mode);
+            let user_text = g.current_turn_user_text.take().unwrap_or_default();
+            let reasoning = std::mem::take(&mut g.current_turn_reasoning);
+            let tools = std::mem::take(&mut g.current_turn_tools);
+            let total_ms = g
+                .response_started_at
+                .or(g.utterance_started_at)
+                .map(|t| t.elapsed().as_secs_f64() * 1000.0);
+            if was_silent_turn {
+                g.current_turn_speak = true;
+                g.response_started_at = None;
+                g.utterance_started_at = None;
+                if let Some(tx) = g.web_reply_waiter.take() {
+                    let _ = tx.send(Ok(full.clone()));
+                }
+                self.transition_locked(&mut g, FsmState::Idle, None);
+            }
+            let info_opt = if full.is_empty() && choices.is_none() {
+                None
+            } else {
+                Some((
+                    full,
+                    total_ms,
+                    user_text,
+                    reasoning,
+                    tools,
+                    choices,
+                    turn_channel,
+                ))
+            };
+            (info_opt, g.state == FsmState::Idle, force_exit_followup)
+        };
+
+        if force_exit_followup {
+            self.return_to_idle_with_reason(Some(CloseReason::LlmEnded))
+                .await;
+            self.after_return_to_idle_realtime().await;
+        }
+
+        let active_turn_opt = self.state_store.active_turn_snapshot();
+        self.state_store.clear_active_turn();
+
+        if let Some((full_text, total_ms, user_text, reasoning, tools, choices, turn_channel)) =
+            transcript_info
+        {
+            let now = unix_ms_now();
+            let mut thinking: Vec<ThinkingStep> = active_turn_opt
+                .as_ref()
+                .map(|t| t.steps.clone())
+                .unwrap_or_default();
+            for step in &mut thinking {
+                if step.status == ThinkingStepStatus::Running {
+                    step.status = ThinkingStepStatus::Completed;
+                    step.finished_at = Some(now);
+                    step.duration_ms = Some(now.saturating_sub(step.started_at));
+                }
+            }
+            let resolved_turn_id = Some(format!("turn-{epoch}"));
+            let asst_msg_id = crate::state::new_message_id();
+            let asst_now_ms = chrono::Utc::now().timestamp_millis();
+
+            if let Some(db) = self.db() {
+                if let Some(db_thread) = self.ensure_active_db_thread().await {
+                    let db_turn_key = format!("turn-{epoch}");
+                    let choices_json = choices
+                        .as_ref()
+                        .and_then(|c| serde_json::to_string(c).ok());
+                    let latency_json = total_ms.map(|ms| {
+                        serde_json::json!({ "total_ms": (ms * 10.0).round() / 10.0 }).to_string()
+                    });
+                    let msg = NewMessage {
+                        id: asst_msg_id.clone(),
+                        thread_id: db_thread.id.clone(),
+                        turn_id: Some(db_turn_key.clone()),
+                        role: "assistant".to_string(),
+                        kind: Some("chat".to_string()),
+                        channel: Some(turn_channel.to_string()),
+                        content: full_text.clone(),
+                        reasoning_summary: None,
+                        choices_json,
+                        task_ref_json: None,
+                        interrupted: false,
+                        latency_json,
+                        created_at_ms: asst_now_ms,
+                        consolidate_eligible: true,
+                    };
+                    let bump = ThreadCounterBump {
+                        dialogue_turns_delta: 1,
+                        turns_since_compact_delta: 1,
+                        transcript_chars_delta: full_text.chars().count() as u64,
+                        last_user_turn_at_ms: Some(asst_now_ms),
+                        fallback_title: None,
+                    };
+                    match db.insert_message(msg, Some(bump)).await {
+                        Ok(seq) => {
+                            let _ = db
+                                .attach_turn_tool_calls_to_message(&db_thread.id, &db_turn_key, seq)
+                                .await;
+                            if let Ok(Some(fresh)) = db.get_thread(&db_thread.id).await {
+                                self.inner.lock().await.active_thread = Some(fresh);
+                            }
+                        }
+                        Err(err) => {
+                            warn!("Failed to persist VoiceFront assistant message to SQLite: {err}");
+                        }
+                    }
+                }
+            }
+
+            self.state_store.add_assistant_transcript_with_meta(
+                Some(asst_msg_id),
+                Some(asst_now_ms),
+                &full_text,
+                total_ms,
+                resolved_turn_id,
+                None,
+                thinking,
+                choices,
+            );
+            self.archive_turn_if_enabled(HistoryTurnEntry::now(
+                user_text,
+                reasoning,
+                tools,
+                full_text,
+            ))
+            .await;
+        }
+
+        if schedule_maintenance && self.state() == FsmState::Idle {
+            if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+                this.schedule_idle_coordinator().await;
+                this.after_return_to_idle_realtime().await;
+            }
+        }
+    }
+
+    async fn load_front_prompt_base(&self) -> (Vec<FrontHistoryMessage>, Option<String>, Option<String>, Option<String>) {
+        let mut recent_history: Vec<FrontHistoryMessage> = Vec::new();
+        if let Some(db) = self.db() {
+            if let Some(db_thread) = self.ensure_active_db_thread().await {
+                if let Ok(rows) = db.get_recent_messages_for_thread(&db_thread.id, 24).await {
+                    recent_history = rows
+                        .into_iter()
+                        .filter(|m| {
+                            matches!(m.message.role.as_str(), "user" | "assistant")
+                                && !matches!(
+                                    m.message.kind.as_deref(),
+                                    Some("system_notice") | Some("task_event")
+                                )
+                        })
+                        .map(|m| FrontHistoryMessage {
+                            role: m.message.role,
+                            content: m.message.content,
+                        })
+                        .collect();
+                }
+            }
+        }
+        let profile_excerpt = {
+            let mem_cfg = self.memory_config.lock().await.clone();
+            mem_cfg
+                .as_ref()
+                .and_then(|cfg| load_profile_instructions(&cfg.obsidian_vault_path))
+        };
+        let active_work_block = {
+            let mgr_opt = self.task_manager.read().unwrap().clone();
+            if let Some(mgr) = mgr_opt {
+                mgr.format_active_tasks_context().await
+            } else {
+                None
+            }
+        };
+        let media_hint = Some(format_front_media_hint(
+            self.state_store.media_playback_settings(),
+        ));
+        (recent_history, profile_excerpt, active_work_block, media_hint)
+    }
+
+    async fn persist_worker_steps_to_db(
+        db: &ConversationDb,
+        thread_id: &str,
+        turn_id: &str,
+        message_seq: i64,
+        task_id: &str,
+        steps: &[ThinkingStep],
+    ) {
+        for (idx, step) in steps.iter().enumerate() {
+            let call_id = format!("{task_id}:{}:{idx}", step.id);
+            let kind = match step.kind {
+                ThinkingStepKind::Command => "command",
+                ThinkingStepKind::Reasoning => "reasoning",
+                ThinkingStepKind::Approval => "approval",
+                ThinkingStepKind::Tool => "tool",
+            };
+            let status = match step.status {
+                ThinkingStepStatus::Running => "running",
+                ThinkingStepStatus::Failed => "failed",
+                ThinkingStepStatus::Completed => "completed",
+            };
+            let start = NewToolCallStart {
+                thread_id: thread_id.to_string(),
+                turn_id: Some(turn_id.to_string()),
+                message_seq: Some(message_seq),
+                call_id: Some(call_id.clone()),
+                kind: Some(kind.to_string()),
+                name: step.label.clone(),
+                args_json: step.detail.clone(),
+                status: "running".to_string(),
+                started_at_ms: step.started_at as i64,
+            };
+            if db.upsert_tool_call_start(start).await.is_ok() {
+                let finish = ToolCallFinish {
+                    thread_id: thread_id.to_string(),
+                    turn_id: Some(turn_id.to_string()),
+                    call_id: Some(call_id),
+                    name: Some(step.label.clone()),
+                    args_json: step.detail.clone(),
+                    result_preview: step.detail.clone(),
+                    status: status.to_string(),
+                    finished_at_ms: step.finished_at.unwrap_or(step.started_at) as i64,
+                    duration_ms: step.duration_ms.map(|d| d as i64),
+                };
+                let _ = db.finish_tool_call(finish).await;
+            }
+        }
+    }
+
+    /// Persist a silent assistant turn for a completed media-playback worker when Station 2
+    /// audio is already audible (no TTS, no ducking, `consolidate_eligible = false`).
+    pub async fn record_silent_worker_completion(&self, payload: TaskCompletionPayload) {
+        if self.active_voice_front().is_none() {
+            return;
+        }
+        let raw_summary = payload.summary.trim();
+        let text = if raw_summary.is_empty() || raw_summary == "Задача успешно выполнена." {
+            format!("Включил: {}.", payload.title)
+        } else {
+            raw_summary.to_string()
+        };
+        let reasoning = payload
+            .reasoning_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_bytes(s, 8192));
+        let msg_id = crate::state::new_message_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let turn_id = format!("worker-{}", payload.task_id);
+
+        if let Some(db) = self.db() {
+            if let Some(db_thread) = self.ensure_active_db_thread().await {
+                let latency_json = payload.duration_ms.map(|ms| {
+                    serde_json::json!({ "total_ms": (ms * 10.0).round() / 10.0 }).to_string()
+                });
+                let msg = NewMessage {
+                    id: msg_id.clone(),
+                    thread_id: db_thread.id.clone(),
+                    turn_id: Some(turn_id.clone()),
+                    role: "assistant".to_string(),
+                    kind: Some("chat".to_string()),
+                    channel: Some("voice_local".to_string()),
+                    content: text.clone(),
+                    reasoning_summary: reasoning.clone(),
+                    choices_json: None,
+                    task_ref_json: None,
+                    interrupted: false,
+                    latency_json,
+                    created_at_ms: now_ms,
+                    consolidate_eligible: false,
+                };
+                match db.insert_message(msg, None).await {
+                    Ok(seq) => {
+                        Self::persist_worker_steps_to_db(
+                            &db,
+                            &db_thread.id,
+                            &turn_id,
+                            seq,
+                            &payload.task_id,
+                            &payload.steps,
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        warn!("Failed to persist silent media worker assistant message: {err}");
+                    }
+                }
+            }
+        }
+
+        self.state_store.add_assistant_transcript_with_meta(
+            Some(msg_id),
+            Some(now_ms),
+            text,
+            payload.duration_ms,
+            Some(turn_id),
+            reasoning,
+            payload.steps,
+            None,
+        );
+    }
+
+    /// Deliver a ready batch from `GentleNotificationQueue`:
+    /// - `waiting_approval`: enters hands-free `FsmState::AwaitingApproval` and speaks with
+    ///   `start_conversation = true` on Station 2.
+    /// - Completed / failed / `[ASK_USER]` workers: narrates naturally through `VoiceFrontClient`
+    ///   when enabled, persisting ONE `role: "assistant"` bubble with worker steps & reasoning
+    ///   inline (falling back to legacy `system_notice` speech when `VoiceFrontClient` is disabled).
+    pub async fn deliver_background_notification_batch(
+        self: &Arc<Self>,
+        items: Vec<PendingNotification>,
+        target: ResponseAudioTarget,
+    ) -> bool {
+        if items.is_empty() {
+            return false;
+        }
+        let (approvals, others): (Vec<PendingNotification>, Vec<PendingNotification>) = items
+            .into_iter()
+            .partition(|n| n.status == "waiting_approval");
+
+        if !approvals.is_empty() {
+            for appr in &approvals {
+                match self.announce_background_approval(appr, target).await {
+                    ApprovalAnnounceOutcome::Announced => return true,
+                    ApprovalAnnounceOutcome::RetryLater => return false,
+                    ApprovalAnnounceOutcome::Stale => continue,
+                }
+            }
+            if others.is_empty() {
+                // Approval was already resolved/expired or has no voice target; consume it so
+                // GentleNotificationQueue does not spin retrying a stale approval.
+                return true;
+            }
+        }
+        if others.is_empty() {
+            return false;
+        }
+
+        if let Some(vf) = self.active_voice_front() {
+            return self.narrate_background_items(vf, others, target).await;
+        }
+
+        // Legacy fallback when VoiceFrontClient is disabled / mock mode.
+        if !self.can_deliver_background_notification() {
+            return false;
+        }
+        let phrase = GentleNotificationQueue::format_batch_phrase(&others);
+        if phrase.is_empty() {
+            return true;
+        }
+        let spoken = self.speak_one_shot_for_target(&phrase, false, target).await;
+        if !spoken && !self.can_deliver_background_notification() {
+            // Interrupted by barge-in; retry later without persisting a duplicate notice.
+            return false;
+        }
+        let msg_id = crate::state::new_message_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.state_store.add_transcript_with_meta(
+            Some(msg_id.clone()),
+            Some(now_ms),
+            "assistant",
+            &phrase,
+            None,
+        );
+        self.record_non_dialogue_message_with_meta(
+            Some(msg_id),
+            Some(now_ms),
+            "assistant",
+            "system_notice",
+            "notification",
+            &phrase,
+            None,
+        )
+        .await;
+        true
+    }
+
+    async fn announce_background_approval(
+        &self,
+        item: &PendingNotification,
+        target: ResponseAudioTarget,
+    ) -> ApprovalAnnounceOutcome {
+        let mut resolved_aid = item.approval_id.clone();
+        if let Some(ref aid) = resolved_aid {
+            // Wait briefly for `handle_approval_request` to register the approval in StateStore.
+            let mut rec = self.state_store.get_approval(aid);
+            for _ in 0..16 {
+                if rec.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                rec = self.state_store.get_approval(aid);
+            }
+            if let Some(r) = rec {
+                if r.status != "pending" {
+                    return ApprovalAnnounceOutcome::Stale;
+                }
+            }
+        } else {
+            resolved_aid = self
+                .state_store
+                .get_pending_approval()
+                .map(|r| r.approval_id);
+        }
+        let Some(aid) = resolved_aid else {
+            return ApprovalAnnounceOutcome::Stale;
+        };
+
+        let (eff_target, new_sid) = {
+            let mut g = self.inner.lock().await;
+            if !Self::can_deliver_background_notification_locked(&g) {
+                return ApprovalAnnounceOutcome::RetryLater;
+            }
+            if !self.is_approval_still_pending(&aid) {
+                return ApprovalAnnounceOutcome::Stale;
+            }
+            let eff = Self::resolve_deferred_audio_target_locked(&g, target);
+            if eff == ResponseAudioTarget::None {
+                return ApprovalAnnounceOutcome::Stale;
+            }
+            if g.state == FsmState::Listening {
+                Self::cancel_realtime_watchdog_locked(&mut g);
+                g.realtime_turn_active = false;
+            }
+            let sid = Uuid::new_v4();
+            g.active_approval_id = Some(aid.clone());
+            g.bg_approval_target = Some(eff);
+            g.audio_buffer.clear();
+            g.session_id = sid;
+            g.utterance_finalized = false;
+            self.transition_locked(&mut g, FsmState::AwaitingApproval, None);
+            (eff, sid)
+        };
+
+        let _ = self.ml.vad_reset(&new_sid.to_string()).await;
+        if eff_target == ResponseAudioTarget::Station {
+            self.set_ducking(true).await;
+        }
+
+        let prompt = match item
+            .approval_action
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(action) => format!(
+                "Для задачи «{}» нужно разрешение на команду {}. Сказать «подтверждаю» или «отмена»?",
+                item.title, action
+            ),
+            None => format!(
+                "Задача «{}» ждёт вашего подтверждения. Сказать «подтверждаю» или «отмена»?",
+                item.title
+            ),
+        };
+        let msg_id = crate::state::new_message_id();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.state_store.add_transcript_with_meta(
+            Some(msg_id.clone()),
+            Some(now_ms),
+            "assistant",
+            &prompt,
+            None,
+        );
+        self.record_non_dialogue_message_with_meta(
+            Some(msg_id),
+            Some(now_ms),
+            "assistant",
+            "approval",
+            "notification",
+            &prompt,
+            None,
+        )
+        .await;
+
+        // Re-check before opening Station 2's mic in case approval resolved/timed out during setup.
+        if !self.is_approval_still_pending(&aid) {
+            let need_idle = {
+                let mut g = self.inner.lock().await;
+                let owns = g.active_approval_id.as_deref() == Some(aid.as_str());
+                if owns {
+                    g.active_approval_id = None;
+                    g.bg_approval_target = None;
+                }
+                g.state == FsmState::AwaitingApproval && (owns || g.active_approval_id.is_none())
+            };
+            if need_idle {
+                self.return_to_idle().await;
+                if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+                    this.after_return_to_idle_realtime().await;
+                }
+            }
+            return ApprovalAnnounceOutcome::Stale;
+        }
+
+        let spoken = self
+            .speak_one_shot_for_target(
+                &prompt,
+                eff_target == ResponseAudioTarget::Station,
+                eff_target,
+            )
+            .await;
+
+        // Re-check after announce: if approval resolved/timed out while announce was playing,
+        // return to Idle or close Station 2's newly opened mic so it never stays open.
+        if !self.is_approval_still_pending(&aid) {
+            let cleanup_mode = {
+                let mut g = self.inner.lock().await;
+                let owns = g.active_approval_id.as_deref() == Some(aid.as_str());
+                if owns {
+                    g.active_approval_id = None;
+                    g.bg_approval_target = None;
+                }
+                if g.state == FsmState::AwaitingApproval && (owns || g.active_approval_id.is_none())
+                {
+                    1
+                } else if g.state == FsmState::Idle
+                    && eff_target == ResponseAudioTarget::Station
+                    && spoken
+                    && Self::current_web_live_target_locked(&g).is_none()
+                {
+                    2
+                } else {
+                    0
+                }
+            };
+            if cleanup_mode == 1 {
+                self.return_to_idle().await;
+                if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+                    this.after_return_to_idle_realtime().await;
+                }
+            } else if cleanup_mode == 2 {
+                self.close_orphaned_station_mic_if_idle().await;
+            }
+            return ApprovalAnnounceOutcome::Stale;
+        }
+
+        if !spoken {
+            let need_idle = {
+                let mut g = self.inner.lock().await;
+                if g.state == FsmState::AwaitingApproval
+                    && g.active_approval_id.as_deref() == Some(aid.as_str())
+                {
+                    g.active_approval_id = None;
+                    g.bg_approval_target = None;
+                    true
+                } else {
+                    false
+                }
+            };
+            if need_idle {
+                self.return_to_idle().await;
+            }
+            return ApprovalAnnounceOutcome::RetryLater;
+        }
+
+        ApprovalAnnounceOutcome::Announced
+    }
+
+    async fn narrate_background_items(
+        self: &Arc<Self>,
+        voice_front: Arc<VoiceFrontClient>,
+        items: Vec<PendingNotification>,
+        target: ResponseAudioTarget,
+    ) -> bool {
+        let is_ask_user = items.len() == 1 && items[0].ask_user;
+        let primary_task_id = items[0].task_id.clone();
+        let all_media_playback = items.iter().all(|i| i.is_media_playback);
+        let consolidate_eligible = !is_ask_user
+            && !all_media_playback
+            && items.iter().any(|i| {
+                i.status == "completed"
+                    && !i.is_media_playback
+                    && i.summary.trim() != "Задача успешно выполнена."
+                    && i.summary
+                        .trim()
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .count()
+                        >= 4
+            });
+
+        let mut merged_steps: Vec<ThinkingStep> = Vec::new();
+        let mut reasoning_parts: Vec<String> = Vec::new();
+        let mut max_duration_ms: Option<f64> = None;
+        for item in &items {
+            merged_steps.extend(item.steps.iter().cloned());
+            if let Some(r) = item
+                .reasoning_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                reasoning_parts.push(r.to_string());
+            }
+            if let Some(d) = item.duration_ms {
+                max_duration_ms = Some(max_duration_ms.map_or(d, |cur| cur.max(d)));
+            }
+        }
+        let worker_reasoning = if reasoning_parts.is_empty() {
+            None
+        } else {
+            Some(truncate_utf8_bytes(&reasoning_parts.join("\n\n"), 8192))
+        };
+
+        let brain_event = if is_ask_user {
+            BrainNarrationEvent::AskUser {
+                task_id: items[0].task_id.clone(),
+                title: items[0].title.clone(),
+                question: items[0].summary.clone(),
+            }
+        } else if items.len() == 1 {
+            BrainNarrationEvent::Result {
+                task_id: items[0].task_id.clone(),
+                title: items[0].title.clone(),
+                status: items[0].status.clone(),
+                summary: items[0].summary.clone(),
+            }
+        } else {
+            let titles = items
+                .iter()
+                .map(|i| i.title.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let status = if items.iter().any(|i| i.status == "failed") {
+                "failed".to_string()
+            } else {
+                "completed".to_string()
+            };
+            let summary = items
+                .iter()
+                .map(|i| format!("- {} ({}): {}", i.title, i.status, i.summary.trim()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            BrainNarrationEvent::Result {
+                task_id: primary_task_id.clone(),
+                title: titles,
+                status,
+                summary,
+            }
+        };
+
+        let (norm_tts, chunker_cfg) = {
+            let vc = self.voice_config.lock().await;
+            (vc.tts_normalization.normalizes_tts(), vc.tts_chunker)
+        };
+
+        let setup = {
+            let mut g = self.inner.lock().await;
+            if !Self::can_deliver_background_notification_locked(&g) {
+                return false;
+            }
+            if g.state == FsmState::Listening {
+                Self::cancel_realtime_watchdog_locked(&mut g);
+                g.realtime_turn_active = false;
+                g.audio_buffer.clear();
+                g.utterance_finalized = true;
+            }
+            Self::cancel_voice_thread_maintenance_locked(&mut g);
+            let eff_target = Self::resolve_deferred_audio_target_locked(&g, target);
+            let should_speak = Self::can_deliver_audio_locked(&g, eff_target)
+                && eff_target != ResponseAudioTarget::None;
+            let epoch = self.bump_turn_seq_locked(&mut g);
+            let prev_vf_task = g.voice_front_task.take();
+            let turn_id = format!("vf-narr-{epoch}");
+            g.turn_completed = false;
+            g.active_opencode_turn_epoch = None;
+            g.active_opencode_seen_ids.clear();
+            g.current_turn_speak = should_speak;
+            g.turn_audio_target = eff_target;
+            g.current_turn_channel = match eff_target {
+                ResponseAudioTarget::Station => "voice_local",
+                ResponseAudioTarget::WebLive(_) => "voice_web",
+                ResponseAudioTarget::None => "web_chat",
+            };
+            g.current_is_local_command = false;
+            g.current_user_act = UserDialogueAct::ConversationalOrConfirmation;
+            g.current_llm_directive = if is_ask_user {
+                Some(LlmDirective::Ask)
+            } else {
+                None
+            };
+            self.transition_locked(&mut g, FsmState::Thinking, Some(turn_id.clone()));
+            g.chunker.reset();
+            g.chunker.set_normalize(norm_tts);
+            g.chunker.set_settings(chunker_cfg);
+            g.directive_filter = DialogueDirectiveFilter::new();
+            g.choice_filter = ChoiceBlockFilter::new();
+            g.current_turn_native_choices = None;
+            g.assistant_full_text.clear();
+            g.current_turn_user_text = None;
+            g.current_turn_reasoning.clear();
+            g.current_turn_tools.clear();
+            g.current_item_has_deltas = false;
+            g.voice_front_new_round = false;
+            let phrase_rx = if should_speak {
+                let (tx, rx) = mpsc::unbounded_channel();
+                g.phrase_tx = Some(tx);
+                Some(rx)
+            } else {
+                g.phrase_tx = None;
+                None
+            };
+            g.response_started_at = Some(Instant::now());
+            g.llm_started_at = Some(Instant::now());
+            g.first_token_seen = false;
+            g.first_audio_seen = false;
+            (
+                epoch,
+                phrase_rx,
+                eff_target,
+                should_speak,
+                g.current_turn_channel,
+                turn_id,
+                prev_vf_task,
+            )
+        };
+        let (epoch, phrase_rx, eff_target, should_speak, turn_channel, turn_id, prev_vf_task) =
+            setup;
+        abort_join_handle_if_not_current(prev_vf_task);
+
+        if should_speak && eff_target == ResponseAudioTarget::Station {
+            self.set_ducking(true).await;
+        }
+
+        self.state_store.set_active_turn(Some(ActiveTurnSnapshot {
+            turn_id: turn_id.clone(),
+            phase: "responding".to_string(),
+            started_at: unix_ms_now(),
+            reasoning_text: String::new(),
+            steps: merged_steps.clone(),
+            partial_reply: String::new(),
+        }));
+
+        if let Some(phrase_rx) = phrase_rx {
+            let this = Arc::clone(self);
+            let handle = tokio::spawn(async move {
+                this.run_tts_pipeline(phrase_rx, epoch).await;
+            });
+            self.inner.lock().await.tts_worker_task = Some(handle);
+        }
+
+        let (recent_history, profile_excerpt, active_work_block, media_hint) =
+            self.load_front_prompt_base().await;
+        let prompt_ctx = FrontPromptContext {
+            profile_excerpt,
+            active_work_block,
+            media_hint,
+            recent_history,
+            user_text: None,
+            brain_event: Some(brain_event),
+        };
+
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        let this_task = Arc::clone(self);
+        let handle = tokio::spawn(async move {
+            let fsm_delta = Arc::clone(&this_task);
+            let on_delta = Arc::new(move |delta: String| {
+                let f = Arc::clone(&fsm_delta);
+                Box::pin(async move {
+                    f.on_voice_front_delta(epoch, &delta).await;
+                }) as Pin<Box<dyn Future<Output = ()> + Send>>
+            });
+            let res = voice_front.narrate_brain_event(&prompt_ctx, on_delta).await;
+            let _ = res_tx.send(res);
+        });
+        {
+            let mut g = self.inner.lock().await;
+            if g.turn_seq == epoch {
+                g.voice_front_task = Some(handle);
+            } else {
+                handle.abort();
+                return false;
+            }
+        }
+
+        let narration_res = match res_rx.await {
+            Ok(r) => r,
+            Err(_) => {
+                // Aborted by barge-in or shutdown; leave active barge-in state untouched.
+                return false;
+            }
+        };
+
+        match narration_res {
+            Ok(completion) => {
+                let norm_mode = self.tts_normalization_mode().await;
+                let (full_text, latency_ms, schedule_maintenance) = {
+                    let mut g = self.inner.lock().await;
+                    if g.turn_seq != epoch || g.turn_completed {
+                        return false;
+                    }
+                    g.turn_completed = true;
+                    g.active_turn_id = None;
+                    if is_ask_user {
+                        g.current_llm_directive = Some(LlmDirective::Ask);
+                    }
+                    let rem = g.directive_filter.finish();
+                    if !is_ask_user {
+                        if let Some(dir) = g.directive_filter.directive() {
+                            g.current_llm_directive = Some(dir);
+                        }
+                    }
+                    let mut rem = g.choice_filter.push(&rem);
+                    rem.push_str(&g.choice_filter.finish());
+                    if !rem.is_empty() {
+                        g.assistant_full_text.push_str(&rem);
+                        let extra = g.chunker.feed(&rem);
+                        if let Some(tx) = &g.phrase_tx {
+                            for p in extra {
+                                let _ = tx.send(Some(p));
+                            }
+                        }
+                    }
+                    let tails = g.chunker.flush();
+                    if let Some(tx) = g.phrase_tx.take() {
+                        for tail in tails {
+                            let _ = tx.send(Some(tail));
+                        }
+                        let _ = tx.send(None);
+                    }
+                    g.current_item_has_deltas = false;
+
+                    let raw_full = if g.assistant_full_text.trim().is_empty()
+                        && !completion.text.trim().is_empty()
+                    {
+                        let mut df = DialogueDirectiveFilter::new();
+                        let mut c = df.push(&completion.text);
+                        c.push_str(&df.finish());
+                        let mut cf = ChoiceBlockFilter::new();
+                        let mut clean = cf.push(&c);
+                        clean.push_str(&cf.finish());
+                        clean
+                    } else {
+                        g.assistant_full_text.clone()
+                    };
+                    let full = Self::format_assistant_chat_text(&raw_full, norm_mode);
+                    let total_ms = max_duration_ms.or_else(|| {
+                        g.response_started_at
+                            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    });
+                    if !should_speak {
+                        g.current_turn_speak = true;
+                        g.response_started_at = None;
+                        self.transition_locked(&mut g, FsmState::Idle, None);
+                    }
+                    (full, total_ms, g.state == FsmState::Idle)
+                };
+
+                self.state_store.clear_active_turn();
+
+                if !full_text.is_empty() {
+                    let asst_msg_id = crate::state::new_message_id();
+                    let asst_now_ms = chrono::Utc::now().timestamp_millis();
+                    let db_turn_key = format!("narr-{epoch}");
+
+                    if let Some(db) = self.db() {
+                        if let Some(db_thread) = self.ensure_active_db_thread().await {
+                            let latency_json = latency_ms.map(|ms| {
+                                serde_json::json!({ "total_ms": (ms * 10.0).round() / 10.0 })
+                                    .to_string()
+                            });
+                            let msg = NewMessage {
+                                id: asst_msg_id.clone(),
+                                thread_id: db_thread.id.clone(),
+                                turn_id: Some(db_turn_key.clone()),
+                                role: "assistant".to_string(),
+                                kind: Some("chat".to_string()),
+                                channel: Some(turn_channel.to_string()),
+                                content: full_text.clone(),
+                                reasoning_summary: worker_reasoning.clone(),
+                                choices_json: None,
+                                task_ref_json: None,
+                                interrupted: false,
+                                latency_json,
+                                created_at_ms: asst_now_ms,
+                                consolidate_eligible,
+                            };
+                            let bump = ThreadCounterBump {
+                                dialogue_turns_delta: 0,
+                                turns_since_compact_delta: 0,
+                                transcript_chars_delta: full_text.chars().count() as u64,
+                                last_user_turn_at_ms: Some(asst_now_ms),
+                                fallback_title: None,
+                            };
+                            match db.insert_message(msg, Some(bump)).await {
+                                Ok(seq) => {
+                                    Self::persist_worker_steps_to_db(
+                                        &db,
+                                        &db_thread.id,
+                                        &db_turn_key,
+                                        seq,
+                                        &primary_task_id,
+                                        &merged_steps,
+                                    )
+                                    .await;
+                                    if let Ok(Some(fresh)) = db.get_thread(&db_thread.id).await {
+                                        self.inner.lock().await.active_thread = Some(fresh);
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!("Failed to persist narrated assistant message: {err}");
+                                }
+                            }
+                        }
+                    }
+
+                    self.state_store.add_assistant_transcript_with_meta(
+                        Some(asst_msg_id),
+                        Some(asst_now_ms),
+                        &full_text,
+                        latency_ms,
+                        Some(db_turn_key),
+                        worker_reasoning,
+                        merged_steps,
+                        None,
+                    );
+                }
+
+                if schedule_maintenance && self.state() == FsmState::Idle {
+                    if self.is_web_live_active().await {
+                        tokio::spawn(Arc::clone(self).resume_web_live_listening());
+                    } else if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade)
+                    {
+                        this.schedule_idle_coordinator().await;
+                        this.after_return_to_idle_realtime().await;
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                warn!("VoiceFront narration failed, falling back to concise speech: {err}");
+                let is_current = {
+                    let g = self.inner.lock().await;
+                    g.turn_seq == epoch
+                };
+                if !is_current {
+                    return false;
+                }
+                self.abort_active_response(false, false).await;
+                self.return_to_idle().await;
+                let fallback = if items.len() == 1 && !items[0].summary.trim().is_empty() {
+                    truncate_utf8_bytes(items[0].summary.trim(), 400)
+                } else {
+                    GentleNotificationQueue::format_batch_phrase(&items)
+                };
+                if !fallback.is_empty() {
+                    let mut ask_followup_epoch: Option<(u64, bool)> = None;
+                    if should_speak {
+                        if is_ask_user && eff_target == ResponseAudioTarget::Station {
+                            // Enter Speaking before speak_one_shot_for_target so it does not call
+                            // return_to_idle() -> send_run_end() and kill the FollowUp mic it just opened.
+                            let setup = {
+                                let mut g = self.inner.lock().await;
+                                if g.state != FsmState::Idle {
+                                    None
+                                } else {
+                                    let allow_followup = g.policy.mode != DialogueMode::Off;
+                                    let ep = self.bump_turn_seq_locked(&mut g);
+                                    g.turn_audio_target = eff_target;
+                                    g.current_user_act =
+                                        UserDialogueAct::ConversationalOrConfirmation;
+                                    g.current_is_local_command = false;
+                                    g.current_llm_directive = Some(LlmDirective::Ask);
+                                    g.assistant_full_text = fallback.clone();
+                                    self.transition_locked(&mut g, FsmState::Speaking, None);
+                                    Some((ep, allow_followup))
+                                }
+                            };
+                            let Some((fb_epoch, allow_followup)) = setup else {
+                                return false;
+                            };
+                            self.set_ducking(true).await;
+                            let spoken = self
+                                .speak_one_shot_for_target(&fallback, allow_followup, eff_target)
+                                .await;
+                            if spoken {
+                                ask_followup_epoch = Some((fb_epoch, allow_followup));
+                            } else {
+                                let still_ours = {
+                                    let g = self.inner.lock().await;
+                                    g.turn_seq == fb_epoch && g.state == FsmState::Speaking
+                                };
+                                if !still_ours {
+                                    // Interrupted by barge-in; retry later without persisting duplicate.
+                                    return false;
+                                }
+                                self.return_to_idle().await;
+                            }
+                        } else {
+                            let spoken = self
+                                .speak_one_shot_for_target(&fallback, false, eff_target)
+                                .await;
+                            if !spoken && !self.can_deliver_background_notification() {
+                                return false;
+                            }
+                        }
+                    }
+
+                    let msg_id = crate::state::new_message_id();
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    self.state_store.add_assistant_transcript_with_meta(
+                        Some(msg_id.clone()),
+                        Some(now_ms),
+                        &fallback,
+                        max_duration_ms,
+                        Some(format!("narr-fallback-{epoch}")),
+                        worker_reasoning.clone(),
+                        merged_steps.clone(),
+                        None,
+                    );
+                    if let Some(db) = self.db() {
+                        if let Some(db_thread) = self.ensure_active_db_thread().await {
+                            let msg = NewMessage {
+                                id: msg_id,
+                                thread_id: db_thread.id.clone(),
+                                turn_id: Some(format!("narr-fallback-{epoch}")),
+                                role: "assistant".to_string(),
+                                kind: Some("chat".to_string()),
+                                channel: Some(turn_channel.to_string()),
+                                content: fallback.clone(),
+                                reasoning_summary: worker_reasoning,
+                                choices_json: None,
+                                task_ref_json: None,
+                                interrupted: false,
+                                latency_json: None,
+                                created_at_ms: now_ms,
+                                consolidate_eligible,
+                            };
+                            if let Ok(seq) = db.insert_message(msg, None).await {
+                                Self::persist_worker_steps_to_db(
+                                    &db,
+                                    &db_thread.id,
+                                    &format!("narr-fallback-{epoch}"),
+                                    seq,
+                                    &primary_task_id,
+                                    &merged_steps,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    if let Some((fb_epoch, allow_followup)) = ask_followup_epoch {
+                        self.handle_announcement_finished(allow_followup, Some(fb_epoch))
+                            .await;
+                    } else if self.state() == FsmState::Idle && self.is_web_live_active().await {
+                        tokio::spawn(Arc::clone(self).resume_web_live_listening());
+                    }
+                } else if self.state() == FsmState::Idle && self.is_web_live_active().await {
+                    tokio::spawn(Arc::clone(self).resume_web_live_listening());
+                }
+                true
             }
         }
     }
@@ -5656,6 +7499,8 @@ impl DialogueFsm {
             g.voice_thread_compacting = false;
             g.voice_thread_compact_turn_pending = false;
             g.voice_thread_compact_started_at = None;
+            g.active_opencode_turn_epoch = None;
+            g.active_opencode_seen_ids.clear();
             let approval_id = if g.state == FsmState::AwaitingApproval {
                 g.active_approval_id.clone()
             } else {
@@ -5711,10 +7556,7 @@ impl DialogueFsm {
                 .or_else(|| g.active_turn_id.clone())
                 .unwrap_or_else(|| format!("turn-{}", unix_ms_now()))
         };
-        let should_init = self
-            .state_store
-            .active_turn_snapshot()
-            .is_none_or(|cur| cur.turn_id != tid);
+        let should_init = self.state_store.active_turn_snapshot().is_none();
         if should_init {
             self.state_store.set_active_turn(Some(ActiveTurnSnapshot {
                 turn_id: tid,
@@ -5729,7 +7571,7 @@ impl DialogueFsm {
 
     async fn on_opencode_item_started(&self, thread_id: &str, turn_id: Option<&str>, item: &Value) {
         let rt_turn_id = {
-            let g = self.inner.lock().await;
+            let mut g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
                 return;
             }
@@ -5745,10 +7587,8 @@ impl DialogueFsm {
                 if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
                     return;
                 }
-                if let (Some(incoming), Some(active)) = (turn_id, g.active_turn_id.as_deref()) {
-                    if incoming != active {
-                        return;
-                    }
+                if !g.accepts_opencode_turn_event(turn_id) {
+                    return;
                 }
                 None
             }
@@ -5796,7 +7636,7 @@ impl DialogueFsm {
             return;
         }
         let rt_turn_id = {
-            let g = self.inner.lock().await;
+            let mut g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
                 return;
             }
@@ -5812,10 +7652,8 @@ impl DialogueFsm {
                 if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
                     return;
                 }
-                if let (Some(incoming), Some(active)) = (turn_id, g.active_turn_id.as_deref()) {
-                    if incoming != active {
-                        return;
-                    }
+                if !g.accepts_opencode_turn_event(turn_id) {
+                    return;
                 }
                 None
             }
@@ -5879,10 +7717,8 @@ impl DialogueFsm {
         if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
             return;
         }
-        if let (Some(incoming), Some(active)) = (turn_id, g.active_turn_id.as_deref()) {
-            if incoming != active {
-                return;
-            }
+        if !g.accepts_opencode_turn_event(turn_id) {
+            return;
         }
 
         if !g.first_token_seen {
@@ -5955,10 +7791,8 @@ impl DialogueFsm {
         if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
             return;
         }
-        if let (Some(incoming), Some(active)) = (turn_id, g.active_turn_id.as_deref()) {
-            if incoming != active {
-                return;
-            }
+        if !g.accepts_opencode_turn_event(turn_id) {
+            return;
         }
         g.current_turn_native_choices = Some(choices);
     }
@@ -5979,10 +7813,8 @@ impl DialogueFsm {
         if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
             return;
         }
-        if let (Some(incoming), Some(active)) = (turn_id, g.active_turn_id.as_deref()) {
-            if incoming != active {
-                return;
-            }
+        if !g.accepts_opencode_turn_event(turn_id) {
+            return;
         }
 
         if !g.current_item_has_deltas {
@@ -6136,10 +7968,8 @@ impl DialogueFsm {
                 if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
                     return;
                 }
-                if let (Some(incoming), Some(active)) = (turn_id, g.active_turn_id.as_deref()) {
-                    if incoming != active {
-                        return;
-                    }
+                if !g.accepts_opencode_turn_event(turn_id) {
+                    return;
                 }
             }
             g.current_turn_reasoning.push(trimmed.to_string());
@@ -6175,10 +8005,8 @@ impl DialogueFsm {
                 if !matches!(g.state, FsmState::Thinking | FsmState::Speaking) {
                     return;
                 }
-                if let (Some(incoming), Some(active)) = (turn_id, g.active_turn_id.as_deref()) {
-                    if incoming != active {
-                        return;
-                    }
+                if !g.accepts_opencode_turn_event(turn_id) {
+                    return;
                 }
             } else {
                 g.realtime_turn_delegated = true;
@@ -6203,9 +8031,9 @@ impl DialogueFsm {
         turn_id: Option<&str>,
         ev: ToolCallEvent,
     ) {
-        let Some(db) = self.db() else {
+        if self.db().is_none() {
             return;
-        };
+        }
         let resolved_turn_id = {
             let mut g = self.inner.lock().await;
             if g.voice_thread_id.as_deref() != Some(thread_id) {
@@ -6236,75 +8064,17 @@ impl DialogueFsm {
                 ) {
                     return;
                 }
-                if let (Some(incoming), Some(active)) = (turn_id, g.active_turn_id.as_deref()) {
-                    if incoming != active {
-                        return;
-                    }
+                if !g.accepts_opencode_turn_event(turn_id) {
+                    return;
                 }
-                turn_id
-                    .map(str::to_string)
-                    .or_else(|| g.active_turn_id.clone())
-                    .unwrap_or_else(|| format!("turn-{}", g.turn_seq))
+                // Bind tool calls to the active turn epoch so multi-step assistant messageIDs
+                // always attach to the final assistant message in SQLite.
+                format!("turn-{}", g.turn_seq)
             }
         };
 
-        let Some(db_thread) = self.ensure_active_db_thread().await else {
-            return;
-        };
-        let call_id_opt = (!ev.call_id.trim().is_empty()).then_some(ev.call_id.clone());
-        let is_finished = ev.finished_at_ms.is_some() || ev.status != "running";
-
-        if !is_finished {
-            let start = NewToolCallStart {
-                thread_id: db_thread.id,
-                turn_id: Some(resolved_turn_id),
-                message_seq: None,
-                call_id: call_id_opt,
-                kind: Some(ev.kind),
-                name: ev.name,
-                args_json: ev.args_json,
-                status: ev.status,
-                started_at_ms: ev.started_at_ms,
-            };
-            if let Err(err) = db.upsert_tool_call_start(start).await {
-                warn!("Failed to persist tool call start to SQLite: {err}");
-            }
-        } else {
-            let finished_at = ev.finished_at_ms.unwrap_or(ev.started_at_ms);
-            let finish = ToolCallFinish {
-                thread_id: db_thread.id.clone(),
-                turn_id: Some(resolved_turn_id.clone()),
-                call_id: call_id_opt.clone(),
-                name: Some(ev.name.clone()),
-                args_json: ev.args_json.clone(),
-                result_preview: ev.result_preview.clone(),
-                status: ev.status.clone(),
-                finished_at_ms: finished_at,
-                duration_ms: ev.duration_ms,
-            };
-            match db.finish_tool_call(finish.clone()).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    let start = NewToolCallStart {
-                        thread_id: db_thread.id,
-                        turn_id: Some(resolved_turn_id),
-                        message_seq: None,
-                        call_id: call_id_opt,
-                        kind: Some(ev.kind),
-                        name: ev.name,
-                        args_json: ev.args_json,
-                        status: "running".to_string(),
-                        started_at_ms: ev.started_at_ms,
-                    };
-                    if db.upsert_tool_call_start(start).await.is_ok() {
-                        let _ = db.finish_tool_call(finish).await;
-                    }
-                }
-                Err(err) => {
-                    warn!("Failed to persist tool call finish to SQLite: {err}");
-                }
-            }
-        }
+        self.persist_tool_call_event_to_db(resolved_turn_id, ev)
+            .await;
     }
 
     async fn on_opencode_turn_completed(&self, thread_id: &str, turn_id: Option<&str>, _params: &Value) {
@@ -6401,14 +8171,14 @@ impl DialogueFsm {
                 }
                 return;
             }
-            if let (Some(incoming), Some(active)) = (turn_id, g.active_turn_id.as_deref()) {
-                if incoming != active {
-                    return;
-                }
+            if !g.accepts_opencode_turn_event(turn_id) {
+                return;
             }
             let turn_channel = g.current_turn_channel;
             let turn_epoch = g.turn_seq;
             g.turn_completed = true;
+            g.active_opencode_turn_epoch = None;
+            g.active_opencode_seen_ids.clear();
             g.active_turn_id = None;
             abort_join_handle_if_not_current(g.turn_guard_task.take());
             self.state_store.set_fsm_state(g.state.as_str(), Some(None));
@@ -7083,11 +8853,22 @@ impl DialogueFsm {
     }
 
     async fn abort_active_response(&self, interrupt_opencode: bool, abort_audio_task: bool) {
-        let (clip_id, tts_task, ann_task, guard_task, audio_task, thread_id, turn_id) = {
+        let (
+            clip_id,
+            tts_task,
+            vf_task,
+            ann_task,
+            guard_task,
+            audio_task,
+            thread_id,
+            turn_id,
+            was_opencode_turn,
+        ) = {
             let mut g = self.inner.lock().await;
             self.bump_turn_seq_locked(&mut g);
             let clip_id = g.active_clip_id.take();
             let tts_task = g.tts_worker_task.take();
+            let vf_task = g.voice_front_task.take();
             let ann_task = g.announce_task.take();
             let guard_task = g.turn_guard_task.take();
             let audio_task = if abort_audio_task {
@@ -7097,9 +8878,15 @@ impl DialogueFsm {
             };
             let thread_id = g.voice_thread_id.clone();
             let turn_id = g.active_turn_id.take();
+            let was_opencode_turn = g.active_opencode_turn_epoch.take().is_some();
+            if was_opencode_turn {
+                g.retire_aborted_opencode_turn_ids(turn_id.as_deref());
+            } else {
+                g.active_opencode_seen_ids.clear();
+            }
             // Abort all task handles synchronously before closing phrase_tx or awaiting
             // so run_tts_pipeline cannot wake and issue a duplicate publish_stream_abort.
-            for handle in [&guard_task, &audio_task, &tts_task, &ann_task]
+            for handle in [&guard_task, &vf_task, &audio_task, &tts_task, &ann_task]
                 .into_iter()
                 .flatten()
             {
@@ -7116,7 +8903,17 @@ impl DialogueFsm {
             if let Some(done_tx) = g.web_playback_done_tx.take() {
                 let _ = done_tx.send(false);
             }
-            (clip_id, tts_task, ann_task, guard_task, audio_task, thread_id, turn_id)
+            (
+                clip_id,
+                tts_task,
+                vf_task,
+                ann_task,
+                guard_task,
+                audio_task,
+                thread_id,
+                turn_id,
+                was_opencode_turn,
+            )
         };
 
         if let Some(cid) = clip_id {
@@ -7124,10 +8921,11 @@ impl DialogueFsm {
         }
         self.state_store.clear_active_turn();
         abort_and_await_if_not_current(guard_task).await;
+        abort_and_await_if_not_current(vf_task).await;
         abort_and_await_if_not_current(audio_task).await;
         abort_and_await_if_not_current(tts_task).await;
         abort_and_await_if_not_current(ann_task).await;
-        if interrupt_opencode && self.opencode.is_connected() {
+        if interrupt_opencode && was_opencode_turn && self.opencode.is_connected() {
             if let (Some(tid), Some(_turn_id)) = (thread_id, turn_id) {
                 if let Err(err) = self.opencode.interrupt_session(&tid).await {
                     warn!("Failed to interrupt OpenCode session during barge-in: {err}");
@@ -7316,6 +9114,64 @@ impl DialogueFsm {
         }
     }
 
+    /// Best-effort startup/warmup pre-synthesis of the `"Секунду…"` thinking hold cue so
+    /// network stalls >3.5 s never pay TTS synthesis latency before speaking the cue.
+    pub async fn prewarm_hold_cue(&self) -> bool {
+        let sig = {
+            let vc = self.voice_config.lock().await;
+            hold_cue_voice_signature(&vc)
+        };
+        if let Some(cached) = self.hold_cue_cache.lock().await.as_ref() {
+            if cached.voice_signature == sig {
+                return true;
+            }
+        }
+        match self.ml.tts_synthesize(THINKING_HOLD_PHRASE_RU).await {
+            Ok(audio) => {
+                debug!(
+                    bytes = audio.pcm16.len(),
+                    sample_rate = audio.sample_rate,
+                    engine = %audio.engine,
+                    "Pre-cached thinking hold cue PCM"
+                );
+                *self.hold_cue_cache.lock().await = Some(CachedHoldCue {
+                    voice_signature: sig,
+                    audio,
+                });
+                true
+            }
+            Err(err) => {
+                debug!("Thinking hold cue pre-cache skipped: {err}");
+                false
+            }
+        }
+    }
+
+    async fn load_or_synthesize_hold_cue(&self) -> Option<crate::ml_client::TtsAudio> {
+        let sig = {
+            let vc = self.voice_config.lock().await;
+            hold_cue_voice_signature(&vc)
+        };
+        if let Some(cached) = self.hold_cue_cache.lock().await.as_ref() {
+            if cached.voice_signature == sig {
+                return Some(cached.audio.clone());
+            }
+        }
+        match self.ml.tts_synthesize(THINKING_HOLD_PHRASE_RU).await {
+            Ok(audio) => {
+                *self.hold_cue_cache.lock().await = Some(CachedHoldCue {
+                    voice_signature: sig,
+                    audio: audio.clone(),
+                });
+                Some(audio)
+            }
+            Err(err) => {
+                debug!("Thinking hold cue TTS skipped: {err}");
+                None
+            }
+        }
+    }
+
     async fn play_thinking_hold_cue(
         &self,
         epoch: u64,
@@ -7333,12 +9189,8 @@ impl DialogueFsm {
             }
         }
 
-        let mut tts_audio = match self.ml.tts_synthesize(THINKING_HOLD_PHRASE_RU).await {
-            Ok(a) => a,
-            Err(err) => {
-                debug!("Thinking hold cue TTS skipped: {err}");
-                return;
-            }
+        let Some(mut tts_audio) = self.load_or_synthesize_hold_cue().await else {
+            return;
         };
         self.apply_local_tts_output_gain(&mut tts_audio).await;
 
@@ -7484,8 +9336,14 @@ impl DialogueFsm {
             if !Self::can_deliver_audio_locked(&g, eff) {
                 (ResponseAudioTarget::None, false, g.turn_seq)
             } else {
-                let entered = g.state == FsmState::Idle;
+                let entered = Self::can_deliver_background_notification_locked(&g);
                 let ep = if entered {
+                    if g.state == FsmState::Listening {
+                        Self::cancel_realtime_watchdog_locked(&mut g);
+                        g.realtime_turn_active = false;
+                        g.audio_buffer.clear();
+                        g.utterance_finalized = true;
+                    }
                     let ep = self.bump_turn_seq_locked(&mut g);
                     self.transition_locked(&mut g, FsmState::Speaking, None);
                     ep
@@ -7531,6 +9389,11 @@ impl DialogueFsm {
                 };
                 if should_idle {
                     self.return_to_idle().await;
+                    if self.state() == FsmState::Idle && self.is_web_live_active().await {
+                        if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+                            tokio::spawn(this.resume_web_live_listening());
+                        }
+                    }
                 }
                 return false;
             }
@@ -7551,6 +9414,11 @@ impl DialogueFsm {
                 };
                 if should_idle {
                     self.return_to_idle().await;
+                    if self.state() == FsmState::Idle && self.is_web_live_active().await {
+                        if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+                            tokio::spawn(this.resume_web_live_listening());
+                        }
+                    }
                 }
                 return false;
             };
@@ -7582,6 +9450,11 @@ impl DialogueFsm {
             };
             if should_idle {
                 self.return_to_idle().await;
+                if self.state() == FsmState::Idle && self.is_web_live_active().await {
+                    if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+                        tokio::spawn(this.resume_web_live_listening());
+                    }
+                }
             }
             return ok;
         } else {
@@ -7750,6 +9623,46 @@ impl DialogueFsm {
                     };
                     if let Some(res_cb) = bg_res_cb {
                         res_cb(req.session_id.clone(), approved).await;
+                    }
+                    let voice_cleanup = {
+                        let mut g = self.inner.lock().await;
+                        if g.active_approval_id.as_deref() == Some(record.approval_id.as_str()) {
+                            g.active_approval_id = None;
+                            let target = g
+                                .bg_approval_target
+                                .take()
+                                .unwrap_or(ResponseAudioTarget::Station);
+                            let was_awaiting = g.state == FsmState::AwaitingApproval;
+                            let clip_to_abort = if was_awaiting {
+                                g.active_clip_id.take()
+                            } else {
+                                None
+                            };
+                            Some((was_awaiting, target, clip_to_abort))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((was_awaiting, approval_target, clip_to_abort)) = voice_cleanup {
+                        if let Some(cid) = clip_to_abort {
+                            self.publish_stream_abort(&cid).await;
+                        }
+                        if was_awaiting {
+                            if !approved {
+                                let cancel_msg = "Не подтверждено, действие отменено.";
+                                self.state_store
+                                    .add_transcript("assistant", cancel_msg, None);
+                                let _ = self
+                                    .speak_one_shot_for_target(cancel_msg, false, approval_target)
+                                    .await;
+                            }
+                            self.return_to_idle().await;
+                            if let Some(this) =
+                                self.self_ref.get().and_then(std::sync::Weak::upgrade)
+                            {
+                                this.after_return_to_idle_realtime().await;
+                            }
+                        }
                     }
                     self.turn_guard_notify.notify_waiters();
                     return ApprovalDecision { approved, reason };
@@ -8292,6 +10205,7 @@ impl DialogueFsm {
                                         );
                                     }
                                     g.realtime_speech_detected = true;
+                                    self.mark_web_live_speech_active(true);
                                     g.realtime_consecutive_no_response = 0;
                                     g.realtime_transcript_activity_at = Some(Instant::now());
                                     if !g.realtime_stale_response_in_flight {
@@ -8353,6 +10267,7 @@ impl DialogueFsm {
                             }
                             if g.realtime_turn_active && !trimmed.is_empty() {
                                 g.realtime_speech_detected = true;
+                                self.mark_web_live_speech_active(true);
                                 g.realtime_consecutive_no_response = 0;
                                 g.realtime_transcript_activity_at = Some(Instant::now());
                                 g.realtime_user_transcript_done = true;
@@ -10597,8 +12512,16 @@ struct DetachedRealtimeHandles {
 
 enum StopAction {
     Noop,
+    ReopenApprovalMic,
     Idle,
     Transcribe(Vec<u8>, u64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalAnnounceOutcome {
+    Announced,
+    Stale,
+    RetryLater,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
