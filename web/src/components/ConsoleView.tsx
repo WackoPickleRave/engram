@@ -41,6 +41,9 @@ import type {
   UserInputRequest,
 } from "@/types/engram";
 
+// shortcut: fixed 5s bridge window for worker completed -> narration gap; upgrade to an explicit backend narrating state if queue delays exceed 5s
+const PREPARING_REPLY_WINDOW_MS = 5000;
+
 function formatToolPayload(raw?: string | null): string {
   if (!raw) return "";
   const trimmed = raw.trim();
@@ -242,6 +245,57 @@ export function ConsoleView({
     () => tasks.filter((t) => t.status === "running" || t.status === "waiting_approval"),
     [tasks]
   );
+  const [preparingReply, setPreparingReply] = useState(false);
+  const prevRunningTaskIdsRef = useRef<Set<string>>(new Set());
+  const prevDialogueMsgIdRef = useRef<string | null>(null);
+  const preparingReplyTimerRef = useRef<number | null>(null);
+  const latestDialogueMsgId = useMemo(() => {
+    for (let i = transcript.length - 1; i >= 0; i--) {
+      const m = transcript[i];
+      if (m.role === "assistant" || m.role === "user") return m.id;
+    }
+    return null;
+  }, [transcript]);
+  useEffect(() => {
+    const curRunningIds = new Set(runningWorkerTasks.map((t) => t.task_id));
+    const prevRunningIds = prevRunningTaskIdsRef.current;
+    const dialogueAdvanced = latestDialogueMsgId !== prevDialogueMsgIdRef.current;
+
+    if (
+      Boolean(activeTurn) ||
+      chatSending ||
+      runningWorkerTasks.length > 0 ||
+      dialogueAdvanced
+    ) {
+      if (preparingReplyTimerRef.current !== null) {
+        window.clearTimeout(preparingReplyTimerRef.current);
+        preparingReplyTimerRef.current = null;
+      }
+      setPreparingReply(false);
+    } else if (
+      prevRunningIds.size > 0 &&
+      tasks.some((t) => prevRunningIds.has(t.task_id) && t.status === "completed")
+    ) {
+      if (preparingReplyTimerRef.current !== null) {
+        window.clearTimeout(preparingReplyTimerRef.current);
+      }
+      setPreparingReply(true);
+      preparingReplyTimerRef.current = window.setTimeout(() => {
+        preparingReplyTimerRef.current = null;
+        setPreparingReply(false);
+      }, PREPARING_REPLY_WINDOW_MS);
+    }
+
+    prevRunningTaskIdsRef.current = curRunningIds;
+    prevDialogueMsgIdRef.current = latestDialogueMsgId;
+  }, [tasks, runningWorkerTasks, activeTurn, chatSending, latestDialogueMsgId]);
+  useEffect(() => {
+    return () => {
+      if (preparingReplyTimerRef.current !== null) {
+        window.clearTimeout(preparingReplyTimerRef.current);
+      }
+    };
+  }, []);
   const [, setWorkerElapsedTick] = useState(0);
   useEffect(() => {
     if (viewedThread || runningWorkerTasks.length === 0) return;
@@ -433,8 +487,11 @@ export function ConsoleView({
   }, [ledPanel, statusSnap]);
 
   const vm = resolveVoiceMeta(voiceState);
-  const badgeTone =
-    vm.tone === "ok"
+  const brainWorkingWhileIdle =
+    voiceState === "idle" && runningWorkerTasks.length > 0;
+  const badgeTone = brainWorkingWhileIdle
+    ? "accent"
+    : vm.tone === "ok"
       ? "positive"
       : vm.tone === "error"
         ? "negative"
@@ -586,7 +643,13 @@ export function ConsoleView({
 
     lastTranscriptLenRef.current = displayedTranscript.length;
     lastMessageIdRef.current = latestId;
-  }, [displayedTranscript, activeTurn, pendingUserInputs.length]);
+  }, [
+    displayedTranscript,
+    activeTurn,
+    pendingUserInputs.length,
+    runningWorkerTasks.length,
+    preparingReply,
+  ]);
 
   useLayoutEffect(() => {
     if (mobileTab !== "chat") return;
@@ -727,6 +790,8 @@ export function ConsoleView({
             tab.id === "chat" &&
             !active &&
             (Boolean(activeTurn) ||
+              runningWorkerTasks.length > 0 ||
+              preparingReply ||
               visibleApprovals.length > 0 ||
               pendingUserInputs.length > 0);
           return (
@@ -895,9 +960,18 @@ export function ConsoleView({
           <Card
             title="Станция"
             action={
-              <Badge tone={badgeTone} led>
-                <span className="tabular">
-                  {vm.label} · {fmtDuration(statusSnap?.dialogue?.fsm_duration_sec)}
+              <Badge tone={badgeTone} led={!brainWorkingWhileIdle}>
+                <span className="tabular inline-flex items-center gap-1.5">
+                  {brainWorkingWhileIdle && (
+                    <span
+                      className="h-1.5 w-1.5 animate-pulse rounded-full"
+                      style={{ background: "var(--signal-orange)" }}
+                      aria-hidden="true"
+                    />
+                  )}
+                  {brainWorkingWhileIdle
+                    ? `Работает мозг · ${runningWorkerTasks.length}`
+                    : `${vm.label} · ${fmtDuration(statusSnap?.dialogue?.fsm_duration_sec)}`}
                 </span>
               </Badge>
             }
@@ -1473,9 +1547,12 @@ export function ConsoleView({
                                     const stepKey = `${entry.id}:${step.id || idx}`;
                                     const formattedArgs = formatToolPayload(step.args_json);
                                     const formattedRes = formatToolPayload(step.result_preview);
+                                    const formattedDetail = formatToolPayload(step.detail);
                                     const fallbackDetail =
-                                      !formattedArgs && !formattedRes
-                                        ? (step.detail || "").trim()
+                                      formattedDetail &&
+                                      formattedDetail !== formattedArgs &&
+                                      formattedDetail !== formattedRes
+                                        ? formattedDetail
                                         : "";
                                     const hasPayload = Boolean(
                                       formattedArgs || formattedRes || fallbackDetail
@@ -2018,7 +2095,8 @@ export function ConsoleView({
                   })}
 
                   {/* Compact live inline first-person assistant work pill while actions are running */}
-                  {!isViewingArchive && runningWorkerTasks.length > 0 && (
+                  {!isViewingArchive &&
+                    (runningWorkerTasks.length > 0 || (preparingReply && !activeTurn)) && (
                     <div
                       className="flex flex-col items-start gap-1.5"
                       data-testid="inline-worker-pill-list"
@@ -2166,6 +2244,18 @@ export function ConsoleView({
                           </div>
                         );
                       })}
+                      {runningWorkerTasks.length === 0 && preparingReply && !activeTurn && (
+                        <div
+                          data-testid="inline-worker-pill"
+                          className="inline-flex max-w-[95%] items-center gap-2 rounded-[14px] border border-white/15 bg-white/[0.045] px-3 py-1.5 text-xs text-[var(--screen-ink)]"
+                        >
+                          <span className="relative flex h-2 w-2 shrink-0">
+                            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--screen-orange)] opacity-75" />
+                            <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--screen-orange)]" />
+                          </span>
+                          <span className="text-[var(--screen-dim)]">Готовлю ответ…</span>
+                        </div>
+                      )}
                     </div>
                   )}
                   </div>
