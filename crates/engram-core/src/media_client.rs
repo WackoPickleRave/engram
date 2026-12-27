@@ -1360,13 +1360,16 @@ impl MediaClient {
         *self.radio_fixed_gain_db.lock().unwrap()
     }
 
-    pub async fn set_radio_fixed_gain_db(&self, gain_db: f64) {
+    pub fn set_radio_fixed_gain_db(&self, gain_db: f64) {
         let sanitized = crate::config::sanitize_media_radio_fixed_gain_db(gain_db);
         *self.radio_fixed_gain_db.lock().unwrap() = sanitized;
-        *self.providers_ensured.lock().await = false;
+        if let Ok(mut ensured) = self.providers_ensured.try_lock() {
+            *ensured = false;
+        }
     }
 
     pub async fn sync_radio_fixed_gain(&self) {
+        *self.providers_ensured.lock().await = false;
         if let Err(err) = self.ensure_streams_radio_normalization_fixed_gain().await {
             warn!(
                 "Failed to sync updated radio_fixed_gain_db to Music Assistant streams config: {err}"

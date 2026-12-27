@@ -5005,8 +5005,7 @@ async fn handle_set_media_playback_mode(
             mc.set_duck_volume(updated.duck_volume);
         }
         if req.radio_fixed_gain_db.is_some() {
-            mc.set_radio_fixed_gain_db(updated.radio_fixed_gain_db)
-                .await;
+            mc.set_radio_fixed_gain_db(updated.radio_fixed_gain_db);
             // shortcut: fire-and-forget MA radio gain sync (next poll retries if MA is offline), await with ack if UI needs live MA confirmation
             tokio::spawn(async move {
                 mc.sync_radio_fixed_gain().await;

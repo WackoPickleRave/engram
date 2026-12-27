@@ -718,7 +718,7 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
         ([url, init]) => url === "/api/dialogue/settings" && init?.method === "POST"
       );
       expect(dlgPost).toBeTruthy();
-      expect(JSON.parse(String(dlgPost![1].body))).toMatchObject({
+      expect(JSON.parse(String(dlgPost![1].body))).toEqual({
         approval_timeout_sec: 30,
         notify_idle_silence_sec: 2.5,
         notify_coalesce_window_sec: 0,

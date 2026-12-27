@@ -669,23 +669,22 @@ export function SystemView({
     setDialogueTimingBusy(true);
     setDialogueTimingFeedback("");
     setDialogueTimingFeedbackError(false);
-    const next: DialogueSettings = {
-      ...dialogue,
+    const patch = {
       approval_timeout_sec: dialogueApprovalParsed.value,
       notify_idle_silence_sec: dialogueNotifyIdleParsed.value,
       notify_coalesce_window_sec: dialogueNotifyCoalesceParsed.value,
     };
     const res = await apiFetch<{ ok?: boolean; settings?: DialogueSettings; error?: string }>(
       "/api/dialogue/settings",
-      { method: "POST", body: next, demoMode, onUnauthorized }
+      { method: "POST", body: patch, demoMode, onUnauthorized }
     );
     setDialogueTimingBusy(false);
     if (res.ok && res.data?.ok !== false) {
-      const merged = { ...next, ...res.data?.settings };
-      setDialogue(merged);
-      setDialogueApprovalSecDraft(String(merged.approval_timeout_sec));
-      setDialogueNotifyIdleDraft(String(merged.notify_idle_silence_sec));
-      setDialogueNotifyCoalesceDraft(String(merged.notify_coalesce_window_sec));
+      const saved = { ...patch, ...res.data?.settings };
+      setDialogue((prev) => ({ ...prev, ...saved }));
+      setDialogueApprovalSecDraft(String(saved.approval_timeout_sec));
+      setDialogueNotifyIdleDraft(String(saved.notify_idle_silence_sec));
+      setDialogueNotifyCoalesceDraft(String(saved.notify_coalesce_window_sec));
       setDialogueTimingFeedback("Сохранено и применено сразу");
     } else if (!res.unauthorized) {
       setDialogueTimingFeedbackError(true);

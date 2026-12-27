@@ -1116,7 +1116,9 @@ impl OpenCodeRuntimeSettings {
     pub fn from_opencode_config(cfg: &OpenCodeConfig) -> Self {
         let mut s = Self::default();
         if cfg.tool_progress_feedback_sec.is_finite() && cfg.tool_progress_feedback_sec > 0.0 {
-            s.tool_progress_feedback_sec = cfg.tool_progress_feedback_sec;
+            s.tool_progress_feedback_sec = cfg
+                .tool_progress_feedback_sec
+                .clamp(MIN_TOOL_PROGRESS_FEEDBACK_SEC, MAX_TOOL_PROGRESS_FEEDBACK_SEC);
         }
         s
     }
@@ -1344,13 +1346,19 @@ impl DialogueRuntimeSettings {
             }
         }
         if cfg.approval_timeout_sec.is_finite() && cfg.approval_timeout_sec > 0.0 {
-            s.approval_timeout_sec = cfg.approval_timeout_sec;
+            s.approval_timeout_sec = cfg
+                .approval_timeout_sec
+                .clamp(MIN_APPROVAL_TIMEOUT_SEC, MAX_APPROVAL_TIMEOUT_SEC);
         }
         if cfg.notify_idle_silence_sec.is_finite() && cfg.notify_idle_silence_sec >= 0.0 {
-            s.notify_idle_silence_sec = cfg.notify_idle_silence_sec;
+            s.notify_idle_silence_sec = cfg
+                .notify_idle_silence_sec
+                .clamp(MIN_NOTIFY_IDLE_SILENCE_SEC, MAX_NOTIFY_IDLE_SILENCE_SEC);
         }
         if cfg.notify_coalesce_window_sec.is_finite() && cfg.notify_coalesce_window_sec >= 0.0 {
-            s.notify_coalesce_window_sec = cfg.notify_coalesce_window_sec;
+            s.notify_coalesce_window_sec = cfg
+                .notify_coalesce_window_sec
+                .clamp(MIN_NOTIFY_COALESCE_WINDOW_SEC, MAX_NOTIFY_COALESCE_WINDOW_SEC);
         }
         s
     }
@@ -3283,5 +3291,29 @@ mod tests {
             cfg_explicit.server.admin_ui_public_url().as_deref(),
             Some("http://engram.lan/")
         );
+    }
+
+    #[test]
+    fn test_runtime_settings_from_config_clamps_out_of_range_yaml_defaults() {
+        let mut dlg_cfg = DialogueConfig::default();
+        dlg_cfg.approval_timeout_sec = 999.0;
+        dlg_cfg.notify_idle_silence_sec = 0.0;
+        dlg_cfg.notify_coalesce_window_sec = 120.0;
+        let dlg = DialogueRuntimeSettings::from_dialogue_config(&dlg_cfg);
+        assert_eq!(dlg.approval_timeout_sec, MAX_APPROVAL_TIMEOUT_SEC);
+        assert_eq!(dlg.notify_idle_silence_sec, MIN_NOTIFY_IDLE_SILENCE_SEC);
+        assert_eq!(dlg.notify_coalesce_window_sec, MAX_NOTIFY_COALESCE_WINDOW_SEC);
+        assert!(dlg.validate().is_ok());
+
+        let mut oc_cfg = OpenCodeConfig::default();
+        oc_cfg.tool_progress_feedback_sec = 0.2;
+        let oc_low = OpenCodeRuntimeSettings::from_opencode_config(&oc_cfg);
+        assert_eq!(oc_low.tool_progress_feedback_sec, MIN_TOOL_PROGRESS_FEEDBACK_SEC);
+        assert!(oc_low.validate().is_ok());
+
+        oc_cfg.tool_progress_feedback_sec = 99.0;
+        let oc_high = OpenCodeRuntimeSettings::from_opencode_config(&oc_cfg);
+        assert_eq!(oc_high.tool_progress_feedback_sec, MAX_TOOL_PROGRESS_FEEDBACK_SEC);
+        assert!(oc_high.validate().is_ok());
     }
 }
