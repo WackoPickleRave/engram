@@ -97,7 +97,7 @@ class SileroVADEngine:
         self,
         *,
         models_dir: Path | None = None,
-        threshold: float = 0.5,
+        threshold: float = 0.45,
         min_speech_ms: int = 150,
         silence_end_ms: int = 900,
         no_speech_timeout_sec: float = 6.0,

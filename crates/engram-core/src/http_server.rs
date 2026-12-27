@@ -7885,7 +7885,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&get_bytes).contains("sk-never-leak-this"));
         let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
         assert_eq!(get_json["ok"], true);
-        assert_eq!(get_json["settings"]["vad"]["threshold"], 0.5);
+        assert_eq!(get_json["settings"]["vad"]["threshold"], 0.45);
         assert_eq!(get_json["settings"]["tts"]["voice"], "F1");
         assert_eq!(get_json["settings"]["tts"]["normalization"], "tts");
         assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_chars"], 18);

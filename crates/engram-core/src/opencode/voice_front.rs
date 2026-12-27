@@ -726,13 +726,41 @@ fn finalize_tool_calls(tool_acc: BTreeMap<usize, FrontToolCall>) -> Vec<FrontToo
         .collect()
 }
 
-fn contains_word_prefix(haystack: &str, needle: &str) -> bool {
+fn preceded_by_word(prefix: &str, word: &str) -> bool {
+    let trimmed = prefix.trim_end();
+    let Some(before) = trimmed.strip_suffix(word) else {
+        return false;
+    };
+    before
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_alphabetic())
+}
+
+fn contains_unnegated_word_prefix(haystack: &str, needle: &str) -> bool {
     for (idx, _) in haystack.match_indices(needle) {
         let prev_ok = haystack[..idx]
             .chars()
             .next_back()
             .is_none_or(|c| !c.is_alphabetic());
-        if prev_ok {
+        if prev_ok && !preceded_by_word(&haystack[..idx], "не") {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_unnegated_whole_word(haystack: &str, needle: &str) -> bool {
+    for (idx, _) in haystack.match_indices(needle) {
+        let prev_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphabetic());
+        let next_ok = haystack[idx + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphabetic());
+        if prev_ok && next_ok && !preceded_by_word(&haystack[..idx], "не") {
             return true;
         }
     }
@@ -758,13 +786,18 @@ fn contains_whole_word(haystack: &str, needle: &str) -> bool {
 
 /// Detect Russian action-promise replies where VoiceFront promised to look up, open, play,
 /// or steer work without actually emitting a tool call in the same turn.
-fn looks_like_action_promise(raw: &str) -> bool {
+fn looks_like_action_promise(raw: &str, has_active_work: bool) -> bool {
     let mut filter = DialogueDirectiveFilter::new();
     let mut clean = filter.push(raw);
     clean.push_str(&filter.finish());
     let has_end_tag = matches!(filter.directive(), Some(crate::dialogue::policy::LlmDirective::End));
     let lower = clean.trim().to_lowercase();
     if lower.is_empty() {
+        return false;
+    }
+
+    const REFUSAL_PHRASES: &[&str] = &["не могу", "не смогу", "не буду"];
+    if REFUSAL_PHRASES.iter().any(|p| contains_whole_word(&lower, p)) {
         return false;
     }
 
@@ -789,13 +822,26 @@ fn looks_like_action_promise(raw: &str) -> bool {
         return true;
     }
 
-    if contains_whole_word(&lower, "ищу") {
+    let ongoing_active_work = has_active_work
+        && ["ещё", "еще", "пока"]
+            .iter()
+            .any(|cue| contains_whole_word(&lower, cue));
+
+    if !ongoing_active_work && contains_unnegated_whole_word(&lower, "ищу") {
         return true;
     }
 
     // With [[D:END]] or a hold cue ("сейчас"/"секунду"/"минуту"/"подожди"/"скоро вернусь"),
     // an unbacked first-person action verb indicates a phantom delegation/steering promise.
     const HOLD_CUES: &[&str] = &["сейчас", "секунд", "минут", "подожди", "скоро вернусь", "занимаюсь"];
+    const PROGRESSIVE_VERBS: &[&str] = &[
+        "ищу",
+        "проверяю",
+        "подбираю",
+        "запускаю",
+        "уточняю",
+        "смотрю",
+    ];
     const ACTION_VERBS: &[&str] = &[
         "проверю",
         "проверяю",
@@ -814,7 +860,11 @@ fn looks_like_action_promise(raw: &str) -> bool {
         "гляну",
     ];
     let has_cue = has_end_tag || HOLD_CUES.iter().any(|c| lower.contains(c));
-    has_cue && ACTION_VERBS.iter().any(|v| contains_word_prefix(&lower, v))
+    has_cue
+        && ACTION_VERBS.iter().any(|v| {
+            !(ongoing_active_work && PROGRESSIVE_VERBS.contains(v))
+                && contains_unnegated_word_prefix(&lower, v)
+        })
 }
 
 fn visible_spoken_len(raw: &str) -> usize {
@@ -994,7 +1044,10 @@ impl VoiceFrontClient {
                     && !read_only
                     && !tool_defs.is_empty()
                     && ctx.brain_event.is_none()
-                    && looks_like_action_promise(&completion.text);
+                    && looks_like_action_promise(
+                        &completion.text,
+                        ctx.active_work_block.is_some(),
+                    );
                 if !should_force_tool {
                     break;
                 }
@@ -1979,10 +2032,19 @@ mod tests {
 
     #[tokio::test]
     async fn phantom_promise_guard_triggers_single_forced_tool_retry_without_duplicate_speech() {
-        assert!(looks_like_action_promise("[[D:END]] Сейчас проверю погоду в Москве."));
-        assert!(looks_like_action_promise("Ищу свежие новости."));
-        assert!(!looks_like_action_promise("Люди часто ищут смысл жизни."));
-        assert!(!looks_like_action_promise("[[D:END]] Доброе утро! Чем помочь?"));
+        assert!(looks_like_action_promise(
+            "[[D:END]] Сейчас проверю погоду в Москве.",
+            false
+        ));
+        assert!(looks_like_action_promise("Ищу свежие новости.", false));
+        assert!(!looks_like_action_promise(
+            "Люди часто ищут смысл жизни.",
+            false
+        ));
+        assert!(!looks_like_action_promise(
+            "[[D:END]] Доброе утро! Чем помочь?",
+            false
+        ));
 
         let state = crate::state::StateStore::new(false);
         let opencode = OpenCodeClient::new(
@@ -2052,5 +2114,107 @@ mod tests {
 
         mgr.stop_all().await;
         opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn phantom_promise_guard_skips_active_work_status_and_negated_refusals() {
+        // Unit checks for negated refusals and progressive [ACTIVE_WORK] status updates.
+        assert!(!looks_like_action_promise(
+            "[[D:END]] Сейчас не найду это, нет доступа.",
+            false
+        ));
+        assert!(!looks_like_action_promise(
+            "[[D:END]] Не открою этот сайт.",
+            false
+        ));
+        assert!(!looks_like_action_promise(
+            "[[D:END]] Я не могу проверить почту сейчас.",
+            false
+        ));
+        assert!(!looks_like_action_promise(
+            "[[D:END]] Не смогу запустить это прямо сейчас.",
+            false
+        ));
+        assert!(!looks_like_action_promise(
+            "[[D:END]] Я не буду открывать этот файл.",
+            false
+        ));
+        assert!(!looks_like_action_promise(
+            "[[D:END]] Я ещё ищу погоду, подожди секунду.",
+            true
+        ));
+        assert!(!looks_like_action_promise(
+            "[[D:END]] Я ещё проверяю почту, подожди минуту.",
+            true
+        ));
+        assert!(!looks_like_action_promise(
+            "[[D:END]] Пока подбираю плейлист, подожди.",
+            true
+        ));
+        // Without active work, progressive search promise still triggers the guard.
+        assert!(looks_like_action_promise(
+            "[[D:END]] Я ещё ищу погоду, подожди секунду.",
+            false
+        ));
+
+        // End-to-end VoiceFrontClient turns must NOT force a second tool_choice="required" call.
+        let mock = MockVoiceFrontBackend::new(vec![
+            MockFrontResponse::text_chunks(["[[D:END]] Я ещё ищу погоду, подожди секунду."]),
+            MockFrontResponse::text_chunks(["[[D:END]] Сейчас не найду это, нет доступа."]),
+            MockFrontResponse::text_chunks(["[[D:END]] Не открою этот сайт."]),
+        ]);
+        let vf = VoiceFrontClient::new(
+            Arc::clone(&mock) as Arc<dyn VoiceFrontBackend>,
+            Arc::new(OpenCodeConfig::default),
+        );
+
+        let active_ctx = FrontPromptContext {
+            user_text: Some("Ну как там с погодой?".to_string()),
+            active_work_block: Some("[ACTIVE_WORK]\n- task_1: Погода (running)".to_string()),
+            ..Default::default()
+        };
+        let out1 = vf
+            .run_turn(
+                &active_ctx,
+                ResponseAudioTarget::Station,
+                Arc::new(|_| Box::pin(async {})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!out1.phantom_guard_retried);
+        assert_eq!(out1.llm_calls, 1);
+
+        let refusal_ctx = FrontPromptContext {
+            user_text: Some("Найди секретный файл".to_string()),
+            ..Default::default()
+        };
+        let out2 = vf
+            .run_turn(
+                &refusal_ctx,
+                ResponseAudioTarget::Station,
+                Arc::new(|_| Box::pin(async {})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!out2.phantom_guard_retried);
+        assert_eq!(out2.llm_calls, 1);
+
+        let out3 = vf
+            .run_turn(
+                &refusal_ctx,
+                ResponseAudioTarget::Station,
+                Arc::new(|_| Box::pin(async {})),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!out3.phantom_guard_retried);
+        assert_eq!(out3.llm_calls, 1);
+
+        let reqs = mock.requests.lock().await;
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs.iter().all(|r| r.tool_choice.is_none()));
     }
 }

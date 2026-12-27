@@ -33,6 +33,8 @@ struct BgLedOverlayState {
     voice_busy: bool,
     saved_panel: Option<LedPanelSnapshot>,
     overlay_applied: bool,
+    panel_state_received: bool,
+    led_speed_state_received: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -214,6 +216,11 @@ impl EspHomeEventHandler for PulsarHandler {
             }
         }
 
+        {
+            let mut ov = self.bg_led_overlay.lock().await;
+            ov.panel_state_received = false;
+            ov.led_speed_state_received = false;
+        }
         self.state_store.update_station(|st| {
             st.connected = true;
             st.heartbeat_at = Some(iso_utc(None));
@@ -224,7 +231,7 @@ impl EspHomeEventHandler for PulsarHandler {
             st.sendspin_status = "available".to_string();
             st.entity_count = info.entity_count;
             st.voice_feature_flags = info.voice_feature_flags;
-            st.led_panel.synced = true;
+            st.led_panel.synced = false;
             st.led_panel.source = "live".to_string();
             if let Some(fx) = effects {
                 st.led_panel.available_effects = fx;
@@ -248,16 +255,16 @@ impl EspHomeEventHandler for PulsarHandler {
                 info.entity_count
             ),
         );
-        if let Some(f) = self.fsm.read().await.clone() {
-            tokio::spawn(async move {
-                f.sync_background_work_led().await;
-            });
-        }
     }
 
     async fn on_disconnected(&self, expected: bool, error: Option<String>) {
         *self.last_wake_sound_sent.lock().await = None;
-        self.bg_led_overlay.lock().await.overlay_applied = false;
+        {
+            let mut ov = self.bg_led_overlay.lock().await;
+            ov.overlay_applied = false;
+            ov.panel_state_received = false;
+            ov.led_speed_state_received = false;
+        }
         self.state_store.update_station(|st| {
             st.connected = false;
             st.native_api_status = if expected {
@@ -290,19 +297,27 @@ impl EspHomeEventHandler for PulsarHandler {
                 blue,
                 effect,
             } if Some(key) == keys.panel => {
-                let became_synced = !self.state_store.led_panel_snapshot(None).synced;
-                self.state_store.update_station(|st| {
-                    st.led_panel.synced = true;
-                    st.led_panel.source = "live".to_string();
-                    st.led_panel.on = state;
-                    st.led_panel.brightness = brightness;
-                    st.led_panel.color_brightness = color_brightness;
-                    st.led_panel.rgb = [red, green, blue];
-                    if !effect.is_empty() {
-                        st.led_panel.effect = effect;
-                    }
-                });
-                if became_synced && self.bg_led_overlay.lock().await.active_workers > 0 {
+                let should_sync = {
+                    let mut ov = self.bg_led_overlay.lock().await;
+                    ov.panel_state_received = true;
+                    let ready = keys.led_speed.is_none() || ov.led_speed_state_received;
+                    let became_synced = ready && !self.state_store.led_panel_snapshot(None).synced;
+                    self.state_store.update_station(|st| {
+                        if ready {
+                            st.led_panel.synced = true;
+                            st.led_panel.source = "live".to_string();
+                        }
+                        st.led_panel.on = state;
+                        st.led_panel.brightness = brightness;
+                        st.led_panel.color_brightness = color_brightness;
+                        st.led_panel.rgb = [red, green, blue];
+                        if !effect.is_empty() {
+                            st.led_panel.effect = effect;
+                        }
+                    });
+                    became_synced && (ov.active_workers > 0 || ov.saved_panel.is_some())
+                };
+                if should_sync {
                     if let Some(f) = self.fsm.read().await.clone() {
                         tokio::spawn(async move {
                             f.sync_background_work_led().await;
@@ -314,10 +329,30 @@ impl EspHomeEventHandler for PulsarHandler {
                 key,
                 state,
                 missing_state,
-            } if Some(key) == keys.led_speed && !missing_state => {
-                self.state_store.update_station(|st| {
-                    st.led_panel.led_speed = state;
-                });
+            } if Some(key) == keys.led_speed => {
+                let should_sync = {
+                    let mut ov = self.bg_led_overlay.lock().await;
+                    ov.led_speed_state_received = true;
+                    let ready = ov.panel_state_received;
+                    let became_synced = ready && !self.state_store.led_panel_snapshot(None).synced;
+                    self.state_store.update_station(|st| {
+                        if !missing_state {
+                            st.led_panel.led_speed = state;
+                        }
+                        if ready {
+                            st.led_panel.synced = true;
+                            st.led_panel.source = "live".to_string();
+                        }
+                    });
+                    became_synced && (ov.active_workers > 0 || ov.saved_panel.is_some())
+                };
+                if should_sync {
+                    if let Some(f) = self.fsm.read().await.clone() {
+                        tokio::spawn(async move {
+                            f.sync_background_work_led().await;
+                        });
+                    }
+                }
             }
             EntityState::NumberState {
                 key,
@@ -900,9 +935,6 @@ impl PulsarBridge {
         ov.voice_busy = voice_busy;
 
         if !self.config.mock_mode && !panel.synced {
-            if active_workers == 0 && !ov.overlay_applied {
-                ov.saved_panel = None;
-            }
             return;
         }
 
@@ -949,25 +981,25 @@ impl PulsarBridge {
                     debug!("Failed to activate background-work LED overlay: {err}");
                 }
             }
-        } else if !want_overlay && ov.overlay_applied {
+        } else if !want_overlay
+            && (ov.overlay_applied || (active_workers == 0 && ov.saved_panel.is_some()))
+        {
             if is_red_muted {
                 // Keep overlay_applied + saved_panel intact while muted so we never write LED
                 // commands over red_muted and still restore cleanly once unmuted.
                 return;
             }
-            let restore_snap = if active_workers == 0 {
-                ov.saved_panel.take()
-            } else {
-                ov.saved_panel.clone()
-            };
-            ov.overlay_applied = false;
-            if let Some(snap) = restore_snap {
+            if let Some(snap) = ov.saved_panel.clone() {
                 let effect_opt = (!snap.effect.is_empty()).then_some(snap.effect.clone());
                 match self
                     .send_overlay_led_patch(Some(snap.on), effect_opt, Some(snap.led_speed))
                     .await
                 {
                     Ok(()) => {
+                        ov.overlay_applied = false;
+                        if active_workers == 0 {
+                            ov.saved_panel = None;
+                        }
                         info!(
                             active_workers,
                             voice_busy,
@@ -981,9 +1013,9 @@ impl PulsarBridge {
                         debug!("Restore of Station 2 LED panel skipped: {err:?}");
                     }
                 }
+            } else {
+                ov.overlay_applied = false;
             }
-        } else if active_workers == 0 {
-            ov.saved_panel = None;
         }
     }
 
@@ -1028,20 +1060,6 @@ async fn sync_follow_up_duration_inner(
 #[async_trait]
 impl LedController for PulsarBridge {
     async fn apply_led_patch(&self, patch: &LedPatch) -> Result<(), LedControlError> {
-        {
-            let mut ov = self.bg_led_overlay.lock().await;
-            if let Some(ref mut snap) = ov.saved_panel {
-                if let Some(on) = patch.on {
-                    snap.on = on;
-                }
-                if let Some(ref fx) = patch.effect {
-                    snap.effect = fx.clone();
-                }
-                if let Some(sp) = patch.led_speed {
-                    snap.led_speed = sp;
-                }
-            }
-        }
         if self.config.mock_mode {
             self.state_store.update_station(|st| {
                 st.led_panel.synced = true;
@@ -1069,6 +1087,18 @@ impl LedController for PulsarBridge {
                     st.led_panel.voice_indication = vi;
                 }
             });
+            let mut ov = self.bg_led_overlay.lock().await;
+            if let Some(ref mut snap) = ov.saved_panel {
+                if let Some(on) = patch.on {
+                    snap.on = on;
+                }
+                if let Some(ref fx) = patch.effect {
+                    snap.effect = fx.clone();
+                }
+                if let Some(sp) = patch.led_speed {
+                    snap.led_speed = sp;
+                }
+            }
             return Ok(());
         }
 
@@ -1161,6 +1191,19 @@ impl LedController for PulsarBridge {
                 st.led_panel.voice_indication = vi;
             }
         });
+
+        let mut ov = self.bg_led_overlay.lock().await;
+        if let Some(ref mut snap) = ov.saved_panel {
+            if let Some(on) = patch.on {
+                snap.on = on;
+            }
+            if let Some(ref fx) = patch.effect {
+                snap.effect = fx.clone();
+            }
+            if let Some(sp) = patch.led_speed {
+                snap.led_speed = sp;
+            }
+        }
 
         Ok(())
     }
@@ -2089,5 +2132,261 @@ mod tests {
         assert!(p.on);
         assert_eq!(p.effect, "Lava");
         assert!((p.led_speed - 0.75).abs() < 1e-4);
+    }
+
+    #[tokio::test]
+    async fn bg_work_led_defers_synced_until_initial_states_and_restores_after_offline_completion()
+    {
+        let store = StateStore::new(false);
+        let media = Arc::new(MediaClient::new(&crate::config::MediaConfig::default()).unwrap());
+        let bridge = PulsarBridge::new(
+            StationConfig {
+                mock_mode: false,
+                ..Default::default()
+            },
+            store.clone(),
+            Arc::clone(&media),
+        );
+
+        let handler = PulsarHandler {
+            state_store: store.clone(),
+            media_client: Arc::clone(&media),
+            client_ref: Arc::new(StdRwLock::new(None)),
+            fsm: Arc::clone(&bridge.fsm_slot),
+            entity_keys: Arc::clone(&bridge.entity_keys),
+            last_wake_sound_sent: Arc::clone(&bridge.last_wake_sound_sent),
+            follow_up_duration_value: Arc::clone(&bridge.follow_up_duration_value),
+            follow_up_duration_bounds: Arc::clone(&bridge.follow_up_duration_bounds),
+            follow_up_min_target: Arc::clone(&bridge.follow_up_min_target),
+            follow_up_sync_notify: Arc::clone(&bridge.follow_up_sync_notify),
+            last_media_player_state: StdRwLock::new(HashMap::new()),
+            last_announce_finished_at: Arc::clone(&bridge.last_announce_finished_at),
+            bg_led_overlay: Arc::clone(&bridge.bg_led_overlay),
+        };
+
+        let mut entity_metas = HashMap::new();
+        entity_metas.insert(
+            10,
+            EntityMetadata::Light {
+                key: 10,
+                object_id: "panel".to_string(),
+                name: "Panel".to_string(),
+                effects: vec!["Lava".to_string(), "Waves".to_string()],
+                supported_color_modes: vec![35],
+            },
+        );
+        entity_metas.insert(
+            11,
+            EntityMetadata::Number {
+                key: 11,
+                object_id: "led_speed".to_string(),
+                name: "LED Speed".to_string(),
+                min_value: 0.1,
+                max_value: 2.0,
+                step: 0.05,
+            },
+        );
+        let dev_info = ConnectedDeviceInfo {
+            server_info: "pulsar".to_string(),
+            device_name: "yandexmidi".to_string(),
+            mac_address: "00:11:22:33:44:55".to_string(),
+            voice_feature_flags: 0,
+            entity_count: 2,
+            entities: HashMap::new(),
+            entity_metas,
+        };
+
+        // 1. on_connected must NOT mark led_panel.synced = true before LightState & led_speed arrive.
+        handler.on_connected(dev_info.clone()).await;
+        assert!(
+            !store.led_panel_snapshot(None).synced,
+            "on_connected must not prematurely set led_panel.synced = true"
+        );
+
+        // LightState alone is not enough while led_speed entity was discovered.
+        handler
+            .on_typed_entity_state(EntityState::LightState {
+                key: 10,
+                state: true,
+                brightness: 0.8,
+                color_brightness: 1.0,
+                red: 1.0,
+                green: 0.5,
+                blue: 0.2,
+                effect: "Lava".to_string(),
+            })
+            .await;
+        assert!(
+            !store.led_panel_snapshot(None).synced,
+            "led_panel.synced must wait for discovered led_speed NumberState"
+        );
+
+        // Arrival of led_speed completes initial sync.
+        handler
+            .on_typed_entity_state(EntityState::NumberState {
+                key: 11,
+                state: 0.65,
+                missing_state: false,
+            })
+            .await;
+        let synced_snap = store.led_panel_snapshot(None);
+        assert!(synced_snap.synced);
+        assert_eq!(synced_snap.effect, "Lava");
+        assert!((synced_snap.led_speed - 0.65).abs() < 1e-4);
+
+        // 2. Snapshot pre-worker state, simulate overlay active, then offline apply_led_patch
+        //    must NOT mutate saved_panel before send succeeds.
+        {
+            let mut ov = bridge.bg_led_overlay.lock().await;
+            ov.active_workers = 1;
+            ov.overlay_applied = true;
+            ov.saved_panel = Some(LedPanelSnapshot {
+                on: true,
+                effect: "Lava".to_string(),
+                led_speed: 0.65,
+            });
+        }
+        let offline_err = bridge
+            .apply_led_patch(&LedPatch {
+                effect: Some("Night".to_string()),
+                led_speed: Some(0.25),
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(offline_err, Err(LedControlError::Offline)));
+        assert_eq!(
+            bridge
+                .bg_led_overlay
+                .lock()
+                .await
+                .saved_panel
+                .as_ref()
+                .map(|s| s.effect.as_str()),
+            Some("Lava"),
+            "failed apply_led_patch must not mutate saved_panel"
+        );
+
+        // 3. Offline restore failure (Err(Offline)) while synced must retain saved_panel.
+        bridge.sync_background_work_led(0, false).await;
+        assert_eq!(
+            bridge
+                .bg_led_overlay
+                .lock()
+                .await
+                .saved_panel
+                .as_ref()
+                .map(|s| s.effect.as_str()),
+            Some("Lava"),
+            "saved_panel must be retained when send_overlay_led_patch returns Err(Offline)"
+        );
+
+        // 4. Disconnect + worker completion while offline must also retain saved_panel.
+        handler.on_disconnected(false, Some("lost".to_string())).await;
+        assert!(!store.led_panel_snapshot(None).synced);
+        bridge.sync_background_work_led(0, false).await;
+        assert_eq!(
+            bridge
+                .bg_led_overlay
+                .lock()
+                .await
+                .saved_panel
+                .as_ref()
+                .map(|s| s.effect.as_str()),
+            Some("Lava"),
+            "offline worker completion must retain saved_panel for restore on reconnect"
+        );
+
+        // 5. Reconnect with FSM wired triggers sync_background_work_led once synced,
+        //    invoking the station bridge with active_workers == 0 so restore runs.
+        struct SpyLedStation {
+            sync_calls: Arc<tokio::sync::Mutex<Vec<(usize, bool)>>>,
+        }
+        #[async_trait]
+        impl StationBridge for SpyLedStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(&self, _: &str, _: &str, _: bool, _: Duration) -> bool {
+                true
+            }
+            async fn sync_background_work_led(&self, active_workers: usize, voice_busy: bool) {
+                self.sync_calls
+                    .lock()
+                    .await
+                    .push((active_workers, voice_busy));
+            }
+        }
+        let sync_calls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let opencode = crate::opencode::client::OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        let srv = crate::http_server::EngramHttpServer::new(
+            crate::config::AppConfig::default(),
+            store.clone(),
+        );
+        let fsm = DialogueFsm::new(
+            crate::config::DialogueConfig::default(),
+            store.clone(),
+            Arc::new(crate::ml_client::MockMlClient::from_voice_config(
+                &crate::config::VoiceConfig::default(),
+            )),
+            opencode,
+            Arc::new(SpyLedStation {
+                sync_calls: Arc::clone(&sync_calls),
+            }),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        *bridge.fsm_slot.write().await = Some(fsm);
+
+        handler.on_connected(dev_info).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            sync_calls.lock().await.is_empty(),
+            "reconnect must not trigger restore before initial LED states arrive"
+        );
+
+        // Station still reports Waves/1.50 after reconnect -> once both arrive, restore triggers.
+        handler
+            .on_typed_entity_state(EntityState::LightState {
+                key: 10,
+                state: true,
+                brightness: 0.8,
+                color_brightness: 1.0,
+                red: 1.0,
+                green: 0.5,
+                blue: 0.2,
+                effect: "Waves".to_string(),
+            })
+            .await;
+        handler
+            .on_typed_entity_state(EntityState::NumberState {
+                key: 11,
+                state: 1.50,
+                missing_state: false,
+            })
+            .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if !sync_calls.lock().await.is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "reconnect sync with active_workers == 0 and saved_panel.is_some() must trigger restore"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*sync_calls.lock().await, vec![(0, false)]);
     }
 }

@@ -1264,12 +1264,21 @@ async fn test_fsm_full_loop_followup_50ms_silent_wav_and_late_end_guard() {
     assert!(opencode.start().await.unwrap());
 
     let ml = FakeMl::new(
-        vec![VadDecision {
-            state: VadState::SpeechEnded,
-            speech_prob: 0.1,
-            should_finalize: true,
-            reason: "silence_end".into(),
-        }],
+        vec![
+            VadDecision {
+                state: VadState::SpeechEnded,
+                speech_prob: 0.1,
+                should_finalize: true,
+                reason: "silence_end".into(),
+            },
+            // Trailing non-speech packet arriving during early-Thinking grace window.
+            VadDecision {
+                state: VadState::WaitingSpeech,
+                speech_prob: 0.05,
+                should_finalize: false,
+                reason: String::new(),
+            },
+        ],
         "Сколько сейчас времени?",
     );
     let station = SpyStation::new(Duration::ZERO);
@@ -14653,6 +14662,24 @@ async fn test_worker_codemode_execute_step_preserves_args_and_result_into_db_and
             }),
         )
         .await;
+    // Verify live worker current_step unwraps from placeholder "MCP: execute" while running.
+    let running_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(task) = store
+            .list_tasks(true)
+            .into_iter()
+            .find(|t| t.task_id == task_id)
+        {
+            if task.current_step.as_deref() == Some("agent-browser: open nytimes.com") {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < running_deadline,
+            "live worker current_step must upgrade from placeholder execute on pending->running unwrap"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     transport
         .emit_sse(
             "message.part.updated",

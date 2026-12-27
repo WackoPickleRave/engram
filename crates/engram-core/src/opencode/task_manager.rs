@@ -1901,7 +1901,16 @@ impl BackgroundTaskManager {
                     || step.label.eq_ignore_ascii_case("mcp_tool")
                 {
                     step.label = ev.name.clone();
-                    step.kind = step_kind;
+                    step.kind = step_kind.clone();
+                    w.current_step = Some(if step_kind == ThinkingStepKind::Command {
+                        if ev.name.starts_with("agent-browser") {
+                            ev.name.clone()
+                        } else {
+                            format!("Команда: {}", ev.name)
+                        }
+                    } else {
+                        format!("MCP: {}", ev.name)
+                    });
                 }
                 if ev.args_json.is_some() {
                     step.args_json = ev.args_json.clone();

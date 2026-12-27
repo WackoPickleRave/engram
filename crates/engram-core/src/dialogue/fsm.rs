@@ -641,8 +641,6 @@ const EARLY_THINKING_STT_GRACE_MS: u64 = 1_500;
 const INTERRUPTED_THINKING_MERGE_MAX_AGE: Duration = Duration::from_secs(8);
 /// ~320 ms @ 16 kHz mono PCM16 rolling pre-roll retained while listening for resumed speech in early `Thinking`.
 const EARLY_THINKING_PREROLL_MAX_BYTES: usize = 10_240;
-/// Sustained speech frames (`prob >= threshold`) needed to confirm resumed speech during early `Thinking`.
-const EARLY_THINKING_SPEECH_FRAMES_MIN: u8 = 3;
 /// Short post-delegation follow-up window right after delegation ack when Station media is silent.
 const POST_DELEGATION_FOLLOWUP_SEC: f32 = 3.0;
 
@@ -820,10 +818,10 @@ struct FsmInner {
     thinking_stt_grace_task: Option<JoinHandle<()>>,
     thinking_continuation_vad_session: Option<Uuid>,
     thinking_continuation_buf: Vec<u8>,
-    thinking_continuation_speech_frames: u8,
     pending_thinking_audio: Option<Vec<u8>>,
     current_turn_user_msg_id: Option<String>,
-    interrupted_thinking_prefix: Option<(String, Instant, Option<String>)>,
+    /// `(prefix, timestamp, transcript_id, can_reuse_db_id)` preserved across early-`Thinking` interruption.
+    interrupted_thinking_prefix: Option<(String, Instant, Option<String>, bool)>,
     deferred_db_user_msg: Option<(NewMessage, ThreadCounterBump)>,
     superseded_user_msg_ids: VecDeque<String>,
     voice_front_delegated: bool,
@@ -1094,7 +1092,6 @@ impl DialogueFsm {
                 thinking_stt_grace_task: None,
                 thinking_continuation_vad_session: None,
                 thinking_continuation_buf: Vec::new(),
-                thinking_continuation_speech_frames: 0,
                 pending_thinking_audio: None,
                 current_turn_user_msg_id: None,
                 interrupted_thinking_prefix: None,
@@ -3776,7 +3773,6 @@ impl DialogueFsm {
         abort_join_handle_if_not_current(g.thinking_stt_grace_task.take());
         g.thinking_continuation_vad_session = None;
         g.thinking_continuation_buf.clear();
-        g.thinking_continuation_speech_frames = 0;
     }
 
     fn record_superseded_user_msg_locked(g: &mut FsmInner, msg_id: Option<String>) {
@@ -4271,20 +4267,25 @@ impl DialogueFsm {
                         // shortcut: db.rs is outside file ownership, so post-grace (>1.5s) wake-word merges filter the superseded row from VoiceFront history instead of running SQL UPDATE
                         Self::record_superseded_user_msg_locked(&mut g, prev_user_msg_id.clone());
                     }
-                    let (merged_prefix, merged_msg_id) = match g.interrupted_thinking_prefix.take()
-                    {
-                        Some((old_p, ts, old_id))
-                            if ts.elapsed() <= INTERRUPTED_THINKING_MERGE_MAX_AGE =>
-                        {
-                            (
-                                Self::merge_interrupted_prefix(&old_p, &prefix),
-                                old_id.or(prev_user_msg_id),
-                            )
-                        }
-                        _ => (prefix, prev_user_msg_id),
-                    };
-                    g.interrupted_thinking_prefix =
-                        Some((merged_prefix, Instant::now(), merged_msg_id));
+                    let (merged_prefix, merged_transcript_id, can_reuse_db_id) =
+                        match g.interrupted_thinking_prefix.take() {
+                            Some((old_p, ts, old_id, old_can_reuse))
+                                if ts.elapsed() <= INTERRUPTED_THINKING_MERGE_MAX_AGE =>
+                            {
+                                let merged = Self::merge_interrupted_prefix(&old_p, &prefix);
+                                match old_id {
+                                    Some(id) => (merged, Some(id), old_can_reuse),
+                                    None => (merged, prev_user_msg_id, had_deferred_db),
+                                }
+                            }
+                            _ => (prefix, prev_user_msg_id, had_deferred_db),
+                        };
+                    g.interrupted_thinking_prefix = Some((
+                        merged_prefix,
+                        Instant::now(),
+                        merged_transcript_id,
+                        can_reuse_db_id,
+                    ));
                     g.pending_thinking_audio = None;
                 } else {
                     preserved_audio = g.pending_thinking_audio.take();
@@ -4823,19 +4824,25 @@ impl DialogueFsm {
                 if !had_deferred_db {
                     Self::record_superseded_user_msg_locked(&mut g, prev_user_msg_id.clone());
                 }
-                let (merged_prefix, merged_msg_id) = match g.interrupted_thinking_prefix.take() {
-                    Some((old_p, ts, old_id))
-                        if ts.elapsed() <= INTERRUPTED_THINKING_MERGE_MAX_AGE =>
-                    {
-                        (
-                            Self::merge_interrupted_prefix(&old_p, &prefix),
-                            old_id.or(prev_user_msg_id),
-                        )
-                    }
-                    _ => (prefix, prev_user_msg_id),
-                };
-                g.interrupted_thinking_prefix =
-                    Some((merged_prefix, Instant::now(), merged_msg_id));
+                let (merged_prefix, merged_transcript_id, can_reuse_db_id) =
+                    match g.interrupted_thinking_prefix.take() {
+                        Some((old_p, ts, old_id, old_can_reuse))
+                            if ts.elapsed() <= INTERRUPTED_THINKING_MERGE_MAX_AGE =>
+                        {
+                            let merged = Self::merge_interrupted_prefix(&old_p, &prefix);
+                            match old_id {
+                                Some(id) => (merged, Some(id), old_can_reuse),
+                                None => (merged, prev_user_msg_id, had_deferred_db),
+                            }
+                        }
+                        _ => (prefix, prev_user_msg_id, had_deferred_db),
+                    };
+                g.interrupted_thinking_prefix = Some((
+                    merged_prefix,
+                    Instant::now(),
+                    merged_transcript_id,
+                    can_reuse_db_id,
+                ));
                 g.audio_buffer = cont_buf;
             } else if let Some(mut prior) = prior_audio {
                 let remaining = 1_536_000usize.saturating_sub(prior.len());
@@ -4957,13 +4964,8 @@ impl DialogueFsm {
                 && g.web_live_tx.is_none()
             {
                 g.thinking_continuation_buf.extend_from_slice(pcm16_frame);
-                if g.thinking_continuation_speech_frames == 0
-                    && g.thinking_continuation_buf.len() > EARLY_THINKING_PREROLL_MAX_BYTES
-                {
+                if g.thinking_continuation_buf.len() > EARLY_THINKING_PREROLL_MAX_BYTES {
                     let excess = g.thinking_continuation_buf.len() - EARLY_THINKING_PREROLL_MAX_BYTES;
-                    g.thinking_continuation_buf.drain(0..excess);
-                } else if g.thinking_continuation_buf.len() > 1_536_000 {
-                    let excess = g.thinking_continuation_buf.len() - 1_536_000;
                     g.thinking_continuation_buf.drain(0..excess);
                 }
                 let cont_sid = *g
@@ -4979,25 +4981,14 @@ impl DialogueFsm {
                 return;
             };
             let speech_resumed = {
-                let mut g = self.inner.lock().await;
-                if g.station_stt_grace_gen != grace_gen
-                    || g.state != FsmState::Thinking
-                    || g.first_audio_seen
-                    || g.voice_front_delegated
-                    || g.station_stt_end_sent
-                    || !g.station_stt_deferred_pending
-                {
-                    false
-                } else if decision.state == VadState::Speaking
-                    || decision.speech_prob >= local_vad_threshold
-                {
-                    g.thinking_continuation_speech_frames =
-                        g.thinking_continuation_speech_frames.saturating_add(1);
-                    g.thinking_continuation_speech_frames >= EARLY_THINKING_SPEECH_FRAMES_MIN
-                } else {
-                    g.thinking_continuation_speech_frames = 0;
-                    false
-                }
+                let g = self.inner.lock().await;
+                g.station_stt_grace_gen == grace_gen
+                    && g.state == FsmState::Thinking
+                    && !g.first_audio_seen
+                    && !g.voice_front_delegated
+                    && !g.station_stt_end_sent
+                    && g.station_stt_deferred_pending
+                    && decision.state == VadState::Speaking
             };
             if speech_resumed {
                 self.continue_speech_from_early_thinking(grace_gen, cont_sid)
@@ -5162,6 +5153,7 @@ impl DialogueFsm {
         // Re-check monotonic turn_seq and session_id after await to drop stale trailing packets.
         enum FrameAction {
             ReturnIdle,
+            SubmitPreservedPrefix,
             ResetApprovalVad(Uuid),
             ResetHeldPttVad(Uuid),
             Transcribe {
@@ -5216,6 +5208,20 @@ impl DialogueFsm {
                         let sid = Uuid::new_v4();
                         g.session_id = sid;
                         FrameAction::ResetApprovalVad(sid)
+                    } else if g.state == FsmState::Listening
+                        && g.interrupted_thinking_prefix
+                            .as_ref()
+                            .is_some_and(|(p, ts, _, _)| {
+                                ts.elapsed() <= INTERRUPTED_THINKING_MERGE_MAX_AGE
+                                    && !p.trim().is_empty()
+                            })
+                    {
+                        if let Some((_, ts, _, _)) = g.interrupted_thinking_prefix.as_mut() {
+                            *ts = Instant::now();
+                        }
+                        g.response_started_at = Some(Instant::now());
+                        self.transition_locked(&mut g, FsmState::Thinking, None);
+                        FrameAction::SubmitPreservedPrefix
                     } else {
                         FrameAction::ReturnIdle
                     }
@@ -5236,7 +5242,6 @@ impl DialogueFsm {
                             let csid = Uuid::new_v4();
                             g.thinking_continuation_vad_session = Some(csid);
                             g.thinking_continuation_buf.clear();
-                            g.thinking_continuation_speech_frames = 0;
                             self.spawn_thinking_stt_grace_timer_locked(&mut g);
                             cont_vad_sid = Some(csid);
                         }
@@ -5255,6 +5260,11 @@ impl DialogueFsm {
                 self.send_station_stt_end("").await;
                 self.return_to_idle().await;
                 self.after_return_to_idle_realtime().await;
+            }
+            FrameAction::SubmitPreservedPrefix => {
+                info!("NoSpeechTimeout after early-Thinking continuation; submitting preserved prefix");
+                self.send_station_stt_end("").await;
+                self.handle_transcribed_text("").await;
             }
             FrameAction::ResetApprovalVad(sid) => {
                 let _ = self.ml.vad_reset(&sid.to_string()).await;
@@ -5869,6 +5879,7 @@ impl DialogueFsm {
             info!(
                 "Tier 2 rejected noise/filler in FollowUp; staying in FollowUp ({rem_window:.1}s left)"
             );
+            self.flush_deferred_station_stt_end().await;
             self.state_store
                 .update_station(|s| s.led_state = "listening".to_string());
             if !skip_vad_reset {
@@ -5897,14 +5908,14 @@ impl DialogueFsm {
             g.pending_thinking_audio = None;
             g.interrupted_thinking_prefix
                 .take()
-                .and_then(|(p, ts, msg_id)| {
+                .and_then(|(p, ts, msg_id, can_reuse_db_id)| {
                     (ts.elapsed() <= INTERRUPTED_THINKING_MERGE_MAX_AGE && !p.trim().is_empty())
-                        .then_some((p, msg_id))
+                        .then_some((p, msg_id, can_reuse_db_id))
                 })
         };
 
-        let (merged_text, reuse_user_msg_id) = match fresh_prefix {
-            Some((prefix, prev_id)) => {
+        let (merged_text, transcript_id, can_reuse_db_id) = match fresh_prefix {
+            Some((prefix, prev_id, can_reuse)) => {
                 let merged = Self::merge_interrupted_prefix(&prefix, raw_cleaned);
                 info!(
                     prefix_chars = prefix.chars().count(),
@@ -5912,9 +5923,9 @@ impl DialogueFsm {
                     merged_chars = merged.chars().count(),
                     "Merged interrupted early-Thinking utterance with continued speech"
                 );
-                (merged, prev_id)
+                (merged, prev_id, can_reuse)
             }
-            None => (raw_cleaned.to_string(), None),
+            None => (raw_cleaned.to_string(), None, false),
         };
         let cleaned = merged_text.as_str();
         if cleaned.is_empty() {
@@ -5998,27 +6009,43 @@ impl DialogueFsm {
         }
 
         let user_now_ms = chrono::Utc::now().timestamp_millis();
-        let user_msg_id = if let Some(prev_id) = reuse_user_msg_id {
-            if !self.state_store.update_transcript_text(&prev_id, cleaned) {
+        let user_msg_id = match (transcript_id, can_reuse_db_id) {
+            (Some(prev_id), true) => {
+                if !self.state_store.update_transcript_text(&prev_id, cleaned) {
+                    self.state_store.add_transcript_with_meta(
+                        Some(prev_id.clone()),
+                        Some(user_now_ms),
+                        "user",
+                        cleaned,
+                        None,
+                    );
+                }
+                prev_id
+            }
+            (Some(prev_id), false) => {
+                let fresh_id = crate::state::new_message_id();
+                if !self.state_store.update_transcript_text(&prev_id, cleaned) {
+                    self.state_store.add_transcript_with_meta(
+                        Some(fresh_id.clone()),
+                        Some(user_now_ms),
+                        "user",
+                        cleaned,
+                        None,
+                    );
+                }
+                fresh_id
+            }
+            (None, _) => {
+                let id = crate::state::new_message_id();
                 self.state_store.add_transcript_with_meta(
-                    Some(prev_id.clone()),
+                    Some(id.clone()),
                     Some(user_now_ms),
                     "user",
                     cleaned,
                     None,
                 );
+                id
             }
-            prev_id
-        } else {
-            let id = crate::state::new_message_id();
-            self.state_store.add_transcript_with_meta(
-                Some(id.clone()),
-                Some(user_now_ms),
-                "user",
-                cleaned,
-                None,
-            );
-            id
         };
 
         // Tier 3: Fast-Path Closing Intent Engine before OpenCode
@@ -6524,7 +6551,6 @@ impl DialogueFsm {
                         chrono::Utc::now().timestamp_millis(),
                     )
                 });
-                self.inner.lock().await.current_turn_user_msg_id = Some(user_msg_id.clone());
                 let user_chars = user_text.chars().count() as u64;
                 let msg = NewMessage {
                     id: user_msg_id,
@@ -6549,20 +6575,29 @@ impl DialogueFsm {
                     last_user_turn_at_ms: Some(now_ms),
                     fallback_title: make_thread_title_preview(user_text),
                 };
-                if defer_db_user {
+                let msg_to_insert = {
                     let mut g = self.inner.lock().await;
-                    if g.turn_seq == epoch && g.station_stt_deferred_pending {
-                        g.deferred_db_user_msg = Some((msg, bump));
-                    } else {
-                        drop(g);
-                        if let Err(err) = db.insert_message(msg, Some(bump)).await {
-                            warn!("Failed to persist OpenCode user message to SQLite: {err}");
-                        }
+                    if g.turn_seq != epoch {
+                        return;
                     }
-                } else if let Err(err) = db.insert_message(msg, Some(bump)).await {
-                    warn!("Failed to persist OpenCode user message to SQLite: {err}");
+                    g.current_turn_user_msg_id = Some(msg.id.clone());
+                    if defer_db_user && g.station_stt_deferred_pending {
+                        g.deferred_db_user_msg = Some((msg, bump));
+                        None
+                    } else {
+                        Some((msg, bump))
+                    }
+                };
+                if let Some((msg, bump)) = msg_to_insert {
+                    if let Err(err) = db.insert_message(msg, Some(bump)).await {
+                        warn!("Failed to persist OpenCode user message to SQLite: {err}");
+                    }
                 }
             }
+        }
+
+        if self.inner.lock().await.turn_seq != epoch {
+            return;
         }
 
         if let Some(phrase_rx) = phrase_rx {
@@ -6728,7 +6763,6 @@ impl DialogueFsm {
                         chrono::Utc::now().timestamp_millis(),
                     )
                 });
-                self.inner.lock().await.current_turn_user_msg_id = Some(user_msg_id.clone());
                 let user_chars = user_text.chars().count() as u64;
                 let msg = NewMessage {
                     id: user_msg_id,
@@ -6753,20 +6787,29 @@ impl DialogueFsm {
                     last_user_turn_at_ms: Some(now_ms),
                     fallback_title: make_thread_title_preview(user_text),
                 };
-                if defer_db_user {
+                let msg_to_insert = {
                     let mut g = self.inner.lock().await;
-                    if g.turn_seq == epoch && g.station_stt_deferred_pending {
-                        g.deferred_db_user_msg = Some((msg, bump));
-                    } else {
-                        drop(g);
-                        if let Err(err) = db.insert_message(msg, Some(bump)).await {
-                            warn!("Failed to persist VoiceFront user message to SQLite: {err}");
-                        }
+                    if g.turn_seq != epoch {
+                        return;
                     }
-                } else if let Err(err) = db.insert_message(msg, Some(bump)).await {
-                    warn!("Failed to persist VoiceFront user message to SQLite: {err}");
+                    g.current_turn_user_msg_id = Some(msg.id.clone());
+                    if defer_db_user && g.station_stt_deferred_pending {
+                        g.deferred_db_user_msg = Some((msg, bump));
+                        None
+                    } else {
+                        Some((msg, bump))
+                    }
+                };
+                if let Some((msg, bump)) = msg_to_insert {
+                    if let Err(err) = db.insert_message(msg, Some(bump)).await {
+                        warn!("Failed to persist VoiceFront user message to SQLite: {err}");
+                    }
                 }
             }
+        }
+
+        if self.inner.lock().await.turn_seq != epoch {
+            return;
         }
 
         if let Some(phrase_rx) = phrase_rx {
@@ -9249,6 +9292,7 @@ impl DialogueFsm {
         // so Iteration 1 always evaluates the up-to-date dialogue_turns / last_user_turn_at_ms.
         if schedule_maintenance && self.state() == FsmState::Idle {
             if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+                this.sync_background_work_led().await;
                 this.schedule_idle_coordinator().await;
                 this.after_return_to_idle_realtime().await;
             }
@@ -14292,5 +14336,373 @@ mod tests {
             web_rx.try_recv().is_err(),
             "normal WebLive hold cue completion must not emit spurious AudioAbort"
         );
+    }
+
+    #[tokio::test]
+    async fn post_grace_wake_word_merge_persists_fresh_db_row_and_keeps_history() {
+        use crate::db::ConversationDb;
+        use crate::opencode::voice_front::{
+            MockFrontResponse, MockVoiceFrontBackend, VoiceFrontBackend, VoiceFrontClient,
+        };
+
+        struct NoopStation;
+        #[async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(&self, _: &str, _: &str, _: bool, _: Duration) -> bool {
+                true
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        opencode.start().await.unwrap();
+
+        let mut slow_first = MockFrontResponse::text_chunks(["[[D:END]] Не должно прозвучать."]);
+        slow_first.chunk_delay = Duration::from_secs(2);
+        let mock_vf = MockVoiceFrontBackend::new(vec![
+            slow_first,
+            MockFrontResponse::text_chunks(["[[D:END]] Погода в Москве плюс двадцать."]),
+            MockFrontResponse::text_chunks(["[[D:END]] Дождя сегодня не будет."]),
+        ]);
+        let vf_client = Arc::new(VoiceFrontClient::new(
+            Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+            Arc::new(crate::config::OpenCodeConfig::default),
+        ));
+
+        let srv = crate::http_server::EngramHttpServer::new(
+            crate::config::AppConfig::default(),
+            store.clone(),
+        );
+        let fsm = DialogueFsm::new(
+            DialogueConfig::default(),
+            store.clone(),
+            Arc::new(crate::ml_client::MockMlClient::from_voice_config(
+                &crate::config::VoiceConfig::default(),
+            )),
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        fsm.configure_db(Arc::clone(&db)).await;
+        fsm.set_voice_front(Arc::clone(&vf_client));
+
+        // 1. Start turn 1 with deferred DB insert, then flush the 1.5s grace timer so msg_A is persisted in SQLite.
+        fsm.handle_wake_or_start(true).await;
+        {
+            let mut g = fsm.inner.lock().await;
+            g.station_stt_deferred_pending = true;
+            g.station_stt_end_sent = false;
+        }
+        fsm.handle_transcribed_text("Какая погода").await;
+        let active_thr = db.get_active_thread().await.unwrap().expect("active thread");
+        fsm.flush_deferred_station_stt_end().await;
+
+        let msgs_after_grace = db
+            .list_thread_messages(&active_thr.id, None, 20)
+            .await
+            .unwrap()
+            .messages;
+        assert_eq!(msgs_after_grace.len(), 1);
+        let msg_a_id = msgs_after_grace[0].message.id.clone();
+
+        // 2. Post-grace (>1.5s, <=8s) wake-word barge-in while still in early Thinking (before first audio).
+        fsm.handle_wake_or_start(true).await;
+        assert_eq!(fsm.state(), FsmState::Listening);
+
+        // 3. User supplies continuation -> merged turn must insert a FRESH SQLite row (no UNIQUE error)
+        //    while suppressing msg_A from VoiceFront history.
+        fsm.handle_transcribed_text("в Москве сегодня").await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let msgs = db
+                .list_thread_messages(&active_thr.id, None, 20)
+                .await
+                .unwrap()
+                .messages;
+            if fsm.state() == FsmState::Idle && msgs.iter().any(|m| m.message.role == "assistant") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let msgs_after_merge = db
+            .list_thread_messages(&active_thr.id, None, 20)
+            .await
+            .unwrap()
+            .messages;
+        let merged_user = msgs_after_merge
+            .iter()
+            .find(|m| m.message.role == "user" && m.message.content == "Какая погода в Москве сегодня")
+            .expect("merged user row must be persisted in SQLite without UNIQUE collision");
+        assert_ne!(
+            merged_user.message.id, msg_a_id,
+            "post-grace merge must allocate a fresh SQLite messages.id"
+        );
+
+        // 4. Subsequent turn must include the merged user row in recent_history (not self-suppressed)
+        //    and omit the superseded msg_A fragment.
+        fsm.handle_wake_or_start(true).await;
+        fsm.handle_transcribed_text("А дождь будет?").await;
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if mock_vf.request_count().await >= 3 && fsm.state() == FsmState::Idle {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline2);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let reqs = mock_vf.requests.lock().await;
+        let third_user_contents: Vec<&str> = reqs[2]
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert!(
+            third_user_contents.contains(&"Какая погода в Москве сегодня"),
+            "merged user row must remain visible in subsequent VoiceFront history: {third_user_contents:?}"
+        );
+        assert!(
+            !third_user_contents.contains(&"Какая погода"),
+            "superseded fragment must stay filtered from history: {third_user_contents:?}"
+        );
+        drop(reqs);
+
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn early_thinking_ignores_sub150ms_spikes_and_no_speech_timeout_preserves_prefix() {
+        use crate::ml_client::{MlReadyzResponse, SttResult, TtsAudio, VadDecision};
+        use crate::opencode::voice_front::{
+            MockFrontResponse, MockVoiceFrontBackend, VoiceFrontBackend, VoiceFrontClient,
+        };
+
+        struct ScriptedVadMl {
+            decisions: tokio::sync::Mutex<Vec<VadDecision>>,
+            stt_text: tokio::sync::Mutex<String>,
+        }
+        #[async_trait]
+        impl MlBackend for ScriptedVadMl {
+            fn tts_sample_rate(&self) -> u32 {
+                24_000
+            }
+            async fn healthz(&self) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            async fn readyz(&self) -> anyhow::Result<MlReadyzResponse> {
+                unreachable!()
+            }
+            async fn vad_reset(&self, _session_id: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn vad_frame(
+                &self,
+                _session_id: &str,
+                _pcm16: &[u8],
+            ) -> anyhow::Result<VadDecision> {
+                let mut q = self.decisions.lock().await;
+                if !q.is_empty() {
+                    Ok(q.remove(0))
+                } else {
+                    Ok(VadDecision {
+                        state: VadState::WaitingSpeech,
+                        speech_prob: 0.0,
+                        should_finalize: false,
+                        reason: String::new(),
+                    })
+                }
+            }
+            async fn stt_transcribe(&self, _pcm16: &[u8], _sr: u32) -> anyhow::Result<SttResult> {
+                Ok(SttResult {
+                    text: self.stt_text.lock().await.clone(),
+                    engine: "mock".to_string(),
+                    latency_ms: 5.0,
+                    language: "ru".to_string(),
+                })
+            }
+            async fn tts_synthesize(&self, _text: &str) -> anyhow::Result<TtsAudio> {
+                Ok(TtsAudio {
+                    pcm16: vec![1, 0, 2, 0].repeat(64),
+                    sample_rate: 24_000,
+                    latency_ms: 5.0,
+                    engine: "mock".to_string(),
+                })
+            }
+        }
+
+        struct NoopStation;
+        #[async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(&self, _: &str, _: &str, _: bool, _: Duration) -> bool {
+                true
+            }
+        }
+
+        let ml = Arc::new(ScriptedVadMl {
+            decisions: tokio::sync::Mutex::new(vec![
+                // 1. Utterance #1 finalizes -> enters early Thinking with grace window.
+                VadDecision {
+                    state: VadState::SpeechEnded,
+                    speech_prob: 0.05,
+                    should_finalize: true,
+                    reason: "silence_end".to_string(),
+                },
+                // 2. Three short WaitingSpeech high-prob spikes (< 150ms cough/click) must NOT trigger continuation.
+                VadDecision {
+                    state: VadState::WaitingSpeech,
+                    speech_prob: 0.92,
+                    should_finalize: false,
+                    reason: String::new(),
+                },
+                VadDecision {
+                    state: VadState::WaitingSpeech,
+                    speech_prob: 0.91,
+                    should_finalize: false,
+                    reason: String::new(),
+                },
+                VadDecision {
+                    state: VadState::WaitingSpeech,
+                    speech_prob: 0.90,
+                    should_finalize: false,
+                    reason: String::new(),
+                },
+                // 3. Confirmed >= 150ms speech (VadState::Speaking) triggers continuation into Listening.
+                VadDecision {
+                    state: VadState::Speaking,
+                    speech_prob: 0.88,
+                    should_finalize: false,
+                    reason: String::new(),
+                },
+                // 4. User stays silent in Listening -> NoSpeechTimeout must re-dispatch preserved prefix.
+                VadDecision {
+                    state: VadState::NoSpeechTimeout,
+                    speech_prob: 0.01,
+                    should_finalize: true,
+                    reason: "no_speech_timeout".to_string(),
+                },
+            ]),
+            stt_text: tokio::sync::Mutex::new("Сколько сейчас времени".to_string()),
+        });
+
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        opencode.start().await.unwrap();
+
+        let mut slow_first = MockFrontResponse::text_chunks(["[[D:END]] Отменённый ответ."]);
+        slow_first.chunk_delay = Duration::from_secs(2);
+        let mock_vf = MockVoiceFrontBackend::new(vec![
+            slow_first,
+            MockFrontResponse::text_chunks(["[[D:END]] Сейчас полдень."]),
+        ]);
+        let vf_client = Arc::new(VoiceFrontClient::new(
+            Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+            Arc::new(crate::config::OpenCodeConfig::default),
+        ));
+
+        let srv = crate::http_server::EngramHttpServer::new(
+            crate::config::AppConfig::default(),
+            store.clone(),
+        );
+        let fsm = DialogueFsm::new(
+            DialogueConfig::default(),
+            store.clone(),
+            Arc::clone(&ml) as Arc<dyn MlBackend>,
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        fsm.set_voice_front(Arc::clone(&vf_client));
+
+        // 1. Initial utterance enters early Thinking.
+        fsm.handle_wake_or_start(true).await;
+        fsm.handle_audio_frame(&vec![10u8; 4096]).await;
+        assert_eq!(fsm.state(), FsmState::Thinking);
+
+        let vf1_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if mock_vf.request_count().await >= 1 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < vf1_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 2. Three high-prob WaitingSpeech frames (cough/click < 150ms) must keep FSM in Thinking.
+        for _ in 0..3 {
+            fsm.handle_audio_frame(&vec![20u8; 640]).await;
+        }
+        assert_eq!(
+            fsm.state(),
+            FsmState::Thinking,
+            "WaitingSpeech spikes < 150ms must not abort Thinking into Listening"
+        );
+
+        // 3. VadState::Speaking triggers continuation into Listening with preserved prefix.
+        fsm.handle_audio_frame(&vec![30u8; 640]).await;
+        assert_eq!(fsm.state(), FsmState::Listening);
+
+        // 4. NoSpeechTimeout in Listening must submit the preserved prefix instead of dropping it.
+        fsm.handle_audio_frame(&vec![0u8; 640]).await;
+
+        let done_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if mock_vf.request_count().await >= 2 && fsm.state() == FsmState::Idle {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < done_deadline,
+                "NoSpeechTimeout must re-dispatch preserved prefix and complete (state={:?}, reqs={})",
+                fsm.state(),
+                mock_vf.request_count().await
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let reqs = mock_vf.requests.lock().await;
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[1]
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.content.as_deref() == Some("Сколько сейчас времени")),
+            "preserved prefix must be re-submitted to VoiceFront on NoSpeechTimeout"
+        );
+        drop(reqs);
+
+        opencode.stop().await;
     }
 }
