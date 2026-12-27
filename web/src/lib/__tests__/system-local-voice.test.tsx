@@ -600,4 +600,228 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
       cleanup();
     }
   });
+
+  it("validates and saves dialogue timing and media audio numeric settings", async () => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/api/dialogue/settings" && (!init?.method || init.method === "GET")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            ok: true,
+            settings: {
+              mode: "continuous",
+              follow_up_min_sec: 3,
+              follow_up_base_sec: 4,
+              follow_up_ask_bonus_sec: 3,
+              follow_up_max_sec: 8,
+              follow_up_vad_threshold: 0.55,
+              follow_up_vad_min_speech_ms: 220,
+              closing_ack_mode: "brief",
+              approval_timeout_sec: 18,
+              notify_idle_silence_sec: 2.0,
+              notify_coalesce_window_sec: 10,
+            },
+          }),
+        };
+      }
+      if (url === "/api/media/playback-mode" && (!init?.method || init.method === "GET")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            ok: true,
+            mode: "link",
+            browser_music_service: "youtube_music",
+            duck_volume: 25,
+            radio_fixed_gain_db: -8.5,
+          }),
+        };
+      }
+      if (init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body));
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () =>
+            url === "/api/dialogue/settings"
+              ? { ok: true, settings: parsed }
+              : { ok: true, ...parsed },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ ok: true }),
+      };
+    });
+
+    const { container, cleanup } = renderNode(
+      <SystemView
+        initialSubTab="voice_audio"
+        statusSnap={makeStatus("local")}
+        demoMode={false}
+        isDemoActive={false}
+        token=""
+        authFeedback=""
+        onSaveToken={vi.fn()}
+        onToggleDemo={vi.fn()}
+        onUnauthorized={vi.fn()}
+        onRefreshStatus={vi.fn()}
+      />
+    );
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const findInput = (labelText: string) =>
+        Array.from(container.querySelectorAll<HTMLLabelElement>("label"))
+          .find((l) => l.textContent?.includes(labelText))
+          ?.querySelector<HTMLInputElement>("input")!;
+
+      const approvalInput = findInput("Таймаут подтверждения (с)");
+      const notifyIdleInput = findInput("Пауза тишины уведомл. (с)");
+      const notifyCoalesceInput = findInput("Окно объединения (с)");
+      const duckInput = findInput("Приглушение при голосе (%)");
+      const radioGainInput = findInput("Усиление радио MA (дБ)");
+
+      // Fallback DEFAULT_VOICE_LOCAL sync (when /api/voice/local-settings returns no settings)
+      expect(findInput("Пауза конца фразы (мс)").value).toBe("900");
+      expect(container.textContent).toContain("0.45");
+
+      expect(approvalInput.value).toBe("18");
+      expect(notifyIdleInput.value).toBe("2");
+      expect(notifyCoalesceInput.value).toBe("10");
+      expect(duckInput.value).toBe("25");
+      expect(radioGainInput.value).toBe("-8.5");
+
+      // Out-of-range dialogue value disables form submit
+      const dlgSubmit = approvalInput.closest("form")!.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      setInputValue(approvalInput, "3");
+      expect(approvalInput.getAttribute("aria-invalid")).toBe("true");
+      expect(dlgSubmit.disabled).toBe(true);
+
+      setInputValue(approvalInput, "30");
+      setInputValue(notifyIdleInput, "2.5");
+      setInputValue(notifyCoalesceInput, "0");
+      expect(dlgSubmit.disabled).toBe(false);
+
+      await act(async () => {
+        dlgSubmit.click();
+      });
+      const dlgPost = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/dialogue/settings" && init?.method === "POST"
+      );
+      expect(dlgPost).toBeTruthy();
+      expect(JSON.parse(String(dlgPost![1].body))).toMatchObject({
+        approval_timeout_sec: 30,
+        notify_idle_silence_sec: 2.5,
+        notify_coalesce_window_sec: 0,
+      });
+
+      // Invalid integer/range on media audio disables submit
+      const mediaSubmit = duckInput.closest("form")!.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      setInputValue(duckInput, "20.5");
+      expect(duckInput.getAttribute("aria-invalid")).toBe("true");
+      expect(mediaSubmit.disabled).toBe(true);
+
+      setInputValue(duckInput, "40");
+      setInputValue(radioGainInput, "-12.5");
+      expect(mediaSubmit.disabled).toBe(false);
+
+      await act(async () => {
+        mediaSubmit.click();
+      });
+      const mediaPost = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/media/playback-mode" && init?.method === "POST"
+      );
+      expect(mediaPost).toBeTruthy();
+      expect(JSON.parse(String(mediaPost![1].body))).toEqual({
+        duck_volume: 40,
+        radio_fixed_gain_db: -12.5,
+      });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("loads, validates, and saves opencode.tool_progress_feedback_sec in OpenCode card", async () => {
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/api/opencode/settings" && (!init?.method || init.method === "GET")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({ ok: true, settings: { tool_progress_feedback_sec: 4.5 } }),
+        };
+      }
+      if (url === "/api/opencode/settings" && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body));
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({ ok: true, settings: parsed }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ ok: true }),
+      };
+    });
+
+    const { container, cleanup } = renderNode(
+      <SystemView
+        initialSubTab="services_account"
+        statusSnap={makeStatus("local")}
+        demoMode={false}
+        isDemoActive={false}
+        token=""
+        authFeedback=""
+        onSaveToken={vi.fn()}
+        onToggleDemo={vi.fn()}
+        onUnauthorized={vi.fn()}
+        onRefreshStatus={vi.fn()}
+      />
+    );
+    try {
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const progressInput = Array.from(container.querySelectorAll<HTMLLabelElement>("label"))
+        .find((l) => l.textContent?.includes("Задержка статуса инструмента (с)"))
+        ?.querySelector<HTMLInputElement>("input")!;
+      expect(progressInput).toBeTruthy();
+      expect(progressInput.value).toBe("4.5");
+
+      const submitBtn = progressInput.closest("form")!.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+      setInputValue(progressInput, "20");
+      expect(progressInput.getAttribute("aria-invalid")).toBe("true");
+      expect(submitBtn.disabled).toBe(true);
+
+      setInputValue(progressInput, "6.5");
+      expect(submitBtn.disabled).toBe(false);
+
+      await act(async () => {
+        submitBtn.click();
+      });
+      const ocPost = fetchMock.mock.calls.find(
+        ([url, init]) => url === "/api/opencode/settings" && init?.method === "POST"
+      );
+      expect(ocPost).toBeTruthy();
+      expect(JSON.parse(String(ocPost![1].body))).toEqual({
+        tool_progress_feedback_sec: 6.5,
+      });
+    } finally {
+      cleanup();
+    }
+  });
 });

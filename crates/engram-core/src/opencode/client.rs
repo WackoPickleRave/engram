@@ -1426,6 +1426,7 @@ pub struct OpenCodeClient {
     config: OpenCodeConfig,
     runtime_api_key: std::sync::RwLock<SecretString>,
     runtime_workspace_id: std::sync::RwLock<String>,
+    runtime_tool_progress_feedback_sec: std::sync::RwLock<f64>,
     state: Option<StateStore>,
     backend: Mutex<Option<Arc<dyn OpenCodeBackend>>>,
     owns_backend: bool,
@@ -1470,10 +1471,12 @@ impl OpenCodeClient {
         let owns_backend = backend.is_none();
         let initial_api_key = config.api_key.clone();
         let initial_workspace_id = config.workspace_id.clone();
+        let initial_tool_progress_sec = config.tool_progress_feedback_sec;
         Arc::new(Self {
             config,
             runtime_api_key: std::sync::RwLock::new(initial_api_key),
             runtime_workspace_id: std::sync::RwLock::new(initial_workspace_id),
+            runtime_tool_progress_feedback_sec: std::sync::RwLock::new(initial_tool_progress_sec),
             state,
             backend: Mutex::new(backend),
             owns_backend,
@@ -1530,7 +1533,18 @@ impl OpenCodeClient {
         let mut cfg = self.config.clone();
         cfg.api_key = self.runtime_api_key.read().unwrap().clone();
         cfg.workspace_id = self.runtime_workspace_id.read().unwrap().clone();
+        cfg.tool_progress_feedback_sec = self.tool_progress_feedback_sec();
         cfg
+    }
+
+    pub fn tool_progress_feedback_sec(&self) -> f64 {
+        *self.runtime_tool_progress_feedback_sec.read().unwrap()
+    }
+
+    pub fn set_tool_progress_feedback_sec(&self, sec: f64) {
+        if sec.is_finite() && sec > 0.0 {
+            *self.runtime_tool_progress_feedback_sec.write().unwrap() = sec;
+        }
     }
 
     pub fn update_credentials(&self, api_key: Option<String>, workspace_id: Option<String>) {
@@ -1615,6 +1629,12 @@ impl OpenCodeClient {
             callback: cb,
             inner_timeout_sec,
         });
+    }
+
+    pub async fn set_approval_inner_timeout(&self, inner_timeout_sec: Option<f64>) {
+        if let Some(cfg) = self.approval_handler.lock().await.as_mut() {
+            cfg.inner_timeout_sec = inner_timeout_sec;
+        }
     }
 
     pub async fn set_user_input_handler(&self, cb: UserInputCallback) {
@@ -2961,7 +2981,7 @@ impl OpenCodeClient {
                 let mut timers = self.tool_timers.lock().await;
                 if let std::collections::hash_map::Entry::Vacant(entry) = timers.entry(call_key) {
                     let delay = Duration::from_secs_f64(
-                        self.config.tool_progress_feedback_sec.max(0.01),
+                        self.tool_progress_feedback_sec().max(0.01),
                     );
                     let callbacks = Arc::clone(&self.tool_progress_callbacks);
                     let timers_ref = Arc::clone(&self.tool_timers);

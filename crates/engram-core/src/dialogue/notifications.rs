@@ -47,6 +47,8 @@ pub struct PendingNotification {
 struct QueueState {
     items: HashMap<String, PendingNotification>,
     batch_started_at: Option<Instant>,
+    idle_silence: Duration,
+    coalesce_window: Duration,
 }
 
 pub struct GentleNotificationQueue {
@@ -56,8 +58,6 @@ pub struct GentleNotificationQueue {
     batch_deliver_fn: Option<BatchDeliverFn>,
     has_active_siblings: Option<ActiveSiblingsFn>,
     can_deliver_fsm: Option<DeliveryReadyFn>,
-    idle_silence: Duration,
-    coalesce_window: Duration,
     max_queue_size: usize,
     poll_interval: Duration,
     inner: Arc<Mutex<QueueState>>,
@@ -101,13 +101,13 @@ impl GentleNotificationQueue {
             batch_deliver_fn: None,
             has_active_siblings: None,
             can_deliver_fsm: None,
-            idle_silence: Duration::from_secs_f64(idle_silence_sec.max(0.0)),
-            coalesce_window: Duration::from_secs_f64(coalesce_window_sec.max(0.0)),
             max_queue_size: max_queue_size.max(1),
             poll_interval: Duration::from_millis(250),
             inner: Arc::new(Mutex::new(QueueState {
                 items: HashMap::new(),
                 batch_started_at: None,
+                idle_silence: Duration::from_secs_f64(idle_silence_sec.max(0.0)),
+                coalesce_window: Duration::from_secs_f64(coalesce_window_sec.max(0.0)),
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
             wake_notify: Arc::new(Notify::new()),
@@ -135,6 +135,23 @@ impl GentleNotificationQueue {
             Some(check) => check(),
             None => (self.get_fsm_state)() == FsmState::Idle,
         }
+    }
+
+    pub fn set_timings(&self, idle_silence_sec: f64, coalesce_window_sec: f64) {
+        if let Ok(mut g) = self.inner.lock() {
+            if idle_silence_sec.is_finite() {
+                g.idle_silence = Duration::from_secs_f64(idle_silence_sec.max(0.0));
+            }
+            if coalesce_window_sec.is_finite() {
+                g.coalesce_window = Duration::from_secs_f64(coalesce_window_sec.max(0.0));
+            }
+        }
+        self.wake_notify.notify_one();
+    }
+
+    pub fn timings(&self) -> (Duration, Duration) {
+        let g = self.inner.lock().unwrap();
+        (g.idle_silence, g.coalesce_window)
     }
 
     pub fn pending_count(&self) -> usize {
@@ -284,7 +301,7 @@ impl GentleNotificationQueue {
             return false;
         }
         let idle_since = (self.get_idle_since)();
-        if now.saturating_duration_since(idle_since) < self.idle_silence {
+        if now.saturating_duration_since(idle_since) < g.idle_silence {
             return false;
         }
         if g.items.values().any(|item| item.priority == 0) {
@@ -300,7 +317,7 @@ impl GentleNotificationQueue {
             return true;
         }
         let started = g.batch_started_at.unwrap_or(now);
-        let effective_coalesce = self.coalesce_window.min(MULTI_COALESCE_CAP);
+        let effective_coalesce = g.coalesce_window.min(MULTI_COALESCE_CAP);
         now.saturating_duration_since(started) >= effective_coalesce
     }
 

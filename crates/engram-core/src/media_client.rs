@@ -105,8 +105,8 @@ pub struct MediaClient {
     browser_audio_idle_stop_sec: u64,
     media_settings_file: PathBuf,
     default_playback_mode: crate::config::MediaPlaybackMode,
-    duck_volume: i32,
-    radio_fixed_gain_db: f64,
+    duck_volume: std::sync::atomic::AtomicU8,
+    radio_fixed_gain_db: Mutex<f64>,
     client: Client,
     cached_player_id: Mutex<Option<String>>,
     ducking_target: Mutex<DuckingMode>,
@@ -148,10 +148,10 @@ impl MediaClient {
             browser_audio_idle_stop_sec: cfg.browser_audio_idle_stop_sec,
             media_settings_file: cfg.media_settings_file.clone(),
             default_playback_mode: cfg.default_playback_mode,
-            duck_volume: i32::from(cfg.duck_volume_level.clamp(5, 80)),
-            radio_fixed_gain_db: crate::config::sanitize_media_radio_fixed_gain_db(
+            duck_volume: std::sync::atomic::AtomicU8::new(cfg.duck_volume_level.clamp(5, 80)),
+            radio_fixed_gain_db: Mutex::new(crate::config::sanitize_media_radio_fixed_gain_db(
                 cfg.radio_fixed_gain_db,
-            ),
+            )),
             client,
             cached_player_id: Mutex::new(None),
             ducking_target: Mutex::new(DuckingMode::None),
@@ -718,7 +718,7 @@ impl MediaClient {
             values.and_then(|v| v.get("volume_normalization_fixed_gain_radio")),
         );
         let target_gain =
-            crate::config::sanitize_media_radio_fixed_gain_db(self.radio_fixed_gain_db);
+            crate::config::sanitize_media_radio_fixed_gain_db(self.radio_fixed_gain_db());
 
         match current_mode.as_deref() {
             Some(val)
@@ -1342,8 +1342,40 @@ impl MediaClient {
         .await
     }
 
+    pub fn duck_volume(&self) -> u8 {
+        self.duck_volume.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_duck_volume(&self, level: u8) {
+        self.duck_volume.store(
+            level.clamp(
+                crate::config::MIN_MEDIA_DUCK_VOLUME,
+                crate::config::MAX_MEDIA_DUCK_VOLUME,
+            ),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub fn radio_fixed_gain_db(&self) -> f64 {
+        *self.radio_fixed_gain_db.lock().unwrap()
+    }
+
+    pub async fn set_radio_fixed_gain_db(&self, gain_db: f64) {
+        let sanitized = crate::config::sanitize_media_radio_fixed_gain_db(gain_db);
+        *self.radio_fixed_gain_db.lock().unwrap() = sanitized;
+        *self.providers_ensured.lock().await = false;
+    }
+
+    pub async fn sync_radio_fixed_gain(&self) {
+        if let Err(err) = self.ensure_streams_radio_normalization_fixed_gain().await {
+            warn!(
+                "Failed to sync updated radio_fixed_gain_db to Music Assistant streams config: {err}"
+            );
+        }
+    }
+
     pub fn duck_factor(&self) -> f32 {
-        (self.duck_volume as f32 / 100.0).clamp(0.05, 0.80)
+        (f32::from(self.duck_volume()) / 100.0).clamp(0.05, 0.80)
     }
 
     async fn duck_browser_bridge(&self, active: bool) -> BridgeDuckOutcome {

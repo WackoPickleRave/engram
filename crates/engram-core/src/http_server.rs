@@ -43,13 +43,15 @@ use crate::cast::{
     CastTransport, UnifiedStreamSettings,
 };
 use crate::config::{
-    load_dialogue_settings, render_opencode_config_json, save_dialogue_settings,
-    save_media_playback_settings, save_voice_settings, AppConfig, BrowserMusicService,
-    DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, VoiceLocalSettings,
+    load_dialogue_settings, load_opencode_settings, render_opencode_config_json,
+    save_dialogue_settings, save_media_playback_settings, save_opencode_settings,
+    save_voice_settings, AppConfig, BrowserMusicService, DialogueRuntimeSettings,
+    MediaPlaybackMode, MediaPlaybackSettings, OpenCodeRuntimeSettings, VoiceLocalSettings,
     VoicePipelineMode, VoiceSettings,
 };
 use crate::db::ThreadRow;
 use crate::dialogue::fsm::{AudioClipPublisher, DialogueFsm, FsmState, WebVoiceOutEvent};
+use crate::dialogue::notifications::GentleNotificationQueue;
 use crate::dialogue::thread_lifecycle::VoiceThreadLifecycleState;
 use crate::memory_consolidator::MAX_CONSOLIDATION_ATTEMPTS;
 use crate::led_frame_hub::{LedFrameHub, LedFrameSubscription, LED_FRAME_BYTES};
@@ -358,6 +360,7 @@ struct ServerAppState {
     led_controller: Arc<tokio::sync::RwLock<Option<Arc<dyn LedController>>>>,
     pulsar_bridge: Arc<tokio::sync::RwLock<Option<Arc<PulsarBridge>>>>,
     dialogue_fsm: Arc<tokio::sync::RwLock<Option<Arc<DialogueFsm>>>>,
+    notification_queue: Arc<tokio::sync::RwLock<Option<Arc<GentleNotificationQueue>>>>,
     media_client: Arc<tokio::sync::RwLock<Option<Arc<MediaClient>>>>,
     t3_watch: Arc<tokio::sync::RwLock<Option<Arc<T3WatchManager>>>>,
     phone_notifier: Arc<tokio::sync::RwLock<Option<Arc<dyn crate::notify::PhoneNotifier>>>>,
@@ -371,6 +374,7 @@ struct ServerAppState {
     yaml_config_path: Arc<tokio::sync::RwLock<Option<PathBuf>>>,
     yaml_write_lock: Arc<tokio::sync::Mutex<()>>,
     local_voice_settings: Arc<tokio::sync::RwLock<VoiceLocalSettings>>,
+    opencode_settings: Arc<tokio::sync::RwLock<OpenCodeRuntimeSettings>>,
     realtime_output_gain: Arc<tokio::sync::RwLock<f32>>,
     render_env_map: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
     http_client: reqwest::Client,
@@ -442,6 +446,10 @@ impl EngramHttpServer {
             .ok()
             .map(|n| Arc::new(n) as Arc<dyn crate::notify::PhoneNotifier>);
         let initial_local_voice = VoiceLocalSettings::from_voice_config(&cfg_arc.voice);
+        let initial_opencode_settings = load_opencode_settings(
+            &cfg_arc.opencode.settings_file,
+            OpenCodeRuntimeSettings::from_opencode_config(&cfg_arc.opencode),
+        );
         let initial_output_gain = cfg_arc.voice.realtime_output_gain;
         state_store.update_voice(|v| {
             v.realtime_output_gain = initial_output_gain;
@@ -457,6 +465,7 @@ impl EngramHttpServer {
                 led_controller: Arc::new(tokio::sync::RwLock::new(None)),
                 pulsar_bridge: Arc::new(tokio::sync::RwLock::new(None)),
                 dialogue_fsm: Arc::new(tokio::sync::RwLock::new(None)),
+                notification_queue: Arc::new(tokio::sync::RwLock::new(None)),
                 media_client: Arc::new(tokio::sync::RwLock::new(None)),
                 t3_watch: Arc::new(tokio::sync::RwLock::new(None)),
                 phone_notifier: Arc::new(tokio::sync::RwLock::new(default_phone_notifier)),
@@ -470,6 +479,7 @@ impl EngramHttpServer {
                 yaml_config_path: Arc::new(tokio::sync::RwLock::new(None)),
                 yaml_write_lock: Arc::new(tokio::sync::Mutex::new(())),
                 local_voice_settings: Arc::new(tokio::sync::RwLock::new(initial_local_voice)),
+                opencode_settings: Arc::new(tokio::sync::RwLock::new(initial_opencode_settings)),
                 realtime_output_gain: Arc::new(tokio::sync::RwLock::new(initial_output_gain)),
                 render_env_map: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
                 http_client: reqwest::Client::builder()
@@ -520,6 +530,10 @@ impl EngramHttpServer {
 
     pub async fn set_dialogue_fsm(&self, fsm: Arc<DialogueFsm>) {
         *self.app_state.dialogue_fsm.write().await = Some(fsm);
+    }
+
+    pub async fn set_notification_queue(&self, queue: Arc<GentleNotificationQueue>) {
+        *self.app_state.notification_queue.write().await = Some(queue);
     }
 
     pub async fn set_t3_watch(&self, mgr: Arc<T3WatchManager>) {
@@ -636,6 +650,10 @@ impl EngramHttpServer {
                 post(handle_ma_connect),
             )
             .route("/api/opencode/status", get(handle_opencode_status))
+            .route(
+                "/api/opencode/settings",
+                get(handle_opencode_settings_get).post(handle_opencode_settings_post),
+            )
             .route(
                 "/api/opencode/credentials",
                 post(handle_opencode_credentials),
@@ -2195,7 +2213,7 @@ async fn handle_dialogue_settings_get(State(state): State<ServerAppState>) -> Re
 async fn handle_dialogue_settings_post(
     State(state): State<ServerAppState>,
     Query(q): Query<StatusQuery>,
-    body: Result<Json<DialogueRuntimeSettings>, JsonRejection>,
+    body: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
         return (
@@ -2204,8 +2222,43 @@ async fn handle_dialogue_settings_post(
         )
             .into_response();
     }
-    let Json(settings) = match body {
+    let Json(raw_body) = match body {
         Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid_json: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let incoming = match raw_body {
+        Value::Object(map) => map,
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "invalid_json: expected object" })),
+            )
+                .into_response();
+        }
+    };
+    let current = if let Some(fsm) = state.dialogue_fsm.read().await.clone() {
+        fsm.dialogue_settings().await
+    } else {
+        load_dialogue_settings(
+            &state.config.dialogue.dialogue_settings_file,
+            DialogueRuntimeSettings::from_dialogue_config(&state.config.dialogue),
+        )
+    };
+    let mut merged = match serde_json::to_value(current) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    for (k, v) in incoming {
+        merged.insert(k, v);
+    }
+    let settings: DialogueRuntimeSettings = match serde_json::from_value(Value::Object(merged)) {
+        Ok(s) => s,
         Err(err) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -2227,9 +2280,20 @@ async fn handle_dialogue_settings_post(
             "Failed to persist dialogue settings to {}: {err}",
             state.config.dialogue.dialogue_settings_file.display()
         );
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("persist_failed: {err}") })),
+        )
+            .into_response();
     }
     if let Some(fsm) = state.dialogue_fsm.read().await.clone() {
         fsm.set_dialogue_settings(settings).await;
+    }
+    if let Some(queue) = state.notification_queue.read().await.clone() {
+        queue.set_timings(
+            settings.notify_idle_silence_sec,
+            settings.notify_coalesce_window_sec,
+        );
     }
     if let Some(pulsar) = state.pulsar_bridge.read().await.clone() {
         pulsar
@@ -4335,6 +4399,82 @@ async fn handle_opencode_status(
 }
 
 #[derive(Deserialize)]
+struct OpenCodeSettingsRequest {
+    tool_progress_feedback_sec: f64,
+}
+
+async fn handle_opencode_settings_get(State(state): State<ServerAppState>) -> Response {
+    let settings = if let Some(oc) = state.opencode_client.read().await.clone() {
+        OpenCodeRuntimeSettings {
+            tool_progress_feedback_sec: oc.tool_progress_feedback_sec(),
+        }
+    } else {
+        *state.opencode_settings.read().await
+    };
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({ "ok": true, "settings": settings })),
+    )
+        .into_response()
+}
+
+async fn handle_opencode_settings_post(
+    State(state): State<ServerAppState>,
+    Query(q): Query<StatusQuery>,
+    body: Result<Json<OpenCodeSettingsRequest>, JsonRejection>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid_json: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let settings = OpenCodeRuntimeSettings {
+        tool_progress_feedback_sec: req.tool_progress_feedback_sec,
+    };
+    if let Err(err) = settings.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response();
+    }
+    if let Err(err) = save_opencode_settings(&state.config.opencode.settings_file, &settings) {
+        warn!(
+            "Failed to persist opencode settings to {}: {err}",
+            state.config.opencode.settings_file.display()
+        );
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("persist_failed: {err}") })),
+        )
+            .into_response();
+    }
+    *state.opencode_settings.write().await = settings;
+    if let Some(oc) = state.opencode_client.read().await.clone() {
+        oc.set_tool_progress_feedback_sec(settings.tool_progress_feedback_sec);
+    }
+    (
+        StatusCode::OK,
+        [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+        Json(json!({ "ok": true, "settings": settings })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
 struct OpenCodeCredentialsRequest {
     opencode_api_key: Option<String>,
     alibaba_api_key: Option<String>,
@@ -4735,6 +4875,8 @@ async fn proxy_bridge_json_with_timeout(
 struct MediaPlaybackModeRequest {
     mode: Option<String>,
     browser_music_service: Option<String>,
+    duck_volume: Option<u8>,
+    radio_fixed_gain_db: Option<f64>,
 }
 
 fn playback_settings_json(settings: MediaPlaybackSettings) -> Value {
@@ -4743,6 +4885,8 @@ fn playback_settings_json(settings: MediaPlaybackSettings) -> Value {
         "mode": settings.mode.as_str(),
         "browser_music_service": settings.browser_music_service.as_str(),
         "service_url": settings.browser_music_service.service_url(),
+        "duck_volume": settings.duck_volume,
+        "radio_fixed_gain_db": settings.radio_fixed_gain_db,
     })
 }
 
@@ -4791,7 +4935,11 @@ async fn handle_set_media_playback_mode(
                 .into_response();
         }
     };
-    if req.mode.is_none() && req.browser_music_service.is_none() {
+    if req.mode.is_none()
+        && req.browser_music_service.is_none()
+        && req.duck_volume.is_none()
+        && req.radio_fixed_gain_db.is_none()
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": "missing_mode_or_service" })),
@@ -4824,6 +4972,19 @@ async fn handle_set_media_playback_mode(
             }
         }
     }
+    if let Some(duck_volume) = req.duck_volume {
+        updated.duck_volume = duck_volume;
+    }
+    if let Some(radio_fixed_gain_db) = req.radio_fixed_gain_db {
+        updated.radio_fixed_gain_db = radio_fixed_gain_db;
+    }
+    if let Err(err) = updated.validate() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response();
+    }
 
     if let Err(err) = save_media_playback_settings(&state.config.media.media_settings_file, &updated)
     {
@@ -4839,6 +5000,19 @@ async fn handle_set_media_playback_mode(
     }
 
     state.state_store.set_media_playback_settings(updated);
+    if let Some(mc) = state.media_client.read().await.clone() {
+        if req.duck_volume.is_some() {
+            mc.set_duck_volume(updated.duck_volume);
+        }
+        if req.radio_fixed_gain_db.is_some() {
+            mc.set_radio_fixed_gain_db(updated.radio_fixed_gain_db)
+                .await;
+            // shortcut: fire-and-forget MA radio gain sync (next poll retries if MA is offline), await with ack if UI needs live MA confirmation
+            tokio::spawn(async move {
+                mc.sync_radio_fixed_gain().await;
+            });
+        }
+    }
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -7486,6 +7660,7 @@ mod tests {
         let browser_instr = build_voice_instructions(MediaPlaybackSettings {
             mode: MediaPlaybackMode::Browser,
             browser_music_service: BrowserMusicService::YoutubeMusic,
+            ..MediaPlaybackSettings::default()
         });
         assert!(browser_instr.contains("https://music.youtube.com"));
         assert!(browser_instr.contains("media_play_browser_audio"));
@@ -7495,6 +7670,7 @@ mod tests {
             MediaPlaybackSettings {
                 mode: MediaPlaybackMode::Browser,
                 browser_music_service: BrowserMusicService::Auto,
+                ..MediaPlaybackSettings::default()
             },
         );
         assert!(rt_prompt.contains("Базовый промпт."));
@@ -10206,5 +10382,184 @@ voice:
         assert_eq!(old_after.close_reason.as_deref(), Some("manual_web_reset"));
 
         opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_numeric_runtime_settings_validation_persistence_and_live_application() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+        use crate::config::{
+            load_dialogue_settings, load_media_playback_settings, load_opencode_settings,
+            DialogueRuntimeSettings, MediaPlaybackSettings, OpenCodeRuntimeSettings,
+        };
+        use crate::dialogue::notifications::GentleNotificationQueue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dlg_path = dir.path().join("dialogue_settings.json");
+        let media_path = dir.path().join("media_settings.json");
+        let oc_path = dir.path().join("opencode_settings.json");
+
+        // Backward compatibility: legacy JSON files missing new keys inherit engram.yaml defaults.
+        std::fs::write(&dlg_path, r#"{"mode":"question_only","follow_up_base_sec":5.0}"#).unwrap();
+        std::fs::write(&media_path, r#"{"mode":"browser","browser_music_service":"auto"}"#).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_token = crate::config::SecretString::secret("tok");
+        cfg.dialogue.dialogue_settings_file = dlg_path.clone();
+        cfg.dialogue.approval_timeout_sec = 22.0;
+        cfg.dialogue.notify_idle_silence_sec = 2.5;
+        cfg.dialogue.notify_coalesce_window_sec = 18.0;
+        cfg.media.media_settings_file = media_path.clone();
+        cfg.media.duck_volume_level = 35;
+        cfg.media.radio_fixed_gain_db = -5.5;
+        cfg.opencode.settings_file = oc_path.clone();
+        cfg.opencode.tool_progress_feedback_sec = 4.5;
+        cfg.opencode.mock_mode = true;
+
+        let loaded_dlg = load_dialogue_settings(
+            &dlg_path,
+            DialogueRuntimeSettings::from_dialogue_config(&cfg.dialogue),
+        );
+        assert_eq!(loaded_dlg.mode, crate::dialogue::policy::DialogueMode::QuestionOnly);
+        assert!((loaded_dlg.approval_timeout_sec - 22.0).abs() < 1e-6);
+        assert!((loaded_dlg.notify_idle_silence_sec - 2.5).abs() < 1e-6);
+        assert!((loaded_dlg.notify_coalesce_window_sec - 18.0).abs() < 1e-6);
+
+        let loaded_media = load_media_playback_settings(
+            &media_path,
+            MediaPlaybackSettings::from_media_config(&cfg.media),
+        );
+        assert_eq!(loaded_media.mode, MediaPlaybackMode::Browser);
+        assert_eq!(loaded_media.duck_volume, 35);
+        assert!((loaded_media.radio_fixed_gain_db - -5.5).abs() < 1e-6);
+
+        let store = StateStore::new(false);
+        store.set_media_playback_settings(loaded_media);
+        let srv = EngramHttpServer::new(cfg.clone(), store);
+
+        let queue = Arc::new(GentleNotificationQueue::new(
+            Arc::new(|| FsmState::Idle),
+            Arc::new(Instant::now),
+            Arc::new(|_| Box::pin(async { true })),
+            loaded_dlg.notify_idle_silence_sec,
+            loaded_dlg.notify_coalesce_window_sec,
+            32,
+        ));
+        let mc = Arc::new(MediaClient::new(&cfg.media).unwrap());
+        let oc = OpenCodeClient::new(cfg.opencode.clone(), None, None);
+        srv.set_notification_queue(Arc::clone(&queue)).await;
+        srv.set_media_client(Arc::clone(&mc)).await;
+        srv.set_opencode_client(Arc::clone(&oc)).await;
+
+        let router = srv.build_admin_router();
+        let req = |method: Method, uri: &str, body: Option<String>| {
+            let r = router.clone();
+            let uri = uri.to_string();
+            async move {
+                let mut b = Request::builder()
+                    .method(method)
+                    .uri(&uri)
+                    .header(header::AUTHORIZATION, "Bearer tok");
+                let payload = match body {
+                    Some(raw) => {
+                        b = b.header(header::CONTENT_TYPE, "application/json");
+                        Body::from(raw)
+                    }
+                    None => Body::empty(),
+                };
+                r.oneshot(b.body(payload).unwrap()).await.unwrap()
+            }
+        };
+
+        // 1. Validation rejects out-of-range & invalid values with 400.
+        for (uri, bad) in [
+            ("/api/dialogue/settings", r#"{"approval_timeout_sec":4.9}"#),
+            ("/api/dialogue/settings", r#"{"approval_timeout_sec":60.1}"#),
+            ("/api/dialogue/settings", r#"{"notify_idle_silence_sec":0.4}"#),
+            ("/api/dialogue/settings", r#"{"notify_idle_silence_sec":10.1}"#),
+            ("/api/dialogue/settings", r#"{"notify_coalesce_window_sec":-0.1}"#),
+            ("/api/dialogue/settings", r#"{"notify_coalesce_window_sec":60.5}"#),
+            ("/api/media/playback-mode", r#"{"duck_volume":4}"#),
+            ("/api/media/playback-mode", r#"{"duck_volume":81}"#),
+            ("/api/media/playback-mode", r#"{"duck_volume":20.5}"#),
+            ("/api/media/playback-mode", r#"{"radio_fixed_gain_db":-20.5}"#),
+            ("/api/media/playback-mode", r#"{"radio_fixed_gain_db":10.5}"#),
+            ("/api/opencode/settings", r#"{}"#),
+            ("/api/opencode/settings", r#"{"tool_progress_feedback_sec":0.9}"#),
+            ("/api/opencode/settings", r#"{"tool_progress_feedback_sec":15.1}"#),
+        ] {
+            let resp = req(Method::POST, uri, Some(bad.to_string())).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {uri} {bad}");
+        }
+
+        // Rust validate() directly rejects NaN / Inf.
+        assert!(DialogueRuntimeSettings { approval_timeout_sec: f64::NAN, ..Default::default() }.validate().is_err());
+        assert!(DialogueRuntimeSettings { notify_idle_silence_sec: f64::INFINITY, ..Default::default() }.validate().is_err());
+        assert!(DialogueRuntimeSettings { notify_coalesce_window_sec: f64::NEG_INFINITY, ..Default::default() }.validate().is_err());
+        assert!(MediaPlaybackSettings { radio_fixed_gain_db: f64::NAN, ..Default::default() }.validate().is_err());
+        assert!(OpenCodeRuntimeSettings { tool_progress_feedback_sec: f64::INFINITY }.validate().is_err());
+
+        // 2. Dialogue POST persists, preserves unspecified fields, and updates notification queue live.
+        let resp = req(
+            Method::POST,
+            "/api/dialogue/settings",
+            Some(r#"{"approval_timeout_sec":30.0,"notify_idle_silence_sec":3.5,"notify_coalesce_window_sec":0.0}"#.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let persisted_dlg = load_dialogue_settings(&dlg_path, DialogueRuntimeSettings::default());
+        assert_eq!(persisted_dlg.mode, crate::dialogue::policy::DialogueMode::QuestionOnly);
+        assert!((persisted_dlg.approval_timeout_sec - 30.0).abs() < 1e-6);
+        assert!((persisted_dlg.notify_idle_silence_sec - 3.5).abs() < 1e-6);
+        assert!((persisted_dlg.notify_coalesce_window_sec - 0.0).abs() < 1e-6);
+        let (q_idle, q_coalesce) = queue.timings();
+        assert_eq!(q_idle, Duration::from_secs_f64(3.5));
+        assert_eq!(q_coalesce, Duration::from_secs_f64(0.0));
+
+        // 3. Media POST persists and updates MediaClient live.
+        let resp = req(
+            Method::POST,
+            "/api/media/playback-mode",
+            Some(r#"{"duck_volume":45,"radio_fixed_gain_db":-12.5}"#.to_string()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let media_body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(media_body["duck_volume"], 45);
+        assert_eq!(media_body["radio_fixed_gain_db"], -12.5);
+        assert_eq!(mc.duck_volume(), 45);
+        assert!((mc.duck_factor() - 0.45).abs() < 1e-5);
+        assert!((mc.radio_fixed_gain_db() - -12.5).abs() < 1e-6);
+        let persisted_media = load_media_playback_settings(&media_path, MediaPlaybackSettings::default());
+        assert_eq!(persisted_media.duck_volume, 45);
+        assert!((persisted_media.radio_fixed_gain_db - -12.5).abs() < 1e-6);
+
+        // 4. OpenCode GET/POST persists, updates OpenCodeClient live, and blocks demo mode (409).
+        let get_oc = req(Method::GET, "/api/opencode/settings", None).await;
+        assert_eq!(get_oc.status(), StatusCode::OK);
+        let get_oc_json: Value =
+            serde_json::from_slice(&to_bytes(get_oc.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(get_oc_json["settings"]["tool_progress_feedback_sec"], 4.5);
+
+        let demo_oc = req(
+            Method::POST,
+            "/api/opencode/settings?demo=degraded",
+            Some(r#"{"tool_progress_feedback_sec":6.0}"#.to_string()),
+        )
+        .await;
+        assert_eq!(demo_oc.status(), StatusCode::CONFLICT);
+
+        let post_oc = req(
+            Method::POST,
+            "/api/opencode/settings",
+            Some(r#"{"tool_progress_feedback_sec":7.5}"#.to_string()),
+        )
+        .await;
+        assert_eq!(post_oc.status(), StatusCode::OK);
+        assert!((oc.tool_progress_feedback_sec() - 7.5).abs() < 1e-6);
+        assert!((oc.effective_config().tool_progress_feedback_sec - 7.5).abs() < 1e-6);
+        let persisted_oc = load_opencode_settings(&oc_path, OpenCodeRuntimeSettings::default());
+        assert!((persisted_oc.tool_progress_feedback_sec - 7.5).abs() < 1e-6);
     }
 }

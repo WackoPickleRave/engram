@@ -261,6 +261,13 @@ export interface DialogueSettings {
   follow_up_vad_threshold: number;
   follow_up_vad_min_speech_ms: number;
   closing_ack_mode: "brief" | "silent";
+  approval_timeout_sec: number;
+  notify_idle_silence_sec: number;
+  notify_coalesce_window_sec: number;
+}
+
+export interface OpenCodeSettings {
+  tool_progress_feedback_sec: number;
 }
 
 export interface VoiceLocalVadSettings {

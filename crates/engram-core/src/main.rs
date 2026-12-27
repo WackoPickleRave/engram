@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use engram_core::config::{
     apply_agent_browser_child_env, load_dialogue_settings, load_media_playback_settings,
-    load_voice_settings, render_agent_browser_config, render_opencode_config_json, AppConfig,
-    DialogueRuntimeSettings, MediaPlaybackSettings, VoicePipelineMode, VoiceSettings,
+    load_opencode_settings, load_voice_settings, render_agent_browser_config,
+    render_opencode_config_json, AppConfig, DialogueRuntimeSettings, MediaPlaybackSettings,
+    OpenCodeRuntimeSettings, VoicePipelineMode, VoiceSettings,
 };
 use engram_core::db::ConversationDb;
 use engram_core::dialogue::fsm::DialogueFsm;
@@ -338,11 +339,16 @@ async fn main() -> anyhow::Result<()> {
     );
     let initial_media_settings = load_media_playback_settings(
         &config.media.media_settings_file,
-        MediaPlaybackSettings {
-            mode: config.media.default_playback_mode,
-            browser_music_service: config.media.default_browser_music_service,
-        },
+        MediaPlaybackSettings::from_media_config(&config.media),
     );
+    config.media.duck_volume_level = initial_media_settings.duck_volume;
+    config.media.radio_fixed_gain_db = initial_media_settings.radio_fixed_gain_db;
+    let initial_opencode_settings = load_opencode_settings(
+        &config.opencode.settings_file,
+        OpenCodeRuntimeSettings::from_opencode_config(&config.opencode),
+    );
+    config.opencode.tool_progress_feedback_sec =
+        initial_opencode_settings.tool_progress_feedback_sec;
     let yaml_pipeline_mode = config.voice.pipeline_mode;
     let initial_voice_settings = load_voice_settings(
         &config.voice.voice_settings_file,
@@ -369,6 +375,10 @@ async fn main() -> anyhow::Result<()> {
         &config.dialogue.dialogue_settings_file,
         DialogueRuntimeSettings::from_dialogue_config(&config.dialogue),
     );
+    config.dialogue.approval_timeout_sec = initial_dialogue_settings.approval_timeout_sec;
+    config.dialogue.notify_idle_silence_sec = initial_dialogue_settings.notify_idle_silence_sec;
+    config.dialogue.notify_coalesce_window_sec =
+        initial_dialogue_settings.notify_coalesce_window_sec;
     state_store.set_media_playback_settings(initial_media_settings);
     if let Err(msg) = config.validate_runtime() {
         error!("Configuration validation failed: {msg}");
@@ -540,8 +550,8 @@ async fn main() -> anyhow::Result<()> {
                     f.speak_one_shot_for_target(&phrase, false, target).await
                 })
             }),
-            config.dialogue.notify_idle_silence_sec,
-            config.dialogue.notify_coalesce_window_sec,
+            initial_dialogue_settings.notify_idle_silence_sec,
+            initial_dialogue_settings.notify_coalesce_window_sec,
             config.dialogue.notify_max_queue_size,
         )
         .with_delivery_ready(Arc::new(move || {
@@ -553,6 +563,9 @@ async fn main() -> anyhow::Result<()> {
             Box::pin(async move { f.deliver_background_notification_batch(items, target).await })
         })),
     );
+    http_server
+        .set_notification_queue(Arc::clone(&notifications))
+        .await;
 
     let notif_for_tasks = Arc::clone(&notifications);
     let phone_for_tasks = Arc::clone(&phone_notifier);

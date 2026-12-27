@@ -366,6 +366,7 @@ pub struct OpenCodeConfig {
     pub permission_mode: String, // "allow" | "ask" | "read-only"
     pub tool_progress_feedback_sec: f64,
     pub approval_timeout_sec: f64,
+    pub settings_file: PathBuf,
     pub mock_mode: bool,
     /// Trigger session compaction when last turn input tokens >= threshold (0 = disabled).
     pub voice_thread_compact_tokens: u64,
@@ -415,8 +416,9 @@ impl Default for OpenCodeConfig {
             tool_choice: "auto".to_string(),
             reasoning_summary: DEFAULT_OPENCODE_REASONING_SUMMARY.to_string(),
             permission_mode: "allow".to_string(),
-            tool_progress_feedback_sec: 3.0,
+            tool_progress_feedback_sec: DEFAULT_TOOL_PROGRESS_FEEDBACK_SEC,
             approval_timeout_sec: 30.0,
+            settings_file: PathBuf::from("/var/lib/engram/data/opencode_settings.json"),
             mock_mode: false,
             voice_thread_compact_tokens: 160_000,
             voice_thread_compact_turns: 40,
@@ -1032,17 +1034,164 @@ impl BrowserMusicService {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub const DEFAULT_MEDIA_DUCK_VOLUME: u8 = 20;
+pub const MIN_MEDIA_DUCK_VOLUME: u8 = 5;
+pub const MAX_MEDIA_DUCK_VOLUME: u8 = 80;
+pub const DEFAULT_APPROVAL_TIMEOUT_SEC: f64 = 15.0;
+pub const MIN_APPROVAL_TIMEOUT_SEC: f64 = 5.0;
+pub const MAX_APPROVAL_TIMEOUT_SEC: f64 = 60.0;
+pub const DEFAULT_NOTIFY_IDLE_SILENCE_SEC: f64 = 1.5;
+pub const MIN_NOTIFY_IDLE_SILENCE_SEC: f64 = 0.5;
+pub const MAX_NOTIFY_IDLE_SILENCE_SEC: f64 = 10.0;
+pub const DEFAULT_NOTIFY_COALESCE_WINDOW_SEC: f64 = 12.0;
+pub const MIN_NOTIFY_COALESCE_WINDOW_SEC: f64 = 0.0;
+pub const MAX_NOTIFY_COALESCE_WINDOW_SEC: f64 = 60.0;
+pub const DEFAULT_TOOL_PROGRESS_FEEDBACK_SEC: f64 = 3.0;
+pub const MIN_TOOL_PROGRESS_FEEDBACK_SEC: f64 = 1.0;
+pub const MAX_TOOL_PROGRESS_FEEDBACK_SEC: f64 = 15.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaPlaybackSettings {
     pub mode: MediaPlaybackMode,
     pub browser_music_service: BrowserMusicService,
+    pub duck_volume: u8,
+    pub radio_fixed_gain_db: f64,
+}
+
+impl Default for MediaPlaybackSettings {
+    fn default() -> Self {
+        Self {
+            mode: MediaPlaybackMode::default(),
+            browser_music_service: BrowserMusicService::default(),
+            duck_volume: DEFAULT_MEDIA_DUCK_VOLUME,
+            radio_fixed_gain_db: DEFAULT_MEDIA_RADIO_FIXED_GAIN_DB,
+        }
+    }
+}
+
+impl MediaPlaybackSettings {
+    pub fn from_media_config(cfg: &MediaConfig) -> Self {
+        Self {
+            mode: cfg.default_playback_mode,
+            browser_music_service: cfg.default_browser_music_service,
+            duck_volume: cfg
+                .duck_volume_level
+                .clamp(MIN_MEDIA_DUCK_VOLUME, MAX_MEDIA_DUCK_VOLUME),
+            radio_fixed_gain_db: sanitize_media_radio_fixed_gain_db(cfg.radio_fixed_gain_db),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(MIN_MEDIA_DUCK_VOLUME..=MAX_MEDIA_DUCK_VOLUME).contains(&self.duck_volume) {
+            return Err("duck_volume_out_of_range".to_string());
+        }
+        if !self.radio_fixed_gain_db.is_finite() {
+            return Err("non_finite_value".to_string());
+        }
+        if !(MIN_MEDIA_RADIO_FIXED_GAIN_DB..=MAX_MEDIA_RADIO_FIXED_GAIN_DB)
+            .contains(&self.radio_fixed_gain_db)
+        {
+            return Err("radio_fixed_gain_db_out_of_range".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenCodeRuntimeSettings {
+    pub tool_progress_feedback_sec: f64,
+}
+
+impl Default for OpenCodeRuntimeSettings {
+    fn default() -> Self {
+        Self {
+            tool_progress_feedback_sec: DEFAULT_TOOL_PROGRESS_FEEDBACK_SEC,
+        }
+    }
+}
+
+impl OpenCodeRuntimeSettings {
+    pub fn from_opencode_config(cfg: &OpenCodeConfig) -> Self {
+        let mut s = Self::default();
+        if cfg.tool_progress_feedback_sec.is_finite() && cfg.tool_progress_feedback_sec > 0.0 {
+            s.tool_progress_feedback_sec = cfg.tool_progress_feedback_sec;
+        }
+        s
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.tool_progress_feedback_sec.is_finite() {
+            return Err("non_finite_value".to_string());
+        }
+        if !(MIN_TOOL_PROGRESS_FEEDBACK_SEC..=MAX_TOOL_PROGRESS_FEEDBACK_SEC)
+            .contains(&self.tool_progress_feedback_sec)
+        {
+            return Err("tool_progress_feedback_sec_out_of_range".to_string());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceSettings {
     pub pipeline_mode: VoicePipelineMode,
+}
+
+/// Overlay a persisted JSON object onto `defaults` so newly added fields inherit `engram.yaml`
+/// values when reading an older settings file. Only for structs without `#[serde(alias)]`.
+fn load_json_settings_merged<T: Serialize + serde::de::DeserializeOwned>(
+    path: &Path,
+    defaults: T,
+    label: &str,
+) -> T {
+    let raw = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return defaults,
+        Err(err) => {
+            tracing::warn!(
+                "Failed to read {label} from {}: {err}; using defaults",
+                path.display()
+            );
+            return defaults;
+        }
+    };
+    let parsed = match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(serde_json::Value::Object(map)) => map,
+        Ok(_) => {
+            tracing::warn!(
+                "Failed to parse {label} from {}: expected JSON object; using defaults",
+                path.display()
+            );
+            return defaults;
+        }
+        Err(err) => {
+            tracing::warn!(
+                "Failed to parse {label} from {}: {err}; using defaults",
+                path.display()
+            );
+            return defaults;
+        }
+    };
+    let mut base = match serde_json::to_value(&defaults) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => return defaults,
+    };
+    for (k, v) in parsed {
+        base.insert(k, v);
+    }
+    match serde_json::from_value::<T>(serde_json::Value::Object(base)) {
+        Ok(settings) => settings,
+        Err(err) => {
+            tracing::warn!(
+                "Failed to parse {label} from {}: {err}; using defaults",
+                path.display()
+            );
+            defaults
+        }
+    }
 }
 
 fn load_json_settings<T: serde::de::DeserializeOwned>(path: &Path, defaults: T, label: &str) -> T {
@@ -1104,7 +1253,12 @@ pub fn load_media_playback_settings(
     path: &Path,
     defaults: MediaPlaybackSettings,
 ) -> MediaPlaybackSettings {
-    load_json_settings(path, defaults, "media settings")
+    let loaded = load_json_settings_merged(path, defaults, "media settings");
+    if loaded.validate().is_ok() {
+        loaded
+    } else {
+        defaults
+    }
 }
 
 pub fn save_media_playback_settings(
@@ -1112,6 +1266,25 @@ pub fn save_media_playback_settings(
     settings: &MediaPlaybackSettings,
 ) -> anyhow::Result<()> {
     save_json_settings(path, settings, "media_settings")
+}
+
+pub fn load_opencode_settings(
+    path: &Path,
+    defaults: OpenCodeRuntimeSettings,
+) -> OpenCodeRuntimeSettings {
+    let loaded = load_json_settings_merged(path, defaults, "opencode settings");
+    if loaded.validate().is_ok() {
+        loaded
+    } else {
+        defaults
+    }
+}
+
+pub fn save_opencode_settings(
+    path: &Path,
+    settings: &OpenCodeRuntimeSettings,
+) -> anyhow::Result<()> {
+    save_json_settings(path, settings, "opencode_settings")
 }
 
 pub fn load_voice_settings(path: &Path, defaults: VoiceSettings) -> VoiceSettings {
@@ -1133,6 +1306,9 @@ pub struct DialogueRuntimeSettings {
     pub follow_up_vad_threshold: f32,
     pub follow_up_vad_min_speech_ms: u32,
     pub closing_ack_mode: crate::dialogue::policy::ClosingAckMode,
+    pub approval_timeout_sec: f64,
+    pub notify_idle_silence_sec: f64,
+    pub notify_coalesce_window_sec: f64,
 }
 
 impl Default for DialogueRuntimeSettings {
@@ -1146,6 +1322,9 @@ impl Default for DialogueRuntimeSettings {
             follow_up_vad_threshold: 0.55,
             follow_up_vad_min_speech_ms: 220,
             closing_ack_mode: crate::dialogue::policy::ClosingAckMode::Brief,
+            approval_timeout_sec: DEFAULT_APPROVAL_TIMEOUT_SEC,
+            notify_idle_silence_sec: DEFAULT_NOTIFY_IDLE_SILENCE_SEC,
+            notify_coalesce_window_sec: DEFAULT_NOTIFY_COALESCE_WINDOW_SEC,
         }
     }
 }
@@ -1164,6 +1343,15 @@ impl DialogueRuntimeSettings {
                 s.follow_up_base_sec = base.clamp(s.follow_up_min_sec, s.follow_up_max_sec);
             }
         }
+        if cfg.approval_timeout_sec.is_finite() && cfg.approval_timeout_sec > 0.0 {
+            s.approval_timeout_sec = cfg.approval_timeout_sec;
+        }
+        if cfg.notify_idle_silence_sec.is_finite() && cfg.notify_idle_silence_sec >= 0.0 {
+            s.notify_idle_silence_sec = cfg.notify_idle_silence_sec;
+        }
+        if cfg.notify_coalesce_window_sec.is_finite() && cfg.notify_coalesce_window_sec >= 0.0 {
+            s.notify_coalesce_window_sec = cfg.notify_coalesce_window_sec;
+        }
         s
     }
 
@@ -1173,6 +1361,9 @@ impl DialogueRuntimeSettings {
             || !self.follow_up_ask_bonus_sec.is_finite()
             || !self.follow_up_max_sec.is_finite()
             || !self.follow_up_vad_threshold.is_finite()
+            || !self.approval_timeout_sec.is_finite()
+            || !self.notify_idle_silence_sec.is_finite()
+            || !self.notify_coalesce_window_sec.is_finite()
         {
             return Err("non_finite_value".to_string());
         }
@@ -1199,6 +1390,21 @@ impl DialogueRuntimeSettings {
         if !(32..=2000).contains(&self.follow_up_vad_min_speech_ms) {
             return Err("follow_up_vad_min_speech_ms_out_of_range".to_string());
         }
+        if !(MIN_APPROVAL_TIMEOUT_SEC..=MAX_APPROVAL_TIMEOUT_SEC)
+            .contains(&self.approval_timeout_sec)
+        {
+            return Err("approval_timeout_sec_out_of_range".to_string());
+        }
+        if !(MIN_NOTIFY_IDLE_SILENCE_SEC..=MAX_NOTIFY_IDLE_SILENCE_SEC)
+            .contains(&self.notify_idle_silence_sec)
+        {
+            return Err("notify_idle_silence_sec_out_of_range".to_string());
+        }
+        if !(MIN_NOTIFY_COALESCE_WINDOW_SEC..=MAX_NOTIFY_COALESCE_WINDOW_SEC)
+            .contains(&self.notify_coalesce_window_sec)
+        {
+            return Err("notify_coalesce_window_sec_out_of_range".to_string());
+        }
         Ok(())
     }
 }
@@ -1207,7 +1413,7 @@ pub fn load_dialogue_settings(
     path: &Path,
     defaults: DialogueRuntimeSettings,
 ) -> DialogueRuntimeSettings {
-    let loaded = load_json_settings(path, defaults, "dialogue settings");
+    let loaded = load_json_settings_merged(path, defaults, "dialogue settings");
     if loaded.validate().is_ok() {
         loaded
     } else {
@@ -1680,8 +1886,26 @@ impl AppConfig {
                 permission_mode: get_str("OPENCODE_PERMISSION_MODE", "allow")
                     .trim()
                     .to_ascii_lowercase(),
-                tool_progress_feedback_sec: get_f64("OPENCODE_TOOL_PROGRESS_SEC", 3.0),
+                tool_progress_feedback_sec: get_f64(
+                    "OPENCODE_TOOL_PROGRESS_SEC",
+                    DEFAULT_TOOL_PROGRESS_FEEDBACK_SEC,
+                ),
                 approval_timeout_sec: get_f64("OPENCODE_APPROVAL_TIMEOUT_SEC", 30.0),
+                settings_file: match env
+                    .get("OPENCODE_SETTINGS_FILE")
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(p) => PathBuf::from(p),
+                    None => PathBuf::from(get_str(
+                        "DIALOGUE_SETTINGS_FILE",
+                        "/var/lib/engram/data/dialogue_settings.json",
+                    ))
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.join("opencode_settings.json"))
+                    .unwrap_or_else(|| PathBuf::from("/var/lib/engram/data/opencode_settings.json")),
+                },
                 mock_mode: get_bool("ENGRAM_OPENCODE_MOCK", false),
                 voice_thread_compact_tokens: get_u64("OPENCODE_VOICE_THREAD_COMPACT_TOKENS", 160_000),
                 voice_thread_compact_turns: get_u32("OPENCODE_VOICE_THREAD_COMPACT_TURNS", 40),
@@ -2684,6 +2908,7 @@ mod tests {
         let updated = MediaPlaybackSettings {
             mode: MediaPlaybackMode::Browser,
             browser_music_service: BrowserMusicService::Auto,
+            ..MediaPlaybackSettings::default()
         };
         save_media_playback_settings(&settings_path, &updated).unwrap();
         let reloaded = load_media_playback_settings(&settings_path, defaults);

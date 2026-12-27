@@ -32,6 +32,7 @@ import { fmtDuration, formatClock } from "@/lib/format";
 import { DEFAULT_TTS_CHUNKER_SETTINGS, setCachedTtsChunkerSettings } from "@/lib/ttsChunker";
 import type {
   DialogueSettings,
+  OpenCodeSettings,
   RoomCorrectionState,
   StatusSnapshot,
   VoiceLocalSettings,
@@ -47,13 +48,23 @@ const DEFAULT_DIALOGUE: DialogueSettings = {
   follow_up_vad_threshold: 0.55,
   follow_up_vad_min_speech_ms: 220,
   closing_ack_mode: "brief",
+  approval_timeout_sec: 15.0,
+  notify_idle_silence_sec: 1.5,
+  notify_coalesce_window_sec: 12.0,
 };
+
+const DEFAULT_OPENCODE_SETTINGS: OpenCodeSettings = {
+  tool_progress_feedback_sec: 3.0,
+};
+
+const DEFAULT_MEDIA_DUCK_VOLUME = 20;
+const DEFAULT_MEDIA_RADIO_FIXED_GAIN_DB = -7.0;
 
 const DEFAULT_VOICE_LOCAL: VoiceLocalSettings = {
   vad: {
-    threshold: 0.5,
+    threshold: 0.45,
     min_speech_ms: 150,
-    silence_end_ms: 520,
+    silence_end_ms: 900,
     no_speech_timeout_sec: 6.0,
     max_utterance_sec: 45.0,
   },
@@ -132,7 +143,8 @@ const LOCAL_VOICE_NUMERIC_KINDS: Record<LocalVoiceNumericField, NumericKind> = {
 
 function parseNumericDraft(
   raw: string,
-  kind: NumericKind
+  kind: NumericKind,
+  bounds?: { min: number; max: number }
 ): { ok: true; value: number } | { ok: false; error: string } {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -144,6 +156,9 @@ function parseNumericDraft(
   }
   if (kind === "int" && !Number.isInteger(value)) {
     return { ok: false, error: "Введите целое число" };
+  }
+  if (bounds && (value < bounds.min || value > bounds.max)) {
+    return { ok: false, error: `Допустимо от ${bounds.min} до ${bounds.max}` };
   }
   return { ok: true, value };
 }
@@ -356,6 +371,18 @@ export function SystemView({
   const [dialogueBaseSecDraft, setDialogueBaseSecDraft] = useState(
     String(DEFAULT_DIALOGUE.follow_up_base_sec)
   );
+  const [dialogueApprovalSecDraft, setDialogueApprovalSecDraft] = useState(
+    String(DEFAULT_DIALOGUE.approval_timeout_sec)
+  );
+  const [dialogueNotifyIdleDraft, setDialogueNotifyIdleDraft] = useState(
+    String(DEFAULT_DIALOGUE.notify_idle_silence_sec)
+  );
+  const [dialogueNotifyCoalesceDraft, setDialogueNotifyCoalesceDraft] = useState(
+    String(DEFAULT_DIALOGUE.notify_coalesce_window_sec)
+  );
+  const [dialogueTimingBusy, setDialogueTimingBusy] = useState(false);
+  const [dialogueTimingFeedback, setDialogueTimingFeedback] = useState("");
+  const [dialogueTimingFeedbackError, setDialogueTimingFeedbackError] = useState(false);
   const [dialogueFeedback, setDialogueFeedback] = useState("");
 
   const [localVoice, setLocalVoice] = useState<VoiceLocalSettings>(DEFAULT_VOICE_LOCAL);
@@ -369,6 +396,22 @@ export function SystemView({
   const [musicMode, setMusicMode] = useState<"link" | "browser">("link");
   const [musicService, setMusicService] = useState("youtube_music");
   const [musicFeedback, setMusicFeedback] = useState("");
+  const [mediaDuckVolumeDraft, setMediaDuckVolumeDraft] = useState(
+    String(DEFAULT_MEDIA_DUCK_VOLUME)
+  );
+  const [mediaRadioGainDraft, setMediaRadioGainDraft] = useState(
+    String(DEFAULT_MEDIA_RADIO_FIXED_GAIN_DB)
+  );
+  const [mediaAudioBusy, setMediaAudioBusy] = useState(false);
+  const [mediaAudioFeedback, setMediaAudioFeedback] = useState("");
+  const [mediaAudioFeedbackError, setMediaAudioFeedbackError] = useState(false);
+
+  const [opencodeToolProgressDraft, setOpencodeToolProgressDraft] = useState(
+    String(DEFAULT_OPENCODE_SETTINGS.tool_progress_feedback_sec)
+  );
+  const [opencodeSettingsBusy, setOpencodeSettingsBusy] = useState(false);
+  const [opencodeSettingsFeedback, setOpencodeSettingsFeedback] = useState("");
+  const [opencodeSettingsFeedbackError, setOpencodeSettingsFeedbackError] = useState(false);
 
   const [maUser, setMaUser] = useState("");
   const [maPass, setMaPass] = useState("");
@@ -405,11 +448,27 @@ export function SystemView({
     }
   }, [demoMode, isDemoActive, onUnauthorized]);
 
+  const loadOpencodeSettings = useCallback(async () => {
+    if (isDemoActive) return;
+    const res = await apiFetch<{ ok?: boolean; settings?: OpenCodeSettings }>(
+      "/api/opencode/settings",
+      { demoMode, onUnauthorized }
+    );
+    if (
+      res.ok &&
+      typeof res.data?.settings?.tool_progress_feedback_sec === "number" &&
+      Number.isFinite(res.data.settings.tool_progress_feedback_sec)
+    ) {
+      setOpencodeToolProgressDraft(String(res.data.settings.tool_progress_feedback_sec));
+    }
+  }, [demoMode, isDemoActive, onUnauthorized]);
+
   useEffect(() => {
     if (subTab === "services_account" && !showMobileMenu) {
       void loadBarkStatus();
+      void loadOpencodeSettings();
     }
-  }, [subTab, showMobileMenu, loadBarkStatus]);
+  }, [subTab, showMobileMenu, loadBarkStatus, loadOpencodeSettings]);
 
   const saveBarkKey = async (nextKey: string) => {
     if (barkBusy || isDemoActive) return;
@@ -469,6 +528,9 @@ export function SystemView({
       const merged = { ...DEFAULT_DIALOGUE, ...res.data.settings };
       setDialogue(merged);
       setDialogueBaseSecDraft(String(merged.follow_up_base_sec));
+      setDialogueApprovalSecDraft(String(merged.approval_timeout_sec));
+      setDialogueNotifyIdleDraft(String(merged.notify_idle_silence_sec));
+      setDialogueNotifyCoalesceDraft(String(merged.notify_coalesce_window_sec));
     }
   }, [onUnauthorized]);
 
@@ -505,10 +567,21 @@ export function SystemView({
     const res = await apiFetch<{
       mode?: "link" | "browser";
       browser_music_service?: string;
+      duck_volume?: number;
+      radio_fixed_gain_db?: number;
     }>("/api/media/playback-mode", { demoMode, onUnauthorized });
     if (res.ok && res.data) {
       if (res.data.mode) setMusicMode(res.data.mode);
       if (res.data.browser_music_service) setMusicService(res.data.browser_music_service);
+      if (typeof res.data.duck_volume === "number" && Number.isFinite(res.data.duck_volume)) {
+        setMediaDuckVolumeDraft(String(res.data.duck_volume));
+      }
+      if (
+        typeof res.data.radio_fixed_gain_db === "number" &&
+        Number.isFinite(res.data.radio_fixed_gain_db)
+      ) {
+        setMediaRadioGainDraft(String(res.data.radio_fixed_gain_db));
+      }
     }
   }, [demoMode, onUnauthorized]);
 
@@ -549,7 +622,13 @@ export function SystemView({
       { method: "POST", body: next, onUnauthorized }
     );
     if (res.ok && res.data?.ok !== false) {
-      if (res.data?.settings) setDialogue({ ...DEFAULT_DIALOGUE, ...res.data.settings });
+      if (res.data?.settings) {
+        const merged = { ...DEFAULT_DIALOGUE, ...res.data.settings };
+        setDialogue(merged);
+        setDialogueApprovalSecDraft(String(merged.approval_timeout_sec));
+        setDialogueNotifyIdleDraft(String(merged.notify_idle_silence_sec));
+        setDialogueNotifyCoalesceDraft(String(merged.notify_coalesce_window_sec));
+      }
       setDialogueFeedback("Сохранено");
     } else {
       setDialogueFeedback(res.error || "Ошибка сохранения");
@@ -560,6 +639,146 @@ export function SystemView({
   const dialogueBaseSecError = dialogueBaseSecParsed.ok
     ? undefined
     : dialogueBaseSecParsed.error;
+
+  const dialogueApprovalParsed = parseNumericDraft(dialogueApprovalSecDraft, "float", {
+    min: 5,
+    max: 60,
+  });
+  const dialogueNotifyIdleParsed = parseNumericDraft(dialogueNotifyIdleDraft, "float", {
+    min: 0.5,
+    max: 10,
+  });
+  const dialogueNotifyCoalesceParsed = parseNumericDraft(dialogueNotifyCoalesceDraft, "float", {
+    min: 0,
+    max: 60,
+  });
+  const hasDialogueTimingErrors =
+    !dialogueApprovalParsed.ok || !dialogueNotifyIdleParsed.ok || !dialogueNotifyCoalesceParsed.ok;
+
+  const saveDialogueTimings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (
+      dialogueTimingBusy ||
+      isDemoActive ||
+      !dialogueApprovalParsed.ok ||
+      !dialogueNotifyIdleParsed.ok ||
+      !dialogueNotifyCoalesceParsed.ok
+    ) {
+      return;
+    }
+    setDialogueTimingBusy(true);
+    setDialogueTimingFeedback("");
+    setDialogueTimingFeedbackError(false);
+    const next: DialogueSettings = {
+      ...dialogue,
+      approval_timeout_sec: dialogueApprovalParsed.value,
+      notify_idle_silence_sec: dialogueNotifyIdleParsed.value,
+      notify_coalesce_window_sec: dialogueNotifyCoalesceParsed.value,
+    };
+    const res = await apiFetch<{ ok?: boolean; settings?: DialogueSettings; error?: string }>(
+      "/api/dialogue/settings",
+      { method: "POST", body: next, demoMode, onUnauthorized }
+    );
+    setDialogueTimingBusy(false);
+    if (res.ok && res.data?.ok !== false) {
+      const merged = { ...next, ...res.data?.settings };
+      setDialogue(merged);
+      setDialogueApprovalSecDraft(String(merged.approval_timeout_sec));
+      setDialogueNotifyIdleDraft(String(merged.notify_idle_silence_sec));
+      setDialogueNotifyCoalesceDraft(String(merged.notify_coalesce_window_sec));
+      setDialogueTimingFeedback("Сохранено и применено сразу");
+    } else if (!res.unauthorized) {
+      setDialogueTimingFeedbackError(true);
+      setDialogueTimingFeedback(res.data?.error || res.error || "Не удалось сохранить таймауты");
+    }
+  };
+
+  const mediaDuckVolumeParsed = parseNumericDraft(mediaDuckVolumeDraft, "int", {
+    min: 5,
+    max: 80,
+  });
+  const mediaRadioGainParsed = parseNumericDraft(mediaRadioGainDraft, "float", {
+    min: -20,
+    max: 10,
+  });
+  const hasMediaAudioErrors = !mediaDuckVolumeParsed.ok || !mediaRadioGainParsed.ok;
+
+  const saveMediaAudioSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (mediaAudioBusy || isDemoActive || !mediaDuckVolumeParsed.ok || !mediaRadioGainParsed.ok) {
+      return;
+    }
+    setMediaAudioBusy(true);
+    setMediaAudioFeedback("");
+    setMediaAudioFeedbackError(false);
+    const res = await apiFetch<{
+      ok?: boolean;
+      duck_volume?: number;
+      radio_fixed_gain_db?: number;
+      error?: string;
+    }>("/api/media/playback-mode", {
+      method: "POST",
+      body: {
+        duck_volume: mediaDuckVolumeParsed.value,
+        radio_fixed_gain_db: mediaRadioGainParsed.value,
+      },
+      demoMode,
+      onUnauthorized,
+    });
+    setMediaAudioBusy(false);
+    if (res.ok && res.data?.ok !== false) {
+      if (typeof res.data?.duck_volume === "number" && Number.isFinite(res.data.duck_volume)) {
+        setMediaDuckVolumeDraft(String(res.data.duck_volume));
+      }
+      if (
+        typeof res.data?.radio_fixed_gain_db === "number" &&
+        Number.isFinite(res.data.radio_fixed_gain_db)
+      ) {
+        setMediaRadioGainDraft(String(res.data.radio_fixed_gain_db));
+      }
+      setMediaAudioFeedback("Сохранено и применено сразу");
+    } else if (!res.unauthorized) {
+      setMediaAudioFeedbackError(true);
+      setMediaAudioFeedback(res.data?.error || res.error || "Не удалось сохранить параметры аудио");
+    }
+  };
+
+  const opencodeToolProgressParsed = parseNumericDraft(opencodeToolProgressDraft, "float", {
+    min: 1,
+    max: 15,
+  });
+
+  const saveOpencodeSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (opencodeSettingsBusy || isDemoActive || !opencodeToolProgressParsed.ok) return;
+    setOpencodeSettingsBusy(true);
+    setOpencodeSettingsFeedback("");
+    setOpencodeSettingsFeedbackError(false);
+    const res = await apiFetch<{ ok?: boolean; settings?: OpenCodeSettings; error?: string }>(
+      "/api/opencode/settings",
+      {
+        method: "POST",
+        body: { tool_progress_feedback_sec: opencodeToolProgressParsed.value },
+        demoMode,
+        onUnauthorized,
+      }
+    );
+    setOpencodeSettingsBusy(false);
+    if (res.ok && res.data?.ok !== false) {
+      if (
+        typeof res.data?.settings?.tool_progress_feedback_sec === "number" &&
+        Number.isFinite(res.data.settings.tool_progress_feedback_sec)
+      ) {
+        setOpencodeToolProgressDraft(String(res.data.settings.tool_progress_feedback_sec));
+      }
+      setOpencodeSettingsFeedback("Сохранено и применено сразу");
+    } else if (!res.unauthorized) {
+      setOpencodeSettingsFeedbackError(true);
+      setOpencodeSettingsFeedback(
+        res.data?.error || res.error || "Не удалось сохранить параметры OpenCode"
+      );
+    }
+  };
 
   const localVoiceErrors: Partial<Record<LocalVoiceNumericField, string>> = {};
   for (const field of Object.keys(LOCAL_VOICE_NUMERIC_KINDS) as LocalVoiceNumericField[]) {
@@ -1336,6 +1555,79 @@ export function SystemView({
                 <div className="text-xs text-[var(--text-3)]">{dialogueFeedback}</div>
               )}
             </div>
+
+            <form
+              onSubmit={saveDialogueTimings}
+              className="space-y-2.5 border-t border-[var(--border-hair)] pt-3"
+            >
+              <div className="text-sm font-semibold text-[var(--text-1)]">
+                Подтверждения и уведомления
+              </div>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                <NumericField
+                  id={`${fieldIdPrefix}-dialogue-approval-timeout`}
+                  label="Таймаут подтверждения (с)"
+                  min={5}
+                  max={60}
+                  step={1}
+                  disabled={isDemoActive || dialogueTimingBusy}
+                  value={dialogueApprovalSecDraft}
+                  error={dialogueApprovalParsed.ok ? undefined : dialogueApprovalParsed.error}
+                  className="min-w-0"
+                  onChange={setDialogueApprovalSecDraft}
+                />
+                <NumericField
+                  id={`${fieldIdPrefix}-dialogue-notify-idle`}
+                  label="Пауза тишины уведомл. (с)"
+                  min={0.5}
+                  max={10}
+                  step={0.5}
+                  disabled={isDemoActive || dialogueTimingBusy}
+                  value={dialogueNotifyIdleDraft}
+                  error={dialogueNotifyIdleParsed.ok ? undefined : dialogueNotifyIdleParsed.error}
+                  className="min-w-0"
+                  onChange={setDialogueNotifyIdleDraft}
+                />
+                <NumericField
+                  id={`${fieldIdPrefix}-dialogue-notify-coalesce`}
+                  label="Окно объединения (с)"
+                  min={0}
+                  max={60}
+                  step={1}
+                  disabled={isDemoActive || dialogueTimingBusy}
+                  value={dialogueNotifyCoalesceDraft}
+                  error={
+                    dialogueNotifyCoalesceParsed.ok
+                      ? undefined
+                      : dialogueNotifyCoalesceParsed.error
+                  }
+                  className="min-w-0"
+                  onChange={setDialogueNotifyCoalesceDraft}
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  size="s"
+                  disabled={isDemoActive || dialogueTimingBusy || hasDialogueTimingErrors}
+                >
+                  {dialogueTimingBusy ? "Применение…" : "Применить"}
+                </Button>
+                {dialogueTimingFeedback && (
+                  <span
+                    className={`text-xs font-medium ${
+                      dialogueTimingFeedbackError
+                        ? "text-[var(--negative)]"
+                        : "text-[var(--positive)]"
+                    }`}
+                    aria-live="polite"
+                  >
+                    {dialogueTimingFeedback}
+                  </span>
+                )}
+              </div>
+            </form>
           </Card>
 
           {/* Music Playback Mode & Music Assistant */}
@@ -1381,6 +1673,63 @@ export function SystemView({
                 <div className="text-xs text-[var(--text-3)]">{musicFeedback}</div>
               )}
             </div>
+
+            <form
+              onSubmit={saveMediaAudioSettings}
+              className="space-y-2.5 border-t border-[var(--border-hair)] pt-3"
+            >
+              <div className="text-sm font-semibold text-[var(--text-1)]">
+                Уровни громкости
+              </div>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <NumericField
+                  id={`${fieldIdPrefix}-media-duck-volume`}
+                  label="Приглушение при голосе (%)"
+                  min={5}
+                  max={80}
+                  step={1}
+                  disabled={isDemoActive || mediaAudioBusy}
+                  value={mediaDuckVolumeDraft}
+                  error={mediaDuckVolumeParsed.ok ? undefined : mediaDuckVolumeParsed.error}
+                  className="min-w-0"
+                  onChange={setMediaDuckVolumeDraft}
+                />
+                <NumericField
+                  id={`${fieldIdPrefix}-media-radio-gain`}
+                  label="Усиление радио MA (дБ)"
+                  min={-20}
+                  max={10}
+                  step={0.5}
+                  disabled={isDemoActive || mediaAudioBusy}
+                  value={mediaRadioGainDraft}
+                  error={mediaRadioGainParsed.ok ? undefined : mediaRadioGainParsed.error}
+                  className="min-w-0"
+                  onChange={setMediaRadioGainDraft}
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  size="s"
+                  disabled={isDemoActive || mediaAudioBusy || hasMediaAudioErrors}
+                >
+                  {mediaAudioBusy ? "Применение…" : "Применить"}
+                </Button>
+                {mediaAudioFeedback && (
+                  <span
+                    className={`text-xs font-medium ${
+                      mediaAudioFeedbackError
+                        ? "text-[var(--negative)]"
+                        : "text-[var(--positive)]"
+                    }`}
+                    aria-live="polite"
+                  >
+                    {mediaAudioFeedback}
+                  </span>
+                )}
+              </div>
+            </form>
 
             {statusSnap?.media?.music_assistant_status && (
               <div className="border-t border-[var(--border-hair)] pt-3 text-xs text-[var(--text-3)]">
@@ -2400,6 +2749,55 @@ export function SystemView({
                   </span>
                 )}
               </div>
+            </form>
+
+            <form
+              onSubmit={saveOpencodeSettings}
+              className="space-y-2.5 border-t border-[var(--border-hair)] pt-3"
+            >
+              <div className="text-xs font-semibold uppercase tracking-wide text-[var(--text-2)]">
+                Индикация инструментов
+              </div>
+              <div className="flex flex-wrap items-end gap-3">
+                <NumericField
+                  id={`${fieldIdPrefix}-opencode-tool-progress`}
+                  label="Задержка статуса инструмента (с)"
+                  min={1}
+                  max={15}
+                  step={0.5}
+                  disabled={isDemoActive || opencodeSettingsBusy}
+                  value={opencodeToolProgressDraft}
+                  error={
+                    opencodeToolProgressParsed.ok
+                      ? undefined
+                      : opencodeToolProgressParsed.error
+                  }
+                  className="min-w-[180px] flex-1"
+                  onChange={setOpencodeToolProgressDraft}
+                />
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  size="s"
+                  disabled={
+                    isDemoActive || opencodeSettingsBusy || !opencodeToolProgressParsed.ok
+                  }
+                >
+                  {opencodeSettingsBusy ? "Применение…" : "Применить"}
+                </Button>
+              </div>
+              {opencodeSettingsFeedback && (
+                <div
+                  className={`text-xs font-medium ${
+                    opencodeSettingsFeedbackError
+                      ? "text-[var(--negative)]"
+                      : "text-[var(--positive)]"
+                  }`}
+                  aria-live="polite"
+                >
+                  {opencodeSettingsFeedback}
+                </div>
+              )}
             </form>
           </Card>
 

@@ -646,7 +646,8 @@ const POST_DELEGATION_FOLLOWUP_SEC: f32 = 3.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VoiceThreadSettings {
-    playback: MediaPlaybackSettings,
+    playback_mode: MediaPlaybackMode,
+    browser_music_service: crate::config::BrowserMusicService,
     pipeline_mode: VoicePipelineMode,
     working_model: String,
     interactive_effort: String,
@@ -2473,7 +2474,8 @@ impl DialogueFsm {
         let pipeline_mode = self.voice_config.lock().await.pipeline_mode;
         let cfg = self.opencode.config();
         VoiceThreadSettings {
-            playback,
+            playback_mode: playback.mode,
+            browser_music_service: playback.browser_music_service,
             pipeline_mode,
             working_model: cfg.resolved_front_model(),
             interactive_effort: cfg.resolved_front_effort(),
@@ -2669,7 +2671,11 @@ impl DialogueFsm {
             .and_then(|cfg| load_profile_instructions(&cfg.obsidian_vault_path));
         let skills_dir = self.skills_dir.read().unwrap().clone();
         let base_instructions = build_voice_instructions_for_mode(
-            current_settings.playback,
+            MediaPlaybackSettings {
+                mode: current_settings.playback_mode,
+                browser_music_service: current_settings.browser_music_service,
+                ..MediaPlaybackSettings::default()
+            },
             profile_opt.as_deref(),
             &skills_dir,
             current_settings.pipeline_mode,
@@ -4023,13 +4029,18 @@ impl DialogueFsm {
     pub async fn set_dialogue_settings(&self, settings: DialogueRuntimeSettings) {
         *self.dialogue_settings.write().unwrap() = settings;
         let policy = Self::policy_from_settings(&settings);
-        let mut g = self.inner.lock().await;
-        g.policy = policy;
-        if g.session_state.turn_count == 0 {
-            g.session_state.last_window_sec = settings.follow_up_base_sec;
-            g.followup_window_sec = settings.follow_up_base_sec;
+        {
+            let mut g = self.inner.lock().await;
+            g.policy = policy;
+            if g.session_state.turn_count == 0 {
+                g.session_state.last_window_sec = settings.follow_up_base_sec;
+                g.followup_window_sec = settings.follow_up_base_sec;
+            }
+            self.sync_dialogue_metrics_locked(&g);
         }
-        self.sync_dialogue_metrics_locked(&g);
+        self.opencode
+            .set_approval_inner_timeout(Some(settings.approval_timeout_sec))
+            .await;
     }
 
     async fn return_to_idle(&self) {
@@ -10529,7 +10540,7 @@ impl DialogueFsm {
     }
 
     pub async fn handle_approval_request(&self, req: OpenCodeApprovalRequest) -> ApprovalDecision {
-        let timeout_sec = self.config.approval_timeout_sec;
+        let timeout_sec = self.dialogue_settings.read().unwrap().approval_timeout_sec;
         let timeout_dur = Duration::from_secs_f64(timeout_sec.max(0.05));
 
         let (is_voice_main, bg_req_cb, bg_res_cb) = {
