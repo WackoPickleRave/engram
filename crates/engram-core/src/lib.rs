@@ -4,6 +4,7 @@ pub mod config;
 pub mod db;
 pub mod dialogue;
 pub mod http_server;
+pub mod led_engine_client;
 pub mod led_frame_hub;
 pub mod log_buffer;
 pub mod media_client;

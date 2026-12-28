@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use engram_esphome::{
     ConnectedDeviceInfo, EntityMetadata, EntityState, EspHomeClient, EspHomeClientConfig,
-    EspHomeEventHandler, LightCommandParams, NamedEntityState, VoiceStartRequest,
+    EspHomeError, EspHomeEventHandler, LightCommandParams, NamedEntityState, VoiceStartRequest,
 };
 use serde::Deserialize;
 use tokio::sync::{Mutex, RwLock};
@@ -14,11 +14,62 @@ use tracing::{debug, info, warn};
 
 use crate::config::StationConfig;
 use crate::dialogue::fsm::{DialogueFsm, StationBridge};
+use crate::led_engine_client::{
+    LedCatalogResponse, LedEngineClient, LedEngineError, LedRuntimeUpdateRequest,
+};
 use crate::media_client::MediaClient;
 use crate::state::{iso_utc, StateStore};
 
 const BG_WORK_LED_EFFECT: &str = "Waves";
 const BG_WORK_LED_SPEED: f32 = 1.50;
+
+fn normalize_effect_name(effect: &str) -> String {
+    let trimmed = effect.trim();
+    if trimmed.is_empty() {
+        "None".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn map_esphome_err(err: EspHomeError, any_sent: bool) -> LedControlError {
+    match err {
+        EspHomeError::NotConnected | EspHomeError::Closed if !any_sent => LedControlError::Offline,
+        other => LedControlError::CommandFailed(other.to_string()),
+    }
+}
+
+#[async_trait]
+trait EspHomeLedOps: Send + Sync {
+    fn is_connected(&self) -> bool;
+    async fn send_light_command(&self, params: &LightCommandParams) -> Result<(), EspHomeError>;
+    async fn send_number_command(&self, key: u32, state: f32) -> Result<(), EspHomeError>;
+    async fn send_select_command(&self, key: u32, state: &str) -> Result<(), EspHomeError>;
+    async fn send_switch_command(&self, key: u32, state: bool) -> Result<(), EspHomeError>;
+}
+
+#[async_trait]
+impl EspHomeLedOps for EspHomeClient {
+    fn is_connected(&self) -> bool {
+        EspHomeClient::is_connected(self)
+    }
+
+    async fn send_light_command(&self, params: &LightCommandParams) -> Result<(), EspHomeError> {
+        EspHomeClient::send_light_command(self, params).await
+    }
+
+    async fn send_number_command(&self, key: u32, state: f32) -> Result<(), EspHomeError> {
+        EspHomeClient::send_number_command(self, key, state).await
+    }
+
+    async fn send_select_command(&self, key: u32, state: &str) -> Result<(), EspHomeError> {
+        EspHomeClient::send_select_command(self, key, state).await
+    }
+
+    async fn send_switch_command(&self, key: u32, state: bool) -> Result<(), EspHomeError> {
+        EspHomeClient::send_switch_command(self, key, state).await
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct LedPanelSnapshot {
@@ -44,6 +95,8 @@ pub struct LedPatch {
     pub rgb: Option<[f32; 3]>,
     pub effect: Option<String>,
     pub led_speed: Option<f32>,
+    #[serde(default)]
+    pub vars: Option<serde_json::Value>,
     pub music_visualization: Option<String>,
     pub voice_indication: Option<bool>,
 }
@@ -51,12 +104,15 @@ pub struct LedPatch {
 #[derive(Debug)]
 pub enum LedControlError {
     Offline,
+    BadRequest(String),
     CommandFailed(String),
 }
 
 #[async_trait]
 pub trait LedController: Send + Sync + 'static {
     async fn apply_led_patch(&self, patch: &LedPatch) -> Result<(), LedControlError>;
+    async fn on_effect_deleted(&self, _id: &str) {}
+    async fn on_catalog_synced(&self, _catalog: &LedCatalogResponse) {}
 }
 
 #[derive(Debug, Clone, Default)]
@@ -113,6 +169,8 @@ struct PulsarHandler {
     last_media_player_state: StdRwLock<HashMap<u32, i32>>,
     last_announce_finished_at: Arc<StdRwLock<Option<Instant>>>,
     bg_led_overlay: Arc<Mutex<BgLedOverlayState>>,
+    led_engine: LedEngineClient,
+    esphome_effects: Arc<StdRwLock<Vec<String>>>,
 }
 
 #[async_trait]
@@ -216,6 +274,21 @@ impl EspHomeEventHandler for PulsarHandler {
             }
         }
 
+        if let Some(ref fx) = effects {
+            *self.esphome_effects.write().unwrap() = fx.clone();
+        }
+        let engine_catalog = if self.led_engine.is_configured() {
+            match self.led_engine.get_catalog().await {
+                Ok(cat) => Ok(cat),
+                Err(err) => {
+                    debug!("Station led_engine catalog probe failed on connect: {err}");
+                    Err(err.to_string())
+                }
+            }
+        } else {
+            Err(String::new())
+        };
+
         {
             let mut ov = self.bg_led_overlay.lock().await;
             ov.panel_state_received = false;
@@ -233,8 +306,23 @@ impl EspHomeEventHandler for PulsarHandler {
             st.voice_feature_flags = info.voice_feature_flags;
             st.led_panel.synced = false;
             st.led_panel.source = "live".to_string();
-            if let Some(fx) = effects {
-                st.led_panel.available_effects = fx;
+            match &engine_catalog {
+                Ok(cat) => {
+                    st.led_panel.engine_available = true;
+                    st.led_panel.engine_error = cat.last_error.clone();
+                    let ids = cat.effect_ids();
+                    if !ids.is_empty() {
+                        st.led_panel.available_effects = ids;
+                    }
+                    st.led_panel.effect = normalize_effect_name(&cat.runtime.effect);
+                }
+                Err(err_msg) => {
+                    st.led_panel.engine_available = false;
+                    st.led_panel.engine_error = (!err_msg.is_empty()).then(|| err_msg.clone());
+                    if let Some(fx) = effects {
+                        st.led_panel.available_effects = fx;
+                    }
+                }
             }
             if let Some((min_v, max_v, step_v)) = speed_bounds {
                 st.led_panel.led_speed_min = min_v;
@@ -297,11 +385,12 @@ impl EspHomeEventHandler for PulsarHandler {
                 blue,
                 effect,
             } if Some(key) == keys.panel => {
-                let should_sync = {
+                let (should_sync, should_stop_engine) = {
                     let mut ov = self.bg_led_overlay.lock().await;
                     ov.panel_state_received = true;
                     let ready = keys.led_speed.is_none() || ov.led_speed_state_received;
                     let became_synced = ready && !self.state_store.led_panel_snapshot(None).synced;
+                    let mut engine_avail = false;
                     self.state_store.update_station(|st| {
                         if ready {
                             st.led_panel.synced = true;
@@ -311,12 +400,29 @@ impl EspHomeEventHandler for PulsarHandler {
                         st.led_panel.brightness = brightness;
                         st.led_panel.color_brightness = color_brightness;
                         st.led_panel.rgb = [red, green, blue];
-                        if !effect.is_empty() {
-                            st.led_panel.effect = effect;
+                        engine_avail = st.led_panel.engine_available;
+                        if !engine_avail {
+                            st.led_panel.effect = normalize_effect_name(&effect);
                         }
                     });
-                    became_synced && (ov.active_workers > 0 || ov.saved_panel.is_some())
+                    let should_stop = !state && engine_avail && self.led_engine.is_configured();
+                    (
+                        became_synced && (ov.active_workers > 0 || ov.saved_panel.is_some()),
+                        should_stop,
+                    )
                 };
+                if should_stop_engine {
+                    let led_engine = self.led_engine.clone();
+                    tokio::spawn(async move {
+                        let req = LedRuntimeUpdateRequest {
+                            on: Some(false),
+                            ..Default::default()
+                        };
+                        if let Err(err) = led_engine.update_runtime(&req).await {
+                            debug!("Failed to stop led_engine on external LightState(off): {err}");
+                        }
+                    });
+                }
                 if should_sync {
                     if let Some(f) = self.fsm.read().await.clone() {
                         tokio::spawn(async move {
@@ -677,6 +783,13 @@ pub struct PulsarBridge {
     announce_seq: AtomicU64,
     last_announce_finished_at: Arc<StdRwLock<Option<Instant>>>,
     bg_led_overlay: Arc<Mutex<BgLedOverlayState>>,
+    led_engine: LedEngineClient,
+    esphome_effects: Arc<StdRwLock<Vec<String>>>,
+}
+
+struct OverlaySendOutcome {
+    light_sent: bool,
+    err: Option<LedControlError>,
 }
 
 impl PulsarBridge {
@@ -695,6 +808,12 @@ impl PulsarBridge {
         let follow_up_sync_notify = Arc::new(tokio::sync::Notify::new());
         let last_announce_finished_at = Arc::new(StdRwLock::new(None));
         let bg_led_overlay = Arc::new(Mutex::new(BgLedOverlayState::default()));
+        let led_engine = if config.mock_mode {
+            LedEngineClient::new("")
+        } else {
+            LedEngineClient::new(&config.room_correction_url)
+        };
+        let esphome_effects = Arc::new(StdRwLock::new(Vec::new()));
         let handler = Arc::new(PulsarHandler {
             state_store: state_store.clone(),
             media_client: Arc::clone(&media_client),
@@ -709,6 +828,8 @@ impl PulsarBridge {
             last_media_player_state: StdRwLock::new(HashMap::new()),
             last_announce_finished_at: Arc::clone(&last_announce_finished_at),
             bg_led_overlay: Arc::clone(&bg_led_overlay),
+            led_engine: led_engine.clone(),
+            esphome_effects: Arc::clone(&esphome_effects),
         });
         let is_configured = config.is_configured();
         let esphome_cfg = EspHomeClientConfig {
@@ -743,6 +864,8 @@ impl PulsarBridge {
             announce_seq: AtomicU64::new(0),
             last_announce_finished_at,
             bg_led_overlay,
+            led_engine,
+            esphome_effects,
         })
     }
 
@@ -851,12 +974,54 @@ impl PulsarBridge {
         }
     }
 
-    async fn send_overlay_led_patch(
+    fn apply_catalog_to_store(&self, cat: &LedCatalogResponse) {
+        let ids = cat.effect_ids();
+        let active_fx = normalize_effect_name(&cat.runtime.effect);
+        let last_error = cat.last_error.clone();
+        self.state_store.update_station(|st| {
+            st.led_panel.engine_available = true;
+            st.led_panel.engine_error = last_error;
+            if !ids.is_empty() {
+                st.led_panel.available_effects = ids;
+            }
+            st.led_panel.effect = active_fx;
+        });
+    }
+
+    pub fn mark_engine_unavailable(&self, reason: Option<String>) {
+        let reason = reason.filter(|r| !r.is_empty());
+        let fallback_effects = self.esphome_effects.read().unwrap().clone();
+        self.state_store.update_station(|st| {
+            st.led_panel.engine_available = false;
+            st.led_panel.engine_error = reason;
+            if !fallback_effects.is_empty() {
+                st.led_panel.available_effects = fallback_effects;
+            }
+        });
+    }
+
+    fn is_esphome_effect_supported(&self, fx: &str) -> bool {
+        let esphome_list = self.esphome_effects.read().unwrap();
+        esphome_list.is_empty() || esphome_list.iter().any(|e| e == fx)
+    }
+
+    fn resolve_esphome_effect_or_none(&self, fx: &str) -> String {
+        if self.is_esphome_effect_supported(fx) {
+            fx.to_string()
+        } else {
+            "None".to_string()
+        }
+    }
+
+    async fn send_overlay_led_patch_locked(
         &self,
+        ops: &dyn EspHomeLedOps,
         on: Option<bool>,
         effect: Option<String>,
         led_speed: Option<f32>,
-    ) -> Result<(), LedControlError> {
+        allow_none_fallback: bool,
+    ) -> OverlaySendOutcome {
+        let normalized_fx = effect.map(|fx| normalize_effect_name(&fx));
         if self.config.mock_mode {
             self.state_store.update_station(|st| {
                 st.led_panel.synced = true;
@@ -864,26 +1029,53 @@ impl PulsarBridge {
                 if let Some(v) = on {
                     st.led_panel.on = v;
                 }
-                if let Some(fx) = &effect {
+                if let Some(ref fx) = normalized_fx {
                     st.led_panel.effect = fx.clone();
                 }
                 if let Some(sp) = led_speed {
                     st.led_panel.led_speed = sp;
                 }
             });
-            return Ok(());
+            return OverlaySendOutcome {
+                light_sent: true,
+                err: None,
+            };
         }
 
-        if !self.client.is_connected() {
-            return Err(LedControlError::Offline);
+        if !ops.is_connected() {
+            return OverlaySendOutcome {
+                light_sent: false,
+                err: Some(LedControlError::Offline),
+            };
         }
 
         let keys = self.entity_keys.read().unwrap().clone();
-        if on.is_some() || effect.is_some() {
-            let Some(panel_key) = keys.panel else {
-                return Err(LedControlError::CommandFailed(
+        if (on.is_some() || normalized_fx.is_some()) && keys.panel.is_none() {
+            return OverlaySendOutcome {
+                light_sent: false,
+                err: Some(LedControlError::CommandFailed(
                     "panel entity key not discovered".to_string(),
-                ));
+                )),
+            };
+        }
+
+        let engine_active =
+            self.led_engine.is_configured() && self.state_store.led_panel_snapshot(None).engine_available;
+        let mut applied_fx = normalized_fx.clone();
+
+        // Dispatch ESPHome light first so pre-send NotConnected/Closed leaves led_engine untouched.
+        let mut light_sent = false;
+        let mut engine_err: Option<LedControlError> = None;
+        if on.is_some() || normalized_fx.is_some() {
+            let panel_key = keys.panel.unwrap();
+            let esphome_fx = if engine_active {
+                Some("None".to_string())
+            } else if let Some(ref fx) = normalized_fx {
+                let safe_fx = self.resolve_esphome_effect_or_none(fx);
+                applied_fx = Some(safe_fx.clone());
+                Some(safe_fx)
+            } else {
+                None
             };
             let params = LightCommandParams {
                 key: panel_key,
@@ -891,42 +1083,131 @@ impl PulsarBridge {
                 brightness: None,
                 rgb: None,
                 color_brightness: None,
-                effect: effect.clone(),
+                effect: esphome_fx,
             };
-            self.client
-                .send_light_command(&params)
-                .await
-                .map_err(|e| LedControlError::CommandFailed(e.to_string()))?;
+            if let Err(e) = ops.send_light_command(&params).await {
+                return OverlaySendOutcome {
+                    light_sent: false,
+                    err: Some(map_esphome_err(e, false)),
+                };
+            }
+            light_sent = true;
+
+            if engine_active {
+                let mut rt_req = LedRuntimeUpdateRequest {
+                    on,
+                    effect: applied_fx.clone(),
+                    rgb: None,
+                    led_speed: led_speed.map(f64::from),
+                    vars: None,
+                };
+                match self.led_engine.update_runtime(&rt_req).await {
+                    Ok(rt) => {
+                        self.state_store.update_station(|st| {
+                            st.led_panel.engine_error = rt.last_error;
+                        });
+                    }
+                    Err(LedEngineError::BadRequest(_)) if allow_none_fallback => {
+                        rt_req.effect = Some("None".to_string());
+                        applied_fx = Some("None".to_string());
+                        match self.led_engine.update_runtime(&rt_req).await {
+                            Ok(rt) => {
+                                self.state_store.update_station(|st| {
+                                    st.led_panel.engine_error = rt.last_error;
+                                });
+                            }
+                            Err(e) => {
+                                warn!("led_engine overlay fallback-to-None update failed: {e}");
+                                engine_err = Some(LedControlError::CommandFailed(e.to_string()));
+                            }
+                        }
+                    }
+                    Err(err @ (LedEngineError::Unavailable(_) | LedEngineError::Unconfigured)) => {
+                        self.mark_engine_unavailable(Some(err.to_string()));
+                        // Fallback: push the actual effect to ESPHome if it supports it.
+                        if let Some(ref fx) = normalized_fx {
+                            let fallback_fx = self.resolve_esphome_effect_or_none(fx);
+                            applied_fx = Some(fallback_fx.clone());
+                            let fallback_params = LightCommandParams {
+                                key: panel_key,
+                                state: on,
+                                brightness: None,
+                                rgb: None,
+                                color_brightness: None,
+                                effect: Some(fallback_fx),
+                            };
+                            if let Err(e) = ops.send_light_command(&fallback_params).await {
+                                warn!("ESPHome fallback light command after led_engine unavailable failed: {e}");
+                                engine_err = Some(map_esphome_err(e, light_sent));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("led_engine overlay update failed: {e}");
+                        engine_err = Some(LedControlError::CommandFailed(e.to_string()));
+                    }
+                }
+            }
         }
 
+        let mut speed_sent = false;
+        let mut speed_err = None;
         if let Some(speed) = led_speed {
             if let Some(speed_key) = keys.led_speed {
-                self.client
-                    .send_number_command(speed_key, speed)
-                    .await
-                    .map_err(|e| LedControlError::CommandFailed(e.to_string()))?;
+                match ops.send_number_command(speed_key, speed).await {
+                    Ok(()) => {
+                        speed_sent = true;
+                    }
+                    Err(e) => {
+                        speed_err = Some(map_esphome_err(e, light_sent));
+                    }
+                }
+            } else {
+                speed_sent = true;
             }
         }
 
-        self.state_store.update_station(|st| {
-            if let Some(v) = on {
-                st.led_panel.on = v;
-            }
-            if let Some(fx) = &effect {
-                st.led_panel.effect = fx.clone();
-            }
-            if let Some(sp) = led_speed {
-                st.led_panel.led_speed = sp;
-            }
-        });
-        Ok(())
+        if light_sent || speed_sent {
+            self.state_store.update_station(|st| {
+                if light_sent {
+                    if let Some(v) = on {
+                        st.led_panel.on = v;
+                    }
+                    if engine_err.is_none() {
+                        if let Some(ref fx) = applied_fx {
+                            st.led_panel.effect = fx.clone();
+                        }
+                    }
+                }
+                if speed_sent {
+                    if let Some(sp) = led_speed {
+                        st.led_panel.led_speed = sp;
+                    }
+                }
+            });
+        }
+
+        OverlaySendOutcome {
+            light_sent,
+            err: engine_err.or(speed_err),
+        }
     }
 
     /// Synchronize Station 2 background-work LED overlay (`Waves` at `led_speed=1.50`).
-    /// Snapshots the pre-worker LED state once on `0 -> 1` active workers, applies the overlay
+    /// Snapshots the pre-worker LED state right before overlay activation, applies the overlay
     /// only when idle and not `red_muted`, pauses it cleanly during voice interaction, and
     /// restores the snapshot when active worker count returns to `0`.
     pub async fn sync_background_work_led(&self, active_workers: usize, voice_busy: bool) {
+        self.sync_background_work_led_with_ops(&*self.client, active_workers, voice_busy)
+            .await;
+    }
+
+    async fn sync_background_work_led_with_ops(
+        &self,
+        ops: &dyn EspHomeLedOps,
+        active_workers: usize,
+        voice_busy: bool,
+    ) {
         let mut ov = self.bg_led_overlay.lock().await;
         let panel = self.state_store.led_panel_snapshot(None);
         let is_red_muted = panel.mic_muted || panel.voice_state == "red_muted";
@@ -936,14 +1217,6 @@ impl PulsarBridge {
 
         if !self.config.mock_mode && !panel.synced {
             return;
-        }
-
-        if active_workers > 0 && ov.saved_panel.is_none() {
-            ov.saved_panel = Some(LedPanelSnapshot {
-                on: panel.on,
-                effect: panel.effect.clone(),
-                led_speed: panel.led_speed,
-            });
         }
 
         let want_overlay = active_workers > 0 && !voice_busy && !is_red_muted;
@@ -961,12 +1234,36 @@ impl PulsarBridge {
                 debug!("Station LED available_effects does not include '{BG_WORK_LED_EFFECT}'; skipping background-work overlay");
                 return;
             };
-            match self
-                .send_overlay_led_patch(Some(true), Some(fx.clone()), Some(BG_WORK_LED_SPEED))
-                .await
-            {
-                Ok(()) => {
-                    ov.overlay_applied = true;
+            let candidate_snap = if ov.saved_panel.is_none() {
+                Some(LedPanelSnapshot {
+                    on: panel.on,
+                    effect: normalize_effect_name(&panel.effect),
+                    led_speed: panel.led_speed,
+                })
+            } else {
+                None
+            };
+            let outcome = self
+                .send_overlay_led_patch_locked(
+                    ops,
+                    Some(true),
+                    Some(fx.clone()),
+                    Some(BG_WORK_LED_SPEED),
+                    false,
+                )
+                .await;
+            if outcome.light_sent {
+                if let Some(snap) = candidate_snap {
+                    ov.saved_panel = Some(snap);
+                }
+                ov.overlay_applied = true;
+                if let Some(err) = outcome.err {
+                    debug!(
+                        active_workers,
+                        effect = %fx,
+                        "Activated background-work LED overlay with partial speed error: {err:?}"
+                    );
+                } else {
                     info!(
                         active_workers,
                         effect = %fx,
@@ -974,11 +1271,14 @@ impl PulsarBridge {
                         "Activated Station 2 background-work LED overlay"
                     );
                 }
-                Err(LedControlError::Offline) => {
-                    debug!("Station 2 offline; deferring background-work LED overlay");
-                }
-                Err(LedControlError::CommandFailed(err)) => {
-                    debug!("Failed to activate background-work LED overlay: {err}");
+            } else if let Some(err) = outcome.err {
+                match err {
+                    LedControlError::Offline => {
+                        debug!("Station 2 offline; deferring background-work LED overlay");
+                    }
+                    other => {
+                        debug!("Failed to activate background-work LED overlay: {other:?}");
+                    }
                 }
             }
         } else if !want_overlay
@@ -990,33 +1290,346 @@ impl PulsarBridge {
                 return;
             }
             if let Some(snap) = ov.saved_panel.clone() {
-                let effect_opt = (!snap.effect.is_empty()).then_some(snap.effect.clone());
-                match self
-                    .send_overlay_led_patch(Some(snap.on), effect_opt, Some(snap.led_speed))
-                    .await
-                {
-                    Ok(()) => {
+                let restore_fx = normalize_effect_name(&snap.effect);
+                let outcome = self
+                    .send_overlay_led_patch_locked(
+                        ops,
+                        Some(snap.on),
+                        Some(restore_fx.clone()),
+                        Some(snap.led_speed),
+                        true,
+                    )
+                    .await;
+                if outcome.err.is_none() {
+                    ov.overlay_applied = false;
+                    if active_workers == 0 {
+                        ov.saved_panel = None;
+                    }
+                    info!(
+                        active_workers,
+                        voice_busy,
+                        on = snap.on,
+                        effect = %restore_fx,
+                        led_speed = snap.led_speed,
+                        "Restored Station 2 LED panel from background-work overlay"
+                    );
+                } else {
+                    if outcome.light_sent {
                         ov.overlay_applied = false;
-                        if active_workers == 0 {
-                            ov.saved_panel = None;
-                        }
-                        info!(
-                            active_workers,
-                            voice_busy,
-                            on = snap.on,
-                            effect = %snap.effect,
-                            led_speed = snap.led_speed,
-                            "Restored Station 2 LED panel from background-work overlay"
-                        );
                     }
-                    Err(err) => {
-                        debug!("Restore of Station 2 LED panel skipped: {err:?}");
-                    }
+                    debug!(
+                        "Restore of Station 2 LED panel incomplete: {:?}",
+                        outcome.err
+                    );
                 }
             } else {
                 ov.overlay_applied = false;
             }
         }
+    }
+
+    fn commit_partial_patch(
+        &self,
+        ov: &mut BgLedOverlayState,
+        patch: &LedPatch,
+        sent_light: bool,
+        sent_speed: bool,
+        sent_mv: bool,
+        sent_vi: bool,
+    ) {
+        if !(sent_light || sent_speed || sent_mv || sent_vi) {
+            return;
+        }
+        self.state_store.update_station(|st| {
+            if sent_light {
+                if let Some(on) = patch.on {
+                    st.led_panel.on = on;
+                }
+                if let Some(b) = patch.brightness {
+                    st.led_panel.brightness = b;
+                }
+                if let Some(rgb) = patch.rgb {
+                    st.led_panel.rgb = rgb;
+                    st.led_panel.color_brightness = 1.0;
+                }
+                if let Some(fx) = &patch.effect {
+                    st.led_panel.effect = normalize_effect_name(fx);
+                }
+            }
+            if sent_speed {
+                if let Some(sp) = patch.led_speed {
+                    st.led_panel.led_speed = sp;
+                }
+            }
+            if sent_mv {
+                if let Some(mv) = &patch.music_visualization {
+                    st.led_panel.music_visualization = mv.clone();
+                }
+            }
+            if sent_vi {
+                if let Some(vi) = patch.voice_indication {
+                    st.led_panel.voice_indication = vi;
+                }
+            }
+        });
+        if let Some(ref mut snap) = ov.saved_panel {
+            if sent_light {
+                if let Some(on) = patch.on {
+                    snap.on = on;
+                }
+                if let Some(ref fx) = patch.effect {
+                    snap.effect = normalize_effect_name(fx);
+                }
+            }
+            if sent_speed {
+                if let Some(sp) = patch.led_speed {
+                    snap.led_speed = sp;
+                }
+            }
+        }
+    }
+
+    async fn apply_led_patch_with_ops(
+        &self,
+        ops: &dyn EspHomeLedOps,
+        patch: &LedPatch,
+    ) -> Result<(), LedControlError> {
+        let mut ov = self.bg_led_overlay.lock().await;
+
+        let vars_map = match &patch.vars {
+            None => None,
+            Some(serde_json::Value::Object(map)) => Some(map.clone()),
+            Some(_) => {
+                return Err(LedControlError::BadRequest(
+                    "vars must be a JSON object".to_string(),
+                ));
+            }
+        };
+
+        if self.config.mock_mode {
+            if vars_map.is_some() && !self.state_store.led_panel_snapshot(None).engine_available {
+                return Err(LedControlError::BadRequest(
+                    "vars requires station led_engine (currently unavailable)".to_string(),
+                ));
+            }
+            self.state_store.update_station(|st| {
+                st.led_panel.synced = true;
+                st.led_panel.source = "mock".to_string();
+            });
+            self.commit_partial_patch(&mut ov, patch, true, true, true, true);
+            return Ok(());
+        }
+
+        if !ops.is_connected() {
+            return Err(LedControlError::Offline);
+        }
+
+        let needs_light = patch.on.is_some()
+            || patch.brightness.is_some()
+            || patch.rgb.is_some()
+            || patch.effect.is_some();
+
+        // Pre-check required ESPHome entity keys before mutating led_engine or hardware.
+        let keys = self.entity_keys.read().unwrap().clone();
+        if needs_light && keys.panel.is_none() {
+            return Err(LedControlError::CommandFailed(
+                "panel entity key not discovered".to_string(),
+            ));
+        }
+        if patch.led_speed.is_some() && keys.led_speed.is_none() {
+            return Err(LedControlError::CommandFailed(
+                "led_speed entity key not discovered".to_string(),
+            ));
+        }
+        if patch.music_visualization.is_some() && keys.music_visualization.is_none() {
+            return Err(LedControlError::CommandFailed(
+                "music_visualization entity key not discovered".to_string(),
+            ));
+        }
+        if patch.voice_indication.is_some() && keys.voice_indication.is_none() {
+            return Err(LedControlError::CommandFailed(
+                "voice_indication entity key not discovered".to_string(),
+            ));
+        }
+
+        let mut cur = self.state_store.led_panel_snapshot(None);
+        let mut use_engine = self.led_engine.is_configured() && cur.engine_available;
+        if !use_engine && self.led_engine.is_configured() && vars_map.is_some() {
+            if let Ok(cat) = self.led_engine.get_catalog().await {
+                self.apply_catalog_to_store(&cat);
+                cur = self.state_store.led_panel_snapshot(None);
+                use_engine = true;
+            }
+        }
+        if !use_engine && vars_map.is_some() {
+            return Err(LedControlError::BadRequest(
+                "vars requires station led_engine (currently unavailable)".to_string(),
+            ));
+        }
+
+        let needs_engine_update = patch.on.is_some()
+            || patch.effect.is_some()
+            || patch.rgb.is_some()
+            || patch.led_speed.is_some()
+            || vars_map.is_some();
+
+        let mut engine_active = use_engine;
+        let mut engine_updated = false;
+        if engine_active && needs_engine_update {
+            let rt_req = LedRuntimeUpdateRequest {
+                on: patch.on.or(Some(cur.on)),
+                effect: patch.effect.clone(),
+                rgb: patch.rgb.or(Some(cur.rgb)),
+                led_speed: patch.led_speed.or(Some(cur.led_speed)).map(f64::from),
+                vars: vars_map.clone(),
+            };
+            match self.led_engine.update_runtime(&rt_req).await {
+                Ok(rt) => {
+                    engine_updated = true;
+                    self.state_store.update_station(|st| {
+                        st.led_panel.engine_error = rt.last_error;
+                    });
+                }
+                Err(
+                    LedEngineError::BadRequest(msg)
+                    | LedEngineError::NotFound(msg)
+                    | LedEngineError::Conflict(msg),
+                ) => {
+                    return Err(LedControlError::BadRequest(msg));
+                }
+                Err(
+                    err @ (LedEngineError::Unavailable(_)
+                    | LedEngineError::Unconfigured
+                    | LedEngineError::PayloadTooLarge(_)),
+                ) => {
+                    self.mark_engine_unavailable(Some(err.to_string()));
+                    engine_active = false;
+                    if vars_map.is_some() {
+                        return Err(LedControlError::BadRequest(
+                            "vars requires station led_engine (currently unavailable)".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !engine_active {
+            if let Some(ref fx) = patch.effect {
+                let norm = normalize_effect_name(fx);
+                if !self.is_esphome_effect_supported(&norm) {
+                    return Err(LedControlError::BadRequest(format!(
+                        "unsupported effect while led_engine is unavailable: {fx}"
+                    )));
+                }
+            }
+        }
+
+        let cur_revert_req = || LedRuntimeUpdateRequest {
+            on: Some(cur.on),
+            effect: Some(normalize_effect_name(&cur.effect)),
+            rgb: Some(cur.rgb),
+            led_speed: Some(f64::from(cur.led_speed)),
+            vars: None,
+        };
+
+        let mut sent_light = false;
+        let mut sent_speed = false;
+        let mut sent_mv = false;
+        let mut sent_vi = false;
+
+        if needs_light {
+            let panel_key = keys.panel.unwrap();
+            let esphome_effect = if engine_active {
+                if patch.effect.is_some() || patch.on == Some(true) {
+                    Some("None".to_string())
+                } else {
+                    None
+                }
+            } else {
+                patch.effect.clone()
+            };
+            let params = LightCommandParams {
+                key: panel_key,
+                state: patch.on,
+                brightness: patch.brightness,
+                rgb: patch.rgb,
+                color_brightness: patch.rgb.map(|_| 1.0),
+                effect: esphome_effect,
+            };
+            if let Err(e) = ops.send_light_command(&params).await {
+                let mut mutated = false;
+                if engine_updated {
+                    let reverted = self.led_engine.update_runtime(&cur_revert_req()).await.is_ok();
+                    if !reverted {
+                        // Best-effort revert failed: keep state_store/saved_panel aligned with live engine.
+                        self.state_store.update_station(|st| {
+                            if let Some(ref fx) = patch.effect {
+                                st.led_panel.effect = normalize_effect_name(fx);
+                            }
+                            if let Some(sp) = patch.led_speed {
+                                st.led_panel.led_speed = sp;
+                            }
+                        });
+                        if let Some(ref mut snap) = ov.saved_panel {
+                            if let Some(ref fx) = patch.effect {
+                                snap.effect = normalize_effect_name(fx);
+                            }
+                            if let Some(sp) = patch.led_speed {
+                                snap.led_speed = sp;
+                            }
+                        }
+                    }
+                    mutated = !reverted || vars_map.is_some();
+                }
+                return Err(map_esphome_err(e, mutated));
+            }
+            sent_light = true;
+        }
+
+        if let Some(speed) = patch.led_speed {
+            let speed_key = keys.led_speed.unwrap();
+            if let Err(e) = ops.send_number_command(speed_key, speed).await {
+                let mut mutated = sent_light;
+                if !sent_light && engine_updated {
+                    let reverted = self.led_engine.update_runtime(&cur_revert_req()).await.is_ok();
+                    if !reverted {
+                        self.state_store.update_station(|st| {
+                            st.led_panel.led_speed = speed;
+                        });
+                        if let Some(ref mut snap) = ov.saved_panel {
+                            snap.led_speed = speed;
+                        }
+                    }
+                    mutated = !reverted || vars_map.is_some();
+                }
+                self.commit_partial_patch(&mut ov, patch, sent_light, false, false, false);
+                return Err(map_esphome_err(e, mutated));
+            }
+            sent_speed = true;
+        }
+
+        if let Some(mv) = &patch.music_visualization {
+            let any_sent = sent_light || sent_speed || engine_updated;
+            let mv_key = keys.music_visualization.unwrap();
+            if let Err(e) = ops.send_select_command(mv_key, mv).await {
+                self.commit_partial_patch(&mut ov, patch, sent_light, sent_speed, false, false);
+                return Err(map_esphome_err(e, any_sent));
+            }
+            sent_mv = true;
+        }
+
+        if let Some(vi) = patch.voice_indication {
+            let any_sent = sent_light || sent_speed || sent_mv || engine_updated;
+            let vi_key = keys.voice_indication.unwrap();
+            if let Err(e) = ops.send_switch_command(vi_key, vi).await {
+                self.commit_partial_patch(&mut ov, patch, sent_light, sent_speed, sent_mv, false);
+                return Err(map_esphome_err(e, any_sent));
+            }
+            sent_vi = true;
+        }
+
+        self.commit_partial_patch(&mut ov, patch, sent_light, sent_speed, sent_mv, sent_vi);
+        Ok(())
     }
 
     pub async fn stop(&self) {
@@ -1060,152 +1673,21 @@ async fn sync_follow_up_duration_inner(
 #[async_trait]
 impl LedController for PulsarBridge {
     async fn apply_led_patch(&self, patch: &LedPatch) -> Result<(), LedControlError> {
-        if self.config.mock_mode {
-            self.state_store.update_station(|st| {
-                st.led_panel.synced = true;
-                st.led_panel.source = "mock".to_string();
-                if let Some(on) = patch.on {
-                    st.led_panel.on = on;
-                }
-                if let Some(b) = patch.brightness {
-                    st.led_panel.brightness = b;
-                }
-                if let Some(rgb) = patch.rgb {
-                    st.led_panel.rgb = rgb;
-                    st.led_panel.color_brightness = 1.0;
-                }
-                if let Some(fx) = &patch.effect {
-                    st.led_panel.effect = fx.clone();
-                }
-                if let Some(sp) = patch.led_speed {
-                    st.led_panel.led_speed = sp;
-                }
-                if let Some(mv) = &patch.music_visualization {
-                    st.led_panel.music_visualization = mv.clone();
-                }
-                if let Some(vi) = patch.voice_indication {
-                    st.led_panel.voice_indication = vi;
-                }
-            });
-            let mut ov = self.bg_led_overlay.lock().await;
-            if let Some(ref mut snap) = ov.saved_panel {
-                if let Some(on) = patch.on {
-                    snap.on = on;
-                }
-                if let Some(ref fx) = patch.effect {
-                    snap.effect = fx.clone();
-                }
-                if let Some(sp) = patch.led_speed {
-                    snap.led_speed = sp;
-                }
-            }
-            return Ok(());
-        }
+        self.apply_led_patch_with_ops(&*self.client, patch).await
+    }
 
-        if !self.client.is_connected() {
-            return Err(LedControlError::Offline);
-        }
-
-        let keys = self.entity_keys.read().unwrap().clone();
-        if patch.on.is_some()
-            || patch.brightness.is_some()
-            || patch.rgb.is_some()
-            || patch.effect.is_some()
-        {
-            let Some(panel_key) = keys.panel else {
-                return Err(LedControlError::CommandFailed(
-                    "panel entity key not discovered".to_string(),
-                ));
-            };
-            let params = LightCommandParams {
-                key: panel_key,
-                state: patch.on,
-                brightness: patch.brightness,
-                rgb: patch.rgb,
-                color_brightness: patch.rgb.map(|_| 1.0),
-                effect: patch.effect.clone(),
-            };
-            self.client
-                .send_light_command(&params)
-                .await
-                .map_err(|e| LedControlError::CommandFailed(e.to_string()))?;
-        }
-
-        if let Some(speed) = patch.led_speed {
-            let Some(speed_key) = keys.led_speed else {
-                return Err(LedControlError::CommandFailed(
-                    "led_speed entity key not discovered".to_string(),
-                ));
-            };
-            self.client
-                .send_number_command(speed_key, speed)
-                .await
-                .map_err(|e| LedControlError::CommandFailed(e.to_string()))?;
-        }
-
-        if let Some(mv) = &patch.music_visualization {
-            let Some(mv_key) = keys.music_visualization else {
-                return Err(LedControlError::CommandFailed(
-                    "music_visualization entity key not discovered".to_string(),
-                ));
-            };
-            self.client
-                .send_select_command(mv_key, mv)
-                .await
-                .map_err(|e| LedControlError::CommandFailed(e.to_string()))?;
-        }
-
-        if let Some(vi) = patch.voice_indication {
-            let Some(vi_key) = keys.voice_indication else {
-                return Err(LedControlError::CommandFailed(
-                    "voice_indication entity key not discovered".to_string(),
-                ));
-            };
-            self.client
-                .send_switch_command(vi_key, vi)
-                .await
-                .map_err(|e| LedControlError::CommandFailed(e.to_string()))?;
-        }
-
-        self.state_store.update_station(|st| {
-            if let Some(on) = patch.on {
-                st.led_panel.on = on;
-            }
-            if let Some(b) = patch.brightness {
-                st.led_panel.brightness = b;
-            }
-            if let Some(rgb) = patch.rgb {
-                st.led_panel.rgb = rgb;
-                st.led_panel.color_brightness = 1.0;
-            }
-            if let Some(fx) = &patch.effect {
-                st.led_panel.effect = fx.clone();
-            }
-            if let Some(sp) = patch.led_speed {
-                st.led_panel.led_speed = sp;
-            }
-            if let Some(mv) = &patch.music_visualization {
-                st.led_panel.music_visualization = mv.clone();
-            }
-            if let Some(vi) = patch.voice_indication {
-                st.led_panel.voice_indication = vi;
-            }
-        });
-
+    async fn on_effect_deleted(&self, id: &str) {
         let mut ov = self.bg_led_overlay.lock().await;
         if let Some(ref mut snap) = ov.saved_panel {
-            if let Some(on) = patch.on {
-                snap.on = on;
-            }
-            if let Some(ref fx) = patch.effect {
-                snap.effect = fx.clone();
-            }
-            if let Some(sp) = patch.led_speed {
-                snap.led_speed = sp;
+            if snap.effect == id {
+                snap.effect = "None".to_string();
             }
         }
+    }
 
-        Ok(())
+    async fn on_catalog_synced(&self, catalog: &LedCatalogResponse) {
+        let _ov = self.bg_led_overlay.lock().await;
+        self.apply_catalog_to_store(catalog);
     }
 }
 
@@ -1358,6 +1840,8 @@ mod tests {
             last_media_player_state: StdRwLock::new(HashMap::new()),
             last_announce_finished_at: Arc::new(StdRwLock::new(None)),
             bg_led_overlay: Arc::new(Mutex::new(BgLedOverlayState::default())),
+            led_engine: LedEngineClient::new(""),
+            esphome_effects: Arc::new(StdRwLock::new(Vec::new())),
         };
 
         // 1. Active voice state ("speaking") must not be overwritten by hardware_mic_mute = false
@@ -1500,6 +1984,8 @@ mod tests {
             last_media_player_state: StdRwLock::new(HashMap::new()),
             last_announce_finished_at: Arc::clone(&last_announce_finished_at),
             bg_led_overlay: Arc::new(Mutex::new(BgLedOverlayState::default())),
+            led_engine: LedEngineClient::new(""),
+            esphome_effects: Arc::new(StdRwLock::new(Vec::new())),
         };
 
         // 1. Initial PLAYING (2) -> PAUSED (3) with !ducking_active forwards pause to bridge
@@ -1925,6 +2411,8 @@ mod tests {
             last_media_player_state: StdRwLock::new(HashMap::new()),
             last_announce_finished_at,
             bg_led_overlay: Arc::new(Mutex::new(BgLedOverlayState::default())),
+            led_engine: LedEngineClient::new(""),
+            esphome_effects: Arc::new(StdRwLock::new(Vec::new())),
         };
 
         // 1. Local "Алиса стоп" on Station -> Pulsar Sendspin PLAYING (2) -> ANNOUNCING (4) -> IDLE (1)
@@ -2162,6 +2650,8 @@ mod tests {
             last_media_player_state: StdRwLock::new(HashMap::new()),
             last_announce_finished_at: Arc::clone(&bridge.last_announce_finished_at),
             bg_led_overlay: Arc::clone(&bridge.bg_led_overlay),
+            led_engine: bridge.led_engine.clone(),
+            esphome_effects: Arc::clone(&bridge.esphome_effects),
         };
 
         let mut entity_metas = HashMap::new();
@@ -2388,5 +2878,826 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(*sync_calls.lock().await, vec![(0, false)]);
+    }
+
+    #[derive(Default)]
+    struct MockEspHomeOps {
+        connected: std::sync::atomic::AtomicBool,
+        fail_light_closed: std::sync::atomic::AtomicBool,
+        fail_number_closed: std::sync::atomic::AtomicBool,
+        light_cmds: tokio::sync::Mutex<Vec<LightCommandParams>>,
+        number_cmds: tokio::sync::Mutex<Vec<(u32, f32)>>,
+    }
+
+    impl MockEspHomeOps {
+        fn connected() -> Self {
+            Self {
+                connected: std::sync::atomic::AtomicBool::new(true),
+                ..Default::default()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl EspHomeLedOps for MockEspHomeOps {
+        fn is_connected(&self) -> bool {
+            self.connected.load(Ordering::SeqCst)
+        }
+
+        async fn send_light_command(&self, params: &LightCommandParams) -> Result<(), EspHomeError> {
+            if self.fail_light_closed.load(Ordering::SeqCst) {
+                return Err(EspHomeError::Closed);
+            }
+            self.light_cmds.lock().await.push(params.clone());
+            Ok(())
+        }
+
+        async fn send_number_command(&self, key: u32, state: f32) -> Result<(), EspHomeError> {
+            if self.fail_number_closed.load(Ordering::SeqCst) {
+                return Err(EspHomeError::Closed);
+            }
+            self.number_cmds.lock().await.push((key, state));
+            Ok(())
+        }
+
+        async fn send_select_command(&self, _key: u32, _state: &str) -> Result<(), EspHomeError> {
+            Ok(())
+        }
+
+        async fn send_switch_command(&self, _key: u32, _state: bool) -> Result<(), EspHomeError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn led_engine_catalog_sync_dual_dispatch_overlay_and_fallback() {
+        use axum::{
+            extract::State as AxumState,
+            http::StatusCode,
+            routing::{get, post},
+            Json as AxumJson, Router,
+        };
+        use serde_json::{json, Value};
+        use tokio::net::TcpListener;
+
+        struct MockEngine {
+            online: std::sync::atomic::AtomicBool,
+            runtime_effect: tokio::sync::Mutex<String>,
+            runtime_speed: tokio::sync::Mutex<f64>,
+            runtime_calls: tokio::sync::Mutex<Vec<Value>>,
+        }
+
+        let eng = Arc::new(MockEngine {
+            online: std::sync::atomic::AtomicBool::new(true),
+            runtime_effect: tokio::sync::Mutex::new("Candle".to_string()),
+            runtime_speed: tokio::sync::Mutex::new(0.85),
+            runtime_calls: tokio::sync::Mutex::new(Vec::new()),
+        });
+
+        let app = Router::new()
+            .route(
+                "/led/catalog",
+                get(|AxumState(m): AxumState<Arc<MockEngine>>| async move {
+                    if !m.online.load(Ordering::SeqCst) {
+                        return (StatusCode::NOT_FOUND, AxumJson(json!({ "error": "not found" })));
+                    }
+                    let fx = m.runtime_effect.lock().await.clone();
+                    let sp = *m.runtime_speed.lock().await;
+                    (
+                        StatusCode::OK,
+                        AxumJson(json!({
+                            "runtime": {
+                                "version": 1,
+                                "on": true,
+                                "effect": fx,
+                                "rgb": [1.0, 0.8, 0.4],
+                                "led_speed": sp
+                            },
+                            "last_error": null,
+                            "effects": [
+                                { "id": "None", "builtin": true, "meta": { "name": "Solid", "description": "" }, "schema": {}, "vars": {}, "has_override": false, "source": "({render(){}})" },
+                                { "id": "Waves", "builtin": true, "meta": { "name": "Waves", "description": "" }, "schema": {}, "vars": {}, "has_override": false, "source": "({render(){}})" },
+                                { "id": "Matrix", "builtin": true, "meta": { "name": "Matrix", "description": "" }, "schema": { "color": { "type": "color", "default": "#00ff44" } }, "vars": { "color": "#0088ff" }, "has_override": true, "source": "({render(){}})" },
+                                { "id": "Candle", "builtin": true, "meta": { "name": "Candle", "description": "" }, "schema": {}, "vars": {}, "has_override": false, "source": "({render(){}})" },
+                                { "id": "Fire", "builtin": true, "meta": { "name": "Fire", "description": "" }, "schema": {}, "vars": {}, "has_override": false, "source": "({render(){}})" },
+                                { "id": "aurora_custom", "builtin": false, "meta": { "name": "Aurora", "description": "" }, "schema": {}, "vars": {}, "has_override": false, "source": "({render(){}})" }
+                            ]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/led/runtime",
+                post(
+                    |AxumState(m): AxumState<Arc<MockEngine>>, AxumJson(body): AxumJson<Value>| async move {
+                        if !m.online.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                AxumJson(json!({ "error": "offline" })),
+                            );
+                        }
+                        if let Some(vars) = body.get("vars").and_then(|v| v.as_object()) {
+                            if vars.contains_key("bad_var") {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    AxumJson(json!({ "error": "unknown variable 'bad_var'" })),
+                                );
+                            }
+                        }
+                        m.runtime_calls.lock().await.push(body.clone());
+                        if let Some(fx) = body.get("effect").and_then(|v| v.as_str()) {
+                            *m.runtime_effect.lock().await = fx.to_string();
+                        }
+                        if let Some(sp) = body.get("led_speed").and_then(|v| v.as_f64()) {
+                            *m.runtime_speed.lock().await = sp;
+                        }
+                        let fx = m.runtime_effect.lock().await.clone();
+                        let sp = *m.runtime_speed.lock().await;
+                        (
+                            StatusCode::OK,
+                            AxumJson(json!({
+                                "version": 1,
+                                "on": body.get("on").and_then(|v| v.as_bool()).unwrap_or(true),
+                                "effect": fx,
+                                "rgb": [1.0, 0.8, 0.4],
+                                "led_speed": sp,
+                                "last_error": null
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&eng));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = StateStore::new(false);
+        let media = Arc::new(MediaClient::new(&crate::config::MediaConfig::default()).unwrap());
+        let bridge = PulsarBridge::new(
+            StationConfig {
+                mock_mode: false,
+                room_correction_url: format!("http://{addr}"),
+                ..Default::default()
+            },
+            store.clone(),
+            Arc::clone(&media),
+        );
+        let handler = PulsarHandler {
+            state_store: store.clone(),
+            media_client: Arc::clone(&media),
+            client_ref: Arc::new(StdRwLock::new(None)),
+            fsm: Arc::clone(&bridge.fsm_slot),
+            entity_keys: Arc::clone(&bridge.entity_keys),
+            last_wake_sound_sent: Arc::clone(&bridge.last_wake_sound_sent),
+            follow_up_duration_value: Arc::clone(&bridge.follow_up_duration_value),
+            follow_up_duration_bounds: Arc::clone(&bridge.follow_up_duration_bounds),
+            follow_up_min_target: Arc::clone(&bridge.follow_up_min_target),
+            follow_up_sync_notify: Arc::clone(&bridge.follow_up_sync_notify),
+            last_media_player_state: StdRwLock::new(HashMap::new()),
+            last_announce_finished_at: Arc::clone(&bridge.last_announce_finished_at),
+            bg_led_overlay: Arc::clone(&bridge.bg_led_overlay),
+            led_engine: bridge.led_engine.clone(),
+            esphome_effects: Arc::clone(&bridge.esphome_effects),
+        };
+
+        let mut entity_metas = HashMap::new();
+        entity_metas.insert(
+            10,
+            EntityMetadata::Light {
+                key: 10,
+                object_id: "panel".to_string(),
+                name: "Panel".to_string(),
+                effects: vec!["None".to_string(), "Waves".to_string(), "Matrix".to_string()],
+                supported_color_modes: vec![35],
+            },
+        );
+        entity_metas.insert(
+            11,
+            EntityMetadata::Number {
+                key: 11,
+                object_id: "led_speed".to_string(),
+                name: "LED Speed".to_string(),
+                min_value: 0.25,
+                max_value: 4.0,
+                step: 0.05,
+            },
+        );
+        let dev_info = ConnectedDeviceInfo {
+            server_info: "pulsar".to_string(),
+            device_name: "yandexmidi".to_string(),
+            mac_address: "00:11:22:33:44:55".to_string(),
+            voice_feature_flags: 0,
+            entity_count: 2,
+            entities: HashMap::new(),
+            entity_metas,
+        };
+
+        // 1. on_connected syncs catalog (Candle, Fire, aurora_custom) and preserves led_engine active effect
+        //    even after Pulsar LightState reports effect="" or "None".
+        handler.on_connected(dev_info).await;
+        handler
+            .on_typed_entity_state(EntityState::LightState {
+                key: 10,
+                state: true,
+                brightness: 0.7,
+                color_brightness: 1.0,
+                red: 1.0,
+                green: 0.8,
+                blue: 0.4,
+                effect: "".to_string(),
+            })
+            .await;
+        handler
+            .on_typed_entity_state(EntityState::NumberState {
+                key: 11,
+                state: 0.85,
+                missing_state: false,
+            })
+            .await;
+
+        let snap = store.led_panel_snapshot(None);
+        assert!(snap.synced);
+        assert!(snap.engine_available);
+        assert_eq!(snap.effect, "Candle");
+        assert!(snap.available_effects.contains(&"Fire".to_string()));
+        assert!(snap.available_effects.contains(&"aurora_custom".to_string()));
+
+        // 2. Dual dispatch: custom JS effect + vars sends real effect to led_engine and "None" to ESPHome.
+        let ops = MockEspHomeOps::connected();
+        bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    on: Some(true),
+                    brightness: Some(0.9),
+                    effect: Some("aurora_custom".to_string()),
+                    led_speed: Some(1.1),
+                    vars: Some(json!({ "color": "#0088ff" })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let lights = ops.light_cmds.lock().await;
+            assert_eq!(lights.len(), 1);
+            assert_eq!(lights[0].effect.as_deref(), Some("None"));
+            assert_eq!(lights[0].brightness, Some(0.9));
+        }
+        {
+            let calls = eng.runtime_calls.lock().await;
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["effect"], "aurora_custom");
+            assert_eq!(calls[0]["vars"]["color"], "#0088ff");
+        }
+        assert_eq!(store.led_panel_snapshot(None).effect, "aurora_custom");
+
+        // 3. Invalid vars rejected by led_engine returns BadRequest without touching ESPHome.
+        ops.light_cmds.lock().await.clear();
+        let bad = bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    effect: Some("Matrix".to_string()),
+                    vars: Some(json!({ "bad_var": 1 })),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(bad, Err(LedControlError::BadRequest(_))));
+        assert!(ops.light_cmds.lock().await.is_empty());
+
+        // 4. bg_led_overlay switches led_engine to Waves@1.50 (ESPHome stays "None") and restores aurora_custom@1.1.
+        eng.runtime_calls.lock().await.clear();
+        bridge.sync_background_work_led_with_ops(&ops, 1, false).await;
+        assert_eq!(store.led_panel_snapshot(None).effect, "Waves");
+        assert_eq!(
+            eng.runtime_calls.lock().await.last().unwrap()["effect"],
+            "Waves"
+        );
+        assert_eq!(
+            ops.light_cmds.lock().await.last().unwrap().effect.as_deref(),
+            Some("None")
+        );
+
+        bridge.sync_background_work_led_with_ops(&ops, 0, false).await;
+        assert_eq!(store.led_panel_snapshot(None).effect, "aurora_custom");
+        assert!((store.led_panel_snapshot(None).led_speed - 1.1).abs() < 1e-4);
+        assert_eq!(
+            eng.runtime_calls.lock().await.last().unwrap()["effect"],
+            "aurora_custom"
+        );
+
+        // 5. When led_engine becomes unavailable, apply_led_patch falls back to pure-ESPHome
+        //    and rejects vars cleanly with BadRequest.
+        eng.online.store(false, Ordering::SeqCst);
+        ops.light_cmds.lock().await.clear();
+        bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    effect: Some("Matrix".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!store.led_panel_snapshot(None).engine_available);
+        assert_eq!(
+            ops.light_cmds.lock().await.last().unwrap().effect.as_deref(),
+            Some("Matrix")
+        );
+
+        let vars_offline = bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    vars: Some(json!({ "color": "#ff0000" })),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(vars_offline, Err(LedControlError::BadRequest(_))));
+
+        // 6. Empty ESPHome effect "" normalizes to "None" when led_engine is not active.
+        handler
+            .on_typed_entity_state(EntityState::LightState {
+                key: 10,
+                state: true,
+                brightness: 0.7,
+                color_brightness: 1.0,
+                red: 1.0,
+                green: 1.0,
+                blue: 1.0,
+                effect: "".to_string(),
+            })
+            .await;
+        assert_eq!(store.led_panel_snapshot(None).effect, "None");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn bg_overlay_handles_voice_busy_presend_disconnect_and_partial_failure() {
+        let store = StateStore::new(false);
+        let media = Arc::new(MediaClient::new(&crate::config::MediaConfig::default()).unwrap());
+        let bridge = PulsarBridge::new(
+            StationConfig {
+                mock_mode: false,
+                ..Default::default()
+            },
+            store.clone(),
+            media,
+        );
+        *bridge.entity_keys.write().unwrap() = EntityKeyMap {
+            panel: Some(10),
+            led_speed: Some(11),
+            ..Default::default()
+        };
+        store.update_station(|st| {
+            st.led_panel.synced = true;
+            st.led_panel.on = true;
+            st.led_panel.effect = "Matrix".to_string();
+            st.led_panel.led_speed = 0.7;
+            st.led_panel.available_effects = vec!["None".to_string(), "Matrix".to_string()];
+        });
+
+        let ops = MockEspHomeOps::connected();
+
+        // 1. Overlay unavailable ("Waves" absent) must NOT create saved_panel.
+        bridge.sync_background_work_led_with_ops(&ops, 1, false).await;
+        assert!(bridge.bg_led_overlay.lock().await.saved_panel.is_none());
+
+        // 2. While voice_busy=true, must NOT prematurely snapshot saved_panel.
+        store.update_station(|st| {
+            st.led_panel.available_effects.push("Waves".to_string());
+        });
+        bridge.sync_background_work_led_with_ops(&ops, 1, true).await;
+        assert!(bridge.bg_led_overlay.lock().await.saved_panel.is_none());
+
+        // 3. Pre-send Closed error maps to Offline and must NOT persist stale saved_panel.
+        ops.fail_light_closed.store(true, Ordering::SeqCst);
+        let patch_err = bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    effect: Some("None".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(patch_err, Err(LedControlError::Offline)));
+
+        bridge.sync_background_work_led_with_ops(&ops, 1, false).await;
+        assert!(bridge.bg_led_overlay.lock().await.saved_panel.is_none());
+        assert!(!bridge.bg_led_overlay.lock().await.overlay_applied);
+
+        // 4. Partial failure on overlay activation (light ok, number Closed):
+        //    marks overlay_applied=true, saves snapshot, updates panel effect without clobbering speed.
+        ops.fail_light_closed.store(false, Ordering::SeqCst);
+        ops.fail_number_closed.store(true, Ordering::SeqCst);
+        bridge.sync_background_work_led_with_ops(&ops, 1, false).await;
+        {
+            let ov = bridge.bg_led_overlay.lock().await;
+            assert!(ov.overlay_applied);
+            assert_eq!(ov.saved_panel.as_ref().unwrap().effect, "Matrix");
+        }
+        assert_eq!(store.led_panel_snapshot(None).effect, "Waves");
+        assert!((store.led_panel_snapshot(None).led_speed - 0.7).abs() < 1e-4);
+
+        // 5. Partial failure in apply_led_patch updates panel & saved_panel for already-sent fields only.
+        let part_err = bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    effect: Some("None".to_string()),
+                    led_speed: Some(2.0),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(part_err, Err(LedControlError::CommandFailed(_))));
+        assert_eq!(store.led_panel_snapshot(None).effect, "None");
+        assert!((store.led_panel_snapshot(None).led_speed - 0.7).abs() < 1e-4);
+        assert_eq!(
+            bridge.bg_led_overlay.lock().await.saved_panel.as_ref().unwrap().effect,
+            "None"
+        );
+
+        // 6. Clean restore once speed channel recovers.
+        ops.fail_number_closed.store(false, Ordering::SeqCst);
+        bridge.sync_background_work_led_with_ops(&ops, 0, false).await;
+        assert!(!bridge.bg_led_overlay.lock().await.overlay_applied);
+        assert!(bridge.bg_led_overlay.lock().await.saved_panel.is_none());
+        assert_eq!(store.led_panel_snapshot(None).effect, "None");
+    }
+
+    #[tokio::test]
+    async fn led_engine_sync_wake_external_off_fallback_and_split_brain_guards() {
+        use axum::{
+            extract::State as AxumState,
+            http::StatusCode,
+            routing::{get, post},
+            Json as AxumJson, Router,
+        };
+        use serde_json::{json, Value};
+        use tokio::net::TcpListener;
+
+        struct MockEngine {
+            online: std::sync::atomic::AtomicBool,
+            fail_all_runtime: std::sync::atomic::AtomicBool,
+            fail_after_one_runtime: std::sync::atomic::AtomicBool,
+            runtime_calls: tokio::sync::Mutex<Vec<Value>>,
+        }
+
+        let eng = Arc::new(MockEngine {
+            online: std::sync::atomic::AtomicBool::new(true),
+            fail_all_runtime: std::sync::atomic::AtomicBool::new(false),
+            fail_after_one_runtime: std::sync::atomic::AtomicBool::new(false),
+            runtime_calls: tokio::sync::Mutex::new(Vec::new()),
+        });
+
+        let app = Router::new()
+            .route(
+                "/led/catalog",
+                get(|AxumState(m): AxumState<Arc<MockEngine>>| async move {
+                    if !m.online.load(Ordering::SeqCst) {
+                        return (StatusCode::SERVICE_UNAVAILABLE, AxumJson(json!({ "error": "down" })));
+                    }
+                    (
+                        StatusCode::OK,
+                        AxumJson(json!({
+                            "runtime": {
+                                "version": 1,
+                                "on": false,
+                                "effect": "None",
+                                "rgb": [1.0, 1.0, 1.0],
+                                "led_speed": 1.0
+                            },
+                            "last_error": null,
+                            "effects": [
+                                { "id": "None", "builtin": true, "meta": { "name": "Solid", "description": "" }, "schema": {}, "vars": {}, "has_override": false },
+                                { "id": "Waves", "builtin": true, "meta": { "name": "Waves", "description": "" }, "schema": {}, "vars": {}, "has_override": false },
+                                { "id": "Fire", "builtin": true, "meta": { "name": "Fire", "description": "" }, "schema": {}, "vars": {}, "has_override": false }
+                            ]
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/led/runtime",
+                post(
+                    |AxumState(m): AxumState<Arc<MockEngine>>, AxumJson(body): AxumJson<Value>| async move {
+                        if !m.online.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                AxumJson(json!({ "error": "offline" })),
+                            );
+                        }
+                        if m.fail_all_runtime.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                AxumJson(json!({ "error": "rejected by mock engine" })),
+                            );
+                        }
+                        if m.fail_after_one_runtime.swap(false, Ordering::SeqCst) {
+                            m.fail_all_runtime.store(true, Ordering::SeqCst);
+                        }
+                        m.runtime_calls.lock().await.push(body.clone());
+                        (
+                            StatusCode::OK,
+                            AxumJson(json!({
+                                "version": 1,
+                                "on": body.get("on").and_then(|v| v.as_bool()).unwrap_or(false),
+                                "effect": body.get("effect").and_then(|v| v.as_str()).unwrap_or("None"),
+                                "rgb": [0.2, 0.4, 0.6],
+                                "led_speed": body.get("led_speed").and_then(|v| v.as_f64()).unwrap_or(1.0),
+                                "last_error": null
+                            })),
+                        )
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&eng));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = StateStore::new(false);
+        let media = Arc::new(MediaClient::new(&crate::config::MediaConfig::default()).unwrap());
+        let bridge = PulsarBridge::new(
+            StationConfig {
+                mock_mode: false,
+                room_correction_url: format!("http://{addr}"),
+                ..Default::default()
+            },
+            store.clone(),
+            Arc::clone(&media),
+        );
+        let handler = PulsarHandler {
+            state_store: store.clone(),
+            media_client: Arc::clone(&media),
+            client_ref: Arc::new(StdRwLock::new(None)),
+            fsm: Arc::clone(&bridge.fsm_slot),
+            entity_keys: Arc::clone(&bridge.entity_keys),
+            last_wake_sound_sent: Arc::clone(&bridge.last_wake_sound_sent),
+            follow_up_duration_value: Arc::clone(&bridge.follow_up_duration_value),
+            follow_up_duration_bounds: Arc::clone(&bridge.follow_up_duration_bounds),
+            follow_up_min_target: Arc::clone(&bridge.follow_up_min_target),
+            follow_up_sync_notify: Arc::clone(&bridge.follow_up_sync_notify),
+            last_media_player_state: StdRwLock::new(HashMap::new()),
+            last_announce_finished_at: Arc::clone(&bridge.last_announce_finished_at),
+            bg_led_overlay: Arc::clone(&bridge.bg_led_overlay),
+            led_engine: bridge.led_engine.clone(),
+            esphome_effects: Arc::clone(&bridge.esphome_effects),
+        };
+
+        let mut entity_metas = HashMap::new();
+        entity_metas.insert(
+            10,
+            EntityMetadata::Light {
+                key: 10,
+                object_id: "panel".to_string(),
+                name: "Panel".to_string(),
+                effects: vec!["None".to_string(), "Waves".to_string()],
+                supported_color_modes: vec![35],
+            },
+        );
+        entity_metas.insert(
+            11,
+            EntityMetadata::Number {
+                key: 11,
+                object_id: "led_speed".to_string(),
+                name: "LED Speed".to_string(),
+                min_value: 0.25,
+                max_value: 4.0,
+                step: 0.05,
+            },
+        );
+        handler
+            .on_connected(ConnectedDeviceInfo {
+                server_info: "pulsar".to_string(),
+                device_name: "yandexmidi".to_string(),
+                mac_address: "00:11:22:33:44:55".to_string(),
+                voice_feature_flags: 0,
+                entity_count: 2,
+                entities: HashMap::new(),
+                entity_metas,
+            })
+            .await;
+        handler
+            .on_typed_entity_state(EntityState::LightState {
+                key: 10,
+                state: true,
+                brightness: 0.8,
+                color_brightness: 1.0,
+                red: 0.2,
+                green: 0.4,
+                blue: 0.6,
+                effect: "None".to_string(),
+            })
+            .await;
+        handler
+            .on_typed_entity_state(EntityState::NumberState {
+                key: 11,
+                state: 1.25,
+                missing_state: false,
+            })
+            .await;
+
+        let ops = MockEspHomeOps::connected();
+
+        // 1. Must-fix #4: Selecting "Fire" WITHOUT `on: true` syncs cur.on/cur.rgb/cur.led_speed to led_engine.
+        bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    effect: Some("Fire".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let calls = eng.runtime_calls.lock().await;
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["effect"], "Fire");
+            assert_eq!(calls[0]["on"], true);
+            assert_eq!(calls[0]["led_speed"], 1.25);
+            let rgb = calls[0]["rgb"].as_array().unwrap();
+            assert!((rgb[0].as_f64().unwrap() - 0.2).abs() < 1e-4);
+            assert!((rgb[1].as_f64().unwrap() - 0.4).abs() < 1e-4);
+            assert!((rgb[2].as_f64().unwrap() - 0.6).abs() < 1e-4);
+        }
+
+        // 2. Must-fix #4: External LightState { state: false } spawns async stop to led_engine.
+        eng.runtime_calls.lock().await.clear();
+        handler
+            .on_typed_entity_state(EntityState::LightState {
+                key: 10,
+                state: false,
+                brightness: 0.8,
+                color_brightness: 1.0,
+                red: 0.2,
+                green: 0.4,
+                blue: 0.6,
+                effect: "None".to_string(),
+            })
+            .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if eng
+                .runtime_calls
+                .lock()
+                .await
+                .iter()
+                .any(|c| c.get("on") == Some(&json!(false)))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "external LightState(off) must stop led_engine asynchronously"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Turn panel back on for subsequent checks.
+        store.update_station(|st| st.led_panel.on = true);
+
+        // 3. Must-fix #6: Missing required entity keys fail BEFORE calling led_engine.
+        eng.runtime_calls.lock().await.clear();
+        let saved_keys = bridge.entity_keys.read().unwrap().clone();
+        bridge.entity_keys.write().unwrap().led_speed = None;
+        let missing_key_err = bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    effect: Some("Waves".to_string()),
+                    led_speed: Some(2.0),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(missing_key_err, Err(LedControlError::CommandFailed(_))));
+        assert!(
+            eng.runtime_calls.lock().await.is_empty(),
+            "missing entity key must abort before mutating led_engine"
+        );
+        *bridge.entity_keys.write().unwrap() = saved_keys;
+
+        // 4. Must-fix #6: ESPHome send_light_command failure after led_engine update reverts led_engine cleanly.
+        eng.runtime_calls.lock().await.clear();
+        ops.fail_light_closed.store(true, Ordering::SeqCst);
+        let closed_reverted = bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    effect: Some("Waves".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(closed_reverted, Err(LedControlError::Offline)));
+        {
+            let calls = eng.runtime_calls.lock().await;
+            assert_eq!(calls.len(), 2, "expected initial update + revert update");
+            assert_eq!(calls[0]["effect"], "Waves");
+            assert_eq!(calls[1]["effect"], "Fire");
+        }
+        assert_eq!(store.led_panel_snapshot(None).effect, "Fire");
+
+        // 5. Must-fix #6: If revert fails after led_engine mutated, NEVER return Offline;
+        //    return CommandFailed and keep state_store/saved_panel aligned with live engine.
+        eng.runtime_calls.lock().await.clear();
+        eng.fail_after_one_runtime.store(true, Ordering::SeqCst);
+        let revert_fail_err = bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    effect: Some("Waves".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(revert_fail_err, Err(LedControlError::CommandFailed(_))),
+            "failed revert after engine mutation must return CommandFailed, not Offline, got {revert_fail_err:?}"
+        );
+        assert_eq!(store.led_panel_snapshot(None).effect, "Waves");
+        eng.fail_all_runtime.store(false, Ordering::SeqCst);
+        // Restore Fire before overlay test below.
+        ops.fail_light_closed.store(false, Ordering::SeqCst);
+        bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    effect: Some("Fire".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        // 6. Should-fix #7: send_overlay_led_patch_locked does NOT swallow led_engine errors.
+        bridge.sync_background_work_led_with_ops(&ops, 1, false).await;
+        assert_eq!(store.led_panel_snapshot(None).effect, "Waves");
+        assert!(bridge.bg_led_overlay.lock().await.overlay_applied);
+
+        eng.fail_all_runtime.store(true, Ordering::SeqCst);
+        bridge.sync_background_work_led_with_ops(&ops, 0, false).await;
+        assert!(
+            bridge.bg_led_overlay.lock().await.saved_panel.is_some(),
+            "failed led_engine restore must retain saved_panel instead of swallowing error"
+        );
+        assert_eq!(
+            store.led_panel_snapshot(None).effect,
+            "Waves",
+            "failed led_engine restore must not falsely overwrite led_panel.effect"
+        );
+        eng.fail_all_runtime.store(false, Ordering::SeqCst);
+
+        // 7. Must-fix #5: When led_engine becomes unavailable, mark_engine_unavailable restores
+        //    available_effects to esphome_effects; unsupported effects are rejected in apply_led_patch
+        //    and fall back to "None" during overlay restore.
+        bridge.mark_engine_unavailable(Some("engine unreachable".to_string()));
+        let after_down = store.led_panel_snapshot(None);
+        assert!(!after_down.engine_available);
+        assert_eq!(after_down.available_effects, vec!["None", "Waves"]);
+
+        ops.light_cmds.lock().await.clear();
+        let unsupported_err = bridge
+            .apply_led_patch_with_ops(
+                &ops,
+                &LedPatch {
+                    effect: Some("Fire".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(unsupported_err, Err(LedControlError::BadRequest(_))));
+        assert!(
+            ops.light_cmds.lock().await.is_empty(),
+            "unsupported effect must not be dispatched to ESPHome while engine is unavailable"
+        );
+
+        // saved_panel still holds "Fire" (not supported by ESPHome); restore must fall back to "None".
+        ops.light_cmds.lock().await.clear();
+        bridge.sync_background_work_led_with_ops(&ops, 0, false).await;
+        assert!(bridge.bg_led_overlay.lock().await.saved_panel.is_none());
+        assert_eq!(
+            ops.light_cmds.lock().await.last().unwrap().effect.as_deref(),
+            Some("None"),
+            "overlay restore with engine unavailable must fall back to 'None' for engine-only effects"
+        );
+        assert_eq!(store.led_panel_snapshot(None).effect, "None");
+
+        srv.abort();
     }
 }

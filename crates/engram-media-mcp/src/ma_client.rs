@@ -1543,6 +1543,181 @@ impl MediaServiceClient {
         )
         .await
     }
+
+    pub async fn station_led_get(&self, include_source: bool) -> Result<Value> {
+        let path = format!("/api/station/led/catalog?include_source={include_source}");
+        let mut resp = self
+            .core_cast_request(reqwest::Method::GET, &path, None)
+            .await?;
+        if !include_source {
+            if let Some(effects) = resp.get_mut("effects").and_then(Value::as_array_mut) {
+                for item in effects {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.remove("source");
+                    }
+                }
+            }
+        }
+        Ok(resp)
+    }
+
+    pub async fn station_led_set(&self, args: &Value) -> Result<Value> {
+        let mut payload = serde_json::Map::new();
+        if let Some(on) = args.get("on").and_then(Value::as_bool) {
+            payload.insert("on".to_string(), Value::Bool(on));
+        }
+        if let Some(b) = args.get("brightness").and_then(Value::as_f64) {
+            payload.insert("brightness".to_string(), json!(b));
+        }
+        if let Some(rgb_val) = args.get("rgb") {
+            let rgb = match parse_led_rgb(rgb_val) {
+                Ok(v) => v,
+                Err(msg) => return Ok(json!({ "ok": false, "error": msg })),
+            };
+            payload.insert("rgb".to_string(), json!(rgb));
+        }
+        if let Some(fx) = args
+            .get("effect")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            payload.insert("effect".to_string(), Value::String(fx.to_string()));
+        }
+        if let Some(sp) = args.get("led_speed").and_then(Value::as_f64) {
+            payload.insert("led_speed".to_string(), json!(sp));
+        }
+        if let Some(vars) = args.get("vars") {
+            if !vars.is_object() {
+                return Ok(json!({ "ok": false, "error": "vars must be a JSON object" }));
+            }
+            payload.insert("vars".to_string(), vars.clone());
+        }
+        if let Some(vi) = args.get("voice_indication").and_then(Value::as_bool) {
+            payload.insert("voice_indication".to_string(), Value::Bool(vi));
+        }
+        if let Some(mv) = args
+            .get("music_visualization")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            payload.insert(
+                "music_visualization".to_string(),
+                Value::String(mv.to_string()),
+            );
+        }
+        if payload.is_empty() {
+            return Ok(json!({
+                "ok": false,
+                "error": "Provide at least one LED field to update (on, brightness, rgb, effect, led_speed, vars, voice_indication, or music_visualization)"
+            }));
+        }
+        self.core_cast_request(
+            reqwest::Method::POST,
+            "/api/station/led",
+            Some(Value::Object(payload)),
+        )
+        .await
+    }
+
+    pub async fn station_led_effect(
+        &self,
+        action: &str,
+        id: &str,
+        source: Option<&str>,
+    ) -> Result<Value> {
+        if let Err(msg) = validate_led_effect_id(id) {
+            return Ok(json!({ "ok": false, "error": msg }));
+        }
+        match action {
+            "upsert" => {
+                let Some(src) = source.filter(|s| !s.trim().is_empty()) else {
+                    return Ok(json!({
+                        "ok": false,
+                        "error": "Missing required argument 'source' for action='upsert'"
+                    }));
+                };
+                self.core_cast_request(
+                    reqwest::Method::PUT,
+                    &format!("/api/station/led/effects/{id}"),
+                    Some(json!({ "source": src })),
+                )
+                .await
+            }
+            "delete" => {
+                self.core_cast_request(
+                    reqwest::Method::DELETE,
+                    &format!("/api/station/led/effects/{id}"),
+                    None,
+                )
+                .await
+            }
+            "reset_vars" => {
+                self.core_cast_request(
+                    reqwest::Method::DELETE,
+                    &format!("/api/station/led/effects/{id}/vars"),
+                    None,
+                )
+                .await
+            }
+            other => Ok(json!({
+                "ok": false,
+                "error": format!("Unsupported action '{other}': expected 'upsert', 'delete', or 'reset_vars'")
+            })),
+        }
+    }
+}
+
+fn validate_led_effect_id(id: &str) -> std::result::Result<(), String> {
+    if id.is_empty() || id.len() > 32 {
+        return Err("effect id must be 1..=32 ASCII characters ([A-Za-z0-9_-])".to_string());
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("effect id may only contain [A-Za-z0-9_-]".to_string());
+    }
+    Ok(())
+}
+
+fn parse_led_rgb(val: &Value) -> std::result::Result<[f64; 3], String> {
+    if let Some(s) = val.as_str() {
+        let bytes = s.trim().as_bytes();
+        if bytes.len() != 7 || bytes[0] != b'#' {
+            return Err("rgb hex string must be '#RRGGBB'".to_string());
+        }
+        let hex_byte = |hi: u8, lo: u8| -> Option<u8> {
+            let h = (hi as char).to_digit(16)?;
+            let l = (lo as char).to_digit(16)?;
+            Some(((h << 4) | l) as u8)
+        };
+        let r = hex_byte(bytes[1], bytes[2])
+            .ok_or_else(|| "rgb hex string must be '#RRGGBB'".to_string())?;
+        let g = hex_byte(bytes[3], bytes[4])
+            .ok_or_else(|| "rgb hex string must be '#RRGGBB'".to_string())?;
+        let b = hex_byte(bytes[5], bytes[6])
+            .ok_or_else(|| "rgb hex string must be '#RRGGBB'".to_string())?;
+        return Ok([r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0]);
+    }
+    if let Some(arr) = val.as_array() {
+        if arr.len() != 3 {
+            return Err("rgb array must contain exactly 3 numbers in 0.0..=1.0".to_string());
+        }
+        let mut out = [0.0f64; 3];
+        for (i, item) in arr.iter().enumerate() {
+            let Some(n) = item.as_f64() else {
+                return Err("rgb array components must be numbers in 0.0..=1.0".to_string());
+            };
+            if !n.is_finite() || !(0.0..=1.0).contains(&n) {
+                return Err("rgb array components must be between 0.0 and 1.0".to_string());
+            }
+            out[i] = n;
+        }
+        return Ok(out);
+    }
+    Err("rgb must be '#RRGGBB' or [r, g, b] in 0.0..=1.0".to_string())
 }
 
 async fn cleanup_tmp_files(cache_dir: &Path, tmp_prefix: &str) {

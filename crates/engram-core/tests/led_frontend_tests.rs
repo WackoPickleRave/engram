@@ -15,6 +15,18 @@ struct StubLedController {
     state_store: StateStore,
     offline: bool,
     patches: Arc<Mutex<Vec<LedPatch>>>,
+    deleted_effects: Arc<Mutex<Vec<String>>>,
+}
+
+impl StubLedController {
+    fn new(state_store: StateStore, offline: bool, patches: Arc<Mutex<Vec<LedPatch>>>) -> Self {
+        Self {
+            state_store,
+            offline,
+            patches,
+            deleted_effects: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
 }
 
 #[async_trait]
@@ -50,6 +62,10 @@ impl LedController for StubLedController {
             }
         });
         Ok(())
+    }
+
+    async fn on_effect_deleted(&self, id: &str) {
+        self.deleted_effects.lock().await.push(id.to_string());
     }
 }
 
@@ -271,11 +287,11 @@ async fn test_post_station_led_validation_auth_offline_demo_and_dispatch() {
     }
 
     // 503 when offline (no controller or controller returns Offline)
-    let offline_ctrl = Arc::new(StubLedController {
-        state_store: store.clone(),
-        offline: true,
-        patches: Arc::clone(&patches),
-    });
+    let offline_ctrl = Arc::new(StubLedController::new(
+        store.clone(),
+        true,
+        Arc::clone(&patches),
+    ));
     server.set_led_controller(offline_ctrl).await;
     let offline_resp = client
         .post(format!("{admin_base}/api/station/led"))
@@ -287,11 +303,11 @@ async fn test_post_station_led_validation_auth_offline_demo_and_dispatch() {
     assert_eq!(offline_resp.status(), 503);
 
     // 200 command dispatch to stub
-    let live_ctrl = Arc::new(StubLedController {
-        state_store: store.clone(),
-        offline: false,
-        patches: Arc::clone(&patches),
-    });
+    let live_ctrl = Arc::new(StubLedController::new(
+        store.clone(),
+        false,
+        Arc::clone(&patches),
+    ));
     server.set_led_controller(live_ctrl).await;
     let ok_resp = client
         .post(format!("{admin_base}/api/station/led"))
@@ -320,7 +336,571 @@ async fn test_post_station_led_validation_auth_offline_demo_and_dispatch() {
     assert_eq!(recorded[0].effect.as_deref(), Some("Radar"));
     assert_eq!(recorded[0].led_speed, Some(1.75));
 
+    // vars rejected cleanly with 400 when led_engine is unavailable or non-object
+    for bad_vars in [
+        json!({ "vars": "not-an-object" }),
+        json!({ "vars": { "color": "#0088ff" } }),
+    ] {
+        let resp = client
+            .post(format!("{admin_base}/api/station/led"))
+            .bearer_auth("top-secret")
+            .json(&bad_vars)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "expected 400 for {bad_vars}");
+    }
+
     server.stop().await;
+}
+
+#[tokio::test]
+async fn test_station_led_catalog_effects_and_vars_proxy_endpoints() {
+    use axum::{
+        extract::{Path as AxumPath, State as AxumState},
+        http::StatusCode,
+        routing::{get, put},
+        Json as AxumJson, Router,
+    };
+    use tokio::net::TcpListener;
+
+    struct MockCalibrator {
+        runtime_effect: Mutex<String>,
+        custom_effects: Mutex<HashMap<String, String>>,
+        matrix_color: Mutex<String>,
+        matrix_override: Mutex<bool>,
+    }
+
+    let cal = Arc::new(MockCalibrator {
+        runtime_effect: Mutex::new("Matrix".to_string()),
+        custom_effects: Mutex::new(HashMap::new()),
+        matrix_color: Mutex::new("#00ff44".to_string()),
+        matrix_override: Mutex::new(false),
+    });
+
+    let cal_app = Router::new()
+        .route(
+            "/led/catalog",
+            get(|AxumState(c): AxumState<Arc<MockCalibrator>>| async move {
+                let fx = c.runtime_effect.lock().await.clone();
+                let color = c.matrix_color.lock().await.clone();
+                let has_ov = *c.matrix_override.lock().await;
+                let mut effects = vec![
+                    json!({
+                        "id": "None",
+                        "builtin": true,
+                        "meta": { "name": "Solid", "description": "" },
+                        "schema": {},
+                        "vars": {},
+                        "has_override": false,
+                        "source": "({ render() {} })"
+                    }),
+                    json!({
+                        "id": "Matrix",
+                        "builtin": true,
+                        "meta": { "name": "Matrix", "description": "Falling rain" },
+                        "schema": { "color": { "type": "color", "default": "#00ff44" } },
+                        "vars": { "color": color },
+                        "has_override": has_ov,
+                        "source": "({ meta: { name: 'Matrix' }, render() {} })"
+                    }),
+                ];
+                for (id, src) in c.custom_effects.lock().await.iter() {
+                    effects.push(json!({
+                        "id": id,
+                        "builtin": false,
+                        "meta": { "name": id, "description": "custom" },
+                        "schema": {},
+                        "vars": {},
+                        "has_override": false,
+                        "source": src
+                    }));
+                }
+                AxumJson(json!({
+                    "runtime": {
+                        "version": 1,
+                        "on": true,
+                        "effect": fx,
+                        "rgb": [1.0, 1.0, 1.0],
+                        "led_speed": 1.0
+                    },
+                    "last_error": null,
+                    "effects": effects
+                }))
+            }),
+        )
+        .route(
+            "/led/effects/{id}",
+            put(
+                |AxumState(c): AxumState<Arc<MockCalibrator>>,
+                 AxumPath(id): AxumPath<String>,
+                 AxumJson(body): AxumJson<Value>| async move {
+                    if id == "Matrix" || id == "None" {
+                        return (
+                            StatusCode::CONFLICT,
+                            AxumJson(json!({ "error": "cannot overwrite built-in effect" })),
+                        );
+                    }
+                    let src = body["source"].as_str().unwrap_or("").to_string();
+                    if src.contains("UPSTREAM_413") {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({ "error": "request body exceeds 65536 byte limit" })),
+                        );
+                    }
+                    if src.contains("SYNTAX_ERROR") {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            AxumJson(json!({ "error": "SyntaxError: bad js" })),
+                        );
+                    }
+                    c.custom_effects.lock().await.insert(id.clone(), src.clone());
+                    (
+                        StatusCode::OK,
+                        AxumJson(json!({
+                            "id": id,
+                            "builtin": false,
+                            "meta": { "name": "Custom", "description": "custom" },
+                            "schema": {},
+                            "vars": {},
+                            "has_override": false,
+                            "source": src
+                        })),
+                    )
+                },
+            )
+            .delete(
+                |AxumState(c): AxumState<Arc<MockCalibrator>>, AxumPath(id): AxumPath<String>| async move {
+                    if id == "Matrix" || id == "None" {
+                        return (
+                            StatusCode::CONFLICT,
+                            AxumJson(json!({ "error": "cannot delete built-in effect" })),
+                        );
+                    }
+                    if c.custom_effects.lock().await.remove(&id).is_none() {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            AxumJson(json!({ "error": "not found" })),
+                        );
+                    }
+                    let mut active = c.runtime_effect.lock().await;
+                    if *active == id {
+                        *active = "None".to_string();
+                    }
+                    (
+                        StatusCode::OK,
+                        AxumJson(json!({
+                            "ok": true,
+                            "deleted": id,
+                            "runtime": {
+                                "version": 1,
+                                "on": true,
+                                "effect": active.clone(),
+                                "rgb": [1.0, 1.0, 1.0],
+                                "led_speed": 1.0,
+                                "last_error": null
+                            }
+                        })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/led/effects/{id}/vars",
+            put(
+                |AxumState(c): AxumState<Arc<MockCalibrator>>,
+                 AxumPath(id): AxumPath<String>,
+                 AxumJson(body): AxumJson<Value>| async move {
+                    if id != "Matrix" {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            AxumJson(json!({ "error": "effect not found" })),
+                        );
+                    }
+                    let color = body["color"].as_str().unwrap_or("#00ff44").to_string();
+                    *c.matrix_color.lock().await = color.clone();
+                    *c.matrix_override.lock().await = true;
+                    (
+                        StatusCode::OK,
+                        AxumJson(json!({
+                            "id": id,
+                            "vars": { "color": color },
+                            "has_override": true
+                        })),
+                    )
+                },
+            )
+            .delete(
+                |AxumState(c): AxumState<Arc<MockCalibrator>>, AxumPath(id): AxumPath<String>| async move {
+                    if id != "Matrix" {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            AxumJson(json!({ "error": "effect not found" })),
+                        );
+                    }
+                    *c.matrix_color.lock().await = "#00ff44".to_string();
+                    *c.matrix_override.lock().await = false;
+                    (
+                        StatusCode::OK,
+                        AxumJson(json!({
+                            "id": id,
+                            "vars": { "color": "#00ff44" },
+                            "has_override": false
+                        })),
+                    )
+                },
+            ),
+        )
+        .with_state(Arc::clone(&cal));
+
+    let cal_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cal_addr = cal_listener.local_addr().unwrap();
+    let cal_task = tokio::spawn(async move {
+        let _ = axum::serve(cal_listener, cal_app).await;
+    });
+
+    let mut env: HashMap<String, String> = HashMap::new();
+    env.insert("ENGRAM_HOST".into(), "127.0.0.1".into());
+    env.insert("ENGRAM_TTS_HTTP_PORT".into(), "0".into());
+    env.insert("ENGRAM_ADMIN_HOST".into(), "127.0.0.1".into());
+    env.insert("ENGRAM_ADMIN_HTTP_PORT".into(), "0".into());
+    env.insert("ENGRAM_ADMIN_TOKEN".into(), "led-secret".into());
+    env.insert(
+        "STATION_ROOM_CORRECTION_URL".into(),
+        format!("http://{cal_addr}"),
+    );
+    let cfg = AppConfig::load_from_map(&env);
+    let store = StateStore::new(false);
+    let patches = Arc::new(Mutex::new(Vec::new()));
+    let stub_ctrl = Arc::new(StubLedController::new(
+        store.clone(),
+        false,
+        Arc::clone(&patches),
+    ));
+    let deleted_effects = Arc::clone(&stub_ctrl.deleted_effects);
+    let server = EngramHttpServer::new(cfg, store.clone());
+    server.set_led_controller(stub_ctrl).await;
+    server.start().await.unwrap();
+
+    let admin_base = format!("http://127.0.0.1:{}", server.admin_bound_port());
+    let tts_base = format!("http://127.0.0.1:{}", server.tts_bound_port());
+    let client = reqwest::Client::new();
+
+    // 1. Auth enforced on ALL /api/station/led* endpoints + TTS isolation
+    assert_eq!(
+        client
+            .get(format!("{admin_base}/api/station/led/catalog"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .put(format!("{admin_base}/api/station/led/effects/my_fx"))
+            .json(&json!({ "source": "({render(){}})" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .delete(format!("{admin_base}/api/station/led/effects/my_fx"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .put(format!("{admin_base}/api/station/led/effects/Matrix/vars"))
+            .json(&json!({ "color": "#112233" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .delete(format!("{admin_base}/api/station/led/effects/Matrix/vars"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    for tts_path in [
+        "/api/station/led/catalog",
+        "/api/station/led/effects/my_fx",
+        "/api/station/led/effects/Matrix/vars",
+    ] {
+        assert_eq!(
+            client
+                .get(format!("{tts_base}{tts_path}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+
+    // 1b. Demo mode (?demo=degraded) rejects ALL effect/vars mutations with 409, while catalog stays read-only
+    let demo_cat: Value = client
+        .get(format!("{admin_base}/api/station/led/catalog?demo=degraded"))
+        .bearer_auth("led-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(demo_cat["ok"], true);
+    assert_eq!(demo_cat["engine_available"], false);
+    assert_eq!(demo_cat["effects"].as_array().unwrap().len(), 0);
+
+    assert_eq!(
+        client
+            .put(format!("{admin_base}/api/station/led/effects/my_fx?demo=degraded"))
+            .bearer_auth("led-secret")
+            .json(&json!({ "source": "({render(){}})" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        client
+            .delete(format!("{admin_base}/api/station/led/effects/my_fx?demo=degraded"))
+            .bearer_auth("led-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        client
+            .put(format!("{admin_base}/api/station/led/effects/Matrix/vars?demo=degraded"))
+            .bearer_auth("led-secret")
+            .json(&json!({ "color": "#112233" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        client
+            .delete(format!("{admin_base}/api/station/led/effects/Matrix/vars?demo=degraded"))
+            .bearer_auth("led-secret")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+
+    // 2. GET /api/station/led/catalog (full and include_source=false)
+    let cat: Value = client
+        .get(format!("{admin_base}/api/station/led/catalog"))
+        .bearer_auth("led-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cat["ok"], true);
+    assert_eq!(cat["engine_available"], true);
+    assert_eq!(cat["effects"].as_array().unwrap().len(), 2);
+    assert!(cat["effects"][1]["source"].as_str().is_some());
+
+    let cat_lean: Value = client
+        .get(format!(
+            "{admin_base}/api/station/led/catalog?include_source=false"
+        ))
+        .bearer_auth("led-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cat_lean["effects"][1].get("source").is_none());
+
+    // /api/status must stay lean (no JS source payloads)
+    let status_text = client
+        .get(format!("{admin_base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!status_text.contains("render()"));
+
+    // 3. Strict ID validation rejects traversal/bad chars with 400
+    let bad_id = client
+        .put(format!("{admin_base}/api/station/led/effects/bad.id!"))
+        .bearer_auth("led-secret")
+        .json(&json!({ "source": "({render(){}})" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_id.status(), 400);
+
+    // 4. Built-in overwrite -> 409, JS dry-run error -> 400
+    assert_eq!(
+        client
+            .put(format!("{admin_base}/api/station/led/effects/Matrix"))
+            .bearer_auth("led-secret")
+            .json(&json!({ "source": "({render(){}})" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        client
+            .put(format!("{admin_base}/api/station/led/effects/my_fx"))
+            .bearer_auth("led-secret")
+            .json(&json!({ "source": "SYNTAX_ERROR" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    // >32 KiB script rejected with 400; >64 KiB body rejected directly with 413; upstream 413 forwarded
+    let oversized = "a".repeat(32 * 1024 + 1);
+    assert_eq!(
+        client
+            .put(format!("{admin_base}/api/station/led/effects/my_fx"))
+            .bearer_auth("led-secret")
+            .json(&json!({ "source": oversized }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let over_body_limit = "a".repeat(70 * 1024);
+    assert_eq!(
+        client
+            .put(format!("{admin_base}/api/station/led/effects/my_fx"))
+            .bearer_auth("led-secret")
+            .json(&json!({ "source": over_body_limit }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
+    );
+    assert_eq!(
+        client
+            .put(format!("{admin_base}/api/station/led/effects/my_fx"))
+            .bearer_auth("led-secret")
+            .json(&json!({ "source": "UPSTREAM_413" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
+    );
+
+    // 5. Create custom effect -> refreshes available_effects so POST /api/station/led accepts it + vars
+    let put_ok: Value = client
+        .put(format!("{admin_base}/api/station/led/effects/my_fx"))
+        .bearer_auth("led-secret")
+        .json(&json!({ "source": "({render(){}})" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_ok["ok"], true);
+    assert_eq!(put_ok["effect"]["id"], "my_fx");
+    assert!(put_ok["led_panel"]["available_effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "my_fx"));
+
+    let post_custom = client
+        .post(format!("{admin_base}/api/station/led"))
+        .bearer_auth("led-secret")
+        .json(&json!({ "effect": "my_fx", "vars": { "color": "#0088ff" } }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_custom.status(), 200);
+    assert_eq!(patches.lock().await.len(), 1);
+    assert_eq!(
+        patches.lock().await[0].vars.as_ref().unwrap()["color"],
+        "#0088ff"
+    );
+
+    // 6. PUT / DELETE vars override
+    let put_vars: Value = client
+        .put(format!("{admin_base}/api/station/led/effects/Matrix/vars"))
+        .bearer_auth("led-secret")
+        .json(&json!({ "color": "#112233" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_vars["ok"], true);
+    assert_eq!(put_vars["has_override"], true);
+    assert_eq!(put_vars["vars"]["color"], "#112233");
+
+    let del_vars: Value = client
+        .delete(format!("{admin_base}/api/station/led/effects/Matrix/vars"))
+        .bearer_auth("led-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_vars["ok"], true);
+    assert_eq!(del_vars["has_override"], false);
+    assert_eq!(del_vars["vars"]["color"], "#00ff44");
+
+    // 7. DELETE active custom effect switches led_panel.effect to "None" and removes from available_effects
+    *cal.runtime_effect.lock().await = "my_fx".to_string();
+    let del_ok: Value = client
+        .delete(format!("{admin_base}/api/station/led/effects/my_fx"))
+        .bearer_auth("led-secret")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_ok["ok"], true);
+    assert_eq!(del_ok["deleted"], "my_fx");
+    assert_eq!(del_ok["runtime"]["effect"], "None");
+    assert_eq!(del_ok["led_panel"]["effect"], "None");
+    assert!(!del_ok["led_panel"]["available_effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "my_fx"));
+    assert_eq!(deleted_effects.lock().await.as_slice(), &["my_fx"]);
+
+    server.stop().await;
+    cal_task.abort();
 }
 
 #[test]

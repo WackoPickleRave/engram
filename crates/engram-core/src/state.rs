@@ -71,6 +71,10 @@ pub struct LedPanelState {
     pub mic_muted: bool,
     pub volume: Option<f32>,
     pub media_playing: bool,
+    #[serde(default)]
+    pub engine_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_error: Option<String>,
     pub seq: u64,
     pub updated_at: String,
 }
@@ -115,6 +119,8 @@ impl Default for LedPanelState {
             mic_muted: false,
             volume: None,
             media_playing: false,
+            engine_available: false,
+            engine_error: None,
             seq: 1,
             updated_at: iso_utc(None),
         }
@@ -2913,6 +2919,24 @@ mod tests {
         assert_eq!(demo.effect, "Plasma");
         assert_eq!(demo.voice_state, "red_muted");
         assert!(demo.mic_muted);
+        assert!(!demo.engine_available);
+        assert!(demo.engine_error.is_none());
+
+        // Engine metadata updates bump seq and stay lean (no source code in status snapshot)
+        store.update_station(|st| {
+            st.led_panel.engine_available = true;
+            st.led_panel.engine_error = Some("frame timeout".to_string());
+        });
+        let eng = rx.try_recv().expect("expected engine metadata broadcast");
+        assert!(eng.engine_available);
+        assert_eq!(eng.engine_error.as_deref(), Some("frame timeout"));
+        let status_json = store.snapshot(None, None, false);
+        assert_eq!(status_json["station"]["led_panel"]["engine_available"], true);
+        assert_eq!(
+            status_json["station"]["led_panel"]["engine_error"],
+            "frame timeout"
+        );
+        assert!(status_json["station"]["led_panel"].get("effects").is_none());
     }
 
     #[test]

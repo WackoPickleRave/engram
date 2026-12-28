@@ -54,6 +54,10 @@ use crate::dialogue::fsm::{AudioClipPublisher, DialogueFsm, FsmState, WebVoiceOu
 use crate::dialogue::notifications::GentleNotificationQueue;
 use crate::dialogue::thread_lifecycle::VoiceThreadLifecycleState;
 use crate::memory_consolidator::MAX_CONSOLIDATION_ATTEMPTS;
+use crate::led_engine_client::{
+    validate_effect_id, LedCatalogResponse, LedEngineClient, LedEngineError,
+    MAX_EFFECT_SOURCE_BYTES,
+};
 use crate::led_frame_hub::{LedFrameHub, LedFrameSubscription, LED_FRAME_BYTES};
 use crate::log_buffer::{
     demo_log_entries, filter_log_entries, LogBuffer, LogQueryFilter, LogSeverity,
@@ -368,6 +372,7 @@ struct ServerAppState {
     messengers_store: Arc<MessengersStore>,
     room_correction: Arc<RoomCorrectionService>,
     led_frame_hub: Arc<LedFrameHub>,
+    led_engine: LedEngineClient,
     skills_manager: Arc<SkillsManager>,
     memory_store: Arc<crate::qdrant_memory::QdrantMemoryStore>,
     memory_consolidator: Arc<tokio::sync::RwLock<Option<Arc<crate::memory_consolidator::MemoryConsolidator>>>>,
@@ -425,6 +430,11 @@ impl EngramHttpServer {
             &cfg_arc.station.room_correction_url,
             cfg_arc.station.mock_mode,
         ));
+        let led_engine = if cfg_arc.station.mock_mode {
+            LedEngineClient::new("")
+        } else {
+            LedEngineClient::new(&cfg_arc.station.room_correction_url)
+        };
         let skills_manager = Arc::new(SkillsManager::new(cfg_arc.opencode.skills_dir.clone()));
         state_store.set_opencode_metadata(
             &cfg_arc.opencode.provider,
@@ -473,6 +483,7 @@ impl EngramHttpServer {
                 messengers_store,
                 room_correction,
                 led_frame_hub,
+                led_engine,
                 skills_manager,
                 memory_store,
                 memory_consolidator: Arc::new(tokio::sync::RwLock::new(None)),
@@ -607,6 +618,18 @@ impl EngramHttpServer {
             )
             .route("/api/approvals/{approval_id}/deny", post(handle_deny))
             .route("/api/station/led", post(handle_station_led))
+            .route("/api/station/led/catalog", get(handle_station_led_catalog))
+            .route(
+                "/api/station/led/effects/{id}",
+                axum::routing::put(handle_station_led_effect_put)
+                    .delete(handle_station_led_effect_delete)
+                    .layer(axum::extract::DefaultBodyLimit::max(65536)),
+            )
+            .route(
+                "/api/station/led/effects/{id}/vars",
+                axum::routing::put(handle_station_led_effect_vars_put)
+                    .delete(handle_station_led_effect_vars_delete),
+            )
             .route("/api/voice/mode", post(handle_voice_mode))
             .route(
                 "/api/voice/output-gain",
@@ -1683,6 +1706,14 @@ fn validate_led_patch(patch: &LedPatch, current: &LedPanelState) -> Result<(), S
             return Err(format!("unsupported music_visualization: {mv}"));
         }
     }
+    if let Some(vars) = &patch.vars {
+        if !vars.is_object() {
+            return Err("vars must be a JSON object".to_string());
+        }
+        if !current.engine_available {
+            return Err("vars requires station led_engine (currently unavailable)".to_string());
+        }
+    }
     Ok(())
 }
 
@@ -2303,6 +2334,80 @@ async fn handle_dialogue_settings_post(
     Json(json!({ "ok": true, "settings": settings })).into_response()
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct LedCatalogQuery {
+    #[serde(default)]
+    demo: Option<String>,
+    #[serde(default)]
+    include_source: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PutLedEffectRequest {
+    source: String,
+}
+
+fn led_engine_error_response(err: LedEngineError) -> Response {
+    let (status, msg) = match err {
+        LedEngineError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
+        LedEngineError::NotFound(m) => (StatusCode::NOT_FOUND, m),
+        LedEngineError::Conflict(m) => (StatusCode::CONFLICT, m),
+        LedEngineError::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m),
+        LedEngineError::Unconfigured => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "led_engine_unconfigured".to_string(),
+        ),
+        LedEngineError::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m),
+    };
+    (status, Json(json!({ "ok": false, "error": msg }))).into_response()
+}
+
+fn apply_catalog_to_state_store(store: &StateStore, cat: &LedCatalogResponse) {
+    let ids = cat.effect_ids();
+    let active_fx = if cat.runtime.effect.trim().is_empty() {
+        "None".to_string()
+    } else {
+        cat.runtime.effect.trim().to_string()
+    };
+    let last_error = cat.last_error.clone();
+    store.update_station(|st| {
+        st.led_panel.engine_available = true;
+        st.led_panel.engine_error = last_error;
+        if !ids.is_empty() {
+            st.led_panel.available_effects = ids;
+        }
+        st.led_panel.effect = active_fx;
+    });
+}
+
+async fn sync_led_catalog(state: &ServerAppState) -> Result<LedCatalogResponse, LedEngineError> {
+    match state.led_engine.get_catalog().await {
+        Ok(cat) => {
+            if let Some(pb) = state.pulsar_bridge.read().await.clone() {
+                pb.on_catalog_synced(&cat).await;
+            } else {
+                apply_catalog_to_state_store(&state.state_store, &cat);
+            }
+            Ok(cat)
+        }
+        Err(err) => {
+            let err_opt = match &err {
+                LedEngineError::Unconfigured => None,
+                other => Some(other.to_string()),
+            };
+            if let Some(pb) = state.pulsar_bridge.read().await.clone() {
+                pb.mark_engine_unavailable(err_opt);
+            } else {
+                state.state_store.update_station(|st| {
+                    st.led_panel.engine_available = false;
+                    st.led_panel.engine_error = err_opt;
+                });
+            }
+            Err(err)
+        }
+    }
+}
+
 async fn handle_station_led(
     State(state): State<ServerAppState>,
     Query(q): Query<StatusQuery>,
@@ -2327,7 +2432,18 @@ async fn handle_station_led(
         }
     };
 
-    let current = state.state_store.led_panel_snapshot(None);
+    let mut current = state.state_store.led_panel_snapshot(None);
+    let needs_refresh = state.led_engine.is_configured()
+        && ((patch.vars.is_some() && !current.engine_available)
+            || patch
+                .effect
+                .as_ref()
+                .is_some_and(|fx| !current.available_effects.iter().any(|e| e == fx)));
+    if needs_refresh {
+        let _ = sync_led_catalog(&state).await;
+        current = state.state_store.led_panel_snapshot(None);
+    }
+
     if let Err(msg) = validate_led_patch(&patch, &current) {
         return (
             StatusCode::BAD_REQUEST,
@@ -2360,11 +2476,292 @@ async fn handle_station_led(
             Json(json!({ "ok": false, "error": "station_offline" })),
         )
             .into_response(),
+        Err(LedControlError::BadRequest(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
         Err(LedControlError::CommandFailed(err)) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "ok": false, "error": err })),
         )
             .into_response(),
+    }
+}
+
+async fn handle_station_led_catalog(
+    State(state): State<ServerAppState>,
+    Query(q): Query<LedCatalogQuery>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        let panel = state.state_store.led_panel_snapshot(Some("degraded"));
+        return (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({
+                "ok": true,
+                "engine_available": false,
+                "runtime": Value::Null,
+                "last_error": Value::Null,
+                "available_effects": panel.available_effects,
+                "effects": [],
+                "led_panel": panel,
+            })),
+        )
+            .into_response();
+    }
+
+    let include_source = q.include_source.unwrap_or(true);
+    match sync_led_catalog(&state).await {
+        Ok(mut cat) => {
+            if !include_source {
+                cat.strip_sources();
+            }
+            let panel = state.state_store.led_panel_snapshot(None);
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+                Json(json!({
+                    "ok": true,
+                    "engine_available": true,
+                    "runtime": cat.runtime,
+                    "last_error": cat.last_error,
+                    "available_effects": panel.available_effects,
+                    "effects": cat.effects,
+                    "led_panel": panel,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => {
+            let panel = state.state_store.led_panel_snapshot(None);
+            let last_error = match err {
+                LedEngineError::Unconfigured => None,
+                other => Some(other.to_string()),
+            };
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+                Json(json!({
+                    "ok": true,
+                    "engine_available": false,
+                    "runtime": Value::Null,
+                    "last_error": last_error,
+                    "available_effects": panel.available_effects,
+                    "effects": [],
+                    "led_panel": panel,
+                })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn handle_station_led_effect_put(
+    State(state): State<ServerAppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Query(q): Query<StatusQuery>,
+    body: Result<Json<PutLedEffectRequest>, JsonRejection>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    if let Err(msg) = validate_effect_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": msg })),
+        )
+            .into_response();
+    }
+    let Json(req) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({ "ok": false, "error": "request body exceeds 65536 byte limit" })),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid_json: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    if req.source.len() > MAX_EFFECT_SOURCE_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": format!("script size ({} bytes) exceeds {} byte limit", req.source.len(), MAX_EFFECT_SOURCE_BYTES)
+            })),
+        )
+            .into_response();
+    }
+    match state.led_engine.put_effect(&id, &req.source).await {
+        Ok(entry) => {
+            let _ = sync_led_catalog(&state).await;
+            let panel = state.state_store.led_panel_snapshot(None);
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+                Json(json!({
+                    "ok": true,
+                    "effect": entry,
+                    "led_panel": panel,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => led_engine_error_response(err),
+    }
+}
+
+async fn handle_station_led_effect_delete(
+    State(state): State<ServerAppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Query(q): Query<StatusQuery>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    if let Err(msg) = validate_effect_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": msg })),
+        )
+            .into_response();
+    }
+    match state.led_engine.delete_effect(&id).await {
+        Ok(del) => {
+            if let Some(ctrl) = state.led_controller.read().await.clone() {
+                ctrl.on_effect_deleted(&id).await;
+            }
+            if sync_led_catalog(&state).await.is_err() {
+                let fallback_fx = if del.runtime.effect.trim().is_empty() {
+                    "None".to_string()
+                } else {
+                    del.runtime.effect.trim().to_string()
+                };
+                state.state_store.update_station(|st| {
+                    st.led_panel.available_effects.retain(|e| e != &id);
+                    if st.led_panel.effect == id {
+                        st.led_panel.effect = fallback_fx;
+                    }
+                });
+            }
+            let panel = state.state_store.led_panel_snapshot(None);
+            (
+                StatusCode::OK,
+                [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+                Json(json!({
+                    "ok": true,
+                    "deleted": del.deleted,
+                    "runtime": del.runtime,
+                    "led_panel": panel,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => led_engine_error_response(err),
+    }
+}
+
+async fn handle_station_led_effect_vars_put(
+    State(state): State<ServerAppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Query(q): Query<StatusQuery>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    if let Err(msg) = validate_effect_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": msg })),
+        )
+            .into_response();
+    }
+    let Json(raw) = match body {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": format!("invalid_json: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let Some(map) = raw.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "vars must be a JSON object" })),
+        )
+            .into_response();
+    };
+    match state.led_engine.put_effect_vars(&id, map).await {
+        Ok(res) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({
+                "ok": true,
+                "id": res.id,
+                "vars": res.vars,
+                "has_override": res.has_override,
+            })),
+        )
+            .into_response(),
+        Err(err) => led_engine_error_response(err),
+    }
+}
+
+async fn handle_station_led_effect_vars_delete(
+    State(state): State<ServerAppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Query(q): Query<StatusQuery>,
+) -> Response {
+    if q.demo.as_deref() == Some("degraded") || state.config.server.demo_mode {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "demo_mode" })),
+        )
+            .into_response();
+    }
+    if let Err(msg) = validate_effect_id(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": msg })),
+        )
+            .into_response();
+    }
+    match state.led_engine.delete_effect_vars(&id).await {
+        Ok(res) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(json!({
+                "ok": true,
+                "id": res.id,
+                "vars": res.vars,
+                "has_override": res.has_override,
+            })),
+        )
+            .into_response(),
+        Err(err) => led_engine_error_response(err),
     }
 }
 
@@ -6658,6 +7055,7 @@ mod tests {
             rgb: Some([0.0, 0.5, 1.0]),
             effect: Some("Plasma".into()),
             led_speed: Some(1.5),
+            vars: None,
             music_visualization: Some("Spectrum".into()),
             voice_indication: Some(true),
         };
@@ -6713,6 +7111,25 @@ mod tests {
             &current
         )
         .is_err());
+
+        // vars validation: must be JSON object and require engine_available
+        assert!(validate_led_patch(
+            &LedPatch { vars: Some(json!("nope")), ..Default::default() },
+            &current
+        )
+        .is_err());
+        assert!(validate_led_patch(
+            &LedPatch { vars: Some(json!({ "color": "#0088ff" })), ..Default::default() },
+            &current
+        )
+        .is_err());
+        let mut with_engine = current.clone();
+        with_engine.engine_available = true;
+        assert!(validate_led_patch(
+            &LedPatch { vars: Some(json!({ "color": "#0088ff" })), ..Default::default() },
+            &with_engine
+        )
+        .is_ok());
     }
 
     #[tokio::test]

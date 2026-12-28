@@ -273,6 +273,73 @@ pub fn tools_spec() -> Value {
                     "silent_audio_fallback": { "type": "boolean" }
                 }
             }
+        },
+        {
+            "name": "station_led_get",
+            "description": "Get Station 2 LED panel state, active effect, and available built-in/custom effects with their customizable parameter schemas and current vars (omits JS source unless include_source=true).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_source": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include JavaScript source code for every effect (default false to keep responses compact)."
+                    }
+                }
+            }
+        },
+        {
+            "name": "station_led_set",
+            "description": "Control Station 2 LED panel: power, brightness (0..1), base RGB color ('#RRGGBB' or [r,g,b] in 0..1), active effect, speed (0.25..4.0), per-effect vars (JSON object for recoloring/tuning any built-in or custom effect), voice indication, and music visualization.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "on": { "type": "boolean" },
+                    "brightness": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "rgb": {
+                        "oneOf": [
+                            { "type": "string", "description": "Hex color '#RRGGBB'" },
+                            {
+                                "type": "array",
+                                "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                "minItems": 3,
+                                "maxItems": 3
+                            }
+                        ],
+                        "description": "Base panel color as '#RRGGBB' or [r, g, b] floats in 0.0..=1.0"
+                    },
+                    "effect": { "type": "string", "description": "Effect id (e.g. 'None', 'Candle', 'Fire', 'Matrix', or a custom effect id)" },
+                    "led_speed": { "type": "number", "minimum": 0.25, "maximum": 4.0 },
+                    "vars": {
+                        "type": "object",
+                        "description": "Per-effect parameter overrides matching the effect's schema (e.g. {\"color\": \"#0088ff\"})"
+                    },
+                    "voice_indication": { "type": "boolean" },
+                    "music_visualization": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "station_led_effect",
+            "description": "Manage Station 2 dynamic LED effects: create/update a custom JS effect (action='upsert'), delete a custom effect (action='delete'), or reset an effect's customized vars back to defaults (action='reset_vars').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["upsert", "delete", "reset_vars"]
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Effect id (1..=32 ASCII chars matching [A-Za-z0-9_-])"
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "JavaScript effect source exporting { meta, schema, setup?, render(ctx, vars, state, LEDS, out) } (required for action='upsert')"
+                    }
+                },
+                "required": ["action", "id"]
+            }
         }
     ])
 }
@@ -643,6 +710,26 @@ impl MediaMcpServer {
                         silent_audio_fallback,
                     )
                     .await
+            }
+            "station_led_get" => {
+                let include_source = args
+                    .get("include_source")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.client.station_led_get(include_source).await
+            }
+            "station_led_set" => self.client.station_led_set(args).await,
+            "station_led_effect" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("Missing required argument 'action'"))?;
+                let id = args
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("Missing required argument 'id'"))?;
+                let source = args.get("source").and_then(Value::as_str);
+                self.client.station_led_effect(action, id, source).await
             }
             other => Err(anyhow::anyhow!("Unknown tool: {other}")),
         }

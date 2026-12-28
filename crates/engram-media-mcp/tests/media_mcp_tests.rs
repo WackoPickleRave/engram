@@ -126,6 +126,9 @@ async fn test_media_mcp_initialize_list_and_tools_call() {
             "cast_browser_start",
             "cast_browser_stop",
             "cast_update_stream_settings",
+            "station_led_get",
+            "station_led_set",
+            "station_led_effect",
         ]
     );
 
@@ -1140,6 +1143,221 @@ async fn test_messengers_list_tool_routing() {
     assert_eq!(inner["ok"], true);
     assert_eq!(inner["entries"][0]["name"], "Telegram");
     assert_eq!(inner["entries"][0]["url"], "https://web.telegram.org");
+
+    core_task.abort();
+}
+
+#[tokio::test]
+async fn test_station_led_tools_schema_and_routing() {
+    use axum::{
+        extract::{Path as AxumPath, Query, State as AxumState},
+        http::{HeaderMap, StatusCode},
+        routing::put,
+    };
+    use std::collections::HashMap;
+
+    type RecordedCalls = Arc<tokio::sync::Mutex<Vec<(String, Value)>>>;
+
+    let recorded: RecordedCalls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let core_app = Router::new()
+        .route(
+            "/api/station/led/catalog",
+            get(
+                |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert_eq!(auth, "Bearer led-tok");
+                    let inc = q.get("include_source").map(String::as_str) != Some("false");
+                    let mut fx = json!({
+                        "id": "Matrix",
+                        "builtin": true,
+                        "meta": { "name": "Matrix", "description": "" },
+                        "schema": { "color": { "type": "color", "default": "#00ff44" } },
+                        "vars": { "color": "#00ff44" },
+                        "has_override": false
+                    });
+                    if inc {
+                        fx["source"] = json!("({render(){}})");
+                    }
+                    Json(json!({
+                        "ok": true,
+                        "engine_available": true,
+                        "effects": [fx],
+                        "led_panel": { "effect": "Matrix" }
+                    }))
+                },
+            ),
+        )
+        .route(
+            "/api/station/led",
+            post(
+                |AxumState(rec): AxumState<RecordedCalls>, Json(body): Json<Value>| async move {
+                    rec.lock().await.push(("POST /api/station/led".into(), body.clone()));
+                    Json(json!({ "ok": true, "led_panel": { "effect": body["effect"] } }))
+                },
+            ),
+        )
+        .route(
+            "/api/station/led/effects/{id}",
+            put(
+                |AxumState(rec): AxumState<RecordedCalls>,
+                 AxumPath(id): AxumPath<String>,
+                 Json(body): Json<Value>| async move {
+                    rec.lock()
+                        .await
+                        .push((format!("PUT /effects/{id}"), body));
+                    (StatusCode::OK, Json(json!({ "ok": true, "effect": { "id": id } })))
+                },
+            )
+            .delete(
+                |AxumState(rec): AxumState<RecordedCalls>, AxumPath(id): AxumPath<String>| async move {
+                    rec.lock()
+                        .await
+                        .push((format!("DELETE /effects/{id}"), json!({})));
+                    (StatusCode::OK, Json(json!({ "ok": true, "deleted": id })))
+                },
+            ),
+        )
+        .route(
+            "/api/station/led/effects/{id}/vars",
+            axum::routing::delete(
+                |AxumState(rec): AxumState<RecordedCalls>, AxumPath(id): AxumPath<String>| async move {
+                    rec.lock()
+                        .await
+                        .push((format!("DELETE /effects/{id}/vars"), json!({})));
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "ok": true, "id": id, "vars": {}, "has_override": false })),
+                    )
+                },
+            ),
+        )
+        .with_state(Arc::clone(&recorded));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let core_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, core_app).await;
+    });
+
+    let client = Arc::new(
+        MediaServiceClient::new(
+            "http://127.0.0.1:1".into(),
+            String::new(),
+            "Station 2".into(),
+            "http://127.0.0.1:1".into(),
+            "http://127.0.0.1:1/stream.wav".into(),
+        )
+        .unwrap()
+        .with_core_auth(format!("http://{addr}"), "led-tok".into()),
+    );
+    let srv = MediaMcpServer::new(client);
+
+    // 1. tools/list exposes all 3 station_led_* tools
+    let list_rpc = srv
+        .handle_rpc(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .await
+        .unwrap();
+    let tool_names: Vec<&str> = list_rpc["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"station_led_get"));
+    assert!(tool_names.contains(&"station_led_set"));
+    assert!(tool_names.contains(&"station_led_effect"));
+
+    // 2. station_led_get omits source by default and includes when include_source=true
+    let get_lean = srv
+        .handle_rpc(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "station_led_get", "arguments": {} }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(get_lean["result"]["isError"], false);
+    let lean_val: Value =
+        serde_json::from_str(get_lean["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(lean_val["effects"][0].get("source").is_none());
+
+    let get_full = srv
+        .handle_rpc(json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "station_led_get", "arguments": { "include_source": true } }
+        }))
+        .await
+        .unwrap();
+    let full_val: Value =
+        serde_json::from_str(get_full["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(full_val["effects"][0]["source"], "({render(){}})");
+
+    // 3. station_led_set converts #RRGGBB to [r,g,b] floats and forwards vars
+    let set_rpc = srv
+        .handle_rpc(json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {
+                "name": "station_led_set",
+                "arguments": {
+                    "on": true,
+                    "rgb": "#ff0080",
+                    "effect": "Matrix",
+                    "vars": { "color": "#0088ff" }
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(set_rpc["result"]["isError"], false);
+    {
+        let rec = recorded.lock().await;
+        assert_eq!(rec[0].0, "POST /api/station/led");
+        let rgb = rec[0].1["rgb"].as_array().unwrap();
+        assert!((rgb[0].as_f64().unwrap() - 1.0).abs() < 1e-4);
+        assert!(rgb[1].as_f64().unwrap().abs() < 1e-4);
+        assert!((rgb[2].as_f64().unwrap() - 128.0 / 255.0).abs() < 1e-3);
+        assert_eq!(rec[0].1["vars"]["color"], "#0088ff");
+    }
+
+    // 4. station_led_effect routes upsert, delete, reset_vars, and rejects invalid id
+    for (id_req, args, expected_op) in [
+        (
+            5,
+            json!({ "action": "upsert", "id": "my_fx", "source": "({render(){}})" }),
+            "PUT /effects/my_fx",
+        ),
+        (
+            6,
+            json!({ "action": "reset_vars", "id": "Matrix" }),
+            "DELETE /effects/Matrix/vars",
+        ),
+        (
+            7,
+            json!({ "action": "delete", "id": "my_fx" }),
+            "DELETE /effects/my_fx",
+        ),
+    ] {
+        let rpc = srv
+            .handle_rpc(json!({
+                "jsonrpc": "2.0", "id": id_req, "method": "tools/call",
+                "params": { "name": "station_led_effect", "arguments": args }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(rpc["result"]["isError"], false, "call {id_req} failed: {rpc}");
+        assert_eq!(recorded.lock().await.last().unwrap().0, expected_op);
+    }
+
+    let bad_id = srv
+        .handle_rpc(json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": { "name": "station_led_effect", "arguments": { "action": "delete", "id": "../bad" } }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(bad_id["result"]["isError"], true);
 
     core_task.abort();
 }

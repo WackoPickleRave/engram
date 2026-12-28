@@ -2414,6 +2414,7 @@ pub fn render_opencode_config_json(
             { "action": "read", "resource": "*", "effect": "allow" },
             { "action": "engram-memory_memory_search", "resource": "*", "effect": "allow" },
             { "action": "engram-memory_memory_get_node", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_station_led_get", "resource": "*", "effect": "allow" },
             { "action": "websearch", "resource": "*", "effect": "deny" },
             { "action": "webfetch", "resource": "*", "effect": "deny" }
         ]),
@@ -2430,6 +2431,7 @@ pub fn render_opencode_config_json(
             { "action": "engram-memory_memory_get_node", "resource": "*", "effect": "allow" },
             { "action": "engram-media_media_now_playing", "resource": "*", "effect": "allow" },
             { "action": "engram-media_cast_list_devices", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_station_led_get", "resource": "*", "effect": "allow" },
             { "action": "engram-tasks_task_list", "resource": "*", "effect": "allow" },
             { "action": "engram-tasks_task_status", "resource": "*", "effect": "allow" }
         ]),
@@ -2442,7 +2444,9 @@ pub fn render_opencode_config_json(
             { "action": "engram-media_media_search_and_play", "resource": "*", "effect": "allow" },
             { "action": "engram-media_media_play_url", "resource": "*", "effect": "allow" },
             { "action": "engram-media_cast_list_devices", "resource": "*", "effect": "allow" },
-            { "action": "engram-media_cast_browser_stop", "resource": "*", "effect": "allow" }
+            { "action": "engram-media_cast_browser_stop", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_station_led_get", "resource": "*", "effect": "allow" },
+            { "action": "engram-media_station_led_set", "resource": "*", "effect": "allow" }
         ]),
     };
 
@@ -3148,6 +3152,19 @@ mod tests {
             parsed["agents"]["engram_voice"]["permissions"][0],
             serde_json::json!({ "action": "*", "resource": "*", "effect": "deny" })
         );
+        let voice_perms = parsed["agents"]["engram_voice"]["permissions"]
+            .as_array()
+            .unwrap();
+        assert!(voice_perms.contains(&serde_json::json!({
+            "action": "engram-media_station_led_get",
+            "resource": "*",
+            "effect": "allow"
+        })));
+        assert!(voice_perms.contains(&serde_json::json!({
+            "action": "engram-media_station_led_set",
+            "resource": "*",
+            "effect": "allow"
+        })));
         assert_eq!(
             parsed["agents"]["engram_worker"]["model"],
             "qwen/qwen3.8-omni-flash#low"
