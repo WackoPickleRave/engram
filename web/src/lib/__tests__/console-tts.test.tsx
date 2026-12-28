@@ -721,4 +721,63 @@ describe("ConsoleView TTS button lifecycle & chunk latency", () => {
       cleanup();
     }
   });
+
+  it("renders centered horizontal Новый тред separator without counting it as a turn or showing empty state", () => {
+    const { container, cleanup } = renderConsole({
+      statusSnap: {
+        dialogue: {
+          voice_thread_id: "thr_active_empty",
+          thread_turns: 0,
+          thread_effective_tokens: 0,
+        },
+        voice: {
+          pipeline_mode: "local",
+          vad_backend: "silero",
+          stt_engine: "gigaam",
+          tts_engine: "supertonic",
+        },
+      },
+      transcript: [
+        {
+          id: "old-u1",
+          role: "user",
+          text: "Какая завтра погода?",
+          timestamp: "2026-12-25T09:00:00Z",
+        },
+        {
+          id: "old-a1",
+          role: "assistant",
+          text: "Завтра будет солнечно.",
+          timestamp: "2026-12-25T09:00:02Z",
+        },
+        {
+          id: "divider-thr_active_empty",
+          role: "system",
+          kind: "thread_divider",
+          text: "Новый тред",
+          timestamp: "2026-12-25T13:05:00Z",
+        },
+      ],
+    });
+
+    try {
+      const separators = container.querySelectorAll('[role="log"] [role="separator"]');
+      expect(separators).toHaveLength(1);
+      expect(separators[0].getAttribute("aria-label")).toBe("Новый тред");
+      expect(separators[0].textContent?.trim()).toBe("Новый тред");
+      // Historical messages remain visible and empty-state placeholder is hidden
+      expect(container.textContent).toContain("Какая завтра погода?");
+      expect(container.textContent).toContain("Завтра будет солнечно.");
+      expect(container.textContent).not.toContain("Диалог пока пуст");
+      // Active thread turn badge stays 0 ход. (divider does not inflate turn count)
+      expect(container.textContent).toContain("0 ход.");
+      // Divider does not render a TTS button
+      const ttsBtns = Array.from(container.querySelectorAll('[role="log"] button')).filter((b) =>
+        /Озвучить/.test(b.textContent || "")
+      );
+      expect(ttsBtns).toHaveLength(1);
+    } finally {
+      cleanup();
+    }
+  });
 });

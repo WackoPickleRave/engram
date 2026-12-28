@@ -94,7 +94,7 @@ export interface TranscriptEntry {
   id: string;
   seq?: number;
   role?: "user" | "assistant" | "system" | string;
-  kind?: "task_event" | "t3_watch" | string;
+  kind?: "task_event" | "t3_watch" | "system_notice" | "thread_divider" | string;
   channel?: string | null;
   text: string;
   timestamp?: string;

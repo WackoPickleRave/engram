@@ -1788,7 +1788,7 @@ async fn test_phase2_sqlite_realtime_bug_t1_m4_notifications_and_reset_handoff()
 
     // 4. Startup hydration into a fresh StateStore reconstructs messages & tool steps.
     let hydrated_store = StateStore::new(false);
-    hydrated_store.hydrate_transcript_from_db(page.messages.clone());
+    hydrated_store.hydrate_transcript_from_db(page.messages.clone(), None);
     let snap = hydrated_store.snapshot(None, None, false);
     let transcript = snap["dialogue"]["transcript"].as_array().unwrap();
     let hydrated_final = transcript
@@ -2041,7 +2041,7 @@ async fn test_acceptance_restart_persistence_recovery_hydration_and_cyrillic_fts
     );
 
     let store = StateStore::new(false);
-    store.hydrate_transcript_from_db(recent);
+    store.hydrate_transcript_from_db(recent, None);
     store.hydrate_tasks_from_db(tasks);
     let snap = store.snapshot(None, None, false);
     assert_eq!(snap["dialogue"]["transcript"].as_array().unwrap().len(), 2);

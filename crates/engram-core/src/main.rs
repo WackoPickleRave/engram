@@ -665,34 +665,35 @@ async fn main() -> anyhow::Result<()> {
         .set_media_client(Arc::clone(&media_client))
         .await;
 
-    // Hydrate StateStore active thread tail + background tasks from engram.db before serving UI/SSE.
-    match conversation_db.get_active_thread().await {
-        Ok(Some(active_thread)) => {
-            match conversation_db
-                .get_recent_messages_for_thread(&active_thread.id, 60)
-                .await
-            {
-                Ok(rows) if !rows.is_empty() => {
-                    let count = rows.len();
-                    state_store.hydrate_transcript_from_db(rows);
-                    info!(
-                        thread_id = %active_thread.id,
-                        messages = count,
-                        "Hydrated StateStore transcript tail from engram.db"
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    warn!(
-                        thread_id = %active_thread.id,
-                        "Failed to hydrate transcript from engram.db: {err}"
-                    );
-                }
-            }
-        }
-        Ok(None) => {}
+    // Hydrate StateStore recent cross-thread transcript window + background tasks from engram.db before serving UI/SSE.
+    let active_thread = match conversation_db.get_active_thread().await {
+        Ok(thr) => thr,
         Err(err) => {
             warn!("Failed to read active thread from engram.db for hydration: {err}");
+            None
+        }
+    };
+    match conversation_db.get_recent_messages(120).await {
+        Ok(rows) if !rows.is_empty() => {
+            let count = rows.len();
+            state_store.hydrate_transcript_from_db(
+                rows,
+                active_thread
+                    .as_ref()
+                    .map(|t| (t.id.as_str(), t.created_at_ms)),
+            );
+            info!(
+                active_thread_id = active_thread
+                    .as_ref()
+                    .map(|t| t.id.as_str())
+                    .unwrap_or("none"),
+                messages = count,
+                "Hydrated StateStore cross-thread transcript window from engram.db"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!("Failed to hydrate transcript from engram.db: {err}");
         }
     }
     match conversation_db.list_background_tasks(50).await {

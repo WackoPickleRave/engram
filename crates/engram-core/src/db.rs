@@ -557,6 +557,45 @@ fn row_to_background_task(row: &Row<'_>) -> rusqlite::Result<BackgroundTaskRow> 
     })
 }
 
+fn attach_tool_calls(
+    conn: &Connection,
+    rows: Vec<MessageRow>,
+) -> rusqlite::Result<Vec<MessageWithToolCalls>> {
+    let mut calls_by_msg: HashMap<i64, Vec<ToolCallRow>> = HashMap::new();
+    if !rows.is_empty() {
+        let placeholders = (1..=rows.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tc_sql = format!(
+            "SELECT {TOOL_CALL_SELECT_COLS} FROM tool_calls \
+             WHERE message_seq IN ({placeholders}) \
+             ORDER BY id ASC"
+        );
+        let mut tc_stmt = conn.prepare(&tc_sql)?;
+        let seqs: Vec<i64> = rows.iter().map(|m| m.seq).collect();
+        let calls = tc_stmt
+            .query_map(params_from_iter(seqs), row_to_tool_call)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for tc in calls {
+            if let Some(mseq) = tc.message_seq {
+                calls_by_msg.entry(mseq).or_default().push(tc);
+            }
+        }
+    }
+
+    Ok(rows
+        .into_iter()
+        .map(|message| {
+            let tool_calls = calls_by_msg.remove(&message.seq).unwrap_or_default();
+            MessageWithToolCalls {
+                message,
+                tool_calls,
+            }
+        })
+        .collect())
+}
+
 impl ConversationDb {
     /// Open or initialize `engram.db` synchronously (WAL mode, schema v1, writer + read-only pool).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -1081,39 +1120,7 @@ impl ConversationDb {
             }
             rows.reverse();
 
-            let mut calls_by_msg: HashMap<i64, Vec<ToolCallRow>> = HashMap::new();
-            if !rows.is_empty() {
-                let placeholders = (1..=rows.len())
-                    .map(|i| format!("?{i}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let tc_sql = format!(
-                    "SELECT {TOOL_CALL_SELECT_COLS} FROM tool_calls \
-                     WHERE message_seq IN ({placeholders}) \
-                     ORDER BY id ASC"
-                );
-                let mut tc_stmt = conn.prepare(&tc_sql)?;
-                let seqs: Vec<i64> = rows.iter().map(|m| m.seq).collect();
-                let calls = tc_stmt
-                    .query_map(params_from_iter(seqs), row_to_tool_call)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                for tc in calls {
-                    if let Some(mseq) = tc.message_seq {
-                        calls_by_msg.entry(mseq).or_default().push(tc);
-                    }
-                }
-            }
-
-            let messages = rows
-                .into_iter()
-                .map(|message| {
-                    let tool_calls = calls_by_msg.remove(&message.seq).unwrap_or_default();
-                    MessageWithToolCalls {
-                        message,
-                        tool_calls,
-                    }
-                })
-                .collect();
+            let messages = attach_tool_calls(conn, rows)?;
 
             Ok(MessagePage { messages, has_more })
         })
@@ -1126,6 +1133,25 @@ impl ConversationDb {
         limit: usize,
     ) -> Result<Vec<MessageWithToolCalls>> {
         Ok(self.list_thread_messages(thread_id, None, limit).await?.messages)
+    }
+
+    /// Return up to `limit` most recent messages across all threads in chronological (`seq ASC`)
+    /// order, including attached `tool_calls`, for continuous live-feed hydration on startup.
+    pub async fn get_recent_messages(&self, limit: usize) -> Result<Vec<MessageWithToolCalls>> {
+        let cap = limit.clamp(1, 500) as i64;
+        self.with_reader(move |conn| {
+            let sql = format!(
+                "SELECT {MESSAGE_SELECT_COLS} FROM messages \
+                 ORDER BY seq DESC LIMIT ?1"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt
+                .query_map(params![cap], row_to_message)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.reverse();
+            Ok(attach_tool_calls(conn, rows)?)
+        })
+        .await
     }
 
     /// Return up to `max_pairs` most recent completed `(user, assistant)` exchanges in chronological order

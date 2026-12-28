@@ -297,6 +297,14 @@ pub fn complete_thinking_step(
     }
 }
 
+pub const THREAD_DIVIDER_LABEL: &str = "Новый тред";
+// shortcut: fixed 150-entry live transcript ring buffer (120 SQLite messages + dividers); upgrade to cross-thread cursor pagination if users need deeper live scrollback
+pub const MAX_TRANSCRIPT_ENTRIES: usize = 150;
+
+pub fn thread_divider_id(thread_id: &str) -> String {
+    format!("divider-{thread_id}")
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum TranscriptKind {
@@ -305,6 +313,7 @@ pub enum TranscriptKind {
     TaskEvent,
     T3Watch,
     SystemNotice,
+    ThreadDivider,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -709,7 +718,7 @@ impl StateStore {
         let mut inner = StateInner {
             started_at: now,
             demo_mode,
-            max_transcript: 60,
+            max_transcript: MAX_TRANSCRIPT_ENTRIES,
             station: StationState::default(),
             fsm_state: "IDLE".to_string(),
             fsm_state_since: iso_utc(None),
@@ -722,7 +731,7 @@ impl StateStore {
             dialogue_follow_up_window_sec: 4.0,
             dialogue_last_close_reason: None,
             latencies: LatencyMetrics::default(),
-            transcript: VecDeque::with_capacity(60),
+            transcript: VecDeque::with_capacity(MAX_TRANSCRIPT_ENTRIES),
             approvals: HashMap::new(),
             approval_waiters: HashMap::new(),
             demo_approvals: HashMap::new(),
@@ -1385,6 +1394,13 @@ impl StateStore {
                 g.transcript.pop_front();
             }
             g.transcript.push_back(entry.clone());
+            while g
+                .transcript
+                .front()
+                .is_some_and(|e| e.kind == TranscriptKind::ThreadDivider)
+            {
+                g.transcript.pop_front();
+            }
         }
         let _ = self
             .activity_tx
@@ -1567,23 +1583,117 @@ impl StateStore {
         false
     }
 
+    /// Append a `"Новый тред"` visual divider without wiping visible history.
+    /// No-ops on an empty feed and updates an existing trailing divider in-place so repeated
+    /// rotations of an empty thread never create consecutive divider lines.
+    pub fn add_thread_divider(
+        &self,
+        thread_id: Option<&str>,
+        created_at_ms: Option<i64>,
+    ) -> Option<TranscriptEntry> {
+        let id = thread_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(thread_divider_id)
+            .unwrap_or_else(|| format!("divider-{}", Uuid::new_v4().simple()));
+        let timestamp = iso_utc(created_at_ms.and_then(DateTime::from_timestamp_millis));
+        let entry = TranscriptEntry {
+            id,
+            role: "system".to_string(),
+            text: THREAD_DIVIDER_LABEL.to_string(),
+            timestamp,
+            latency_ms: None,
+            turn_id: None,
+            kind: TranscriptKind::ThreadDivider,
+            reasoning_summary: None,
+            thinking: Vec::new(),
+            task_ref: None,
+            choices: None,
+        };
+
+        let broadcast_entry = {
+            let mut g = self.inner.write().unwrap();
+            if g.transcript.is_empty() {
+                return None;
+            }
+            if let Some(last) = g.transcript.back_mut() {
+                if last.kind == TranscriptKind::ThreadDivider {
+                    last.id = entry.id.clone();
+                    last.timestamp = entry.timestamp.clone();
+                    return None;
+                }
+            }
+            if g.transcript.len() >= g.max_transcript {
+                g.transcript.pop_front();
+            }
+            g.transcript.push_back(entry.clone());
+            while g
+                .transcript
+                .front()
+                .is_some_and(|e| e.kind == TranscriptKind::ThreadDivider)
+            {
+                g.transcript.pop_front();
+            }
+            entry
+        };
+
+        let _ = self
+            .activity_tx
+            .send(ActivityEvent::TranscriptAppend(broadcast_entry.clone()));
+        Some(broadcast_entry)
+    }
+
     pub fn clear_transcript(&self) {
         self.inner.write().unwrap().transcript.clear();
     }
 
-    /// Boot-time hydration of the active thread tail (latest `max_transcript` entries,
-    /// including attached `tool_calls` mapped into `ThinkingStep`s).
-    pub fn hydrate_transcript_from_db(&self, rows: Vec<crate::db::MessageWithToolCalls>) {
+    /// Boot-time hydration of the recent cross-thread transcript window (latest `max_transcript`
+    /// entries, including attached `tool_calls`), inserting a `ThreadDivider` wherever `thread_id`
+    /// transitions and at the end when `active_thread` has no messages yet after prior history.
+    pub fn hydrate_transcript_from_db(
+        &self,
+        rows: Vec<crate::db::MessageWithToolCalls>,
+        active_thread: Option<(&str, i64)>,
+    ) {
         let mut g = self.inner.write().unwrap();
         g.transcript.clear();
-        let cap = g.max_transcript;
-        let skip = rows.len().saturating_sub(cap);
-        for item in rows.into_iter().skip(skip) {
+        if rows.is_empty() {
+            return;
+        }
+
+        let mut entries: Vec<TranscriptEntry> = Vec::with_capacity(rows.len() + 8);
+        let mut prev_thread_id: Option<String> = None;
+
+        for item in rows {
             let msg = item.message;
+            if let Some(ref prev_tid) = prev_thread_id {
+                if prev_tid != &msg.thread_id
+                    && !entries
+                        .last()
+                        .is_some_and(|e| e.kind == TranscriptKind::ThreadDivider)
+                {
+                    entries.push(TranscriptEntry {
+                        id: thread_divider_id(&msg.thread_id),
+                        role: "system".to_string(),
+                        text: THREAD_DIVIDER_LABEL.to_string(),
+                        timestamp: iso_utc(DateTime::from_timestamp_millis(msg.created_at_ms)),
+                        latency_ms: None,
+                        turn_id: None,
+                        kind: TranscriptKind::ThreadDivider,
+                        reasoning_summary: None,
+                        thinking: Vec::new(),
+                        task_ref: None,
+                        choices: None,
+                    });
+                }
+            }
+            prev_thread_id = Some(msg.thread_id.clone());
+
             let kind = match msg.kind.as_deref() {
                 Some("task_event") => TranscriptKind::TaskEvent,
                 Some("t3_watch") => TranscriptKind::T3Watch,
                 Some("system_notice") => TranscriptKind::SystemNotice,
+                Some("thread_divider") => TranscriptKind::ThreadDivider,
                 _ => TranscriptKind::Message,
             };
             let latency_ms = msg.latency_json.as_deref().and_then(|raw| {
@@ -1636,7 +1746,7 @@ impl StateStore {
                 })
                 .collect();
             let ts = DateTime::from_timestamp_millis(msg.created_at_ms);
-            g.transcript.push_back(TranscriptEntry {
+            entries.push(TranscriptEntry {
                 id: msg.id,
                 role: msg.role,
                 text: msg.content,
@@ -1649,6 +1759,41 @@ impl StateStore {
                 task_ref,
                 choices,
             });
+        }
+
+        if let (Some((active_tid, active_created_ms)), Some(ref last_tid)) =
+            (active_thread, &prev_thread_id)
+        {
+            let active_tid = active_tid.trim();
+            if !active_tid.is_empty()
+                && last_tid != active_tid
+                && !entries
+                    .last()
+                    .is_some_and(|e| e.kind == TranscriptKind::ThreadDivider)
+            {
+                entries.push(TranscriptEntry {
+                    id: thread_divider_id(active_tid),
+                    role: "system".to_string(),
+                    text: THREAD_DIVIDER_LABEL.to_string(),
+                    timestamp: iso_utc(DateTime::from_timestamp_millis(active_created_ms)),
+                    latency_ms: None,
+                    turn_id: None,
+                    kind: TranscriptKind::ThreadDivider,
+                    reasoning_summary: None,
+                    thinking: Vec::new(),
+                    task_ref: None,
+                    choices: None,
+                });
+            }
+        }
+
+        let cap = g.max_transcript;
+        let skip = entries.len().saturating_sub(cap);
+        for entry in entries.into_iter().skip(skip) {
+            if g.transcript.is_empty() && entry.kind == TranscriptKind::ThreadDivider {
+                continue;
+            }
+            g.transcript.push_back(entry);
         }
     }
 
@@ -2799,12 +2944,12 @@ mod tests {
     }
 
     #[test]
-    fn test_transcript_60_cap_and_thinking_steps_invariant() {
+    fn test_transcript_cap_and_thinking_steps_invariant() {
         let store = StateStore::new(false);
-        for i in 0..60 {
+        for i in 0..MAX_TRANSCRIPT_ENTRIES {
             store.add_transcript("user", format!("msg-{i}"), None);
         }
-        // Adding assistant message with 5 thinking steps evicts only 1 oldest entry, keeping 60 total
+        // Adding assistant message with 5 thinking steps evicts only 1 oldest entry, keeping cap total
         let steps: Vec<ThinkingStep> = (0..5)
             .map(|i| ThinkingStep {
                 id: format!("s-{i}"),
@@ -2829,12 +2974,95 @@ mod tests {
 
         let snap = store.snapshot(None, None, false);
         let transcript = snap["dialogue"]["transcript"].as_array().unwrap();
-        assert_eq!(transcript.len(), 60);
+        assert_eq!(transcript.len(), MAX_TRANSCRIPT_ENTRIES);
         assert_eq!(transcript[0]["text"], "msg-1");
-        let last = &transcript[59];
+        let last = &transcript[MAX_TRANSCRIPT_ENTRIES - 1];
         assert_eq!(last["role"], "assistant");
         assert_eq!(last["thinking"].as_array().unwrap().len(), 5);
         assert_eq!(last["reasoning_summary"], "Краткое рассуждение");
+    }
+
+    #[test]
+    fn test_hydrate_cross_thread_dividers_and_dedup() {
+        use crate::db::{MessageRow, MessageWithToolCalls};
+
+        let make_row = |seq: i64, thread_id: &str, role: &str, content: &str| MessageWithToolCalls {
+            message: MessageRow {
+                seq,
+                id: format!("msg_{seq}"),
+                thread_id: thread_id.to_string(),
+                turn_id: None,
+                role: role.to_string(),
+                kind: Some("chat".to_string()),
+                channel: Some("web_text".to_string()),
+                content: content.to_string(),
+                reasoning_summary: None,
+                choices_json: None,
+                task_ref_json: None,
+                interrupted: false,
+                latency_json: None,
+                created_at_ms: 1_700_000_000_000 + seq * 1000,
+                consolidate_eligible: true,
+                consolidated_at_ms: None,
+                consolidation_attempts: 0,
+                consolidation_error: None,
+            },
+            tool_calls: Vec::new(),
+        };
+
+        let store = StateStore::new(false);
+        // Empty transcript must never receive a leading divider
+        assert!(store.add_thread_divider(Some("thr_empty"), Some(1_700_000_000_000)).is_none());
+
+        let rows = vec![
+            make_row(1, "thr_old1", "user", "Привет из треда 1"),
+            make_row(2, "thr_old1", "assistant", "Ответ из треда 1"),
+            make_row(3, "thr_old2", "user", "Вопрос в треде 2"),
+            make_row(4, "thr_old2", "assistant", "Ответ в треде 2"),
+        ];
+        // Active thread thr_active has 0 messages right after thr_old2
+        store.hydrate_transcript_from_db(rows, Some(("thr_active", 1_700_000_010_000)));
+
+        let snap = store.snapshot(None, None, false);
+        let items = snap["dialogue"]["transcript"].as_array().unwrap();
+        let kinds: Vec<&str> = items.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        let ids: Vec<&str> = items.iter().map(|e| e["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "message",
+                "message",
+                "thread_divider",
+                "message",
+                "message",
+                "thread_divider",
+            ]
+        );
+        assert_eq!(
+            ids,
+            vec![
+                "msg_1",
+                "msg_2",
+                "divider-thr_old2",
+                "msg_3",
+                "msg_4",
+                "divider-thr_active",
+            ]
+        );
+        assert_eq!(items[2]["text"], THREAD_DIVIDER_LABEL);
+        assert_eq!(items[5]["text"], THREAD_DIVIDER_LABEL);
+
+        // Repeated rotation on an already-empty thread updates the trailing divider without duplicating
+        assert!(
+            store
+                .add_thread_divider(Some("thr_active_2"), Some(1_700_000_020_000))
+                .is_none()
+        );
+        let snap2 = store.snapshot(None, None, false);
+        let items2 = snap2["dialogue"]["transcript"].as_array().unwrap();
+        assert_eq!(items2.len(), 6);
+        assert_eq!(items2[5]["id"], "divider-thr_active_2");
+        assert_eq!(items2[5]["kind"], "thread_divider");
     }
 
     #[test]

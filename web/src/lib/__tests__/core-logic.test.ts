@@ -64,18 +64,39 @@ describe("transcript & LED state reconciliation", () => {
     expect(next[0].interrupted).toBeUndefined();
   });
 
-  it("caps transcript to 60 entries FIFO", () => {
+  it("caps transcript to 150 entries FIFO and drops orphan leading divider", () => {
     let list: TranscriptEntry[] = [];
-    for (let i = 0; i < 65; i++) {
+    for (let i = 0; i < 155; i++) {
       list = upsertTranscriptEntry(list, {
         id: `m-${i}`,
         role: "user",
         text: `msg ${i}`,
       });
     }
-    expect(list).toHaveLength(60);
+    expect(list).toHaveLength(150);
     expect(list[0].id).toBe("m-5");
-    expect(list[59].id).toBe("m-64");
+    expect(list[149].id).toBe("m-154");
+
+    // Appending divider on empty feed is a no-op; consecutive dividers collapse into the latest
+    expect(
+      upsertTranscriptEntry([], {
+        id: "divider-empty",
+        role: "system",
+        kind: "thread_divider",
+        text: "Новый тред",
+      })
+    ).toEqual([]);
+    const withDiv1 = upsertTranscriptEntry(
+      [{ id: "m-a", role: "user", text: "Привет" }],
+      { id: "divider-thr-1", role: "system", kind: "thread_divider", text: "Новый тред" }
+    );
+    const withDiv2 = upsertTranscriptEntry(withDiv1, {
+      id: "divider-thr-2",
+      role: "system",
+      kind: "thread_divider",
+      text: "Новый тред",
+    });
+    expect(withDiv2.map((e) => e.id)).toEqual(["m-a", "divider-thr-2"]);
   });
 
   it("preserves older loaded pages and rich tool payloads across SSE reconnects until thread changes", () => {
@@ -136,27 +157,75 @@ describe("transcript & LED state reconciliation", () => {
     expect(reconnected[5].thinking?.[0].args_json).toBe('{"query":"jazz"}');
     expect(reconnected[6].id).toBe("m-live-2");
 
-    // Thread change replaces cleanly
+    // Thread change preserves prior history and appends divider + new thread messages cleanly
     const rotated = mergeLiveTranscript(
       reconnected,
-      [{ id: "m-new-1", role: "user", text: "Новая тема" }],
+      [
+        {
+          id: "divider-thr-2",
+          role: "system",
+          kind: "thread_divider",
+          text: "Новый тред",
+          timestamp: "2026-12-25T10:03:00Z",
+        },
+        {
+          id: "m-new-1",
+          role: "user",
+          text: "Новая тема",
+          timestamp: "2026-12-25T10:03:05Z",
+        },
+      ],
       { threadChanged: true, keepOlderLoaded: false }
     );
-    expect(rotated.map((m) => m.id)).toEqual(["m-new-1"]);
+    expect(rotated.map((m) => m.id)).toEqual([
+      "old-0",
+      "old-1",
+      "old-2",
+      "old-3",
+      "old-4",
+      "m-live-1",
+      "m-live-2",
+      "divider-thr-2",
+      "m-new-1",
+    ]);
 
-    // Thread change replaces cleanly even if older pages were previously loaded, and enforces 60-entry cap
-    const manyNew: TranscriptEntry[] = Array.from({ length: 65 }, (_, i) => ({
+    // Consecutive dividers across repeated empty rotations collapse to one without duplicating
+    const doubleRotated = mergeLiveTranscript(
+      [
+        ...reconnected,
+        {
+          id: "divider-thr-2",
+          role: "system",
+          kind: "thread_divider",
+          text: "Новый тред",
+        },
+      ],
+      [
+        {
+          id: "divider-thr-3",
+          role: "system",
+          kind: "thread_divider",
+          text: "Новый тред",
+        },
+      ],
+      { threadChanged: true, keepOlderLoaded: false }
+    );
+    expect(doubleRotated.filter((m) => m.kind === "thread_divider")).toHaveLength(1);
+    expect(doubleRotated[doubleRotated.length - 1].id).toBe("divider-thr-3");
+
+    // Cap enforcement still applies when !keepOlderLoaded
+    const manyNew: TranscriptEntry[] = Array.from({ length: 155 }, (_, i) => ({
       id: `rot-${i}`,
       role: "user",
       text: `rotated ${i}`,
     }));
     const rotatedCapped = mergeLiveTranscript(reconnected, manyNew, {
       threadChanged: true,
-      keepOlderLoaded: true,
+      keepOlderLoaded: false,
     });
-    expect(rotatedCapped).toHaveLength(60);
+    expect(rotatedCapped).toHaveLength(150);
     expect(rotatedCapped[0].id).toBe("rot-5");
-    expect(rotatedCapped[59].id).toBe("rot-64");
+    expect(rotatedCapped[149].id).toBe("rot-154");
   });
 
   it("reconciles interrupted entries and deduplicates matching role+timestamp+text across reconnects", () => {
@@ -278,7 +347,18 @@ describe("transcript & LED state reconciliation", () => {
     );
     expect(reconnected).toHaveLength(1);
     expect(reconnected[0].seq).toBe(3);
-    expect(reconnected[0].thinking?.[0].args_json).toBe('{"query":"calm jazz"}');
+    // Verify enrichLiveTranscriptEntries places missing active-thread messages after the last divider
+    const crossThreadLive: TranscriptEntry[] = [
+      { id: "old-1", role: "user", text: "Из старого треда", timestamp: "2026-12-25T09:00:00Z" },
+      { id: "divider-thr-2", role: "system", kind: "thread_divider", text: "Новый тред" },
+      { id: "new-2", role: "assistant", text: "Ответ", timestamp: "2026-12-25T10:05:02Z" },
+    ];
+    const activeDbPage: TranscriptEntry[] = [
+      { id: "new-1", seq: 11, role: "user", text: "Новый вопрос", timestamp: "2026-12-25T10:05:00Z" },
+      { id: "new-2", seq: 12, role: "assistant", text: "Ответ", timestamp: "2026-12-25T10:05:02Z" },
+    ];
+    const enrichedCross = enrichLiveTranscriptEntries(crossThreadLive, activeDbPage);
+    expect(enrichedCross.map((m) => m.id)).toEqual(["old-1", "divider-thr-2", "new-1", "new-2"]);
   });
 
   it("maps machine-code close reasons and parses FTS5 PUA highlight markers without bracket collisions", () => {

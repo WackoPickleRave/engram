@@ -25,7 +25,46 @@ import type {
 const POLL_MS = 2000;
 const SLOW_POLL_MS = 9000;
 const STALE_AFTER_MS = 8000;
-const MAX_TRANSCRIPT = 60;
+// shortcut: fixed 150-entry live cap matching backend MAX_TRANSCRIPT_ENTRIES; upgrade to virtualized cross-thread feed if window grows much larger
+const MAX_TRANSCRIPT = 150;
+export const THREAD_DIVIDER_LABEL = "Новый тред";
+
+export function isThreadDivider(entry: TranscriptEntry): boolean {
+  return entry.kind === "thread_divider";
+}
+
+function collapseConsecutiveDividers(entries: TranscriptEntry[]): TranscriptEntry[] {
+  const out: TranscriptEntry[] = [];
+  for (const entry of entries) {
+    if (isThreadDivider(entry)) {
+      if (out.length === 0) continue;
+      if (isThreadDivider(out[out.length - 1])) {
+        out[out.length - 1] = entry;
+        continue;
+      }
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+function capTranscriptEntries(entries: TranscriptEntry[], maxCap: number): TranscriptEntry[] {
+  let list = collapseConsecutiveDividers(entries);
+  if (Number.isFinite(maxCap) && list.length > maxCap) {
+    list = list.slice(-maxCap);
+    while (list.length > 0 && isThreadDivider(list[0])) {
+      list.shift();
+    }
+  }
+  return list;
+}
+
+function findLastDividerIndex(entries: TranscriptEntry[]): number {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (isThreadDivider(entries[i])) return i;
+  }
+  return -1;
+}
 
 export interface ApprovalFeedbackItem {
   kind: "confirmed" | "error";
@@ -107,6 +146,7 @@ function timestampsClose(a?: string, b?: string, maxDiffMs = 2000): boolean {
 
 function isSameTranscriptEntry(a: TranscriptEntry, b: TranscriptEntry): boolean {
   if (a.id === b.id) return true;
+  if (isThreadDivider(a) || isThreadDivider(b)) return false;
   return (
     a.role === b.role &&
     a.text.trim() === b.text.trim() &&
@@ -143,6 +183,18 @@ export function upsertTranscriptEntry(
   maxCap: number = MAX_TRANSCRIPT
 ): TranscriptEntry[] {
   let list = [...prev];
+  if (isThreadDivider(entry)) {
+    if (list.length === 0) return list;
+    const idx = list.findIndex((x) => x.id === entry.id);
+    if (idx >= 0) {
+      list[idx] = mergeTranscriptPair(list[idx], entry);
+    } else if (isThreadDivider(list[list.length - 1])) {
+      list[list.length - 1] = entry;
+    } else {
+      list.push(entry);
+    }
+    return capTranscriptEntries(list, maxCap);
+  }
   if (entry.role === "assistant") {
     list = list.filter((item) => !isSupersededInterrupted(item, entry));
   }
@@ -152,31 +204,25 @@ export function upsertTranscriptEntry(
   } else {
     list.push(entry);
   }
-  while (Number.isFinite(maxCap) && list.length > maxCap) {
-    list.shift();
-  }
-  return list;
+  return capTranscriptEntries(list, maxCap);
 }
 
 /**
- * Reconciles an incoming active-thread snapshot (from /api/status or SSE reconnect)
- * without wiping older paginated pages or transiently blanking the transcript across
- * server restarts/reconnects. Replaces cleanly only when `threadChanged` is true.
+ * Reconciles an incoming live-transcript snapshot (from /api/status or SSE reconnect)
+ * without wiping prior threads, older paginated pages, or transiently blanking the feed
+ * across rotations/restarts. Consecutive thread dividers are collapsed cleanly.
  */
 export function mergeLiveTranscript(
   prev: TranscriptEntry[],
   incoming: TranscriptEntry[],
   opts: { threadChanged?: boolean; keepOlderLoaded?: boolean } = {}
 ): TranscriptEntry[] {
-  const { threadChanged = false, keepOlderLoaded = false } = opts;
-  if (threadChanged) {
-    return incoming.slice(-MAX_TRANSCRIPT);
-  }
+  const { keepOlderLoaded = false } = opts;
   if (incoming.length === 0) {
     return prev;
   }
   if (prev.length === 0) {
-    return incoming.slice(-MAX_TRANSCRIPT);
+    return capTranscriptEntries(incoming, MAX_TRANSCRIPT);
   }
 
   const incomingById = new Map<string, TranscriptEntry>();
@@ -216,15 +262,14 @@ export function mergeLiveTranscript(
     }
   }
 
-  if (!keepOlderLoaded && merged.length > MAX_TRANSCRIPT) {
-    return merged.slice(-MAX_TRANSCRIPT);
-  }
-  return merged;
+  return capTranscriptEntries(merged, keepOlderLoaded ? Infinity : MAX_TRANSCRIPT);
 }
 
 /**
- * Merges a page of SQLite-backed entries into the live transcript without duplicating
- * messages that already arrived via SSE/status (matching by ID first, then role+text+timestamp<=2s).
+ * Merges a page of SQLite-backed entries for the active thread into the live transcript without
+ * duplicating messages that already arrived via SSE/status (matching by ID first, then
+ * role+text+timestamp<=2s). Inserts missing active-thread messages after the last thread divider
+ * so previous threads stay above the divider.
  */
 export function enrichLiveTranscriptEntries(
   cur: TranscriptEntry[],
@@ -237,6 +282,7 @@ export function enrichLiveTranscriptEntries(
   const matchedDbIds = new Set<string>();
 
   const enrichedExisting = cur.map((entry) => {
+    if (isThreadDivider(entry)) return entry;
     let dbMatch = dbById.get(entry.id);
     if (!dbMatch) {
       dbMatch = dbEntries.find(
@@ -252,6 +298,14 @@ export function enrichLiveTranscriptEntries(
 
   const missingPrefix = dbEntries.filter((e) => !matchedDbIds.has(e.id));
   if (missingPrefix.length === 0) return enrichedExisting;
+  const lastDividerIdx = findLastDividerIndex(enrichedExisting);
+  if (lastDividerIdx >= 0) {
+    return [
+      ...enrichedExisting.slice(0, lastDividerIdx + 1),
+      ...missingPrefix,
+      ...enrichedExisting.slice(lastDividerIdx + 1),
+    ];
+  }
   return [...missingPrefix, ...enrichedExisting];
 }
 
@@ -341,9 +395,6 @@ export function useEngramCore(options: {
         activeThreadIdRef.current = normalizedTid;
         setActiveThreadId(normalizedTid);
       }
-      if (threadChanged) {
-        hasOlderLoadedRef.current = false;
-      }
       setTranscript((cur) =>
         mergeLiveTranscript(cur, incoming, {
           threadChanged,
@@ -413,9 +464,6 @@ export function useEngramCore(options: {
             setActiveTurn(snap.dialogue.active_turn ?? null);
           }
           if (Array.isArray(snap.dialogue?.transcript)) {
-            if (threadChanged) {
-              hasOlderLoadedRef.current = false;
-            }
             setTranscript((cur) =>
               mergeLiveTranscript(cur, snap.dialogue!.transcript!, {
                 threadChanged,
@@ -1030,6 +1078,14 @@ export function useEngramCore(options: {
         const match = older.find((o) => o.id === item.id);
         return match ? mergeTranscriptPair(item, match) : item;
       });
+      const lastDividerIdx = findLastDividerIndex(updatedCur);
+      if (lastDividerIdx >= 0) {
+        return [
+          ...updatedCur.slice(0, lastDividerIdx + 1),
+          ...prefix,
+          ...updatedCur.slice(lastDividerIdx + 1),
+        ];
+      }
       return [...prefix, ...updatedCur];
     });
   }, []);
@@ -1042,8 +1098,19 @@ export function useEngramCore(options: {
   const resetDialogue = useCallback(
     async (clearHandoff = true): Promise<{ ok: boolean; threadId?: string; error?: string }> => {
       if (isDemoActive) {
-        hasOlderLoadedRef.current = false;
-        setTranscript([]);
+        setTranscript((cur) =>
+          upsertTranscriptEntry(
+            cur,
+            {
+              id: `divider-demo-${Date.now()}`,
+              role: "system",
+              kind: "thread_divider",
+              text: THREAD_DIVIDER_LABEL,
+              timestamp: new Date().toISOString(),
+            },
+            hasOlderLoadedRef.current ? Infinity : MAX_TRANSCRIPT
+          )
+        );
         setActiveTurn(null);
         return { ok: true };
       }
@@ -1060,8 +1127,23 @@ export function useEngramCore(options: {
       const nextTid = res.data.thread_id || null;
       activeThreadIdRef.current = nextTid;
       setActiveThreadId(nextTid);
-      hasOlderLoadedRef.current = false;
-      setTranscript([]);
+      const dividerTs =
+        typeof res.data.created_at_ms === "number"
+          ? new Date(res.data.created_at_ms).toISOString()
+          : new Date().toISOString();
+      setTranscript((cur) =>
+        upsertTranscriptEntry(
+          cur,
+          {
+            id: nextTid ? `divider-${nextTid}` : `divider-${Date.now()}`,
+            role: "system",
+            kind: "thread_divider",
+            text: THREAD_DIVIDER_LABEL,
+            timestamp: dividerTs,
+          },
+          hasOlderLoadedRef.current ? Infinity : MAX_TRANSCRIPT
+        )
+      );
       setActiveTurn(null);
       setChatError("");
       void fetchStatus({ forceActivity: true });

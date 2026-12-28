@@ -2248,7 +2248,6 @@ impl DialogueFsm {
         close_reason: &str,
         clear_handoff: bool,
         trigger_consolidation: bool,
-        clear_ui_transcript: bool,
     ) -> anyhow::Result<Option<ThreadRow>> {
         let (old_in_mem_sid, detached_rt) = {
             let mut g = self.inner.lock().await;
@@ -2309,6 +2308,8 @@ impl DialogueFsm {
             let mut new_thread = NewThread::new(now_ms);
             new_thread.handoff_json = if clear_handoff { None } else { handoff_json };
             let fresh = db.create_thread(new_thread).await?;
+            self.state_store
+                .add_thread_divider(Some(&fresh.id), Some(fresh.created_at_ms));
             self.inner.lock().await.active_thread = Some(fresh.clone());
             Some(fresh)
         } else {
@@ -2317,12 +2318,9 @@ impl DialogueFsm {
                     warn!("Failed to clear persisted voice thread ID: {err}");
                 }
             }
+            self.state_store.add_thread_divider(None, None);
             None
         };
-
-        if clear_ui_transcript {
-            self.state_store.clear_transcript();
-        }
 
         if let Some(old_sid) = old_sid_to_delete {
             self.spawn_delete_opencode_session(old_sid);
@@ -2392,7 +2390,7 @@ impl DialogueFsm {
             self.return_to_idle().await;
         }
         let created = self
-            .rotate_dialogue_thread_inner(reason, clear_handoff, true, true)
+            .rotate_dialogue_thread_inner(reason, clear_handoff, true)
             .await?
             .ok_or_else(|| anyhow::anyhow!("conversation_db_not_configured"))?;
         Ok(created)
@@ -2465,7 +2463,7 @@ impl DialogueFsm {
 
     pub async fn reset_voice_thread(&self) {
         let _ = self
-            .rotate_dialogue_thread_inner("manual_reset", false, false, false)
+            .rotate_dialogue_thread_inner("manual_reset", false, false)
             .await;
     }
 
@@ -2642,6 +2640,8 @@ impl DialogueFsm {
                 new_thr.handoff_json = handoff_json;
                 match db.create_thread(new_thr).await {
                     Ok(created) => {
+                        self.state_store
+                            .add_thread_divider(Some(&created.id), Some(created.created_at_ms));
                         self.inner.lock().await.active_thread = Some(created.clone());
                         let consolidator_opt = self.memory_consolidator.read().unwrap().clone();
                         if let Some(c) = consolidator_opt {
@@ -2662,6 +2662,9 @@ impl DialogueFsm {
                 self.ensure_active_db_thread().await
             }
         } else {
+            if rotated_reason.is_some() {
+                self.state_store.add_thread_divider(None, None);
+            }
             None
         };
 
@@ -3403,7 +3406,7 @@ impl DialogueFsm {
                     "Auto-rotating idle dialogue thread ({reason_str})"
                 );
                 if let Err(err) = self
-                    .rotate_dialogue_thread_inner(&reason_str, false, true, false)
+                    .rotate_dialogue_thread_inner(&reason_str, false, true)
                     .await
                 {
                     warn!("Auto-rotation failed: {err}");
@@ -3435,7 +3438,7 @@ impl DialogueFsm {
                         );
                         let reason_str = format!("compact_failed: {}", reason.close_reason());
                         let _ = self
-                            .rotate_dialogue_thread_inner(&reason_str, false, true, false)
+                            .rotate_dialogue_thread_inner(&reason_str, false, true)
                             .await;
                         VoiceThreadAction::Rotate(reason)
                     }
@@ -3821,7 +3824,7 @@ impl DialogueFsm {
                 matches!(m.message.role.as_str(), "user" | "assistant")
                     && !matches!(
                         m.message.kind.as_deref(),
-                        Some("system_notice") | Some("task_event")
+                        Some("system_notice") | Some("task_event") | Some("thread_divider")
                     )
                     && !superseded_ids.iter().any(|id| id == &m.message.id)
             })
@@ -14100,9 +14103,8 @@ mod tests {
         let db_ids: Vec<String> = db_msgs.iter().map(|m| m.message.id.clone()).collect();
         assert_eq!(db_ids.len(), 2, "expected user + assistant rows in SQLite");
         let snap = store.snapshot(None, None, false);
-        let live_ids: Vec<String> = snap["dialogue"]["transcript"]
-            .as_array()
-            .unwrap()
+        let live_entries = snap["dialogue"]["transcript"].as_array().unwrap();
+        let live_ids: Vec<String> = live_entries
             .iter()
             .filter_map(|v| v["id"].as_str().map(str::to_string))
             .collect();
@@ -14112,6 +14114,60 @@ mod tests {
                 "StateStore transcript IDs {live_ids:?} must share exact SQLite message ID {id}"
             );
         }
+
+        // Auto-rotation must preserve prior messages and append a single "Новый тред" divider
+        let fresh_active = db.get_active_thread().await.unwrap().unwrap();
+        assert_ne!(fresh_active.id, active_before_turn.id);
+        let last_live = live_entries.last().expect("trailing divider");
+        assert_eq!(last_live["kind"], "thread_divider");
+        assert_eq!(last_live["text"], crate::state::THREAD_DIVIDER_LABEL);
+        assert_eq!(
+            last_live["id"],
+            crate::state::thread_divider_id(&fresh_active.id)
+        );
+
+        // Explicit manual reset right after auto-rotation keeps prior messages and does not duplicate dividers
+        let after_manual = fsm
+            .reset_dialogue_thread("manual_web_reset", true)
+            .await
+            .unwrap();
+        assert_ne!(after_manual.id, fresh_active.id);
+        let snap_after_manual = store.snapshot(None, None, false);
+        let entries_after_manual = snap_after_manual["dialogue"]["transcript"].as_array().unwrap();
+        assert_eq!(
+            entries_after_manual.len(),
+            live_entries.len(),
+            "repeating rotation on an empty thread must not add a duplicate divider"
+        );
+        assert_eq!(
+            entries_after_manual.last().unwrap()["id"],
+            crate::state::thread_divider_id(&after_manual.id)
+        );
+        // Active thread in SQLite stays clean (0 messages -> lean LLM prompt context)
+        assert!(
+            db.get_recent_messages_for_thread(&after_manual.id, 24)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Startup hydration across closed threads + empty active thread reproduces history + trailing divider
+        let restarted_store = StateStore::new(false);
+        let recent_rows = db.get_recent_messages(120).await.unwrap();
+        restarted_store.hydrate_transcript_from_db(
+            recent_rows,
+            Some((after_manual.id.as_str(), after_manual.created_at_ms)),
+        );
+        let restarted_snap = restarted_store.snapshot(None, None, false);
+        let restarted_entries = restarted_snap["dialogue"]["transcript"].as_array().unwrap();
+        assert_eq!(restarted_entries.len(), 3);
+        assert_eq!(restarted_entries[0]["id"], db_ids[0]);
+        assert_eq!(restarted_entries[1]["id"], db_ids[1]);
+        assert_eq!(restarted_entries[2]["kind"], "thread_divider");
+        assert_eq!(
+            restarted_entries[2]["id"],
+            crate::state::thread_divider_id(&after_manual.id)
+        );
 
         opencode.stop().await;
     }

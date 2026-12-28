@@ -1402,6 +1402,30 @@ export function ConsoleView({
                   )}
 
                   {displayedTranscript.map((entry, entryIdx) => {
+                    if (entry.kind === "thread_divider") {
+                      const label = entry.text.trim() || "Новый тред";
+                      return (
+                        <div
+                          key={entry.id}
+                          role="separator"
+                          aria-label={label}
+                          className="my-1 flex w-full items-center gap-3 py-1 select-none"
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="h-px flex-1 bg-[var(--screen-grid)]"
+                          />
+                          <span className="shrink-0 text-[11px] font-medium tracking-wide text-[var(--screen-dim)]">
+                            {label}
+                          </span>
+                          <span
+                            aria-hidden="true"
+                            className="h-px flex-1 bg-[var(--screen-grid)]"
+                          />
+                        </div>
+                      );
+                    }
+
                     if (entry.kind === "task_event" || entry.kind === "t3_watch") {
                       const st = entry.task_ref?.status || "";
                       const hasReasoning = Boolean(entry.reasoning_summary?.trim());
@@ -1680,12 +1704,20 @@ export function ConsoleView({
                             !isSystem &&
                             entry.choices &&
                             entry.choices.options.length > 0 && (() => {
-                              const nextUserMsg = displayedTranscript
-                                .slice(entryIdx + 1)
-                                .find((e) => e.role === "user");
+                              const tail = displayedTranscript.slice(entryIdx + 1);
+                              const nextDividerIdx = tail.findIndex(
+                                (e) => e.kind === "thread_divider"
+                              );
+                              const sameThreadTail =
+                                nextDividerIdx >= 0 ? tail.slice(0, nextDividerIdx) : tail;
+                              const nextUserMsg = sameThreadTail.find((e) => e.role === "user");
                               const chosenText =
                                 answeredEntryChoices[entry.id] || nextUserMsg?.text?.trim() || "";
-                              const isInteractive = !isViewingArchive && !chosenText && !activeTurn;
+                              const isInteractive =
+                                !isViewingArchive &&
+                                nextDividerIdx < 0 &&
+                                !chosenText &&
+                                !activeTurn;
                               const customDraft = customChoiceDrafts[entry.id] || "";
 
                               return (
