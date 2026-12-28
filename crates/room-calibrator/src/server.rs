@@ -1,5 +1,6 @@
 use crate::calibrate::{run_calibration, CalibrateOptions};
 use crate::dsp::MAX_LOUDNESS_LEVELING;
+use crate::led_engine::{LedEngine, LedError, RuntimeUpdateRequest};
 use crate::state::{load_state, save_state, sync_configs, StatusResponse, DEFAULT_PRESET};
 use crate::ws;
 use anyhow::Result;
@@ -64,6 +65,7 @@ struct ServerState {
     calibrating: Arc<AtomicBool>,
     ducking_bypass: Arc<DuckingBypassState>,
     op_lock: Arc<Mutex<()>>,
+    led_engine: LedEngine,
 }
 
 #[derive(Deserialize)]
@@ -406,42 +408,99 @@ fn error_json(msg: &str) -> String {
     serde_json::json!({ "error": msg }).to_string()
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>)> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+const MAX_HTTP_BODY_BYTES: usize = 65536;
+
+enum HttpReadError {
+    PayloadTooLarge,
+    Io,
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> std::result::Result<HttpRequest, HttpReadError> {
+    let mut reader = BufReader::new(stream.try_clone().map_err(|_| HttpReadError::Io)?);
     let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
+    reader.read_line(&mut request_line).map_err(|_| HttpReadError::Io)?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
 
     let mut content_len: usize = 0;
+    let mut content_type = String::new();
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line)?;
+        let n = reader.read_line(&mut line).map_err(|_| HttpReadError::Io)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse::<usize>().unwrap_or(0).min(65536);
+                content_len = v.trim().parse::<usize>().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("content-type") {
+                content_type = v.trim().to_ascii_lowercase();
             }
         }
     }
 
+    if content_len > MAX_HTTP_BODY_BYTES {
+        return Err(HttpReadError::PayloadTooLarge);
+    }
+
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
-        reader.read_exact(&mut body)?;
+        reader.read_exact(&mut body).map_err(|_| HttpReadError::Io)?;
     }
-    Ok((method, path, body))
+    Ok(HttpRequest {
+        method,
+        path,
+        content_type,
+        body,
+    })
+}
+
+fn send_led_error(stream: &mut TcpStream, err: LedError) {
+    let (code, text) = match &err {
+        LedError::BadRequest(_) => (400, "Bad Request"),
+        LedError::NotFound(_) => (404, "Not Found"),
+        LedError::Conflict(_) => (409, "Conflict"),
+        LedError::Internal(_) => (500, "Internal Server Error"),
+    };
+    send_json(stream, code, text, &error_json(&err.to_string()));
+}
+
+#[derive(Deserialize)]
+struct PutEffectJsonBody {
+    source: String,
 }
 
 fn handle_client(mut stream: TcpStream, st: ServerState) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let Ok((method, path, body)) = read_http_request(&mut stream) else {
-        return;
+    let req = match read_http_request(&mut stream) {
+        Ok(r) => r,
+        Err(HttpReadError::PayloadTooLarge) => {
+            send_json(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                &error_json("request body exceeds 65536 byte limit"),
+            );
+            return;
+        }
+        Err(HttpReadError::Io) => return,
     };
+    let HttpRequest {
+        method,
+        path,
+        content_type,
+        body,
+    } = req;
     let clean_path = path.split('?').next().unwrap_or(&path);
 
     match (method.as_str(), clean_path) {
@@ -652,19 +711,151 @@ fn handle_client(mut stream: TcpStream, st: ServerState) {
         ("GET", "/led/stream") => {
             handle_led_stream(&mut stream, &st, &path);
         }
+        ("GET", "/led/catalog") => {
+            let catalog = st.led_engine.get_catalog();
+            let json = serde_json::to_string(&catalog).unwrap_or_else(|_| "{}".to_string());
+            send_json(&mut stream, 200, "OK", &json);
+        }
+        ("GET", "/led/runtime") => {
+            let rt = st.led_engine.get_runtime();
+            let json = serde_json::to_string(&rt).unwrap_or_else(|_| "{}".to_string());
+            send_json(&mut stream, 200, "OK", &json);
+        }
+        ("POST", "/led/runtime") => {
+            let Ok(req) = serde_json::from_slice::<RuntimeUpdateRequest>(&body) else {
+                send_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &error_json("invalid JSON body for /led/runtime"),
+                );
+                return;
+            };
+            match st.led_engine.update_runtime(req) {
+                Ok(rt) => {
+                    let json = serde_json::to_string(&rt).unwrap_or_else(|_| "{}".to_string());
+                    send_json(&mut stream, 200, "OK", &json);
+                }
+                Err(e) => send_led_error(&mut stream, e),
+            }
+        }
+        (m, p) if p.starts_with("/led/effects/") => {
+            let rest = &p["/led/effects/".len()..];
+            if let Some(id) = rest.strip_suffix("/vars") {
+                match m {
+                    "PUT" => {
+                        let Ok(patch) = serde_json::from_slice::<
+                            serde_json::Map<String, serde_json::Value>,
+                        >(&body) else {
+                            send_json(
+                                &mut stream,
+                                400,
+                                "Bad Request",
+                                &error_json("expected JSON object of variable overrides"),
+                            );
+                            return;
+                        };
+                        match st.led_engine.put_effect_vars(id, patch) {
+                            Ok(resp) => {
+                                let json =
+                                    serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+                                send_json(&mut stream, 200, "OK", &json);
+                            }
+                            Err(e) => send_led_error(&mut stream, e),
+                        }
+                    }
+                    "DELETE" => match st.led_engine.delete_effect_vars(id) {
+                        Ok(resp) => {
+                            let json =
+                                serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+                            send_json(&mut stream, 200, "OK", &json);
+                        }
+                        Err(e) => send_led_error(&mut stream, e),
+                    },
+                    _ => {
+                        send_json(&mut stream, 405, "Method Not Allowed", &error_json("method not allowed"));
+                    }
+                }
+            } else {
+                let id = rest;
+                match m {
+                    "PUT" => {
+                        let source = if content_type.starts_with("application/json") {
+                            match serde_json::from_slice::<PutEffectJsonBody>(&body) {
+                                Ok(parsed) => parsed.source,
+                                Err(_) => {
+                                    send_json(
+                                        &mut stream,
+                                        400,
+                                        "Bad Request",
+                                        &error_json("expected JSON {\"source\": \"...\"}"),
+                                    );
+                                    return;
+                                }
+                            }
+                        } else {
+                            match String::from_utf8(body) {
+                                Ok(s) => s,
+                                Err(_) => {
+                                    send_json(
+                                        &mut stream,
+                                        400,
+                                        "Bad Request",
+                                        &error_json("effect source must be valid UTF-8"),
+                                    );
+                                    return;
+                                }
+                            }
+                        };
+                        match st.led_engine.put_custom_effect(id, source) {
+                            Ok(entry) => {
+                                let json = serde_json::to_string(&entry)
+                                    .unwrap_or_else(|_| "{}".to_string());
+                                send_json(&mut stream, 200, "OK", &json);
+                            }
+                            Err(e) => send_led_error(&mut stream, e),
+                        }
+                    }
+                    "DELETE" => match st.led_engine.delete_custom_effect(id) {
+                        Ok(rt) => {
+                            let json = serde_json::json!({
+                                "ok": true,
+                                "deleted": id,
+                                "runtime": rt,
+                            })
+                            .to_string();
+                            send_json(&mut stream, 200, "OK", &json);
+                        }
+                        Err(e) => send_led_error(&mut stream, e),
+                    },
+                    _ => {
+                        send_json(&mut stream, 405, "Method Not Allowed", &error_json("method not allowed"));
+                    }
+                }
+            }
+        }
         _ => {
             send_json(&mut stream, 404, "Not Found", &error_json("not found"));
         }
     }
 }
 
-pub fn run_server(listen_addr: &str, ws_url: String, state_dir: PathBuf, timeout_secs: u64) -> Result<()> {
+pub fn run_server(
+    listen_addr: &str,
+    ws_url: String,
+    state_dir: PathBuf,
+    timeout_secs: u64,
+    led_dir: PathBuf,
+    led_udp: String,
+) -> Result<()> {
     run_server_with_fb0(
         listen_addr,
         ws_url,
         state_dir,
         timeout_secs,
         PathBuf::from(DEFAULT_FB0_PATH),
+        led_dir,
+        led_udp,
     )
 }
 
@@ -674,7 +865,10 @@ pub fn run_server_with_fb0(
     state_dir: PathBuf,
     timeout_secs: u64,
     fb0_path: PathBuf,
+    led_dir: PathBuf,
+    led_udp: String,
 ) -> Result<()> {
+    let led_engine = LedEngine::start(led_dir, led_udp)?;
     let listener = TcpListener::bind(listen_addr)?;
     let st = ServerState {
         ws_url,
@@ -686,6 +880,7 @@ pub fn run_server_with_fb0(
         calibrating: Arc::new(AtomicBool::new(false)),
         ducking_bypass: Arc::new(DuckingBypassState::new()),
         op_lock: Arc::new(Mutex::new(())),
+        led_engine,
     };
     spawn_ducking_reaper(st.clone());
     serve_listener(listener, st)
@@ -733,7 +928,13 @@ mod tests {
         raw
     }
 
-    fn spawn_test_server(fb0_path: PathBuf, heartbeat_interval: Duration) -> std::net::SocketAddr {
+    fn spawn_test_server_with_led_dir(
+        fb0_path: PathBuf,
+        led_dir: PathBuf,
+        heartbeat_interval: Duration,
+    ) -> (std::net::SocketAddr, LedEngine) {
+        let led_engine =
+            LedEngine::start(led_dir, crate::led_engine::DEFAULT_LED_UDP.to_string()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let st = ServerState {
@@ -746,11 +947,17 @@ mod tests {
             calibrating: Arc::new(AtomicBool::new(false)),
             ducking_bypass: Arc::new(DuckingBypassState::new()),
             op_lock: Arc::new(Mutex::new(())),
+            led_engine: led_engine.clone(),
         };
         thread::spawn(move || {
             let _ = serve_listener(listener, st);
         });
-        addr
+        (addr, led_engine)
+    }
+
+    fn spawn_test_server(fb0_path: PathBuf, heartbeat_interval: Duration) -> std::net::SocketAddr {
+        let led_dir = temp_fb0_path("led_dir");
+        spawn_test_server_with_led_dir(fb0_path, led_dir, heartbeat_interval).0
     }
 
     fn read_http_head(reader: &mut BufReader<TcpStream>) -> (String, Vec<String>) {
@@ -967,5 +1174,121 @@ mod tests {
 
         drop(active);
         let _ = std::fs::remove_file(&fb0);
+    }
+
+    fn http_json_req(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        content_type: &str,
+        body: &str,
+    ) -> (u16, serde_json::Value) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut reader = BufReader::new(s);
+        let (status, _) = read_http_head(&mut reader);
+        let code: u16 = status.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let mut resp_body = String::new();
+        reader.read_to_string(&mut resp_body).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&resp_body).unwrap_or_else(|_| serde_json::json!({ "raw": resp_body }));
+        (code, json)
+    }
+
+    #[test]
+    fn test_led_http_api_lifecycle_and_guards() {
+        let fb0 = temp_fb0_path("led_api");
+        let led_dir = temp_fb0_path("led_api_dir");
+        let (addr, eng) =
+            spawn_test_server_with_led_dir(fb0, led_dir.clone(), Duration::from_secs(5));
+
+        // 1. GET /led/catalog returns all 11 built-in effects with source and schema
+        let (code, cat) = http_json_req(addr, "GET", "/led/catalog", "application/json", "");
+        assert_eq!(code, 200);
+        let effects = cat["effects"].as_array().unwrap();
+        assert_eq!(effects.len(), 11);
+        assert_eq!(effects[0]["id"], "None");
+        assert!(effects.iter().any(|e| e["id"] == "Candle" && e["builtin"] == true));
+        assert!(effects.iter().any(|e| e["id"] == "Fire" && e["source"].as_str().unwrap().contains("Float32Array")));
+
+        // 2. Built-in protection: PUT and DELETE built-in -> 409 Conflict
+        let (code, _) = http_json_req(addr, "PUT", "/led/effects/Matrix", "text/javascript", "({ render(){} })");
+        assert_eq!(code, 409);
+        let (code, _) = http_json_req(addr, "DELETE", "/led/effects/Matrix", "application/json", "");
+        assert_eq!(code, 409);
+
+        // 3. Path traversal -> 400 Bad Request
+        let (code, _) = http_json_req(addr, "PUT", "/led/effects/../evil", "text/javascript", "({ render(){} })");
+        assert_eq!(code, 400);
+
+        // 4. Dry-run failure (infinite loop) -> 400 Bad Request
+        let (code, err_body) = http_json_req(
+            addr,
+            "PUT",
+            "/led/effects/bad_loop",
+            "application/json",
+            r#"{"source":"({ meta:{name:'Bad'}, schema:{}, render(){ while(true){} } })"}"#,
+        );
+        assert_eq!(code, 400, "got {err_body}");
+
+        // 5. Valid custom effect via JSON body -> 200 OK
+        let custom = r#"{"source":"({ meta:{name:'TestFx',description:'ok'}, schema:{ gain:{type:'number',min:0,max:1,step:0.1,default:0.5} }, render(ctx,vars,state,LEDS,out){ ctx.set(out,0,vars.gain,0,0); } })"}"#;
+        let (code, created) = http_json_req(addr, "PUT", "/led/effects/test_fx", "application/json", custom);
+        assert_eq!(code, 200, "got {created}");
+        assert_eq!(created["id"], "test_fx");
+        assert_eq!(created["builtin"], false);
+
+        // 6. PUT /led/effects/Matrix/vars valid & invalid
+        let (code, _) = http_json_req(
+            addr,
+            "PUT",
+            "/led/effects/Matrix/vars",
+            "application/json",
+            r#"{"unknown_key":1}"#,
+        );
+        assert_eq!(code, 400);
+
+        let (code, vresp) = http_json_req(
+            addr,
+            "PUT",
+            "/led/effects/Matrix/vars",
+            "application/json",
+            r##"{"head_color":"#ff00aa"}"##,
+        );
+        assert_eq!(code, 200, "got {vresp}");
+        assert_eq!(vresp["has_override"], true);
+        assert_eq!(vresp["vars"]["head_color"], "#ff00aa");
+
+        let (code, vreset) = http_json_req(addr, "DELETE", "/led/effects/Matrix/vars", "application/json", "");
+        assert_eq!(code, 200);
+        assert_eq!(vreset["has_override"], false);
+        assert_eq!(vreset["vars"]["head_color"], "#d8ffe0");
+
+        // 7. POST /led/runtime selects custom effect, then DELETE switches back to "None"
+        let (code, rt) = http_json_req(
+            addr,
+            "POST",
+            "/led/runtime",
+            "application/json",
+            r#"{"on":false,"effect":"test_fx","rgb":[0.5,0.5,1.0],"led_speed":1.5}"#,
+        );
+        assert_eq!(code, 200, "got {rt}");
+        assert_eq!(rt["effect"], "test_fx");
+
+        let (code, del) = http_json_req(addr, "DELETE", "/led/effects/test_fx", "application/json", "");
+        assert_eq!(code, 200, "got {del}");
+        assert_eq!(del["runtime"]["effect"], "None");
+
+        let (code, rt2) = http_json_req(addr, "GET", "/led/runtime", "application/json", "");
+        assert_eq!(code, 200);
+        assert_eq!(rt2["effect"], "None");
+
+        eng.shutdown();
+        let _ = std::fs::remove_dir_all(&led_dir);
     }
 }

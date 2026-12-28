@@ -1,5 +1,6 @@
 mod calibrate;
 mod dsp;
+mod led_engine;
 mod server;
 mod state;
 mod ws;
@@ -73,6 +74,12 @@ enum Commands {
         state_dir: PathBuf,
         #[arg(long, default_value_t = 45)]
         timeout: u64,
+        /// Directory for dynamic LED scripts, overrides, and runtime.json (env: ENGRAM_LED_DIR, default: <state-dir>/led)
+        #[arg(long)]
+        led_dir: Option<PathBuf>,
+        /// UDP destination for Pulsar LED frame packets (env: ENGRAM_LED_UDP, default: 127.0.0.1:16053)
+        #[arg(long)]
+        led_udp: Option<String>,
     },
 }
 
@@ -174,12 +181,27 @@ fn main() -> Result<()> {
             ws: ws_url,
             state_dir,
             timeout,
+            led_dir,
+            led_udp,
         } => {
             ensure_alsa_config_env(&state_dir);
             cleanup_stale_lease(&state_dir);
             let st = load_state(&state_dir)?;
             sync_configs(&state_dir, &st)?;
-            server::run_server(&listen, ws_url, state_dir, timeout)
+            let resolved_led_dir = led_dir
+                .or_else(|| std::env::var_os("ENGRAM_LED_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| state_dir.join("led"));
+            let resolved_led_udp = led_udp
+                .or_else(|| std::env::var("ENGRAM_LED_UDP").ok())
+                .unwrap_or_else(|| led_engine::DEFAULT_LED_UDP.to_string());
+            server::run_server(
+                &listen,
+                ws_url,
+                state_dir,
+                timeout,
+                resolved_led_dir,
+                resolved_led_udp,
+            )
         }
     }
 }

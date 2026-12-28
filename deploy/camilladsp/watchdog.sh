@@ -32,7 +32,11 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
     exit 0
   fi
+  if [ -f "$CAL_PIDFILE" ] && kill -0 "$(cat "$CAL_PIDFILE" 2>/dev/null)" 2>/dev/null; then
+    exit 0
+  fi
   pidof camilladsp >/dev/null 2>&1 && exit 0
+  pidof room-calibrator >/dev/null 2>&1 && exit 0
   rmdir "$LOCK" 2>/dev/null || true
   mkdir "$LOCK" 2>/dev/null || exit 0
 fi
@@ -49,11 +53,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-ensure_aloop || {
-  echo "=== camilladsp watchdog: failed to load snd-aloop.ko $(date)" >> "$LOG"
-  exit 1
-}
-
+# Start room-calibrator before ensure_aloop so dynamic LED scripting and /led/stream
+# stay available even when snd-aloop.ko / CamillaDSP is disabled.
 if [ -x "$CAL_BIN" ]; then
   "$CAL_BIN" sync-config --state-dir "$BASE" >> "$CAL_LOG" 2>&1 || true
 
@@ -78,9 +79,18 @@ if [ -x "$CAL_BIN" ]; then
   CAL_SUP_PID=$!
 fi
 
+aloop_warned=0
 while true; do
   [ -x "$BIN" ] && [ -f "$CFG" ] || { sleep 5; continue; }
-  ensure_aloop || { sleep 3; continue; }
+  if ! ensure_aloop; then
+    if [ "$aloop_warned" -eq 0 ]; then
+      echo "=== camilladsp watchdog: snd-aloop.ko unavailable; room-calibrator stays up $(date)" >> "$LOG"
+      aloop_warned=1
+    fi
+    sleep 5
+    continue
+  fi
+  aloop_warned=0
   rotate_log "$LOG"
   echo "=== camilladsp start $(date)" >> "$LOG"
   "$BIN" -a 127.0.0.1 -p 1234 -o "$LOG" "$CFG" </dev/null >> "$LOG" 2>&1 &
