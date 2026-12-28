@@ -35,7 +35,101 @@ export interface LedPanel {
   available_effects: string[];
   music_visualization: string;
   available_music_visualizations: string[];
+  engine_available?: boolean;
+  engine_error?: string | null;
 }
+
+export type LedEffectVarValue = string | string[] | number | boolean;
+export type LedEffectVars = Record<string, LedEffectVarValue>;
+
+export type LedEffectSchemaControl =
+  | {
+      type: "color";
+      label?: string;
+      default: string;
+    }
+  | {
+      type: "palette";
+      label?: string;
+      default: string[];
+      min_stops?: number;
+      max_stops?: number;
+    }
+  | {
+      type: "number";
+      label?: string;
+      min: number;
+      max: number;
+      step: number;
+      default: number;
+    }
+  | {
+      type: "boolean";
+      label?: string;
+      default: boolean;
+    };
+
+export interface LedEffectMeta {
+  name: string;
+  description: string;
+}
+
+export interface LedEngineRuntime {
+  version: number;
+  on: boolean;
+  effect: string;
+  rgb: [number, number, number];
+  led_speed: number;
+  last_error?: string | null;
+}
+
+export interface LedEffectCatalogEntry {
+  id: string;
+  builtin: boolean;
+  meta: LedEffectMeta;
+  schema: Record<string, LedEffectSchemaControl>;
+  vars: LedEffectVars;
+  has_override: boolean;
+  source?: string;
+}
+
+export interface LedCatalogResponse {
+  ok: boolean;
+  engine_available: boolean;
+  runtime: LedEngineRuntime | null;
+  last_error?: string | null;
+  available_effects: string[];
+  effects: LedEffectCatalogEntry[];
+  led_panel?: LedPanel;
+  error?: string;
+}
+
+export interface LedEffectVarsResponse {
+  ok: boolean;
+  id: string;
+  vars: LedEffectVars;
+  has_override: boolean;
+  error?: string;
+}
+
+export interface LedEffectSaveResponse {
+  ok: boolean;
+  effect?: LedEffectCatalogEntry;
+  led_panel?: LedPanel;
+  error?: string;
+}
+
+export interface LedEffectDeleteResponse {
+  ok: boolean;
+  deleted?: string;
+  runtime?: LedEngineRuntime;
+  led_panel?: LedPanel;
+  error?: string;
+}
+
+export type LedPanelPatch = Partial<LedPanel> & {
+  vars?: LedEffectVars;
+};
 
 export interface ThinkingStep {
   id?: string;

@@ -50,6 +50,10 @@
   const MUTE_LOGO_HEX = 0x500000;
 
   function clamp01(v) {
+    return v > 0 ? (v < 1 ? v : 1) : 0;
+  }
+
+  function safeClamp01(v) {
     if (!Number.isFinite(v)) return 0;
     return v < 0 ? 0 : v > 1 ? 1 : v;
   }
@@ -78,12 +82,74 @@
   }
 
   function stock(rgbHex, k) {
-    const kk = Math.max(0, k);
+    const kk = k > 0 ? k : 0;
     return [
       Math.sqrt((((rgbHex >> 16) & 0xff) / 255.0) * kk),
       Math.sqrt((((rgbHex >> 8) & 0xff) / 255.0) * kk),
       Math.sqrt(((rgbHex & 0xff) / 255.0) * kk),
     ];
+  }
+
+  function hash(n) {
+    const s = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  }
+
+  function hash2(ix, iy) {
+    const s = Math.sin(ix * 127.1 + iy * 311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  }
+
+  function noise2(x, y) {
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const fx = x - ix;
+    const fy = y - iy;
+    const u = fx * fx * (3.0 - 2.0 * fx);
+    const v = fy * fy * (3.0 - 2.0 * fy);
+    const a = hash2(ix, iy);
+    const b = hash2(ix + 1, iy);
+    const c = hash2(ix, iy + 1);
+    const d = hash2(ix + 1, iy + 1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  }
+
+  function mix(a, b, k) {
+    if (typeof a === "number") return a + (b - a) * k;
+    return [
+      a[0] + (b[0] - a[0]) * k,
+      a[1] + (b[1] - a[1]) * k,
+      a[2] + (b[2] - a[2]) * k,
+    ];
+  }
+
+  function set(out, i, r, g, b) {
+    if (i >= 0 && i < 88) {
+      const o = i * 3;
+      out[o] = r;
+      out[o + 1] = g;
+      out[o + 2] = b;
+    }
+  }
+
+  function paletteOut(pal, k, out, idx) {
+    const n = pal ? pal.length : 0;
+    if (n === 0 || idx < 0 || idx >= 88) return;
+    const o = idx * 3;
+    if (n === 1) {
+      out[o] = pal[0][0];
+      out[o + 1] = pal[0][1];
+      out[o + 2] = pal[0][2];
+      return;
+    }
+    const u = clamp01(k) * (n - 1);
+    const seg = Math.min(n - 2, Math.floor(u));
+    const f = u - seg;
+    const c0 = pal[seg];
+    const c1 = pal[seg + 1];
+    out[o] = c0[0] + (c1[0] - c0[0]) * f;
+    out[o + 1] = c0[1] + (c1[1] - c0[1]) * f;
+    out[o + 2] = c0[2] + (c1[2] - c0[2]) * f;
   }
 
   function contourPos(dx, dy) {
@@ -102,8 +168,8 @@
     return 3.0 * HALF + Math.PI * RAD + RAD * (ph - Math.PI / 2.0);
   }
 
-  // Precompute normalized coordinates + stadium contour geometry for all 88 LEDs.
-  const LED_META = PANEL_XY.map(([col, row], idx) => {
+  // Exact frozen 88-LED geometry table matching crates/room-calibrator/src/led_engine.rs.
+  const LEDS = Object.freeze(PANEL_XY.map(([col, row], i) => {
     const nx = (col - 7.0) / 7.0;
     const ny = (row - 6.0) / 6.0;
     const r = Math.hypot(nx, ny);
@@ -114,11 +180,794 @@
     const sx = Math.max(Math.abs(dx) - HALF, 0.0);
     const sd = Math.hypot(sx, dy) - RAD;
     const s = contourPos(dx, dy) / PERIMETER;
-    const contour = idx < PANEL_LEDS ? 1.0 - smoothstep(0.45, 0.95, Math.abs(sd)) : 0.0;
-    const halo = idx < PANEL_LEDS && sd > 0.6 ? 1.0 - smoothstep(0.75, 2.4, sd) : 0.0;
+    const contour = i < PANEL_LEDS ? 1.0 - smoothstep(0.45, 0.95, Math.abs(sd)) : 0.0;
+    const halo = i < PANEL_LEDS && sd > 0.6 ? 1.0 - smoothstep(0.75, 2.4, sd) : 0.0;
 
-    return { col, row, nx, ny, r, angle, dx, dy, s, contour, halo };
+    return Object.freeze({
+      i, col, row, nx, ny, r, angle, s, contour, halo,
+      isLogo: i >= PANEL_LEDS,
+    });
+  }));
+
+  // Internal metadata extending LEDS with unnormalized dx/dy for legacy voice overlays.
+  const LED_META = LEDS.map((m) => ({
+    col: m.col,
+    row: m.row,
+    nx: m.nx,
+    ny: m.ny,
+    r: m.r,
+    angle: m.angle,
+    dx: m.col - CX,
+    dy: m.row - CY,
+    s: m.s,
+    contour: m.contour,
+    halo: m.halo,
+  }));
+
+  function parseHexColor(str) {
+    if (typeof str !== "string" || str.length !== 7 || str.charCodeAt(0) !== 35) {
+      return null;
+    }
+    const r = parseInt(str.slice(1, 3), 16);
+    const g = parseInt(str.slice(3, 5), 16);
+    const b = parseInt(str.slice(5, 7), 16);
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+      return null;
+    }
+    if (!/^#[0-9a-fA-F]{6}$/.test(str)) return null;
+    return [r / 255.0, g / 255.0, b / 255.0];
+  }
+
+  // Convert schema vars (#RRGGBB, palettes) into pre-parsed float arrays matching led_engine.rs.
+  function convertEffectVars(schema, rawVars) {
+    const out = {};
+    if (!schema || typeof schema !== "object") return out;
+    const src = rawVars && typeof rawVars === "object" ? rawVars : {};
+    for (const [k, field] of Object.entries(schema)) {
+      if (!field || typeof field !== "object") continue;
+      const raw = Object.prototype.hasOwnProperty.call(src, k) ? src[k] : field.default;
+      switch (field.type) {
+        case "color": {
+          out[k] =
+            parseHexColor(raw) ||
+            parseHexColor(field.default) ||
+            [1.0, 1.0, 1.0];
+          break;
+        }
+        case "palette": {
+          let stops = [];
+          if (Array.isArray(raw)) {
+            for (let i = 0; i < raw.length; i++) {
+              const parsed = parseHexColor(raw[i]);
+              if (parsed) stops.push(parsed);
+            }
+          }
+          if (stops.length === 0 && Array.isArray(field.default)) {
+            for (let i = 0; i < field.default.length; i++) {
+              const parsed = parseHexColor(field.default[i]);
+              if (parsed) stops.push(parsed);
+            }
+          }
+          out[k] = stops;
+          break;
+        }
+        case "number": {
+          const min = Number.isFinite(field.min) ? field.min : 0;
+          const max = Number.isFinite(field.max) ? field.max : 1;
+          const def = Number.isFinite(field.default) ? field.default : min;
+          const n = typeof raw === "number" && Number.isFinite(raw) ? raw : def;
+          out[k] = Math.min(max, Math.max(min, n));
+          break;
+        }
+        case "boolean": {
+          out[k] = typeof raw === "boolean" ? raw : Boolean(field.default);
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    return out;
+  }
+
+  const SANDBOX_CSP =
+    "default-src 'none'; script-src 'unsafe-inline'; connect-src 'none'; img-src 'none'; style-src 'none';";
+
+  // Self-contained runtime executed ONLY inside an opaque-origin <iframe sandbox="allow-scripts">.
+  // Loads effect source via an inline <script> node so strict CSP (without 'unsafe-eval') works
+  // and the admin window origin never dynamically executes catalog scripts.
+  function createSandboxWorkerSource() {
+    return `(function () {
+  "use strict";
+  const parentWin = window.parent;
+  const parentPost = parentWin ? parentWin.postMessage.bind(parentWin) : function () {};
+
+  const TAU = Math.PI * 2;
+  const PANEL_LEDS = 84;
+  const PANEL_XY = ${JSON.stringify(PANEL_XY)};
+  const CX = 7.0;
+  const CY = 6.0;
+  const HALF = 3.0;
+  const RAD = 2.0;
+  const PERIMETER = 4.0 * HALF + TAU * RAD;
+
+  function clamp01(v) {
+    return v > 0 ? (v < 1 ? v : 1) : 0;
+  }
+
+  function smoothstep(e0, e1, x) {
+    const t = clamp01((x - e0) / (e1 - e0));
+    return t * t * (3.0 - 2.0 * t);
+  }
+
+  function hsv(h, s, v) {
+    let hh = h % 1.0;
+    if (hh < 0) hh += 1.0;
+    const i = Math.floor(hh * 6.0);
+    const f = hh * 6.0 - i;
+    const p = v * (1.0 - s);
+    const q = v * (1.0 - f * s);
+    const t = v * (1.0 - (1.0 - f) * s);
+    switch (i % 6) {
+      case 0: return [v, t, p];
+      case 1: return [q, v, p];
+      case 2: return [p, v, t];
+      case 3: return [p, q, v];
+      case 4: return [t, p, v];
+      default: return [v, p, q];
+    }
+  }
+
+  function stock(rgbHex, k) {
+    const kk = k > 0 ? k : 0;
+    return [
+      Math.sqrt((((rgbHex >> 16) & 0xff) / 255.0) * kk),
+      Math.sqrt((((rgbHex >> 8) & 0xff) / 255.0) * kk),
+      Math.sqrt(((rgbHex & 0xff) / 255.0) * kk),
+    ];
+  }
+
+  function hash(n) {
+    const s = Math.sin(n * 127.1 + 311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  }
+
+  function hash2(ix, iy) {
+    const s = Math.sin(ix * 127.1 + iy * 311.7) * 43758.5453123;
+    return s - Math.floor(s);
+  }
+
+  function noise2(x, y) {
+    const ix = Math.floor(x);
+    const iy = Math.floor(y);
+    const fx = x - ix;
+    const fy = y - iy;
+    const u = fx * fx * (3.0 - 2.0 * fx);
+    const v = fy * fy * (3.0 - 2.0 * fy);
+    const a = hash2(ix, iy);
+    const b = hash2(ix + 1, iy);
+    const c = hash2(ix, iy + 1);
+    const d = hash2(ix + 1, iy + 1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  }
+
+  function mix(a, b, k) {
+    if (typeof a === "number") return a + (b - a) * k;
+    return [
+      a[0] + (b[0] - a[0]) * k,
+      a[1] + (b[1] - a[1]) * k,
+      a[2] + (b[2] - a[2]) * k,
+    ];
+  }
+
+  function set(out, i, r, g, b) {
+    if (i >= 0 && i < 88) {
+      const o = i * 3;
+      out[o] = r;
+      out[o + 1] = g;
+      out[o + 2] = b;
+    }
+  }
+
+  function paletteOut(pal, k, out, idx) {
+    const n = pal ? pal.length : 0;
+    if (n === 0 || idx < 0 || idx >= 88) return;
+    const o = idx * 3;
+    if (n === 1) {
+      out[o] = pal[0][0];
+      out[o + 1] = pal[0][1];
+      out[o + 2] = pal[0][2];
+      return;
+    }
+    const u = clamp01(k) * (n - 1);
+    const seg = Math.min(n - 2, Math.floor(u));
+    const f = u - seg;
+    const c0 = pal[seg];
+    const c1 = pal[seg + 1];
+    out[o] = c0[0] + (c1[0] - c0[0]) * f;
+    out[o + 1] = c0[1] + (c1[1] - c0[1]) * f;
+    out[o + 2] = c0[2] + (c1[2] - c0[2]) * f;
+  }
+
+  function contourPos(dx, dy) {
+    if (Math.abs(dx) <= HALF) {
+      if (dy < 0) return dx >= 0 ? dx : PERIMETER + dx;
+      return HALF + Math.PI * RAD + (HALF - dx);
+    }
+    if (dx > 0) {
+      const th = Math.atan2(dy, dx - HALF);
+      return HALF + RAD * (th + Math.PI / 2.0);
+    }
+    let ph = Math.atan2(dy, dx + HALF);
+    if (ph < Math.PI / 2.0) ph += TAU;
+    return 3.0 * HALF + Math.PI * RAD + RAD * (ph - Math.PI / 2.0);
+  }
+
+  const LEDS = Object.freeze(PANEL_XY.map(function (pt, i) {
+    const col = pt[0];
+    const row = pt[1];
+    const nx = (col - 7.0) / 7.0;
+    const ny = (row - 6.0) / 6.0;
+    const r = Math.hypot(nx, ny);
+    const angle = Math.atan2(ny, nx);
+    const dx = col - CX;
+    const dy = row - CY;
+    const sx = Math.max(Math.abs(dx) - HALF, 0.0);
+    const sd = Math.hypot(sx, dy) - RAD;
+    const s = contourPos(dx, dy) / PERIMETER;
+    const contour = i < PANEL_LEDS ? 1.0 - smoothstep(0.45, 0.95, Math.abs(sd)) : 0.0;
+    const halo = i < PANEL_LEDS && sd > 0.6 ? 1.0 - smoothstep(0.75, 2.4, sd) : 0.0;
+    return Object.freeze({ i, col, row, nx, ny, r, angle, s, contour, halo, isLogo: i >= PANEL_LEDS });
+  }));
+
+  function parseHexColor(str) {
+    if (typeof str !== "string" || str.length !== 7 || str.charCodeAt(0) !== 35) return null;
+    if (!/^#[0-9a-fA-F]{6}$/.test(str)) return null;
+    return [
+      parseInt(str.slice(1, 3), 16) / 255.0,
+      parseInt(str.slice(3, 5), 16) / 255.0,
+      parseInt(str.slice(5, 7), 16) / 255.0,
+    ];
+  }
+
+  function convertVars(schema, rawVars) {
+    const res = {};
+    if (!schema || typeof schema !== "object") return res;
+    const src = rawVars && typeof rawVars === "object" ? rawVars : {};
+    const entries = Object.entries(schema);
+    for (let e = 0; e < entries.length; e++) {
+      const k = entries[e][0];
+      const field = entries[e][1];
+      if (!field || typeof field !== "object") continue;
+      const raw = Object.prototype.hasOwnProperty.call(src, k) ? src[k] : field.default;
+      if (field.type === "color") {
+        res[k] = parseHexColor(raw) || parseHexColor(field.default) || [1.0, 1.0, 1.0];
+      } else if (field.type === "palette") {
+        const stops = [];
+        if (Array.isArray(raw)) {
+          for (let i = 0; i < raw.length; i++) {
+            const p = parseHexColor(raw[i]);
+            if (p) stops.push(p);
+          }
+        }
+        if (stops.length === 0 && Array.isArray(field.default)) {
+          for (let i = 0; i < field.default.length; i++) {
+            const p = parseHexColor(field.default[i]);
+            if (p) stops.push(p);
+          }
+        }
+        res[k] = stops;
+      } else if (field.type === "number") {
+        const min = Number.isFinite(field.min) ? field.min : 0;
+        const max = Number.isFinite(field.max) ? field.max : 1;
+        const def = Number.isFinite(field.default) ? field.default : min;
+        const n = typeof raw === "number" && Number.isFinite(raw) ? raw : def;
+        res[k] = Math.min(max, Math.max(min, n));
+      } else if (field.type === "boolean") {
+        res[k] = typeof raw === "boolean" ? raw : Boolean(field.default);
+      }
+    }
+    return res;
+  }
+
+  function formatErr(err) {
+    if (err && typeof err === "object" && "message" in err) {
+      return (err.name || "Error") + ": " + err.message;
+    }
+    return String(err);
+  }
+
+  function postSafe(payload, transfer) {
+    if (transfer) {
+      try {
+        parentPost(payload, "*", transfer);
+        return;
+      } catch (_err) {}
+    }
+    parentPost(payload, "*");
+  }
+
+  const out = new Float32Array(264);
+  const prev = new Float32Array(264);
+  let state = {};
+  let frame = 0;
+  let activeEffect = null;
+  let activeId = null;
+  let activeVersion = -1;
+
+  const ctx = {
+    t: 0,
+    dt: 0,
+    frame: 0,
+    speed: 1,
+    rgb: [1, 1, 1],
+    prev: prev,
+    set: set,
+    mix: mix,
+    clamp01: clamp01,
+    smoothstep: smoothstep,
+    hsv: hsv,
+    stock: stock,
+    hash: hash,
+    noise2: noise2,
+    paletteOut: paletteOut,
+  };
+
+  function runSetup() {
+    prev.fill(0);
+    out.fill(0);
+    frame = 0;
+    state = {};
+    if (!activeEffect) return true;
+    try {
+      state = activeEffect.setup ? (activeEffect.setup(LEDS) ?? {}) : {};
+      return true;
+    } catch (err) {
+      activeEffect = null;
+      postSafe({ type: "error", id: activeId, version: activeVersion, error: formatErr(err) });
+      return false;
+    }
+  }
+
+  function loadSource(id, version, source) {
+    prev.fill(0);
+    out.fill(0);
+    state = {};
+    frame = 0;
+    activeEffect = null;
+    activeId = id;
+    activeVersion = version;
+
+    if (typeof source !== "string" || !source.trim()) {
+      postSafe({ type: "error", id: id, version: version, error: "Effect source is empty" });
+      return;
+    }
+
+    let loaded;
+    let loadErr = null;
+    let hasLoadErr = false;
+    const onWinError = function (ev) {
+      hasLoadErr = true;
+      loadErr = (ev && (ev.error || ev.message)) || "SyntaxError";
+      if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+    };
+    window.__engramEffectLoad = function (v) { loaded = v; };
+    window.__engramEffectErr = function (e) { hasLoadErr = true; loadErr = e; };
+    window.addEventListener("error", onWinError);
+
+    const scriptEl = document.createElement("script");
+    scriptEl.textContent =
+      '"use strict";\\ntry {\\n  window.__engramEffectLoad((\\n' +
+      source +
+      '\\n  ));\\n} catch (e) {\\n  window.__engramEffectErr(e);\\n}';
+    try {
+      (document.head || document.documentElement).appendChild(scriptEl);
+    } catch (err) {
+      hasLoadErr = true;
+      loadErr = err;
+    } finally {
+      window.removeEventListener("error", onWinError);
+      if (scriptEl.parentNode) scriptEl.parentNode.removeChild(scriptEl);
+      delete window.__engramEffectLoad;
+      delete window.__engramEffectErr;
+    }
+
+    if (hasLoadErr) {
+      postSafe({ type: "error", id: id, version: version, error: formatErr(loadErr) });
+      return;
+    }
+    if (!loaded || typeof loaded !== "object" || typeof loaded.render !== "function") {
+      postSafe({
+        type: "error",
+        id: id,
+        version: version,
+        error: "effect must evaluate to an object with a render(ctx, vars, state, LEDS, out) function",
+      });
+      return;
+    }
+    if (loaded.setup !== undefined && typeof loaded.setup !== "function") {
+      postSafe({
+        type: "error",
+        id: id,
+        version: version,
+        error: "effect.setup must be a function when provided",
+      });
+      return;
+    }
+
+    activeEffect = loaded;
+    if (runSetup()) {
+      postSafe({ type: "loaded", id: id, version: version });
+    }
+  }
+
+  function stepFrame(msg) {
+    if (!activeEffect || msg.id !== activeId || msg.version !== activeVersion) return;
+    const vars =
+      msg.vars && typeof msg.vars === "object"
+        ? msg.vars
+        : activeEffect.schema && typeof activeEffect.schema === "object"
+          ? convertVars(activeEffect.schema, msg.rawVars)
+          : {};
+
+    ctx.t = Number.isFinite(msg.t) ? msg.t : 0;
+    ctx.dt = Number.isFinite(msg.dt) ? msg.dt : 0;
+    ctx.frame = frame;
+    ctx.speed = Number.isFinite(msg.speed) ? msg.speed : 1;
+    const rgb = msg.rgb;
+    ctx.rgb[0] = rgb && Number.isFinite(rgb[0]) ? rgb[0] : 1;
+    ctx.rgb[1] = rgb && Number.isFinite(rgb[1]) ? rgb[1] : 1;
+    ctx.rgb[2] = rgb && Number.isFinite(rgb[2]) ? rgb[2] : 1;
+
+    out.fill(0);
+    try {
+      activeEffect.render(ctx, vars, state, LEDS, out);
+    } catch (err) {
+      postSafe({ type: "error", id: activeId, version: activeVersion, error: formatErr(err) });
+      return;
+    }
+
+    prev.set(out);
+    frame = (frame + 1) >>> 0;
+    const frameOut = new Float32Array(out);
+    postSafe(
+      { type: "frame", id: activeId, version: activeVersion, out: frameOut },
+      [frameOut.buffer]
+    );
+  }
+
+  window.addEventListener("message", function (ev) {
+    if (ev.source !== parentWin) return;
+    const msg = ev.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "load") {
+      loadSource(msg.id, msg.version, msg.source);
+    } else if (msg.type === "step") {
+      stepFrame(msg);
+    } else if (msg.type === "reset") {
+      if (msg.id === activeId && msg.version === activeVersion) runSetup();
+    }
   });
+
+  postSafe({ type: "ready" });
+})();`;
+  }
+
+  function createSandboxSrcdoc() {
+    return (
+      '<!doctype html><html><head><meta charset="utf-8">' +
+      '<meta http-equiv="Content-Security-Policy" content="' +
+      SANDBOX_CSP +
+      '"></head><body><script>\n' +
+      createSandboxWorkerSource() +
+      "\n</" +
+      "script></body></html>"
+    );
+  }
+
+  const catalogEffects = new Map();
+  const pendingEffectVars = new Map();
+  const activeRenderers = new Set();
+
+  function notifyCatalogChange() {
+    for (const inst of activeRenderers) {
+      if (typeof inst._onCatalogUpdated === "function") {
+        inst._onCatalogUpdated();
+      }
+    }
+  }
+
+  // Stores catalog metadata only; never evaluates untrusted effect JS in the admin window origin.
+  function registerCatalogEffects(effects) {
+    const list = Array.isArray(effects) ? effects : effects ? [effects] : [];
+    for (const item of list) {
+      if (!item || typeof item.id !== "string" || !item.id) continue;
+      const prev = catalogEffects.get(item.id);
+      let source = prev ? prev.source : null;
+      let error = prev ? prev.error : null;
+      let version = prev ? prev.version : 0;
+
+      if (typeof item.source === "string" && item.source.length > 0) {
+        if (!prev || prev.source !== item.source) {
+          source = item.source;
+          error = null;
+          version += 1;
+        }
+      }
+
+      const schema =
+        item.schema && typeof item.schema === "object" && Object.keys(item.schema).length > 0
+          ? item.schema
+          : prev
+            ? prev.schema
+            : {};
+
+      const pending = pendingEffectVars.get(item.id);
+      let rawVars;
+      if (item.vars && typeof item.vars === "object") {
+        rawVars = pending ? Object.assign({}, item.vars, pending) : Object.assign({}, item.vars);
+      } else if (prev && prev.rawVars) {
+        rawVars = pending ? Object.assign({}, prev.rawVars, pending) : prev.rawVars;
+      } else {
+        rawVars = pending ? Object.assign({}, pending) : {};
+      }
+      pendingEffectVars.delete(item.id);
+
+      const jsVars = convertEffectVars(schema, rawVars);
+      catalogEffects.set(item.id, {
+        id: item.id,
+        source,
+        schema,
+        rawVars,
+        jsVars,
+        error,
+        version,
+      });
+    }
+    notifyCatalogChange();
+    return {};
+  }
+
+  function unregisterCatalogEffect(effectId) {
+    if (!effectId) return;
+    catalogEffects.delete(effectId);
+    pendingEffectVars.delete(effectId);
+    notifyCatalogChange();
+  }
+
+  function clearCatalogEffects() {
+    catalogEffects.clear();
+    pendingEffectVars.clear();
+    notifyCatalogChange();
+  }
+
+  function setActiveEffectVars(effectId, vars) {
+    if (!effectId || !vars || typeof vars !== "object") return;
+    const entry = catalogEffects.get(effectId);
+    if (!entry) {
+      pendingEffectVars.set(effectId, Object.assign({}, pendingEffectVars.get(effectId), vars));
+      return;
+    }
+    entry.rawVars = Object.assign({}, entry.rawVars, vars);
+    entry.jsVars = convertEffectVars(entry.schema, entry.rawVars);
+    notifyCatalogChange();
+  }
+
+  function getEffectError(effectId) {
+    if (!effectId) return null;
+    const entry = catalogEffects.get(effectId);
+    return entry ? entry.error || null : null;
+  }
+
+  // Isolates active catalog effect execution inside an opaque-origin <iframe sandbox="allow-scripts">
+  // with strict CSP (no allow-same-origin, no network). Only the active effect is ever loaded.
+  class EffectSandboxClient {
+    constructor(opts) {
+      this.onFrame = (opts && opts.onFrame) || null;
+      this.onError = (opts && opts.onError) || null;
+      this.iframe = null;
+      this.ready = false;
+      this.loaded = false;
+      this.inFlight = false;
+      this.inFlightSince = 0;
+      this.effectId = null;
+      this.effectVersion = -1;
+      this.pendingSource = null;
+      this.pendingStep = null;
+      this.latestFrame = new Float32Array(264);
+      this.hasFrame = false;
+      this.lastError = null;
+      this._boundMessage = this._handleMessage.bind(this);
+      if (typeof window !== "undefined") {
+        window.addEventListener("message", this._boundMessage);
+      }
+    }
+
+    _teardownIframe() {
+      if (this.iframe) {
+        if (this.iframe.parentNode) {
+          this.iframe.parentNode.removeChild(this.iframe);
+        }
+        this.iframe = null;
+      }
+      this.ready = false;
+      this.loaded = false;
+      this.inFlight = false;
+      this.inFlightSince = 0;
+    }
+
+    _ensureIframe() {
+      if (this.iframe) return this.iframe;
+      if (typeof document === "undefined" || !document.body) return null;
+      const iframe = document.createElement("iframe");
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.setAttribute("aria-hidden", "true");
+      iframe.tabIndex = -1;
+      iframe.style.display = "none";
+      iframe.style.width = "0";
+      iframe.style.height = "0";
+      iframe.style.border = "0";
+      iframe.style.position = "fixed";
+      iframe.style.pointerEvents = "none";
+      iframe.srcdoc = createSandboxSrcdoc();
+      document.body.appendChild(iframe);
+      this.iframe = iframe;
+      return iframe;
+    }
+
+    reset() {
+      this._teardownIframe();
+      this.effectId = null;
+      this.effectVersion = -1;
+      this.pendingSource = null;
+      this.pendingStep = null;
+      this.hasFrame = false;
+      this.lastError = null;
+    }
+
+    destroy() {
+      this.reset();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("message", this._boundMessage);
+      }
+    }
+
+    _postLoad() {
+      if (!this.iframe || !this.iframe.contentWindow || !this.ready || this.pendingSource === null) {
+        return;
+      }
+      this.iframe.contentWindow.postMessage(
+        {
+          type: "load",
+          id: this.effectId,
+          version: this.effectVersion,
+          source: this.pendingSource,
+        },
+        "*"
+      );
+      this.pendingSource = null;
+    }
+
+    _postStep(stepMsg) {
+      if (!this.iframe || !this.iframe.contentWindow || !this.ready || !this.loaded) {
+        return;
+      }
+      this.inFlight = true;
+      this.inFlightSince = typeof performance !== "undefined" ? performance.now() : Date.now();
+      this.iframe.contentWindow.postMessage(stepMsg, "*");
+    }
+
+    step(entry, t, dt, speed, rgb) {
+      if (!entry || typeof entry.source !== "string" || !entry.source.trim()) {
+        return null;
+      }
+
+      if (this.effectId !== entry.id || this.effectVersion !== entry.version) {
+        this._teardownIframe();
+        this.effectId = entry.id;
+        this.effectVersion = entry.version;
+        this.pendingSource = entry.source;
+        this.pendingStep = null;
+        this.hasFrame = false;
+        this.lastError = null;
+        this._ensureIframe();
+      }
+
+      if (this.lastError) return null;
+
+      const hasSchema = entry.schema && Object.keys(entry.schema).length > 0;
+      const stepMsg = {
+        type: "step",
+        id: entry.id,
+        version: entry.version,
+        vars: hasSchema ? entry.jsVars : null,
+        rawVars: hasSchema ? null : entry.rawVars,
+        t,
+        dt,
+        speed,
+        rgb: [
+          rgb && Number.isFinite(rgb[0]) ? rgb[0] : 1,
+          rgb && Number.isFinite(rgb[1]) ? rgb[1] : 1,
+          rgb && Number.isFinite(rgb[2]) ? rgb[2] : 1,
+        ],
+      };
+
+      if (!this.ready || !this.loaded) {
+        this.pendingStep = stepMsg;
+      } else if (!this.inFlight) {
+        this._postStep(stepMsg);
+      } else {
+        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        // shortcut: 1.5s watchdog tears down a hung iframe; upgrade to a dedicated Worker inside the sandbox if tighter CPU budgets are needed
+        if (now - this.inFlightSince > 1500) {
+          this.lastError = "Effect sandbox timed out";
+          entry.error = this.lastError;
+          this.hasFrame = false;
+          this._teardownIframe();
+          if (this.onError) this.onError(this.lastError);
+          return null;
+        }
+      }
+
+      return this.hasFrame ? this.latestFrame : null;
+    }
+
+    _handleMessage(event) {
+      if (!this.iframe || !this.iframe.contentWindow || event.source !== this.iframe.contentWindow) {
+        return;
+      }
+      const msg = event.data;
+      if (!msg || typeof msg !== "object") return;
+
+      if (msg.type === "ready") {
+        this.ready = true;
+        this._postLoad();
+        return;
+      }
+
+      if (msg.id !== this.effectId || msg.version !== this.effectVersion) return;
+
+      if (msg.type === "loaded") {
+        this.loaded = true;
+        if (this.pendingStep) {
+          const pending = this.pendingStep;
+          this.pendingStep = null;
+          this._postStep(pending);
+        }
+        return;
+      }
+
+      if (msg.type === "frame") {
+        const raw = msg.out;
+        if (!(raw instanceof Float32Array || Array.isArray(raw)) || raw.length !== 264) {
+          return;
+        }
+        for (let i = 0; i < 264; i++) {
+          this.latestFrame[i] = safeClamp01(Number(raw[i]));
+        }
+        this.hasFrame = true;
+        this.inFlight = false;
+        this.lastError = null;
+        const entry = catalogEffects.get(this.effectId);
+        if (entry) entry.error = null;
+        if (this.onFrame) this.onFrame();
+        return;
+      }
+
+      if (msg.type === "error") {
+        const errText =
+          typeof msg.error === "string" && msg.error.trim()
+            ? msg.error.slice(0, 512)
+            : "Effect sandbox error";
+        this.lastError = errText;
+        this.hasFrame = false;
+        this.inFlight = false;
+        const entry = catalogEffects.get(this.effectId);
+        if (entry) entry.error = errText;
+        if (this.onError) this.onError(errText);
+      }
+    }
+  }
 
   function evalPanelEffect(name, c, bri, t, out) {
     const sat = Math.max(c[0], c[1], c[2]) - Math.min(c[0], c[1], c[2]);
@@ -341,7 +1190,9 @@
     };
   }
 
-  const PANEL_KERNEL = buildPanelKernel(PANEL_BUF_W, PANEL_BUF_H, 1.85);
+  const PANEL_KERNEL = buildPanelKernel(PANEL_BUF_W, PANEL_BUF_H, 1.05);
+  // shortcut: assumes Pulsar hardware MAX_SCALE=0.8; pass actual scale in frame metadata if firmware cap becomes configurable
+  const PULSAR_MAX_SCALE = 0.8;
 
   function createGrainPattern(ctx) {
     const tile = document.createElement("canvas");
@@ -429,14 +1280,50 @@
       this.rafId = 0;
       this.running = false;
       this.staticDirty = true;
+      this._sandbox = new EffectSandboxClient({
+        onFrame: () => {
+          this.staticDirty = true;
+          if (this.reducedMotion && typeof document !== "undefined" && !document.hidden) {
+            this._renderFrame(performance.now(), 0);
+          }
+        },
+      });
 
       this._boundLoop = this._loop.bind(this);
       this._boundResize = this.resize.bind(this);
       this._boundVis = this._handleVisibility.bind(this);
 
+      activeRenderers.add(this);
       window.addEventListener("resize", this._boundResize, { passive: true });
       document.addEventListener("visibilitychange", this._boundVis);
       this.resize();
+    }
+
+    registerCatalogEffects(effects) {
+      return registerCatalogEffects(effects);
+    }
+
+    unregisterCatalogEffect(effectId) {
+      unregisterCatalogEffect(effectId);
+    }
+
+    setActiveEffectVars(effectId, vars) {
+      setActiveEffectVars(effectId, vars);
+    }
+
+    getEffectError(effectId) {
+      const targetId = effectId || this.state.effect;
+      if (targetId === this.state.effect && this._sandbox.lastError) {
+        return this._sandbox.lastError;
+      }
+      return getEffectError(targetId);
+    }
+
+    _onCatalogUpdated() {
+      this.staticDirty = true;
+      if (this.reducedMotion && typeof document !== "undefined" && !document.hidden) {
+        this._renderFrame(performance.now(), 0);
+      }
     }
 
     attachPreview(canvas) {
@@ -453,10 +1340,15 @@
     setState(next) {
       if (!next) return;
       const prevVoice = this.state.voice_state;
+      const prevEffect = this.state.effect;
       Object.assign(this.state, next);
       if (this.state.voice_state !== prevVoice) {
         this.voiceStartTs = performance.now();
         this.lastVoiceState = this.state.voice_state;
+      }
+      if (this.state.effect !== prevEffect) {
+        this.phase = 0;
+        this._sandbox.reset();
       }
       this.staticDirty = true;
       if (this.reducedMotion && !document.hidden) {
@@ -466,11 +1358,12 @@
 
     setLiveFrame(bytes264) {
       if (!bytes264 || bytes264.length !== 264) return;
+      const invMax = 1.0 / (255.0 * PULSAR_MAX_SCALE);
       for (let i = 0; i < 88; i++) {
         const base = i * 3;
-        this.liveTarget[i][0] = Math.sqrt(clamp01(bytes264[base] / 255.0));
-        this.liveTarget[i][1] = Math.sqrt(clamp01(bytes264[base + 1] / 255.0));
-        this.liveTarget[i][2] = Math.sqrt(clamp01(bytes264[base + 2] / 255.0));
+        this.liveTarget[i][0] = Math.sqrt(clamp01(bytes264[base] * invMax));
+        this.liveTarget[i][1] = Math.sqrt(clamp01(bytes264[base + 1] * invMax));
+        this.liveTarget[i][2] = Math.sqrt(clamp01(bytes264[base + 2] * invMax));
       }
       this.hasLiveFrame = true;
       this.staticDirty = true;
@@ -526,6 +1419,8 @@
 
     stop() {
       this.running = false;
+      activeRenderers.delete(this);
+      this._sandbox.destroy();
       if (this.rafId) {
         cancelAnimationFrame(this.rafId);
         this.rafId = 0;
@@ -592,8 +1487,28 @@
           }
         } else {
           const rgb = Array.isArray(st.rgb) && st.rgb.length === 3 ? st.rgb : [1, 1, 1];
-          const bri = clamp01(st.brightness ?? 0.75);
-          evalPanelEffect(st.effect || "None", rgb, bri, this.phase, this.target);
+          const bri = safeClamp01(st.brightness ?? 0.75);
+          const fxName = st.effect || "None";
+          const catEntry = catalogEffects.get(fxName);
+          const dtSec = this.reducedMotion || isOffline ? 0 : dtMs / 1000.0;
+          let floats = null;
+          if (catEntry && catEntry.source) {
+            floats = this._sandbox.step(catEntry, this.phase, dtSec, speed, rgb);
+          } else if (this._sandbox.iframe) {
+            this._sandbox.reset();
+          }
+          if (floats) {
+            // Brightness invariant: script render() outputs unscaled perceptual [0..1];
+            // apply st.brightness once here so ctx.prev stays unscaled and never double-dims.
+            for (let i = 0; i < 88; i++) {
+              const o = i * 3;
+              this.target[i][0] = safeClamp01(floats[o]) * bri;
+              this.target[i][1] = safeClamp01(floats[o + 1]) * bri;
+              this.target[i][2] = safeClamp01(floats[o + 2]) * bri;
+            }
+          } else {
+            evalPanelEffect(fxName, rgb, bri, this.phase, this.target);
+          }
         }
 
         if (st.mic_muted || st.voice_state === "red_muted") {
@@ -644,9 +1559,9 @@
         octx.globalCompositeOperation = "lighter";
         for (let i = 0; i < 88; i++) {
           const led = this.shown[i];
-          const r = Math.round(clamp01(led[0]) * clamp01(led[0]) * 255);
-          const g = Math.round(clamp01(led[1]) * clamp01(led[1]) * 255);
-          const b = Math.round(clamp01(led[2]) * clamp01(led[2]) * 255);
+          const r = Math.round(clamp01(led[0]) * 255);
+          const g = Math.round(clamp01(led[1]) * 255);
+          const b = Math.round(clamp01(led[2]) * 255);
           if (r + g + b < 3) continue;
 
           const m = LED_META[i];
@@ -700,21 +1615,18 @@
     }
 
     _updatePreviewBuffers() {
-      // Gamma-2 convert 84 panel LEDs with mild vibrancy gain for thick milk-glass look
+      // Map perceptual [0..1] panel LEDs directly to sRGB [0..255] (no double-gamma)
       const ledR = this._ledR;
       const ledG = this._ledG;
       const ledB = this._ledB;
       for (let i = 0; i < PANEL_LEDS; i++) {
         const led = this.shown[i];
-        const r = clamp01(led[0]);
-        const g = clamp01(led[1]);
-        const b = clamp01(led[2]);
-        ledR[i] = r * r * 276;
-        ledG[i] = g * g * 276;
-        ledB[i] = b * b * 276;
+        ledR[i] = clamp01(led[0]) * 255;
+        ledG[i] = clamp01(led[1]) * 255;
+        ledB[i] = clamp01(led[2]) * 255;
       }
 
-      // Sparse normalized Gaussian convolution onto 24x20 buffer (0 allocations)
+      // Sparse normalized Gaussian convolution onto 28x22 buffer (0 allocations)
       const data = this.panelImgData.data;
       const { offsets, indices, weights } = PANEL_KERNEL;
       const pixelCount = PANEL_BUF_W * PANEL_BUF_H;
@@ -731,9 +1643,9 @@
           b += ledB[idx] * w;
         }
         const di = p << 2;
-        data[di] = r > 255 ? 255 : r < 9 ? 9 : r;
-        data[di + 1] = g > 255 ? 255 : g < 11 ? 11 : g;
-        data[di + 2] = b > 255 ? 255 : b < 16 ? 16 : b;
+        data[di] = r > 255 ? 255 : r < 0 ? 0 : r;
+        data[di + 1] = g > 255 ? 255 : g < 0 ? 0 : g;
+        data[di + 2] = b > 255 ? 255 : b < 0 ? 0 : b;
         data[di + 3] = 255;
       }
       this.panelCtx.putImageData(this.panelImgData, 0, 0);
@@ -745,12 +1657,9 @@
       let sum = 0;
       for (let q = 0; q < 4; q++) {
         const led = this.shown[logoOrder[q]];
-        const r = clamp01(led[0]);
-        const g = clamp01(led[1]);
-        const b = clamp01(led[2]);
-        const rr = Math.min(255, Math.round(r * r * 285));
-        const gg = Math.min(255, Math.round(g * g * 285));
-        const bb = Math.min(255, Math.round(b * b * 285));
+        const rr = Math.round(clamp01(led[0]) * 255);
+        const gg = Math.round(clamp01(led[1]) * 255);
+        const bb = Math.round(clamp01(led[2]) * 255);
         sum += rr + gg + bb;
         const qi = q << 2;
         ldata[qi] = rr;
@@ -934,7 +1843,16 @@
 
   global.EngramLedRenderer = {
     PANEL_XY,
+    LEDS,
     RGB_SUPPORTED_EFFECTS,
     FrostedLedRenderer,
+    createSandboxWorkerSource,
+    createSandboxSrcdoc,
+    convertEffectVars,
+    registerCatalogEffects,
+    unregisterCatalogEffect,
+    clearCatalogEffects,
+    setActiveEffectVars,
+    getEffectError,
   };
 })(typeof window !== "undefined" ? window : globalThis);

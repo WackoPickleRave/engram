@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   apiFetch,
+  type ApiResult,
   buildApiUrl,
   getStoredToken,
   interruptDialogueTurn,
@@ -13,7 +14,15 @@ import type {
   ActiveTurn,
   Approval,
   BackgroundTask,
+  LedCatalogResponse,
+  LedEffectCatalogEntry,
+  LedEffectDeleteResponse,
+  LedEffectSaveResponse,
+  LedEffectSchemaControl,
+  LedEffectVars,
+  LedEffectVarsResponse,
   LedPanel,
+  LedPanelPatch,
   MediaState,
   T3Watch,
   StatusSnapshot,
@@ -82,17 +91,49 @@ export interface EngramLedRendererInstance {
   setLiveActive: (active: boolean) => void;
   setLiveFrame: (bytes: Uint8Array) => void;
   clearLiveFrame: () => void;
+  registerCatalogEffects?: (effects: LedEffectCatalogEntry | LedEffectCatalogEntry[]) => Record<string, string>;
+  unregisterCatalogEffect?: (effectId: string) => void;
+  setActiveEffectVars?: (effectId: string, vars: LedEffectVars) => void;
+  getEffectError?: (effectId?: string) => string | null;
+}
+
+export interface EngramLedMeta {
+  readonly i: number;
+  readonly col: number;
+  readonly row: number;
+  readonly nx: number;
+  readonly ny: number;
+  readonly r: number;
+  readonly angle: number;
+  readonly s: number;
+  readonly contour: number;
+  readonly halo: number;
+  readonly isLogo: boolean;
 }
 
 declare global {
   interface Window {
     EngramLedRenderer?: {
       PANEL_XY: number[][];
+      LEDS?: readonly EngramLedMeta[];
       RGB_SUPPORTED_EFFECTS: readonly string[];
       FrostedLedRenderer: new (
         canvas: HTMLCanvasElement,
         options?: { onVisibilityResume?: () => void }
       ) => EngramLedRendererInstance;
+      createSandboxWorkerSource?: () => string;
+      createSandboxSrcdoc?: () => string;
+      convertEffectVars?: (
+        schema: Record<string, LedEffectSchemaControl>,
+        rawVars?: LedEffectVars | null
+      ) => Record<string, unknown>;
+      registerCatalogEffects?: (
+        effects: LedEffectCatalogEntry | LedEffectCatalogEntry[]
+      ) => Record<string, string>;
+      unregisterCatalogEffect?: (effectId: string) => void;
+      clearCatalogEffects?: () => void;
+      setActiveEffectVars?: (effectId: string, vars: LedEffectVars) => void;
+      getEffectError?: (effectId: string) => string | null;
     };
   }
 }
@@ -361,7 +402,7 @@ export function useEngramCore(options: {
   const activitySseWasDisconnectedRef = useRef(false);
   const ledEditingUntilRef = useRef(0);
   const ledDebounceTimerRef = useRef<number | null>(null);
-  const ledPendingPatchRef = useRef<Partial<LedPanel>>({});
+  const ledPendingPatchRef = useRef<LedPanelPatch>({});
   const mediaVolSeqRef = useRef(0);
   const mediaVolInFlightRef = useRef(0);
   const sseReconnectTriggerRef = useRef(0);
@@ -920,13 +961,20 @@ export function useEngramCore(options: {
   );
 
   const sendLedPatch = useCallback(
-    (patch: Partial<LedPanel>, debounce = false) => {
+    (patch: LedPanelPatch, debounce = false) => {
       if (isDemoActive) return;
       ledEditingUntilRef.current = Date.now() + 900;
-      setLedPanel((prev) => (prev ? { ...prev, ...patch } : prev));
-      rendererRef.current?.setState(patch);
+      const { vars, ...panelFields } = patch;
+      if (Object.keys(panelFields).length > 0) {
+        setLedPanel((prev) => (prev ? { ...prev, ...panelFields } : prev));
+        rendererRef.current?.setState(panelFields);
+      }
+      if (vars) {
+        const targetEffect = patch.effect || ledPanelRef.current?.effect || "None";
+        window.EngramLedRenderer?.setActiveEffectVars?.(targetEffect, vars);
+      }
 
-      const flush = async (body: Partial<LedPanel>) => {
+      const flush = async (body: LedPanelPatch) => {
         setLedCmdStatus("Отправка…");
         const res = await apiFetch<{ ok?: boolean; led_panel?: LedPanel; error?: string }>(
           "/api/station/led",
@@ -947,16 +995,24 @@ export function useEngramCore(options: {
         }
       };
 
+      const mergePatches = (prev: LedPanelPatch, next: LedPanelPatch): LedPanelPatch => {
+        const merged: LedPanelPatch = { ...prev, ...next };
+        if (prev.vars || next.vars) {
+          merged.vars = { ...(prev.vars || {}), ...(next.vars || {}) };
+        }
+        return merged;
+      };
+
       if (!debounce) {
         if (ledDebounceTimerRef.current !== null) {
           window.clearTimeout(ledDebounceTimerRef.current);
           ledDebounceTimerRef.current = null;
         }
-        const merged = { ...ledPendingPatchRef.current, ...patch };
+        const merged = mergePatches(ledPendingPatchRef.current, patch);
         ledPendingPatchRef.current = {};
         void flush(merged);
       } else {
-        ledPendingPatchRef.current = { ...ledPendingPatchRef.current, ...patch };
+        ledPendingPatchRef.current = mergePatches(ledPendingPatchRef.current, patch);
         if (ledDebounceTimerRef.current !== null) {
           window.clearTimeout(ledDebounceTimerRef.current);
         }
@@ -967,6 +1023,171 @@ export function useEngramCore(options: {
           void flush(merged);
         }, 140);
       }
+    },
+    [isDemoActive, handleUnauthorized, applyLedPanel]
+  );
+
+  const fetchLedCatalog = useCallback(
+    async (includeSource = true): Promise<ApiResult<LedCatalogResponse>> => {
+      const qs = includeSource ? "include_source=true" : "include_source=false";
+      const res = await apiFetch<LedCatalogResponse>(`/api/station/led/catalog?${qs}`, {
+        demoMode: demoModeRef.current,
+        onUnauthorized: handleUnauthorized,
+      });
+      if (res.ok && res.data) {
+        if (Array.isArray(res.data.effects) && res.data.effects.length > 0) {
+          window.EngramLedRenderer?.registerCatalogEffects?.(res.data.effects);
+        }
+        if (res.data.led_panel) {
+          applyLedPanel(res.data.led_panel);
+        }
+      }
+      return res;
+    },
+    [handleUnauthorized, applyLedPanel]
+  );
+
+  const updateLedEffectVars = useCallback(
+    async (
+      effectId: string,
+      vars: LedEffectVars
+    ): Promise<ApiResult<LedEffectVarsResponse>> => {
+      if (isDemoActive) {
+        return {
+          ok: false,
+          status: 409,
+          unauthorized: false,
+          data: null,
+          error: "demo_mode",
+        };
+      }
+      window.EngramLedRenderer?.setActiveEffectVars?.(effectId, vars);
+      setLedCmdStatus("Отправка…");
+      const res = await apiFetch<LedEffectVarsResponse>(
+        `/api/station/led/effects/${encodeURIComponent(effectId)}/vars`,
+        {
+          method: "PUT",
+          body: vars,
+          demoMode: demoModeRef.current,
+          onUnauthorized: handleUnauthorized,
+        }
+      );
+      if (res.ok && res.data?.ok !== false) {
+        setLedCmdStatus("Сохранено");
+        if (res.data?.vars) {
+          window.EngramLedRenderer?.setActiveEffectVars?.(effectId, res.data.vars);
+        }
+      } else {
+        setLedCmdStatus(res.error || "Ошибка LED");
+      }
+      return res;
+    },
+    [isDemoActive, handleUnauthorized]
+  );
+
+  const resetLedEffectVars = useCallback(
+    async (effectId: string): Promise<ApiResult<LedEffectVarsResponse>> => {
+      if (isDemoActive) {
+        return {
+          ok: false,
+          status: 409,
+          unauthorized: false,
+          data: null,
+          error: "demo_mode",
+        };
+      }
+      setLedCmdStatus("Сброс…");
+      const res = await apiFetch<LedEffectVarsResponse>(
+        `/api/station/led/effects/${encodeURIComponent(effectId)}/vars`,
+        {
+          method: "DELETE",
+          demoMode: demoModeRef.current,
+          onUnauthorized: handleUnauthorized,
+        }
+      );
+      if (res.ok && res.data?.ok !== false) {
+        setLedCmdStatus("Настройки сброшены");
+        if (res.data?.vars) {
+          window.EngramLedRenderer?.setActiveEffectVars?.(effectId, res.data.vars);
+        }
+      } else {
+        setLedCmdStatus(res.error || "Ошибка LED");
+      }
+      return res;
+    },
+    [isDemoActive, handleUnauthorized]
+  );
+
+  const saveLedEffectSource = useCallback(
+    async (
+      effectId: string,
+      source: string
+    ): Promise<ApiResult<LedEffectSaveResponse>> => {
+      if (isDemoActive) {
+        return {
+          ok: false,
+          status: 409,
+          unauthorized: false,
+          data: null,
+          error: "demo_mode",
+        };
+      }
+      setLedCmdStatus("Сохранение скрипта…");
+      const res = await apiFetch<LedEffectSaveResponse>(
+        `/api/station/led/effects/${encodeURIComponent(effectId)}`,
+        {
+          method: "PUT",
+          body: { source },
+          demoMode: demoModeRef.current,
+          onUnauthorized: handleUnauthorized,
+        }
+      );
+      if (res.ok && res.data?.ok !== false) {
+        setLedCmdStatus("Эффект сохранён");
+        if (res.data?.effect) {
+          window.EngramLedRenderer?.registerCatalogEffects?.(res.data.effect);
+        }
+        if (res.data?.led_panel) {
+          applyLedPanel(res.data.led_panel, true);
+        }
+      } else {
+        setLedCmdStatus(res.error || "Ошибка сохранения скрипта");
+      }
+      return res;
+    },
+    [isDemoActive, handleUnauthorized, applyLedPanel]
+  );
+
+  const deleteLedEffect = useCallback(
+    async (effectId: string): Promise<ApiResult<LedEffectDeleteResponse>> => {
+      if (isDemoActive) {
+        return {
+          ok: false,
+          status: 409,
+          unauthorized: false,
+          data: null,
+          error: "demo_mode",
+        };
+      }
+      setLedCmdStatus("Удаление эффекта…");
+      const res = await apiFetch<LedEffectDeleteResponse>(
+        `/api/station/led/effects/${encodeURIComponent(effectId)}`,
+        {
+          method: "DELETE",
+          demoMode: demoModeRef.current,
+          onUnauthorized: handleUnauthorized,
+        }
+      );
+      if (res.ok && res.data?.ok !== false) {
+        setLedCmdStatus("Эффект удалён");
+        window.EngramLedRenderer?.unregisterCatalogEffect?.(effectId);
+        if (res.data?.led_panel) {
+          applyLedPanel(res.data.led_panel, true);
+        }
+      } else {
+        setLedCmdStatus(res.error || "Ошибка удаления эффекта");
+      }
+      return res;
     },
     [isDemoActive, handleUnauthorized, applyLedPanel]
   );
@@ -1217,6 +1438,11 @@ export function useEngramCore(options: {
     sendChatMessage,
     respondUserInput,
     sendLedPatch,
+    fetchLedCatalog,
+    updateLedEffectVars,
+    resetLedEffectVars,
+    saveLedEffectSource,
+    deleteLedEffect,
     prependOlderTranscript,
     enrichLiveTranscript,
     resetDialogue,

@@ -14,7 +14,7 @@ import {
 } from "@/components/ThreadHistoryDialog";
 import { VoiceCallPanel } from "@/components/VoiceCallPanel";
 import { useWebVoiceChat } from "@/hooks/useWebVoiceChat";
-import { dbMessageToTranscriptEntry, fetchThreadMessages } from "@/lib/api";
+import { type ApiResult, dbMessageToTranscriptEntry, fetchThreadMessages } from "@/lib/api";
 import type {
   ApprovalFeedbackItem,
   EngramLedRendererInstance,
@@ -31,7 +31,13 @@ import type {
   ActiveTurn,
   Approval,
   BackgroundTask,
+  LedCatalogResponse,
+  LedEffectDeleteResponse,
+  LedEffectSaveResponse,
+  LedEffectVars,
+  LedEffectVarsResponse,
   LedPanel,
+  LedPanelPatch,
   MediaState,
   T3Watch,
   StatusSnapshot,
@@ -126,6 +132,11 @@ export function ConsoleView({
   isDemoActive,
   rendererRef,
   onSendLedPatch,
+  onFetchLedCatalog,
+  onUpdateLedEffectVars,
+  onResetLedEffectVars,
+  onSaveLedEffectSource,
+  onDeleteLedEffect,
   onOpenTasks,
   onOpenAccount,
   onSendMedia,
@@ -160,7 +171,18 @@ export function ConsoleView({
   media: MediaState | null;
   isDemoActive: boolean;
   rendererRef: React.MutableRefObject<EngramLedRendererInstance | null>;
-  onSendLedPatch: (patch: Partial<LedPanel>, debounce?: boolean) => void;
+  onSendLedPatch: (patch: LedPanelPatch, debounce?: boolean) => void;
+  onFetchLedCatalog?: (includeSource?: boolean) => Promise<ApiResult<LedCatalogResponse>>;
+  onUpdateLedEffectVars?: (
+    effectId: string,
+    vars: LedEffectVars
+  ) => Promise<ApiResult<LedEffectVarsResponse>>;
+  onResetLedEffectVars?: (effectId: string) => Promise<ApiResult<LedEffectVarsResponse>>;
+  onSaveLedEffectSource?: (
+    effectId: string,
+    source: string
+  ) => Promise<ApiResult<LedEffectSaveResponse>>;
+  onDeleteLedEffect?: (effectId: string) => Promise<ApiResult<LedEffectDeleteResponse>>;
   onOpenTasks: () => void;
   onOpenAccount: () => void;
   onSendMedia: (
@@ -2462,6 +2484,11 @@ export function ConsoleView({
         isDemoActive={isDemoActive}
         rendererRef={rendererRef}
         onSendLedPatch={onSendLedPatch}
+        onFetchLedCatalog={onFetchLedCatalog}
+        onUpdateLedEffectVars={onUpdateLedEffectVars}
+        onResetLedEffectVars={onResetLedEffectVars}
+        onSaveLedEffectSource={onSaveLedEffectSource}
+        onDeleteLedEffect={onDeleteLedEffect}
       />
     </div>
   );

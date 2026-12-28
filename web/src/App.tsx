@@ -390,6 +390,11 @@ export function App() {
               isDemoActive={core.isDemoActive}
               rendererRef={core.rendererRef}
               onSendLedPatch={core.sendLedPatch}
+              onFetchLedCatalog={core.fetchLedCatalog}
+              onUpdateLedEffectVars={core.updateLedEffectVars}
+              onResetLedEffectVars={core.resetLedEffectVars}
+              onSaveLedEffectSource={core.saveLedEffectSource}
+              onDeleteLedEffect={core.deleteLedEffect}
               onOpenTasks={() => handleSelectTab("tasks")}
               onOpenAccount={() => {
                 setSystemSubTab("services_account");
