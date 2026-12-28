@@ -2302,38 +2302,45 @@ pub fn render_opencode_config_json(
         serde_json::Value::String("{env:OPENCODE_PROVIDER_API_KEY}".to_string()),
     );
 
-    let effort_variant = |eff: &str| {
-        let thinking = eff != "none";
+    let is_qwen_model = |model_id: &str| model_id.to_ascii_lowercase().contains("qwen");
+    let effort_variant = |eff: &str, with_enable_thinking: bool| {
+        let mut body = serde_json::json!({
+            "reasoning_effort": eff,
+        });
+        if with_enable_thinking {
+            body["enable_thinking"] = serde_json::Value::Bool(eff != "none");
+        }
         serde_json::json!({
             "id": eff,
             "settings": {
                 "reasoningEffort": eff,
             },
-            "body": {
-                "reasoning_effort": eff,
-                "enable_thinking": thinking,
-            }
+            "body": body,
         })
     };
-    let variants: Vec<serde_json::Value> = VALID_OPENCODE_EFFORTS
-        .iter()
-        .map(|eff| effort_variant(eff))
-        .collect();
 
     let mut models = serde_json::Map::new();
     // Model 1: default working model with per-effort variants (never pass `thinking_budget` with `reasoning_effort`).
     let build_tool_model = |model_id: &str, default_effort: &str| {
+        let with_enable_thinking = is_qwen_model(model_id);
+        let mut body = serde_json::json!({
+            "reasoning_effort": default_effort,
+            "tool_choice": tool_choice,
+        });
+        if with_enable_thinking {
+            body["enable_thinking"] = serde_json::Value::Bool(default_effort != "none");
+        }
+        let variants: Vec<serde_json::Value> = VALID_OPENCODE_EFFORTS
+            .iter()
+            .map(|eff| effort_variant(eff, with_enable_thinking))
+            .collect();
         serde_json::json!({
             "name": model_id,
             "modelID": model_id,
             "settings": {
                 "reasoningEffort": default_effort,
             },
-            "body": {
-                "reasoning_effort": default_effort,
-                "enable_thinking": default_effort != "none",
-                "tool_choice": tool_choice,
-            },
+            "body": body,
             "variants": variants,
         })
     };
@@ -2354,7 +2361,13 @@ pub fn render_opencode_config_json(
         );
     }
     // Model 2: tool-free alias (`-notools`) without `tool_choice` to avoid HTTP 400 on tool-free calls.
-    // Uses OpenCode v2 `modelID` (camelCase) so upstream receives the real DashScope model name.
+    // Uses OpenCode v2 `modelID` (camelCase) so upstream receives the real model name.
+    let mut notools_body = serde_json::json!({
+        "reasoning_effort": "none",
+    });
+    if is_qwen_model(&working_model) {
+        notools_body["enable_thinking"] = serde_json::Value::Bool(false);
+    }
     models.insert(
         notools_model,
         serde_json::json!({
@@ -2363,10 +2376,7 @@ pub fn render_opencode_config_json(
             "settings": {
                 "reasoningEffort": "none",
             },
-            "body": {
-                "reasoning_effort": "none",
-                "enable_thinking": false,
-            }
+            "body": notools_body,
         }),
     );
 
@@ -3224,6 +3234,35 @@ mod tests {
             split_parsed["agents"]["engram_worker"]["model"],
             "qwen/qwen3.8-omni-plus#medium"
         );
+
+        // Non-Qwen models omit DashScope-specific `enable_thinking` while keeping `reasoning_effort`.
+        let claude_env = HashMap::from([
+            ("OPENCODE_WORKSPACE_ID".to_string(), "ws-claude".to_string()),
+            (
+                "OPENCODE_WORKING_MODEL".to_string(),
+                "claude-haiku-5-5".to_string(),
+            ),
+        ]);
+        let claude_cfg = AppConfig::load_from_map(&claude_env);
+        assert!(render_opencode_config_json(&claude_cfg.opencode, &out_json, &claude_env).unwrap());
+        let claude_parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).unwrap();
+        let claude_main = &claude_parsed["providers"]["qwen"]["models"]["claude-haiku-5-5"];
+        assert_eq!(claude_main["modelID"], "claude-haiku-5-5");
+        assert_eq!(claude_main["settings"]["reasoningEffort"], "low");
+        assert_eq!(claude_main["body"]["reasoning_effort"], "low");
+        assert!(claude_main["body"].get("enable_thinking").is_none());
+        let claude_variants = claude_main["variants"].as_array().expect("variants array");
+        assert_eq!(claude_variants.len(), 4);
+        for v in claude_variants {
+            assert!(v["body"].get("enable_thinking").is_none());
+            assert_eq!(v["body"]["reasoning_effort"], v["id"]);
+        }
+        let claude_notools =
+            &claude_parsed["providers"]["qwen"]["models"]["claude-haiku-5-5-notools"];
+        assert_eq!(claude_notools["modelID"], "claude-haiku-5-5");
+        assert_eq!(claude_notools["body"]["reasoning_effort"], "none");
+        assert!(claude_notools["body"].get("enable_thinking").is_none());
     }
 
     #[test]
