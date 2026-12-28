@@ -8009,7 +8009,7 @@ mod tests {
         let yaml_path = dir.path().join("engram.yaml");
         std::fs::write(
             &yaml_path,
-            "# keep header\nstation:\n  ip: \"192.0.2.10\"\nvoice:\n  pipeline_mode: \"local\"\n  vad:\n    threshold: 0.5\n    min_speech_ms: 150\n    silence_end_ms: 700\n    no_speech_timeout_sec: 6.0\n    max_utterance_sec: 45.0\n  stt:\n    engine: \"gigaam_onnx\"\n    model: \"v2_ctc\"\n    quantization: \"int8\"\n  tts:\n    engine: \"supertonic\"\n    voice: \"F1\"\n    speed: 1.05\n    steps: 5\n    sample_rate: 24000\nopencode:\n  api_key: \"sk-never-leak-this\"\n",
+            "# keep header\nstation:\n  ip: \"192.0.2.10\"\nvoice:\n  pipeline_mode: \"local\"\n  vad:\n    threshold: 0.5\n    min_speech_ms: 150\n    silence_end_ms: 700\n    no_speech_timeout_sec: 6.0\n    max_utterance_sec: 45.0\n  stt:\n    engine: \"gigaam_onnx\"\n    model: \"v4_e2e_ctc\"\n    quantization: \"int8\"\n  tts:\n    engine: \"supertonic\"\n    voice: \"F1\"\n    speed: 1.05\n    steps: 5\n    sample_rate: 24000\nopencode:\n  api_key: \"sk-never-leak-this\"\n",
         )
         .unwrap();
 

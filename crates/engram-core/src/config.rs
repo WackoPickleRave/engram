@@ -738,7 +738,7 @@ impl Default for VoiceConfig {
             vad_no_speech_timeout_sec: 6.0,
             vad_max_utterance_sec: 45.0,
             stt_engine: "gigaam_onnx".to_string(),
-            stt_model: "v2_ctc".to_string(),
+            stt_model: "v4_e2e_ctc".to_string(),
             stt_quantization: "int8".to_string(),
             tts_engine: "supertonic".to_string(),
             tts_voice: "F1".to_string(),
@@ -1956,7 +1956,7 @@ impl AppConfig {
                 vad_no_speech_timeout_sec: get_f64("VAD_NO_SPEECH_TIMEOUT_SEC", 6.0),
                 vad_max_utterance_sec: get_f64("VAD_MAX_UTTERANCE_SEC", 45.0),
                 stt_engine: get_str("STT_ENGINE", "gigaam_onnx"),
-                stt_model: get_str("STT_MODEL", "v2_ctc"),
+                stt_model: get_str("STT_MODEL", "v4_e2e_ctc"),
                 stt_quantization: get_str("STT_QUANTIZATION", "int8"),
                 tts_engine: get_str("TTS_ENGINE", "supertonic"),
                 tts_voice: get("TTS_VOICE")

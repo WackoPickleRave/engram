@@ -118,7 +118,7 @@ const INITIAL_SETTINGS: VoiceLocalSettings = {
   },
   stt: {
     engine: "gigaam_onnx",
-    model: "v2_ctc",
+    model: "v4_e2e_ctc",
     quantization: "int8",
   },
   tts: {
@@ -328,7 +328,7 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
         },
         stt: {
           engine: "gigaam_onnx",
-          model: "v2_ctc",
+          model: "v4_e2e_ctc",
           quantization: "int8",
         },
         tts: {

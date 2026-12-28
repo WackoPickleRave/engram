@@ -13,7 +13,13 @@ from typing import Any
 from aiohttp import web
 
 from ml_worker.config_yaml import apply_yaml_config
-from ml_worker.stt import FasterWhisperSTT, GigaAMOnnxSTT, create_stt_engine
+from ml_worker.stt import (
+    DEFAULT_GIGAAM_MODEL,
+    FasterWhisperSTT,
+    GigaAMOnnxSTT,
+    create_stt_engine,
+    is_gigaam_model,
+)
 from ml_worker.tts import (
     SILENCE_TRIM_FADE_MS_DEFAULT,
     SILENCE_TRIM_LEAD_PAD_MS_DEFAULT,
@@ -131,7 +137,7 @@ class MLWorkerService:
         )
         stt = create_stt_engine(
             stt_engine=os.environ.get("STT_ENGINE", "gigaam_onnx"),
-            stt_model=os.environ.get("STT_MODEL", "v2_ctc"),
+            stt_model=os.environ.get("STT_MODEL", "").strip() or DEFAULT_GIGAAM_MODEL,
             stt_quantization=os.environ.get("STT_QUANTIZATION", "int8"),
             models_dir=models_dir,
         )
@@ -394,7 +400,9 @@ class MLWorkerService:
                 if not stt_model or _has_control_chars(stt_model):
                     return web.json_response({"ok": False, "error": "invalid_stt_model"}, status=400)
             else:
-                stt_model = cur_model or ("small" if stt_engine == "faster_whisper" else "v2_ctc")
+                stt_model = cur_model or (
+                    "small" if stt_engine == "faster_whisper" else DEFAULT_GIGAAM_MODEL
+                )
 
             if "quantization" in stt_raw and stt_raw["quantization"] is not None:
                 if not isinstance(stt_raw["quantization"], str):
@@ -537,7 +545,7 @@ class MLWorkerService:
             stt_engine, stt_model, stt_quant = stt_update
             effective_model = (
                 "small"
-                if stt_engine == "faster_whisper" and stt_model in {"v2_rnnt", "v2_ctc"}
+                if stt_engine == "faster_whisper" and is_gigaam_model(stt_model)
                 else stt_model
             )
             async with self._stt_lock:

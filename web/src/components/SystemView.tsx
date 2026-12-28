@@ -70,7 +70,7 @@ const DEFAULT_VOICE_LOCAL: VoiceLocalSettings = {
   },
   stt: {
     engine: "gigaam_onnx",
-    model: "v2_ctc",
+    model: "v4_e2e_ctc",
     quantization: "int8",
   },
   tts: {
@@ -1915,7 +1915,7 @@ export function SystemView({
                         label="Модель"
                         value={localVoice.stt.model}
                         disabled={isDemoActive || localVoiceBusy}
-                        placeholder="v2_ctc"
+                        placeholder="v4_e2e_ctc"
                         onChange={(val) =>
                           setLocalVoice((prev) => ({
                             ...prev,

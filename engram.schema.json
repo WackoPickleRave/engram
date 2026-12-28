@@ -118,7 +118,7 @@
           "additionalProperties": false,
           "properties": {
             "engine": { "type": "string", "enum": ["gigaam_onnx", "faster_whisper"], "default": "gigaam_onnx" },
-            "model": { "type": "string", "default": "v2_ctc" },
+            "model": { "type": "string", "default": "v4_e2e_ctc" },
             "quantization": { "type": "string", "enum": ["int8", "none"], "default": "int8" }
           }
         },

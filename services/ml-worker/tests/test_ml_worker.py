@@ -527,11 +527,11 @@ async def test_vad_reset_per_session_overrides_and_backward_compat() -> None:
 def test_gigaam_onnx_stt_defaults_and_quantization_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
     import types
-    from ml_worker.stt import GigaAMOnnxSTT
+    from ml_worker.stt import FasterWhisperSTT, GigaAMOnnxSTT, create_stt_engine
 
     stt = GigaAMOnnxSTT()
-    assert stt.model_name == "v2_ctc"
-    assert stt.name == "gigaam_onnx:v2_ctc:int8"
+    assert stt.model_name == "v4_e2e_ctc"
+    assert stt.name == "gigaam_onnx:v4_e2e_ctc:int8"
 
     calls: list[dict[str, Any]] = []
 
@@ -553,10 +553,79 @@ def test_gigaam_onnx_stt_defaults_and_quantization_fallback(monkeypatch: pytest.
 
     res = stt.transcribe_sync(b"\x01\x00" * 160, sample_rate=16000)
     assert res.text == "ok:16000"
-    assert stt.name == "gigaam_onnx:v2_ctc"
+    assert stt.name == "gigaam_onnx:v4_e2e_ctc"
     assert len(calls) == 2
+    assert calls[0]["model_id"] == "gigaam-v4-e2e-ctc"
     assert calls[0]["quantization"] == "int8"
     assert "quantization" not in calls[1]
+
+    for gigaam_name in ("v4_e2e_ctc", "v2_ctc", "v2_rnnt", "gigaam-v4-e2e-ctc"):
+        fw = create_stt_engine(stt_engine="faster_whisper", stt_model=gigaam_name)
+        assert isinstance(fw, FasterWhisperSTT)
+        assert fw.model_name == "small"
+
+    fw_custom = create_stt_engine(stt_engine="faster_whisper", stt_model="medium")
+    assert isinstance(fw_custom, FasterWhisperSTT)
+    assert fw_custom.model_name == "medium"
+
+
+def test_gigaam_silence_short_circuit_warmup_and_model_normalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    from ml_worker.stt import (
+        DEFAULT_GIGAAM_MODEL,
+        FasterWhisperSTT,
+        GigaAMOnnxSTT,
+        create_stt_engine,
+    )
+
+    recognize_calls: list[tuple[int, int]] = []
+
+    class _FakeModel:
+        def recognize(self, audio: Any, sample_rate: int = 16000) -> str:
+            recognize_calls.append((len(audio), sample_rate))
+            return "Д."
+
+    stt = GigaAMOnnxSTT()
+    stt._model = _FakeModel()
+    monkeypatch.setattr(stt, "is_available", lambda: (True, "ready"))
+
+    # All-zero digital silence short-circuits without calling model.recognize
+    silent = stt.transcribe_sync(b"\x00\x00" * 160, sample_rate=16000)
+    assert silent.text == ""
+    assert recognize_calls == []
+
+    # Warmup still runs model.recognize directly on a short silence buffer
+    assert stt.warmup() is True
+    assert recognize_calls == [(8000, 16000)]
+
+    # Empty/whitespace stt_model falls back to defaults
+    for blank in ("", "   "):
+        fw = create_stt_engine(stt_engine="faster_whisper", stt_model=blank)
+        assert isinstance(fw, FasterWhisperSTT)
+        assert fw.model_name == "small"
+        monkeypatch.setattr(GigaAMOnnxSTT, "is_available", lambda _self: (True, "ready"))
+        giga = create_stt_engine(stt_engine="gigaam_onnx", stt_model=blank)
+        assert isinstance(giga, GigaAMOnnxSTT)
+        assert giga.model_name == DEFAULT_GIGAAM_MODEL
+
+    # onnx_model_id normalization for mixed case and underscores
+    loaded_ids: list[str] = []
+    fake_onnx_asr = types.ModuleType("onnx_asr")
+
+    def _fake_load_model(model_id: str, **_kwargs: Any) -> Any:
+        loaded_ids.append(model_id)
+        return _FakeModel()
+
+    fake_onnx_asr.load_model = _fake_load_model  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnx_asr", fake_onnx_asr)
+
+    for raw in ("GigaAM-v4-e2e-ctc", "gigaam_v4_e2e_ctc"):
+        eng = GigaAMOnnxSTT(model_name=raw)
+        eng._ensure_loaded()
+    assert loaded_ids == ["gigaam-v4-e2e-ctc", "gigaam-v4-e2e-ctc"]
 
 
 def test_supertonic_voice_validation_speed_and_steps_clamping() -> None:

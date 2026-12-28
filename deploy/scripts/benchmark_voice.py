@@ -55,7 +55,7 @@ def run_benchmark(iterations: int, llm_budget_ms: float) -> dict[str, object]:
     )
     stt = create_stt_engine(
         stt_engine=os.environ.get("STT_ENGINE", "gigaam_onnx"),
-        stt_model=os.environ.get("STT_MODEL", "v2_rnnt"),
+        stt_model=os.environ.get("STT_MODEL", "v4_e2e_ctc"),
         models_dir=models_dir,
     )
     tts_engine = os.environ.get("TTS_ENGINE", "supertonic").strip() or "supertonic"

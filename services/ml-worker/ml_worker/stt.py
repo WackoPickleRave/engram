@@ -15,6 +15,15 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 
+DEFAULT_GIGAAM_MODEL = "v4_e2e_ctc"
+
+
+def is_gigaam_model(model_name: str) -> bool:
+    """Return True if *model_name* looks like a GigaAM model identifier."""
+    norm = model_name.strip().lower().replace("-", "_")
+    return norm.startswith(("gigaam", "v2_", "v3_", "v4_"))
+
+
 @dataclass(frozen=True)
 class STTResult:
     text: str
@@ -24,12 +33,12 @@ class STTResult:
 
 
 class GigaAMOnnxSTT:
-    """GigaAM (`v2_ctc` / `v2_rnnt`) via `onnx-asr` on CPU (aarch64/Apple Silicon)."""
+    """GigaAM (`v4_e2e_ctc` / `v2_ctc` / `v2_rnnt`) via `onnx-asr` on CPU (aarch64/Apple Silicon)."""
 
     def __init__(
         self,
         *,
-        model_name: str = "v2_ctc",
+        model_name: str = DEFAULT_GIGAAM_MODEL,
         quantization: str | None = "int8",
         models_dir: Path | None = None,
     ) -> None:
@@ -75,11 +84,8 @@ class GigaAMOnnxSTT:
                 raise RuntimeError(detail)
             import onnx_asr
 
-            onnx_model_id = (
-                self._model_name
-                if self._model_name.startswith("gigaam")
-                else f"gigaam-{self._model_name.replace('_', '-')}"
-            )
+            norm = self._model_name.strip().lower().replace("_", "-")
+            onnx_model_id = norm if norm.startswith("gigaam") else f"gigaam-{norm}"
             if self._models_dir is not None:
                 self._models_dir.mkdir(parents=True, exist_ok=True)
             logger.info(
@@ -117,15 +123,14 @@ class GigaAMOnnxSTT:
         ok, _ = self.is_available()
         if not ok:
             return False
-        silence_pcm = b"\x00\x00" * 8000
-        self.transcribe_sync(silence_pcm, sample_rate=16000)
+        self._ensure_loaded().recognize(np.zeros(8000, dtype=np.float32), sample_rate=16000)
         return True
 
     def transcribe_sync(self, pcm16: bytes, sample_rate: int = 16000) -> STTResult:
         started = time.perf_counter()
         model = self._ensure_loaded()
         audio = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
-        if audio.size == 0:
+        if audio.size == 0 or not np.any(audio):
             text = ""
         else:
             result = model.recognize(audio, sample_rate=sample_rate)
@@ -206,16 +211,17 @@ class FasterWhisperSTT:
 def create_stt_engine(
     *,
     stt_engine: str = "gigaam_onnx",
-    stt_model: str = "v2_ctc",
+    stt_model: str = DEFAULT_GIGAAM_MODEL,
     stt_quantization: str | None = "int8",
     models_dir: Path | None = None,
 ) -> GigaAMOnnxSTT | FasterWhisperSTT:
     engine = stt_engine.strip().lower()
+    stt_model = (stt_model or "").strip()
     if engine == "faster_whisper":
-        model = stt_model if stt_model not in {"v2_rnnt", "v2_ctc"} else "small"
+        model = "small" if not stt_model or is_gigaam_model(stt_model) else stt_model
         return FasterWhisperSTT(model_name=model, models_dir=models_dir)
     primary = GigaAMOnnxSTT(
-        model_name=stt_model,
+        model_name=stt_model or DEFAULT_GIGAAM_MODEL,
         quantization=stt_quantization,
         models_dir=models_dir,
     )

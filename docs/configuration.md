@@ -104,7 +104,7 @@ make check-config
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
 | `voice.stt.engine` | `STT_ENGINE` | `"gigaam_onnx"` | `gigaam_onnx`, `faster_whisper` | Движок распознавания речи. `gigaam_onnx` быстрее на CPU для русского языка; `faster_whisper` универсальнее. |
-| `voice.stt.model` | `STT_MODEL` | `"v2_ctc"` | string | Идентификатор модели STT (для выбранного движка). |
+| `voice.stt.model` | `STT_MODEL` | `"v4_e2e_ctc"` | string | Идентификатор модели STT (для выбранного движка). |
 | `voice.stt.quantization` | `STT_QUANTIZATION` | `"int8"` | `int8`, `none` | Квантование весов STT для ускорения инференса на CPU без GPU. |
 
 ### `voice.tts` — Синтез речи (режим `local`)
