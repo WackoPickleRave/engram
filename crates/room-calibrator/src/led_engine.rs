@@ -766,17 +766,19 @@ impl SandboxVm {
         vars_json: Option<&str>,
     ) -> Result<(EffectMeta, BTreeMap<String, SchemaField>), LedError> {
         self.ctx.with(|ctx| {
+            // Keep the 5 ms interrupt deadline armed across eval, meta/schema extraction
+            // (which triggers JS getters / toJSON), json_parse, and setup().
+            let _dl = self.arm_deadline(FRAME_TIMEOUT_US);
+
             let wrapped = wrap_effect_source(source);
             let mut opts = EvalOptions::default();
             opts.global = true;
             opts.strict = true;
             opts.filename = Some(format!("{id}.js"));
 
-            let effect_val: Value = {
-                let _dl = self.arm_deadline(FRAME_TIMEOUT_US);
-                ctx.eval_with_options(wrapped, opts)
-                    .map_err(|e| LedError::BadRequest(format_js_error(&ctx, e)))?
-            };
+            let effect_val: Value = ctx
+                .eval_with_options(wrapped, opts)
+                .map_err(|e| LedError::BadRequest(format_js_error(&ctx, e)))?;
 
             let effect_obj = effect_val.into_object().ok_or_else(|| {
                 LedError::BadRequest("effect script must evaluate to an object".to_string())
@@ -800,12 +802,9 @@ impl SandboxVm {
                 .get("setEffect")
                 .map_err(|e| LedError::Internal(format_js_error(&ctx, e)))?;
 
-            {
-                let _dl = self.arm_deadline(FRAME_TIMEOUT_US);
-                set_effect
-                    .call::<_, ()>((effect_obj, js_vars))
-                    .map_err(|e| LedError::BadRequest(format_js_error(&ctx, e)))?;
-            }
+            set_effect
+                .call::<_, ()>((effect_obj, js_vars))
+                .map_err(|e| LedError::BadRequest(format_js_error(&ctx, e)))?;
 
             Ok((meta, schema))
         })
@@ -813,6 +812,7 @@ impl SandboxVm {
 
     fn set_vars(&self, vars_json: &str) -> Result<(), LedError> {
         self.ctx.with(|ctx| {
+            let _dl = self.arm_deadline(FRAME_TIMEOUT_US);
             let js_vars: Value = ctx
                 .json_parse(vars_json)
                 .map_err(|e| LedError::Internal(format_js_error(&ctx, e)))?;
@@ -840,6 +840,7 @@ impl SandboxVm {
         require_finite: bool,
     ) -> Result<[f32; FRAME_FLOATS], LedError> {
         self.ctx.with(|ctx| {
+            let _dl = self.arm_deadline(FRAME_TIMEOUT_US);
             let harness = self
                 .harness
                 .clone()
@@ -849,19 +850,16 @@ impl SandboxVm {
                 .get("step")
                 .map_err(|e| LedError::Internal(format_js_error(&ctx, e)))?;
 
-            {
-                let _dl = self.arm_deadline(FRAME_TIMEOUT_US);
-                step.call::<_, ()>((
-                    t,
-                    dt,
-                    frame,
-                    speed,
-                    rgb[0] as f64,
-                    rgb[1] as f64,
-                    rgb[2] as f64,
-                ))
-                .map_err(|e| LedError::BadRequest(format_js_error(&ctx, e)))?;
-            }
+            step.call::<_, ()>((
+                t,
+                dt,
+                frame,
+                speed,
+                rgb[0] as f64,
+                rgb[1] as f64,
+                rgb[2] as f64,
+            ))
+            .map_err(|e| LedError::BadRequest(format_js_error(&ctx, e)))?;
 
             let out_ta: TypedArray<f32> = harness
                 .get("out")
@@ -1494,6 +1492,55 @@ fn remove_overrides(led_dir: &Path, id: &str) -> Result<(), LedError> {
     Ok(())
 }
 
+struct RenderTick {
+    reload: Option<(String, String)>,
+    vars_json: Option<String>,
+    rgb: [f32; 3],
+    speed: f64,
+    effect_gen: u64,
+    vars_gen: u64,
+}
+
+fn snapshot_render_tick(
+    vm_loaded: bool,
+    loaded_effect_gen: u64,
+    loaded_vars_gen: u64,
+    g: &EngineState,
+) -> RenderTick {
+    let need_reload = !vm_loaded || loaded_effect_gen != g.effect_reload_gen;
+    let need_vars = need_reload || loaded_vars_gen != g.vars_reload_gen;
+
+    let reload = if need_reload {
+        let eff_id = g.runtime.effect.clone();
+        let src = match g.effects.get(&eff_id) {
+            Some(rec) => rec.source.clone(),
+            None => BUILTIN_EFFECTS[0].1.to_string(),
+        };
+        Some((eff_id, src))
+    } else {
+        None
+    };
+
+    let vars_json = if need_vars {
+        let vj = match g.effects.get(&g.runtime.effect) {
+            Some(rec) => vars_to_js_json(&rec.schema, &rec.effective_vars()),
+            None => "{}".to_string(),
+        };
+        Some(vj)
+    } else {
+        None
+    };
+
+    RenderTick {
+        reload,
+        vars_json,
+        rgb: g.runtime.rgb,
+        speed: g.runtime.led_speed,
+        effect_gen: g.effect_reload_gen,
+        vars_gen: g.vars_reload_gen,
+    }
+}
+
 fn render_loop(inner: Arc<LedEngineInner>) {
     // shortcut: single unconnected UDP socket without multicast/retry, upgrade if remote UDP targets are ever needed
     let socket = UdpSocket::bind("127.0.0.1:0")
@@ -1509,7 +1556,7 @@ fn render_loop(inner: Arc<LedEngineInner>) {
     let mut next_tick = Instant::now();
 
     loop {
-        let (effect_id, source, vars_json, rgb, speed, effect_gen, vars_gen) = {
+        let tick = {
             let mut g = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if g.shutdown {
@@ -1523,60 +1570,47 @@ fn render_loop(inner: Arc<LedEngineInner>) {
                 next_tick = Instant::now();
             }
 
-            let eff_id = g.runtime.effect.clone();
-            let (src, vj) = match g.effects.get(&eff_id) {
-                Some(rec) => (
-                    rec.source.clone(),
-                    vars_to_js_json(&rec.schema, &rec.effective_vars()),
-                ),
-                None => (
-                    BUILTIN_EFFECTS[0].1.to_string(),
-                    "{}".to_string(),
-                ),
-            };
-            (
-                eff_id,
-                src,
-                vj,
-                g.runtime.rgb,
-                g.runtime.led_speed,
-                g.effect_reload_gen,
-                g.vars_reload_gen,
-            )
+            snapshot_render_tick(vm.is_some(), loaded_effect_gen, loaded_vars_gen, &g)
         };
 
-        let need_reload = vm.is_none() || loaded_effect_gen != effect_gen;
-        if need_reload {
-            if vm.is_none() {
-                match SandboxVm::new() {
-                    Ok(v) => vm = Some(v),
-                    Err(e) => {
-                        record_error(&inner, format!("VM init failed: {e}"));
-                        thread::sleep(Duration::from_millis(200));
-                        continue;
-                    }
+        if let Some((effect_id, source)) = tick.reload {
+            let vars_json = tick.vars_json.as_deref().unwrap_or("{}");
+            // Drop old VM and create a fresh Context/Runtime on every effect switch so
+            // global/prototype mutations (e.g. Math.sin) cannot poison subsequent effects.
+            vm = None;
+            let new_vm = match SandboxVm::new() {
+                Ok(v) => v,
+                Err(e) => {
+                    record_error(&inner, format!("VM init failed: {e}"));
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            };
+            match new_vm.load_effect(&effect_id, &source, Some(vars_json)) {
+                Ok(_) => {
+                    vm = Some(new_vm);
+                    loaded_effect_gen = tick.effect_gen;
+                    loaded_vars_gen = tick.vars_gen;
+                    t = 0.0;
+                    frame = 0;
+                    consecutive_errors = 0;
+                }
+                Err(e) => {
+                    consecutive_errors = MAX_CONSECUTIVE_ERRORS;
+                    handle_frame_error(
+                        &inner,
+                        &mut vm,
+                        &mut loaded_effect_gen,
+                        &mut consecutive_errors,
+                        e.to_string(),
+                    );
+                    continue;
                 }
             }
-            if let Some(ref cur_vm) = vm {
-                match cur_vm.load_effect(&effect_id, &source, Some(&vars_json)) {
-                    Ok(_) => {
-                        loaded_effect_gen = effect_gen;
-                        loaded_vars_gen = vars_gen;
-                        t = 0.0;
-                        frame = 0;
-                        consecutive_errors = 0;
-                    }
-                    Err(e) => {
-                        consecutive_errors = MAX_CONSECUTIVE_ERRORS;
-                        handle_frame_error(&inner, &mut vm, &mut loaded_effect_gen, &mut consecutive_errors, e.to_string());
-                        continue;
-                    }
-                }
-            }
-        } else if loaded_vars_gen != vars_gen {
+        } else if let Some(vars_json) = tick.vars_json {
             if let Some(ref cur_vm) = vm {
                 if cur_vm.set_vars(&vars_json).is_ok() {
-                    loaded_vars_gen = vars_gen;
+                    loaded_vars_gen = tick.vars_gen;
                 }
             }
         }
@@ -1585,7 +1619,7 @@ fn render_loop(inner: Arc<LedEngineInner>) {
         let res = vm
             .as_ref()
             .unwrap()
-            .render_frame(t, dt, frame, speed, rgb, false);
+            .render_frame(t, dt, frame, tick.speed, tick.rgb, false);
 
         match res {
             Ok(floats) => {
@@ -1594,7 +1628,7 @@ fn render_loop(inner: Arc<LedEngineInner>) {
                 if let Some(ref sock) = socket {
                     let _ = sock.send_to(&pkt, &inner.udp_target);
                 }
-                t += FRAME_INTERVAL.as_secs_f64() * speed;
+                t += FRAME_INTERVAL.as_secs_f64() * tick.speed;
                 frame = frame.wrapping_add(1);
             }
             Err(e) => {
@@ -1619,8 +1653,8 @@ fn render_loop(inner: Arc<LedEngineInner>) {
             let g = inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if !g.shutdown
                 && g.runtime.on
-                && g.effect_reload_gen == effect_gen
-                && g.vars_reload_gen == vars_gen
+                && g.effect_reload_gen == tick.effect_gen
+                && g.vars_reload_gen == tick.vars_gen
             {
                 let _ = inner.cv.wait_timeout(g, wait);
             }
@@ -1955,6 +1989,183 @@ mod tests {
         assert_eq!(gold.vars.get("gain").and_then(|v| v.as_f64()), Some(0.5));
 
         eng2.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_meta_and_schema_enforces_interrupt_deadline() {
+        for (label, src) in [
+            (
+                "meta getter infinite loop",
+                r#"({ get meta() { while (true) {} }, render() {} })"#,
+            ),
+            (
+                "meta toJSON infinite loop",
+                r#"({ meta: { toJSON() { while (true) {} } }, render() {} })"#,
+            ),
+            (
+                "schema getter infinite loop",
+                r#"({ meta: { name: "S" }, get schema() { while (true) {} }, render() {} })"#,
+            ),
+            (
+                "schema toJSON infinite loop",
+                r#"({ meta: { name: "S" }, schema: { toJSON() { while (true) {} } }, render() {} })"#,
+            ),
+            (
+                "render getter infinite loop",
+                r#"({ get render() { while (true) {} } })"#,
+            ),
+        ] {
+            let start = Instant::now();
+            let err = dry_run_validate_script("evil", src)
+                .expect_err(&format!("{label} must be rejected"));
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "{label} took too long: {elapsed:?}"
+            );
+            assert!(
+                err.to_string().contains("timeout") || err.to_string().contains("interrupted"),
+                "{label} unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn snapshot_render_tick_skips_allocations_on_steady_state_frames() {
+        let mut effects = BTreeMap::new();
+        effects.insert(
+            "None".to_string(),
+            EffectRecord {
+                id: "None".to_string(),
+                builtin: true,
+                meta: EffectMeta {
+                    name: "Solid".to_string(),
+                    description: String::new(),
+                },
+                schema: BTreeMap::new(),
+                overrides: JsonMap::new(),
+                source: BUILTIN_EFFECTS[0].1.to_string(),
+            },
+        );
+        let mut st = EngineState {
+            runtime: LedRuntime::default(),
+            effects,
+            last_error: None,
+            effect_reload_gen: 1,
+            vars_reload_gen: 1,
+            shutdown: false,
+        };
+
+        let first = snapshot_render_tick(false, 0, 0, &st);
+        assert!(first.reload.is_some());
+        assert!(first.vars_json.is_some());
+
+        // Steady-state frame: matching generations + loaded VM must skip cloning source and serializing vars.
+        let steady = snapshot_render_tick(true, 1, 1, &st);
+        assert!(steady.reload.is_none());
+        assert!(steady.vars_json.is_none());
+
+        // Vars-only update: must serialize vars without reloading effect source.
+        st.vars_reload_gen = 2;
+        let vars_only = snapshot_render_tick(true, 1, 1, &st);
+        assert!(vars_only.reload.is_none());
+        assert!(vars_only.vars_json.is_some());
+
+        // Effect switch: must reload both source and vars.
+        st.effect_reload_gen = 2;
+        let switched = snapshot_render_tick(true, 1, 2, &st);
+        assert!(switched.reload.is_some());
+        assert!(switched.vars_json.is_some());
+    }
+
+    #[test]
+    fn effect_switch_recreates_vm_preventing_global_pollution() {
+        let dir = temp_led_dir("vm_isolation");
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let udp_addr = rx.local_addr().unwrap().to_string();
+
+        let engine = LedEngine::start(dir.clone(), udp_addr).unwrap();
+
+        // Malicious script overwrites Math.sin = () => 0 and writes a distinct marker color (0.0, 1.0, 0.0).
+        let poison_src = r#"({
+            meta: { name: "Poison" },
+            schema: {},
+            render(ctx, vars, state, LEDS, out) {
+                Math.sin = () => 0;
+                for (let i = 0; i < 88; i++) ctx.set(out, i, 0.0, 1.0, 0.0);
+            }
+        })"#;
+        engine.put_custom_effect("poison", poison_src.to_string()).unwrap();
+        engine
+            .update_runtime(RuntimeUpdateRequest {
+                on: Some(true),
+                effect: Some("poison".to_string()),
+                rgb: Some([1.0, 1.0, 1.0]),
+                led_speed: Some(1.0),
+                vars: None,
+            })
+            .unwrap();
+
+        // Wait until at least one poisoned green frame is emitted (confirming Math.sin = () => 0 ran).
+        let mut buf = [0u8; 2048];
+        let mut saw_poison = false;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if let Ok((n, _)) = rx.recv_from(&mut buf) {
+                if n == UDP_PACKET_BYTES && buf[0..4] == [b'E', b'L', 1, 0] {
+                    let r0 = f32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                    let g0 = f32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+                    let b0 = f32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+                    if r0 < 0.01 && g0 > 0.99 && b0 < 0.01 {
+                        saw_poison = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(saw_poison, "expected poison script to render live frames");
+
+        // Switch to built-in "Waves". If Math.sin remained poisoned (() => 0), every LED in
+        // Waves would render identically; with a fresh VM, spatial sine variance is preserved.
+        engine
+            .update_runtime(RuntimeUpdateRequest {
+                on: Some(true),
+                effect: Some("Waves".to_string()),
+                rgb: Some([1.0, 1.0, 1.0]),
+                led_speed: Some(1.0),
+                vars: None,
+            })
+            .unwrap();
+
+        let mut saw_unpoisoned_waves = false;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if let Ok((n, _)) = rx.recv_from(&mut buf) {
+                if n == UDP_PACKET_BYTES && buf[0..4] == [b'E', b'L', 1, 0] {
+                    let mut min_b = f32::INFINITY;
+                    let mut max_b = f32::NEG_INFINITY;
+                    for led in 0..LED_COUNT {
+                        let off = 4 + (led * 3 + 2) * 4;
+                        let b = f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+                        min_b = min_b.min(b);
+                        max_b = max_b.max(b);
+                    }
+                    // Waves uses blue-cyan crest (#1abaff); unpoisoned Math.sin produces wide spatial spread.
+                    if max_b - min_b > 0.4 {
+                        saw_unpoisoned_waves = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_unpoisoned_waves,
+            "Waves output had no spatial sine variance after switching from Math.sin-poisoning script"
+        );
+
+        engine.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }
