@@ -1282,7 +1282,7 @@ export function ConsoleView({
             {visibleApprovals.length > 0 && (
               <div
                 aria-label="Срочные подтверждения"
-                className="max-h-[40%] shrink-0 space-y-2 overflow-y-auto"
+                className="-mx-1.5 -my-1 max-h-[40%] shrink-0 space-y-2 overflow-y-auto py-1 pl-1.5 pr-2.5"
               >
                 {visibleApprovals.map((a) => {
                   const id = a.approval_id || a.id || "";

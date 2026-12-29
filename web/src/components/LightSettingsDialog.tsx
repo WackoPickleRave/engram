@@ -480,7 +480,7 @@ export function LightSettingsDialog({
         </div>
       }
     >
-      <div className="max-h-[76vh] w-full space-y-4 overflow-y-auto pr-1">
+      <div className="w-full space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone={syncTone} led>

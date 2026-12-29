@@ -497,7 +497,7 @@ export function MemoryView({
         {/* Desktop Note Card */}
         <div className="hidden lg:col-span-4 lg:block">
           <Card label="ИНСПЕКТОР ПАМЯТИ" title="Заметка" style={{ height: 590 }}>
-            <div className="flex-1 overflow-y-auto pr-1">{noteBody}</div>
+            <div className="-mx-2 -my-1.5 min-h-0 flex-1 overflow-y-auto py-1.5 pl-2 pr-3">{noteBody}</div>
           </Card>
         </div>
       </div>

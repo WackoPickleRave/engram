@@ -294,7 +294,7 @@ export function ThreadHistoryDialog({
           )}
         </form>
 
-        <div className="min-h-[240px] flex-1 space-y-2 overflow-y-auto pr-1">
+        <div className="-mx-2.5 -my-1.5 min-h-[240px] flex-1 space-y-2 overflow-y-auto py-1.5 pl-2.5 pr-3">
           {isSearchingMode ? (
             <>
               {searching && (

@@ -327,7 +327,7 @@ export function DocsView() {
         {headings.length > 0 && (
           <div className="hidden lg:block">
             <Card label="НАВИГАЦИЯ" title="Содержание">
-              <div className="flex max-h-[50vh] flex-col gap-0.5 overflow-y-auto pr-1">
+              <div className="-mx-2 -my-1.5 flex max-h-[50vh] flex-col gap-0.5 overflow-y-auto py-1.5 pl-2 pr-3">
                 {headings.map((h) => (
                   <button
                     key={h.id}
