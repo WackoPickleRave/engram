@@ -11655,6 +11655,10 @@ fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
         "engram-tasks_task_steer",
         "engram-tasks_task_cancel",
         "engram-tasks_phone_notify",
+        "engram-tasks_calendar_list",
+        "engram-tasks_calendar_create",
+        "engram-tasks_calendar_update",
+        "engram-tasks_calendar_delete",
         "engram-memory_memory_search",
         "engram-memory_memory_upsert",
         "engram-media_media_control",
@@ -11785,6 +11789,14 @@ fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
         "allow"
     );
     assert_eq!(
+        eval_opencode_permission_effect(ro_voice_rules, "engram-tasks_calendar_list"),
+        "allow"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_voice_rules, "engram-tasks_calendar_create"),
+        "deny"
+    );
+    assert_eq!(
         eval_opencode_permission_effect(ro_voice_rules, "engram-media_media_now_playing"),
         "allow"
     );
@@ -11805,6 +11817,22 @@ fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
     );
     assert_eq!(
         eval_opencode_permission_effect(ro_worker_rules, "engram-memory_memory_link"),
+        "deny"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_worker_rules, "engram-tasks_calendar_list"),
+        "allow"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_worker_rules, "engram-tasks_calendar_create"),
+        "deny"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_worker_rules, "engram-tasks_calendar_update"),
+        "deny"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ro_worker_rules, "engram-tasks_calendar_delete"),
         "deny"
     );
 
@@ -11828,6 +11856,10 @@ fn test_acceptance_opencode_v267_config_agents_variants_and_permissions() {
     );
     assert_eq!(
         eval_opencode_permission_effect(ask_worker_rules, "engram-tasks_task_spawn"),
+        "allow"
+    );
+    assert_eq!(
+        eval_opencode_permission_effect(ask_worker_rules, "engram-tasks_calendar_create"),
         "allow"
     );
     assert_eq!(
@@ -14793,4 +14825,190 @@ async fn test_worker_codemode_execute_step_preserves_args_and_result_into_db_and
 
     task_mgr.stop_all().await;
     opencode.stop().await;
+}
+
+#[tokio::test]
+async fn test_acceptance_calendar_v2_migration_all_day_switching_ics_boundaries_and_http_guards() {
+    use engram_core::calendar_ics::{fold_ics_line, render_ics_calendar};
+    use engram_core::db::{CalendarDbError, ConversationDb, NewCalendarEvent, UpdateCalendarEvent};
+
+    // 1. Existing v2 SQLite DB migrates cleanly to v3, preserving existing data
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("legacy_v2.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE background_tasks (
+                task_id TEXT PRIMARY KEY,
+                title TEXT,
+                status TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'background',
+                summary TEXT,
+                progress TEXT,
+                error TEXT,
+                steps_json TEXT,
+                output_tail TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            INSERT INTO background_tasks (task_id, title, status, kind, created_at_ms, updated_at_ms)
+            VALUES ('v2-task', 'Pre-existing v2 task', 'completed', 'background', 1000, 2000);
+            PRAGMA user_version = 2;",
+        )
+        .unwrap();
+    }
+
+    let db = Arc::new(ConversationDb::open(&db_path).unwrap());
+    let tasks = db.list_background_tasks(10).await.unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].task_id, "v2-task");
+
+    // 2. all_day switching true <-> false on PATCH and boundary values
+    let ev = db
+        .create_calendar_event(NewCalendarEvent {
+            title: "Переключение".into(),
+            description: "Комментарий".into(),
+            start_at: "2028-02-29T10:00:00+03:00".into(),
+            end_at: Some("2028-02-29T10:00:00+03:00".into()), // end_at == start_at allowed
+            all_day: false,
+            rrule: None,
+            location: None,
+            color: None,
+            created_by: "user".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ev.start_at, "2028-02-29T07:00:00Z");
+    assert_eq!(ev.end_at.as_deref(), Some("2028-02-29T07:00:00Z"));
+    // Zero-duration timed event must omit DTEND per RFC 5545 §3.6.1
+    let zero_ics = render_ics_calendar(std::slice::from_ref(&ev), "ENGRAM");
+    assert!(zero_ics.contains("DTSTART:20280229T070000Z\r\n"));
+    assert!(!zero_ics.contains("DTEND:"));
+
+    // Switching all_day=true without converting existing RFC3339 start_at/end_at must fail cleanly
+    let bad_switch = db
+        .update_calendar_event(
+            &ev.id,
+            UpdateCalendarEvent {
+                all_day: Some(true),
+                start_at: Some("2028-02-29".into()),
+                ..Default::default() // existing RFC3339 end_at remains incompatible
+            },
+        )
+        .await;
+    assert!(matches!(bad_switch, Err(CalendarDbError::InvalidInput(_))));
+
+    // Switching all_day=true while clearing end_at succeeds
+    let switched_all_day = db
+        .update_calendar_event(
+            &ev.id,
+            UpdateCalendarEvent {
+                all_day: Some(true),
+                start_at: Some("2028-02-29".into()),
+                end_at: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(switched_all_day.all_day);
+    assert_eq!(switched_all_day.start_at, "2028-02-29");
+    assert_eq!(switched_all_day.end_at, None);
+
+    // Leap-day & year-boundary exclusive DTEND in RFC 5545 ICS + 4-byte emoji UTF-8 folding
+    let nye = db
+        .create_calendar_event(NewCalendarEvent {
+            title: "Новый год 🎉".into(),
+            description: "Праздник ".to_string() + &"🎉".repeat(30),
+            start_at: "2026-12-31".into(),
+            end_at: None,
+            all_day: true,
+            rrule: None,
+            location: None,
+            color: Some("#2563eb".into()),
+            created_by: "ai".into(),
+        })
+        .await
+        .unwrap();
+    let ics = render_ics_calendar(&[switched_all_day, nye], "ENGRAM");
+    for line in ics.split("\r\n") {
+        assert!(line.len() <= 75, "ICS line exceeded 75 octets: {line:?}");
+    }
+    let unfolded = ics.replace("\r\n ", "");
+    assert!(unfolded.contains("DTSTART;VALUE=DATE:20280229\r\n"));
+    assert!(unfolded.contains("DTEND;VALUE=DATE:20280301\r\n"));
+    assert!(unfolded.contains("DTSTART;VALUE=DATE:20261231\r\n"));
+    assert!(unfolded.contains("DTEND;VALUE=DATE:20270101\r\n"));
+    let folded_emoji = fold_ics_line(&format!("SUMMARY:{}", "🎉".repeat(30)));
+    assert_eq!(folded_emoji.replace("\r\n ", ""), format!("SUMMARY:{}", "🎉".repeat(30)));
+
+    // 3. HTTP guards: 503 when DB is absent; empty token 401 + Cache-Control headers when attached
+    let mut cfg = AppConfig::default();
+    cfg.server.host = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.admin_host = "127.0.0.1".into();
+    cfg.server.admin_port = 0;
+    cfg.server.admin_token = engram_core::config::SecretString::secret("cal-sec");
+    let srv = EngramHttpServer::new(cfg, StateStore::new(false));
+    srv.start().await.unwrap();
+    let base = format!("http://127.0.0.1:{}", srv.admin_bound_port());
+    let http = reqwest::Client::new();
+
+    let unavailable = http
+        .get(format!("{base}/api/calendar/events"))
+        .bearer_auth("cal-sec")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+    srv.set_conversation_db(Arc::clone(&db)).await;
+
+    let sub_resp = http
+        .get(format!("{base}/api/calendar/subscription"))
+        .bearer_auth("cal-sec")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        sub_resp.headers().get(reqwest::header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let sub_json: Value = sub_resp.json().await.unwrap();
+    let feed_path = sub_json["feed_path"].as_str().unwrap().to_string();
+
+    for empty_uri in ["/api/calendar/feed.ics?token=", "/api/calendar/feed.ics?token=%20%20"] {
+        let resp = http.get(format!("{base}{empty_uri}")).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers().get(reqwest::header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+    }
+
+    let feed_ok = http.get(format!("{base}{feed_path}")).send().await.unwrap();
+    assert_eq!(feed_ok.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        feed_ok.headers().get(reqwest::header::CACHE_CONTROL).unwrap(),
+        "no-cache, no-store, must-revalidate"
+    );
+
+    // Explicit "description": null on POST /api/calendar/events is accepted and defaults to ""
+    let null_desc_resp = http
+        .post(format!("{base}/api/calendar/events"))
+        .bearer_auth("cal-sec")
+        .json(&serde_json::json!({
+            "title": "Null desc test",
+            "description": null,
+            "start_at": "2026-05-20T10:00:00Z"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(null_desc_resp.status(), reqwest::StatusCode::CREATED);
+    let null_desc_json: Value = null_desc_resp.json().await.unwrap();
+    assert_eq!(null_desc_json["event"]["description"], "");
+
+    srv.stop().await;
 }

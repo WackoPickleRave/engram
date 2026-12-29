@@ -1,21 +1,55 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
+use crate::calendar_ics::format_utc_rfc3339;
+use crate::cast::generate_session_token;
 use crate::memory::{
     load_voice_thread_record, redact_secrets, truncate_head_tail_utf8, truncate_utf8_cap,
     TOOL_ARGS_MAX_BYTES, TOOL_RESULT_HEAD_BYTES, TOOL_RESULT_TAIL_BYTES,
 };
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const READ_POOL_SIZE: usize = 2;
 const ERROR_PREVIEW_MAX_BYTES: usize = 2048;
+const CALENDAR_ICS_TOKEN_META_KEY: &str = "calendar_ics_token";
+const CALENDAR_TITLE_MAX_CHARS: usize = 200;
+const CALENDAR_DESCRIPTION_MAX_CHARS: usize = 8000;
+const CALENDAR_LOCATION_MAX_CHARS: usize = 300;
+const CALENDAR_RRULE_MAX_CHARS: usize = 256;
+
+const SCHEMA_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS calendar_events (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    start_at TEXT NOT NULL,
+    end_at TEXT,
+    all_day INTEGER NOT NULL DEFAULT 0,
+    rrule TEXT,
+    location TEXT,
+    color TEXT,
+    created_by TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_calendar_events_start_at
+    ON calendar_events(start_at);
+
+CREATE TABLE IF NOT EXISTS calendar_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS threads (
@@ -329,6 +363,57 @@ pub struct StartupRecoveryReport {
     pub background_tasks_interrupted: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEventRow {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub start_at: String,
+    pub end_at: Option<String>,
+    pub all_day: bool,
+    pub rrule: Option<String>,
+    pub location: Option<String>,
+    pub color: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewCalendarEvent {
+    pub title: String,
+    pub description: String,
+    pub start_at: String,
+    pub end_at: Option<String>,
+    pub all_day: bool,
+    pub rrule: Option<String>,
+    pub location: Option<String>,
+    pub color: Option<String>,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateCalendarEvent {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub start_at: Option<String>,
+    pub end_at: Option<Option<String>>,
+    pub all_day: Option<bool>,
+    pub rrule: Option<Option<String>>,
+    pub location: Option<Option<String>>,
+    pub color: Option<Option<String>>,
+}
+
+#[derive(Debug, Error)]
+pub enum CalendarDbError {
+    #[error("{0}")]
+    InvalidInput(String),
+    #[error("calendar event not found")]
+    NotFound,
+    #[error(transparent)]
+    Storage(#[from] anyhow::Error),
+}
+
 /// Embedded SQLite WAL ledger for threads, verbatim dialogue messages, tool calls,
 /// memory consolidation watermarks, and background task history.
 #[derive(Clone)]
@@ -455,9 +540,17 @@ fn migrate_schema(conn: &mut Connection) -> Result<()> {
             )
             .context("failed to add kind column to background_tasks")?;
         }
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        tx.pragma_update(None, "user_version", 2)
             .context("failed to update PRAGMA user_version to 2")?;
         tx.commit().context("failed to commit schema v2 migration")?;
+    }
+    if current < 3 {
+        let tx = conn.transaction().context("failed to start schema v3 migration")?;
+        tx.execute_batch(SCHEMA_V3_SQL)
+            .context("failed to apply schema v3 DDL")?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .context("failed to update PRAGMA user_version to 3")?;
+        tx.commit().context("failed to commit schema v3 migration")?;
     }
     Ok(())
 }
@@ -555,6 +648,468 @@ fn row_to_background_task(row: &Row<'_>) -> rusqlite::Result<BackgroundTaskRow> 
         created_at_ms: row.get(9)?,
         updated_at_ms: row.get(10)?,
     })
+}
+
+const CALENDAR_EVENT_SELECT_COLS: &str = "\
+    id, title, description, start_at, end_at, all_day, rrule, \
+    location, color, created_by, created_at, updated_at";
+
+fn row_to_calendar_event(row: &Row<'_>) -> rusqlite::Result<CalendarEventRow> {
+    Ok(CalendarEventRow {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        description: row.get(2)?,
+        start_at: row.get(3)?,
+        end_at: row.get(4)?,
+        all_day: row.get::<_, i64>(5)? != 0,
+        rrule: row.get(6)?,
+        location: row.get(7)?,
+        color: row.get(8)?,
+        created_by: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
+}
+
+struct ValidatedCalendarFields {
+    title: String,
+    description: String,
+    start_at: String,
+    end_at: Option<String>,
+    all_day: bool,
+    rrule: Option<String>,
+    location: Option<String>,
+    color: Option<String>,
+    created_by: String,
+}
+
+fn normalize_single_line(raw: &str, field: &str, max_chars: usize) -> std::result::Result<String, CalendarDbError> {
+    if raw.contains('\0') {
+        return Err(CalendarDbError::InvalidInput(format!(
+            "{field} must not contain NUL bytes"
+        )));
+    }
+    let cleaned = raw.replace(['\r', '\n'], " ");
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > max_chars {
+        return Err(CalendarDbError::InvalidInput(format!(
+            "{field} exceeds maximum length of {max_chars} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_color(raw: Option<&str>) -> std::result::Result<Option<String>, CalendarDbError> {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = s.to_ascii_lowercase();
+    let is_hex = lower.len() == 7
+        && lower.starts_with('#')
+        && lower[1..].bytes().all(|b| b.is_ascii_hexdigit());
+    let is_preset = matches!(
+        lower.as_str(),
+        "orange" | "blue" | "green" | "purple" | "red" | "yellow" | "teal" | "gray"
+    );
+    if !is_hex && !is_preset {
+        return Err(CalendarDbError::InvalidInput(
+            "color must be a #RRGGBB hex value or preset name (orange, blue, green, purple, red, yellow, teal, gray)".to_string(),
+        ));
+    }
+    Ok(Some(lower))
+}
+
+fn validate_rrule(
+    raw: Option<&str>,
+    all_day: bool,
+) -> std::result::Result<Option<String>, CalendarDbError> {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let stripped = s
+        .strip_prefix("RRULE:")
+        .or_else(|| s.strip_prefix("rrule:"))
+        .unwrap_or(s);
+    if stripped.len() > CALENDAR_RRULE_MAX_CHARS {
+        return Err(CalendarDbError::InvalidInput(format!(
+            "rrule exceeds maximum length of {CALENDAR_RRULE_MAX_CHARS} characters"
+        )));
+    }
+    if !stripped.is_ascii() || stripped.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(CalendarDbError::InvalidInput(
+            "rrule must contain only printable ASCII without whitespace".to_string(),
+        ));
+    }
+
+    let mut normalized_parts: Vec<String> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut has_freq = false;
+    let mut has_count = false;
+    let mut has_until = false;
+    for part in stripped.split(';') {
+        if part.is_empty() {
+            return Err(CalendarDbError::InvalidInput(
+                "rrule contains an empty component".to_string(),
+            ));
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(CalendarDbError::InvalidInput(format!(
+                "invalid rrule part '{part}': expected KEY=VALUE"
+            )));
+        };
+        let key = k.to_ascii_uppercase();
+        let val = v.to_ascii_uppercase();
+        if val.is_empty()
+            || !val
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b',' | b'+' | b'-'))
+        {
+            return Err(CalendarDbError::InvalidInput(format!(
+                "invalid rrule value for {key}"
+            )));
+        }
+        if !seen_keys.insert(key.clone()) {
+            return Err(CalendarDbError::InvalidInput(format!(
+                "duplicate {key} in rrule"
+            )));
+        }
+        match key.as_str() {
+            "FREQ" => {
+                if !matches!(val.as_str(), "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY") {
+                    return Err(CalendarDbError::InvalidInput(format!(
+                        "unsupported rrule FREQ '{val}'"
+                    )));
+                }
+                has_freq = true;
+            }
+            "INTERVAL" => {
+                let n: u32 = val.parse().map_err(|_| {
+                    CalendarDbError::InvalidInput("rrule INTERVAL must be a positive integer".to_string())
+                })?;
+                if !(1..=999).contains(&n) {
+                    return Err(CalendarDbError::InvalidInput(
+                        "rrule INTERVAL must be between 1 and 999".to_string(),
+                    ));
+                }
+            }
+            "COUNT" => {
+                let n: u32 = val.parse().map_err(|_| {
+                    CalendarDbError::InvalidInput("rrule COUNT must be a positive integer".to_string())
+                })?;
+                if !(1..=9999).contains(&n) {
+                    return Err(CalendarDbError::InvalidInput(
+                        "rrule COUNT must be between 1 and 9999".to_string(),
+                    ));
+                }
+                has_count = true;
+            }
+            "UNTIL" => {
+                let is_date_fmt = val.len() == 8 && val.bytes().all(|b| b.is_ascii_digit());
+                let is_utc_fmt = val.len() == 16
+                    && val.as_bytes()[8] == b'T'
+                    && val.as_bytes()[15] == b'Z'
+                    && val[..8].bytes().all(|b| b.is_ascii_digit())
+                    && val[9..15].bytes().all(|b| b.is_ascii_digit());
+                if !is_date_fmt && !is_utc_fmt {
+                    return Err(CalendarDbError::InvalidInput(
+                        "rrule UNTIL must be YYYYMMDD or YYYYMMDDTHHMMSSZ".to_string(),
+                    ));
+                }
+                if all_day {
+                    if !is_date_fmt {
+                        return Err(CalendarDbError::InvalidInput(
+                            "rrule UNTIL must be YYYYMMDD for all-day events".to_string(),
+                        ));
+                    }
+                    NaiveDate::parse_from_str(&val, "%Y%m%d").map_err(|_| {
+                        CalendarDbError::InvalidInput(format!("invalid rrule UNTIL date '{val}'"))
+                    })?;
+                } else {
+                    if !is_utc_fmt {
+                        return Err(CalendarDbError::InvalidInput(
+                            "rrule UNTIL must be YYYYMMDDTHHMMSSZ for timed events".to_string(),
+                        ));
+                    }
+                    NaiveDateTime::parse_from_str(&val[..15], "%Y%m%dT%H%M%S").map_err(|_| {
+                        CalendarDbError::InvalidInput(format!(
+                            "invalid rrule UNTIL timestamp '{val}'"
+                        ))
+                    })?;
+                }
+                has_until = true;
+            }
+            "BYDAY" => {
+                for item in val.split(',') {
+                    if item.len() < 2 {
+                        return Err(CalendarDbError::InvalidInput(format!(
+                            "invalid rrule BYDAY token '{item}'"
+                        )));
+                    }
+                    let (prefix, day) = item.split_at(item.len() - 2);
+                    if !matches!(day, "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU") {
+                        return Err(CalendarDbError::InvalidInput(format!(
+                            "invalid rrule BYDAY weekday '{item}'"
+                        )));
+                    }
+                    if !prefix.is_empty() {
+                        let ord: i32 = prefix.parse().map_err(|_| {
+                            CalendarDbError::InvalidInput(format!(
+                                "invalid rrule BYDAY ordinal '{item}'"
+                            ))
+                        })?;
+                        if ord == 0 || !(-5..=5).contains(&ord) {
+                            return Err(CalendarDbError::InvalidInput(format!(
+                                "rrule BYDAY ordinal out of range in '{item}'"
+                            )));
+                        }
+                    }
+                }
+            }
+            "BYMONTHDAY" | "BYMONTH" | "WKST" | "BYYEARDAY" | "BYWEEKNO" | "BYHOUR"
+            | "BYMINUTE" | "BYSECOND" | "BYSETPOS" => {}
+            _ => {
+                return Err(CalendarDbError::InvalidInput(format!(
+                    "unsupported rrule key '{key}'"
+                )));
+            }
+        }
+        normalized_parts.push(format!("{key}={val}"));
+    }
+
+    if !has_freq {
+        return Err(CalendarDbError::InvalidInput(
+            "rrule must include FREQ".to_string(),
+        ));
+    }
+    if has_count && has_until {
+        return Err(CalendarDbError::InvalidInput(
+            "rrule cannot specify both COUNT and UNTIL".to_string(),
+        ));
+    }
+
+    Ok(Some(normalized_parts.join(";")))
+}
+
+fn validate_calendar_fields(
+    title: &str,
+    description: &str,
+    start_at: &str,
+    end_at: Option<&str>,
+    all_day: bool,
+    rrule: Option<&str>,
+    location: Option<&str>,
+    color: Option<&str>,
+    created_by: &str,
+) -> std::result::Result<ValidatedCalendarFields, CalendarDbError> {
+    let clean_title = normalize_single_line(title, "title", CALENDAR_TITLE_MAX_CHARS)?;
+    if clean_title.is_empty() {
+        return Err(CalendarDbError::InvalidInput(
+            "title must not be empty".to_string(),
+        ));
+    }
+    if description.contains('\0') {
+        return Err(CalendarDbError::InvalidInput(
+            "description must not contain NUL bytes".to_string(),
+        ));
+    }
+    if description.chars().count() > CALENDAR_DESCRIPTION_MAX_CHARS {
+        return Err(CalendarDbError::InvalidInput(format!(
+            "description exceeds maximum length of {CALENDAR_DESCRIPTION_MAX_CHARS} characters"
+        )));
+    }
+    let clean_location = match location {
+        Some(raw) => {
+            let loc = normalize_single_line(raw, "location", CALENDAR_LOCATION_MAX_CHARS)?;
+            if loc.is_empty() { None } else { Some(loc) }
+        }
+        None => None,
+    };
+    let clean_color = validate_color(color)?;
+    let clean_rrule = validate_rrule(rrule, all_day)?;
+
+    let clean_created_by = {
+        let trimmed = created_by.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            "user".to_string()
+        } else if trimmed == "user" || trimmed == "ai" {
+            trimmed
+        } else {
+            return Err(CalendarDbError::InvalidInput(
+                "created_by must be 'user' or 'ai'".to_string(),
+            ));
+        }
+    };
+
+    let (norm_start, norm_end) = if all_day {
+        let start_date = NaiveDate::parse_from_str(start_at.trim(), "%Y-%m-%d").map_err(|_| {
+            CalendarDbError::InvalidInput(
+                "start_at must be YYYY-MM-DD when all_day is true".to_string(),
+            )
+        })?;
+        let end_norm = match end_at.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_end) => {
+                let end_date = NaiveDate::parse_from_str(raw_end, "%Y-%m-%d").map_err(|_| {
+                    CalendarDbError::InvalidInput(
+                        "end_at must be YYYY-MM-DD when all_day is true".to_string(),
+                    )
+                })?;
+                if end_date < start_date {
+                    return Err(CalendarDbError::InvalidInput(
+                        "end_at must be on or after start_at".to_string(),
+                    ));
+                }
+                Some(end_date.format("%Y-%m-%d").to_string())
+            }
+            None => None,
+        };
+        (start_date.format("%Y-%m-%d").to_string(), end_norm)
+    } else {
+        let start_dt = DateTime::parse_from_rfc3339(start_at.trim())
+            .map_err(|_| {
+                CalendarDbError::InvalidInput(
+                    "start_at must be a valid RFC3339 timestamp".to_string(),
+                )
+            })?
+            .with_timezone(&Utc);
+        let end_norm = match end_at.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_end) => {
+                let end_dt = DateTime::parse_from_rfc3339(raw_end)
+                    .map_err(|_| {
+                        CalendarDbError::InvalidInput(
+                            "end_at must be a valid RFC3339 timestamp".to_string(),
+                        )
+                    })?
+                    .with_timezone(&Utc);
+                if end_dt < start_dt {
+                    return Err(CalendarDbError::InvalidInput(
+                        "end_at must be on or after start_at".to_string(),
+                    ));
+                }
+                Some(format_utc_rfc3339(&end_dt))
+            }
+            None => None,
+        };
+        (format_utc_rfc3339(&start_dt), end_norm)
+    };
+
+    Ok(ValidatedCalendarFields {
+        title: clean_title,
+        description: description.to_string(),
+        start_at: norm_start,
+        end_at: norm_end,
+        all_day,
+        rrule: clean_rrule,
+        location: clean_location,
+        color: clean_color,
+        created_by: clean_created_by,
+    })
+}
+
+fn parse_range_bound(raw: &str, is_upper: bool) -> std::result::Result<DateTime<Utc>, CalendarDbError> {
+    let trimmed = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.with_timezone(&Utc));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let naive = if is_upper {
+            let next_day = date + ChronoDuration::days(1);
+            next_day.and_time(NaiveTime::MIN) - ChronoDuration::nanoseconds(1)
+        } else {
+            date.and_time(NaiveTime::MIN)
+        };
+        return Ok(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
+    }
+    Err(CalendarDbError::InvalidInput(format!(
+        "invalid date/timestamp '{trimmed}': expected RFC3339 or YYYY-MM-DD"
+    )))
+}
+
+fn parse_rrule_until_utc(rrule: &str) -> Option<(DateTime<Utc>, bool)> {
+    for part in rrule.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            if k.eq_ignore_ascii_case("UNTIL") {
+                let val = v.trim().to_ascii_uppercase();
+                if val.len() == 8 {
+                    let date = NaiveDate::parse_from_str(&val, "%Y%m%d").ok()?;
+                    let end_excl = DateTime::<Utc>::from_naive_utc_and_offset(
+                        (date + ChronoDuration::days(1)).and_time(NaiveTime::MIN),
+                        Utc,
+                    );
+                    return Some((end_excl, true));
+                }
+                if val.len() == 16 && val.ends_with('Z') {
+                    let ndt = NaiveDateTime::parse_from_str(&val[..15], "%Y%m%dT%H%M%S").ok()?;
+                    return Some((DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc), false));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn event_matches_range(
+    ev: &CalendarEventRow,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) -> bool {
+    let rrule_str = ev.rrule.as_deref().map(str::trim).filter(|r| !r.is_empty());
+    let is_recurring = rrule_str.is_some();
+    if ev.all_day {
+        let Ok(start_date) = NaiveDate::parse_from_str(ev.start_at.trim(), "%Y-%m-%d") else {
+            return false;
+        };
+        let ev_start = DateTime::<Utc>::from_naive_utc_and_offset(
+            start_date.and_time(NaiveTime::MIN),
+            Utc,
+        );
+        let end_date = ev
+            .end_at
+            .as_deref()
+            .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok())
+            .filter(|d| *d >= start_date)
+            .unwrap_or(start_date);
+        if is_recurring {
+            if !to.map_or(true, |t| ev_start <= t) {
+                return false;
+            }
+            if let (Some(f), Some((until_end_excl, _))) = (from, rrule_str.and_then(parse_rrule_until_utc)) {
+                let span_extra = end_date.signed_duration_since(start_date);
+                if until_end_excl + span_extra <= f {
+                    return false;
+                }
+            }
+            return true;
+        }
+        let ev_end_excl = DateTime::<Utc>::from_naive_utc_and_offset(
+            (end_date + ChronoDuration::days(1)).and_time(NaiveTime::MIN),
+            Utc,
+        );
+        from.map_or(true, |f| ev_end_excl > f) && to.map_or(true, |t| ev_start <= t)
+    } else {
+        let Ok(start_dt) = DateTime::parse_from_rfc3339(ev.start_at.trim()).map(|d| d.with_timezone(&Utc)) else {
+            return false;
+        };
+        let end_dt = ev
+            .end_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s.trim()).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .filter(|d| *d >= start_dt)
+            .unwrap_or(start_dt);
+        if is_recurring {
+            if !to.map_or(true, |t| start_dt <= t) {
+                return false;
+            }
+            if let (Some(f), Some((until_dt, _))) = (from, rrule_str.and_then(parse_rrule_until_utc)) {
+                let duration = end_dt.signed_duration_since(start_dt);
+                if until_dt + duration < f {
+                    return false;
+                }
+            }
+            return true;
+        }
+        from.map_or(true, |f| end_dt >= f) && to.map_or(true, |t| start_dt <= t)
+    }
 }
 
 fn attach_tool_calls(
@@ -1627,6 +2182,311 @@ impl ConversationDb {
         })
         .await
     }
+
+    pub async fn list_calendar_events(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+        query: Option<&str>,
+    ) -> std::result::Result<Vec<CalendarEventRow>, CalendarDbError> {
+        let from_dt = match from.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_range_bound(raw, false)?),
+            None => None,
+        };
+        let to_dt = match to.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_range_bound(raw, true)?),
+            None => None,
+        };
+        if let (Some(f), Some(t)) = (from_dt, to_dt) {
+            if t < f {
+                return Err(CalendarDbError::InvalidInput(
+                    "'to' must be on or after 'from'".to_string(),
+                ));
+            }
+        }
+        let needle = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_lowercase());
+
+        // shortcut: filters calendar events in memory; push range/FTS filtering into SQL if event count ever exceeds a few thousand
+        let rows = self
+            .with_reader(move |conn| {
+                let sql = format!(
+                    "SELECT {CALENDAR_EVENT_SELECT_COLS} FROM calendar_events \
+                     ORDER BY start_at ASC, created_at ASC"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let all = stmt
+                    .query_map([], row_to_calendar_event)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(all)
+            })
+            .await
+            .map_err(CalendarDbError::Storage)?;
+
+        let filtered = rows
+            .into_iter()
+            .filter(|ev| event_matches_range(ev, from_dt, to_dt))
+            .filter(|ev| {
+                let Some(q) = needle.as_deref() else {
+                    return true;
+                };
+                ev.title.to_lowercase().contains(q)
+                    || ev.description.to_lowercase().contains(q)
+                    || ev
+                        .location
+                        .as_deref()
+                        .is_some_and(|l| l.to_lowercase().contains(q))
+            })
+            .collect();
+        Ok(filtered)
+    }
+
+    pub async fn get_calendar_event(
+        &self,
+        id: &str,
+    ) -> std::result::Result<Option<CalendarEventRow>, CalendarDbError> {
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        self.with_reader(move |conn| {
+            let sql = format!(
+                "SELECT {CALENDAR_EVENT_SELECT_COLS} FROM calendar_events WHERE id = ?1"
+            );
+            conn.query_row(&sql, params![id], row_to_calendar_event)
+                .optional()
+                .context("failed to fetch calendar event")
+        })
+        .await
+        .map_err(CalendarDbError::Storage)
+    }
+
+    pub async fn create_calendar_event(
+        &self,
+        input: NewCalendarEvent,
+    ) -> std::result::Result<CalendarEventRow, CalendarDbError> {
+        let validated = validate_calendar_fields(
+            &input.title,
+            &input.description,
+            &input.start_at,
+            input.end_at.as_deref(),
+            input.all_day,
+            input.rrule.as_deref(),
+            input.location.as_deref(),
+            input.color.as_deref(),
+            &input.created_by,
+        )?;
+        let now_iso = format_utc_rfc3339(&Utc::now());
+        let id = uuid::Uuid::new_v4().to_string();
+        let row = CalendarEventRow {
+            id,
+            title: validated.title,
+            description: validated.description,
+            start_at: validated.start_at,
+            end_at: validated.end_at,
+            all_day: validated.all_day,
+            rrule: validated.rrule,
+            location: validated.location,
+            color: validated.color,
+            created_by: validated.created_by,
+            created_at: now_iso.clone(),
+            updated_at: now_iso,
+        };
+        let to_insert = row.clone();
+        self.with_writer(move |conn| {
+            conn.execute(
+                "INSERT INTO calendar_events (
+                    id, title, description, start_at, end_at, all_day, rrule,
+                    location, color, created_by, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    to_insert.id,
+                    to_insert.title,
+                    to_insert.description,
+                    to_insert.start_at,
+                    to_insert.end_at,
+                    i64::from(to_insert.all_day),
+                    to_insert.rrule,
+                    to_insert.location,
+                    to_insert.color,
+                    to_insert.created_by,
+                    to_insert.created_at,
+                    to_insert.updated_at,
+                ],
+            )
+            .context("failed to insert calendar event")?;
+            Ok(())
+        })
+        .await
+        .map_err(CalendarDbError::Storage)?;
+        Ok(row)
+    }
+
+    pub async fn update_calendar_event(
+        &self,
+        id: &str,
+        patch: UpdateCalendarEvent,
+    ) -> std::result::Result<CalendarEventRow, CalendarDbError> {
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return Err(CalendarDbError::NotFound);
+        }
+        let writer = Arc::clone(&self.writer);
+        tokio::task::spawn_blocking(move || {
+            let conn = writer
+                .lock()
+                .map_err(|e| CalendarDbError::Storage(anyhow!("SQLite writer mutex poisoned: {e}")))?;
+            let select_sql = format!(
+                "SELECT {CALENDAR_EVENT_SELECT_COLS} FROM calendar_events WHERE id = ?1"
+            );
+            let existing = conn
+                .query_row(&select_sql, params![&id], row_to_calendar_event)
+                .optional()
+                .context("failed to fetch calendar event for update")
+                .map_err(CalendarDbError::Storage)?
+                .ok_or(CalendarDbError::NotFound)?;
+
+            let title = patch.title.unwrap_or(existing.title);
+            let description = patch.description.unwrap_or(existing.description);
+            let start_at = patch.start_at.unwrap_or(existing.start_at);
+            let end_at = patch.end_at.unwrap_or(existing.end_at);
+            let all_day = patch.all_day.unwrap_or(existing.all_day);
+            let rrule = patch.rrule.unwrap_or(existing.rrule);
+            let location = patch.location.unwrap_or(existing.location);
+            let color = patch.color.unwrap_or(existing.color);
+
+            let validated = validate_calendar_fields(
+                &title,
+                &description,
+                &start_at,
+                end_at.as_deref(),
+                all_day,
+                rrule.as_deref(),
+                location.as_deref(),
+                color.as_deref(),
+                &existing.created_by,
+            )?;
+
+            let updated_at = format_utc_rfc3339(&Utc::now());
+            conn.execute(
+                "UPDATE calendar_events
+                 SET title = ?2, description = ?3, start_at = ?4, end_at = ?5,
+                     all_day = ?6, rrule = ?7, location = ?8, color = ?9, updated_at = ?10
+                 WHERE id = ?1",
+                params![
+                    id,
+                    validated.title,
+                    validated.description,
+                    validated.start_at,
+                    validated.end_at,
+                    i64::from(validated.all_day),
+                    validated.rrule,
+                    validated.location,
+                    validated.color,
+                    updated_at,
+                ],
+            )
+            .context("failed to update calendar event")
+            .map_err(CalendarDbError::Storage)?;
+
+            Ok(CalendarEventRow {
+                id,
+                title: validated.title,
+                description: validated.description,
+                start_at: validated.start_at,
+                end_at: validated.end_at,
+                all_day: validated.all_day,
+                rrule: validated.rrule,
+                location: validated.location,
+                color: validated.color,
+                created_by: existing.created_by,
+                created_at: existing.created_at,
+                updated_at,
+            })
+        })
+        .await
+        .map_err(|e| CalendarDbError::Storage(anyhow!("SQLite writer task join error: {e}")))?
+    }
+
+    pub async fn delete_calendar_event(
+        &self,
+        id: &str,
+    ) -> std::result::Result<bool, CalendarDbError> {
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return Ok(false);
+        }
+        let changed = self
+            .with_writer(move |conn| {
+                let n = conn
+                    .execute("DELETE FROM calendar_events WHERE id = ?1", params![id])
+                    .context("failed to delete calendar event")?;
+                Ok(n)
+            })
+            .await
+            .map_err(CalendarDbError::Storage)?;
+        Ok(changed > 0)
+    }
+
+    pub async fn get_calendar_ics_token(&self) -> Result<Option<String>> {
+        self.with_reader(|conn| {
+            let token = conn
+                .query_row(
+                    "SELECT value FROM calendar_meta WHERE key = ?1",
+                    params![CALENDAR_ICS_TOKEN_META_KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .context("failed to query calendar_ics_token")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Ok(token)
+        })
+        .await
+    }
+
+    pub async fn get_or_create_calendar_ics_token(&self) -> Result<String> {
+        self.with_writer(|conn| {
+            if let Some(existing) = conn
+                .query_row(
+                    "SELECT value FROM calendar_meta WHERE key = ?1",
+                    params![CALENDAR_ICS_TOKEN_META_KEY],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .context("failed to query calendar_ics_token")?
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(existing);
+            }
+            let generated = generate_session_token();
+            conn.execute(
+                "INSERT INTO calendar_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![CALENDAR_ICS_TOKEN_META_KEY, &generated],
+            )
+            .context("failed to persist generated calendar_ics_token")?;
+            Ok(generated)
+        })
+        .await
+    }
+
+    pub async fn rotate_calendar_ics_token(&self) -> Result<String> {
+        self.with_writer(|conn| {
+            let generated = generate_session_token();
+            conn.execute(
+                "INSERT INTO calendar_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![CALENDAR_ICS_TOKEN_META_KEY, &generated],
+            )
+            .context("failed to rotate calendar_ics_token")?;
+            Ok(generated)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -2028,5 +2888,247 @@ mod tests {
         let rows = db.list_background_tasks(10).await.unwrap();
         let aw = rows.iter().find(|r| r.task_id == "aw-1").unwrap();
         assert_eq!(aw.kind, "assistant_work");
+    }
+
+    #[tokio::test]
+    async fn calendar_crud_validation_range_query_and_token_rotation() {
+        let dir = TempDir::new().unwrap();
+        let db = ConversationDb::open(dir.path().join("engram.db")).unwrap();
+
+        // Validation failures
+        let empty_title = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "   ".into(),
+                description: String::new(),
+                start_at: "2026-05-10T10:00:00Z".into(),
+                end_at: None,
+                all_day: false,
+                rrule: None,
+                location: None,
+                color: None,
+                created_by: "user".into(),
+            })
+            .await;
+        assert!(matches!(empty_title, Err(CalendarDbError::InvalidInput(_))));
+
+        let bad_order = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Inverted".into(),
+                description: String::new(),
+                start_at: "2026-05-10T12:00:00Z".into(),
+                end_at: Some("2026-05-10T11:00:00Z".into()),
+                all_day: false,
+                rrule: None,
+                location: None,
+                color: None,
+                created_by: "user".into(),
+            })
+            .await;
+        assert!(matches!(bad_order, Err(CalendarDbError::InvalidInput(_))));
+
+        let bad_all_day_date = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Bad date".into(),
+                description: String::new(),
+                start_at: "2026-05-10T10:00:00Z".into(),
+                end_at: None,
+                all_day: true,
+                rrule: None,
+                location: None,
+                color: None,
+                created_by: "user".into(),
+            })
+            .await;
+        assert!(matches!(bad_all_day_date, Err(CalendarDbError::InvalidInput(_))));
+
+        let bad_rrule = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Injected RRULE".into(),
+                description: String::new(),
+                start_at: "2026-05-10T10:00:00Z".into(),
+                end_at: None,
+                all_day: false,
+                rrule: Some("FREQ=DAILY\r\nSUMMARY:HACK".into()),
+                location: None,
+                color: None,
+                created_by: "ai".into(),
+            })
+            .await;
+        assert!(matches!(bad_rrule, Err(CalendarDbError::InvalidInput(_))));
+
+        // Create timed, all-day, and recurring events
+        let timed = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Зубной врач".into(),
+                description: "Взять полис и снимок".into(),
+                start_at: "2026-05-10T15:00:00+03:00".into(),
+                end_at: Some("2026-05-10T16:00:00+03:00".into()),
+                all_day: false,
+                rrule: None,
+                location: Some("Клиника №2".into()),
+                color: Some("#f97316".into()),
+                created_by: "ai".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(timed.start_at, "2026-05-10T12:00:00Z");
+        assert_eq!(timed.end_at.as_deref(), Some("2026-05-10T13:00:00Z"));
+        assert_eq!(timed.created_by, "ai");
+
+        let all_day = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Конференция".into(),
+                description: "Доклады".into(),
+                start_at: "2026-05-18".into(),
+                end_at: Some("2026-05-20".into()),
+                all_day: true,
+                rrule: None,
+                location: None,
+                color: Some("blue".into()),
+                created_by: "user".into(),
+            })
+            .await
+            .unwrap();
+
+        let recurring = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Синк команды".into(),
+                description: "Статус".into(),
+                start_at: "2026-04-01T09:00:00Z".into(),
+                end_at: Some("2026-04-01T09:30:00Z".into()),
+                all_day: false,
+                rrule: Some("freq=weekly;byday=mo,we".into()),
+                location: None,
+                color: None,
+                created_by: "ai".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(recurring.rrule.as_deref(), Some("FREQ=WEEKLY;BYDAY=MO,WE"));
+
+        // Range query for 2026-05-09..2026-05-11 returns timed + recurring (started before range end), excludes May 18 all-day
+        let may_early = db
+            .list_calendar_events(Some("2026-05-09"), Some("2026-05-11"), None)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = may_early.iter().map(|e| e.id.as_str()).collect();
+        assert!(ids.contains(&timed.id.as_str()));
+        assert!(ids.contains(&recurring.id.as_str()));
+        assert!(!ids.contains(&all_day.id.as_str()));
+
+        // Overlapping middle day of multi-day all-day event matches
+        let mid_conf = db
+            .list_calendar_events(Some("2026-05-19"), Some("2026-05-19"), Some("доклады"))
+            .await
+            .unwrap();
+        assert_eq!(mid_conf.len(), 1);
+        assert_eq!(mid_conf[0].id, all_day.id);
+
+        // Update event (including clearing optional location)
+        let updated = db
+            .update_calendar_event(
+                &timed.id,
+                UpdateCalendarEvent {
+                    title: Some("Стоматолог (перенос)".into()),
+                    location: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.title, "Стоматолог (перенос)");
+        assert_eq!(updated.location, None);
+        assert_eq!(updated.description, "Взять полис и снимок");
+
+        // Delete event
+        assert!(db.delete_calendar_event(&timed.id).await.unwrap());
+        assert!(!db.delete_calendar_event(&timed.id).await.unwrap());
+        assert!(db.get_calendar_event(&timed.id).await.unwrap().is_none());
+
+        // Subscription token persistence and rotation
+        assert!(db.get_calendar_ics_token().await.unwrap().is_none());
+        let tok1 = db.get_or_create_calendar_ics_token().await.unwrap();
+        assert!(tok1.len() >= 32);
+        let tok1_again = db.get_or_create_calendar_ics_token().await.unwrap();
+        assert_eq!(tok1, tok1_again);
+        assert_eq!(db.get_calendar_ics_token().await.unwrap().as_deref(), Some(tok1.as_str()));
+
+        let tok2 = db.rotate_calendar_ics_token().await.unwrap();
+        assert!(tok2.len() >= 32);
+        assert_ne!(tok1, tok2);
+        assert_eq!(db.get_calendar_ics_token().await.unwrap().as_deref(), Some(tok2.as_str()));
+    }
+
+    #[tokio::test]
+    async fn validate_rrule_strict_rfc5545_and_until_range_pruning() {
+        let dir = TempDir::new().unwrap();
+        let db = ConversationDb::open(dir.path().join("engram.db")).unwrap();
+
+        // Reject mutually exclusive COUNT + UNTIL, duplicate keys, invalid calendar dates, and all_day/UNTIL type mismatch
+        let invalid_cases = [
+            (false, "2026-05-01T10:00:00Z", "FREQ=DAILY;COUNT=5;UNTIL=20260510T100000Z"),
+            (false, "2026-05-01T10:00:00Z", "FREQ=DAILY;INTERVAL=2;INTERVAL=3"),
+            (true, "2026-02-01", "FREQ=DAILY;UNTIL=20260230"),
+            (false, "2026-02-01T10:00:00Z", "FREQ=DAILY;UNTIL=20260230T100000Z"),
+            (true, "2026-05-01", "FREQ=DAILY;UNTIL=20260510T100000Z"),
+            (false, "2026-05-01T10:00:00Z", "FREQ=DAILY;UNTIL=20260510"),
+        ];
+        for (all_day, start_at, rrule) in invalid_cases {
+            let res = db
+                .create_calendar_event(NewCalendarEvent {
+                    title: "Invalid".into(),
+                    description: String::new(),
+                    start_at: start_at.into(),
+                    end_at: None,
+                    all_day,
+                    rrule: Some(rrule.into()),
+                    location: None,
+                    color: None,
+                    created_by: "user".into(),
+                })
+                .await;
+            assert!(
+                matches!(res, Err(CalendarDbError::InvalidInput(_))),
+                "expected InvalidInput for all_day={all_day}, rrule={rrule}"
+            );
+        }
+
+        // Valid UNTIL forms succeed and are pruned when strictly before `from`
+        let expired = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Expired series".into(),
+                description: String::new(),
+                start_at: "2026-01-01".into(),
+                end_at: None,
+                all_day: true,
+                rrule: Some("FREQ=DAILY;UNTIL=20260115".into()),
+                location: None,
+                color: None,
+                created_by: "user".into(),
+            })
+            .await
+            .unwrap();
+        let active = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Active timed series".into(),
+                description: String::new(),
+                start_at: "2026-01-01T09:00:00Z".into(),
+                end_at: Some("2026-01-01T10:00:00Z".into()),
+                all_day: false,
+                rrule: Some("FREQ=DAILY;UNTIL=20260601T090000Z".into()),
+                location: None,
+                color: None,
+                created_by: "user".into(),
+            })
+            .await
+            .unwrap();
+
+        let may_rows = db
+            .list_calendar_events(Some("2026-05-01"), Some("2026-05-31"), None)
+            .await
+            .unwrap();
+        let may_ids: Vec<&str> = may_rows.iter().map(|e| e.id.as_str()).collect();
+        assert!(!may_ids.contains(&expired.id.as_str()));
+        assert!(may_ids.contains(&active.id.as_str()));
     }
 }

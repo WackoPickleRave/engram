@@ -9,6 +9,7 @@ const NAV_ITEMS: Array<{
 }> = [
   { id: "console", label: "Пульт", icon: "home" },
   { id: "tasks", label: "Задачи", icon: "list" },
+  { id: "calendar", label: "Календарь", icon: "calendar" },
   { id: "memory", label: "Память", icon: "grid" },
   { id: "skills", label: "Скиллы", icon: "file" },
   { id: "system", label: "Система", icon: "sliders" },
@@ -85,7 +86,7 @@ export function AppShellHeader({
             </Badge>
           </div>
 
-          {/* Center: Desktop 5-section Hardware Segmented Nav */}
+          {/* Center: Desktop 6-section Hardware Segmented Nav */}
           <nav aria-label="Разделы пульта" className="hidden justify-self-center md:block">
             <Segmented
               value={activeTab}
@@ -154,7 +155,7 @@ export function AppShellHeader({
           boxShadow: "0 -2px 10px rgba(27,26,24,0.10)",
         }}
       >
-        <div className="grid grid-cols-5 px-1 pt-1">
+        <div className="grid grid-cols-6 px-1 pt-1">
           {NAV_ITEMS.map((item) => {
             const active = activeTab === item.id;
             const showTasksBadge = item.id === "tasks" && activeTasksCount > 0;
@@ -167,7 +168,7 @@ export function AppShellHeader({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectTab(item.id)}
-                className="relative flex min-h-[40px] cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[5px] px-1 py-0.5 transition-colors"
+                className="relative flex min-h-[40px] min-w-0 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-[5px] px-1 py-0.5 transition-colors"
                 style={{
                   color: active ? "var(--signal-orange)" : "var(--text-3)",
                   background: active ? "var(--surface-raised)" : "transparent",
@@ -191,7 +192,7 @@ export function AppShellHeader({
                     />
                   )}
                 </span>
-                <span className="text-[10px] leading-tight font-semibold tracking-wide">
+                <span className="max-w-full truncate text-[10px] leading-tight font-semibold tracking-wide">
                   {item.label}
                 </span>
               </button>

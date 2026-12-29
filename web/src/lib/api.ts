@@ -1,4 +1,8 @@
 import type {
+  CalendarEventInput,
+  CalendarEventResponse,
+  CalendarEventsResponse,
+  CalendarSubscriptionResponse,
   DialogueResetResponse,
   MemoryConsolidateResponse,
   ThinkingStep,
@@ -257,6 +261,109 @@ export function consolidateMemoryNow(options: {
     demoMode: options.demoMode,
     onUnauthorized: options.onUnauthorized,
   });
+}
+
+export function fetchCalendarEvents(options: {
+  from?: string;
+  to?: string;
+  query?: string;
+  demoMode?: boolean;
+  onUnauthorized?: () => void;
+  signal?: AbortSignal;
+} = {}): Promise<ApiResult<CalendarEventsResponse>> {
+  const params = new URLSearchParams();
+  if (options.from?.trim()) params.set("from", options.from.trim());
+  if (options.to?.trim()) params.set("to", options.to.trim());
+  if (options.query?.trim()) params.set("query", options.query.trim());
+  const qs = params.toString();
+  return apiFetch<CalendarEventsResponse>(
+    qs ? `/api/calendar/events?${qs}` : "/api/calendar/events",
+    {
+      demoMode: options.demoMode,
+      onUnauthorized: options.onUnauthorized,
+      signal: options.signal,
+    }
+  );
+}
+
+export function createCalendarEvent(
+  payload: CalendarEventInput,
+  options: { onUnauthorized?: () => void } = {}
+): Promise<ApiResult<CalendarEventResponse>> {
+  return apiFetch<CalendarEventResponse>("/api/calendar/events", {
+    method: "POST",
+    body: payload,
+    onUnauthorized: options.onUnauthorized,
+  });
+}
+
+export function updateCalendarEvent(
+  id: string,
+  payload: Partial<CalendarEventInput>,
+  options: { onUnauthorized?: () => void } = {}
+): Promise<ApiResult<CalendarEventResponse>> {
+  return apiFetch<CalendarEventResponse>(
+    `/api/calendar/events/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: payload,
+      onUnauthorized: options.onUnauthorized,
+    }
+  );
+}
+
+export function deleteCalendarEvent(
+  id: string,
+  options: { onUnauthorized?: () => void } = {}
+): Promise<ApiResult<{ ok: boolean; deleted?: boolean; id?: string; error?: string }>> {
+  return apiFetch(`/api/calendar/events/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    onUnauthorized: options.onUnauthorized,
+  });
+}
+
+export function fetchCalendarSubscription(
+  options: { onUnauthorized?: () => void } = {}
+): Promise<ApiResult<CalendarSubscriptionResponse>> {
+  return apiFetch<CalendarSubscriptionResponse>("/api/calendar/subscription", {
+    onUnauthorized: options.onUnauthorized,
+  });
+}
+
+export function rotateCalendarSubscription(
+  options: { onUnauthorized?: () => void } = {}
+): Promise<ApiResult<CalendarSubscriptionResponse>> {
+  return apiFetch<CalendarSubscriptionResponse>("/api/calendar/subscription/rotate", {
+    method: "POST",
+    onUnauthorized: options.onUnauthorized,
+  });
+}
+
+export async function downloadCalendarIcs(
+  options: { onUnauthorized?: () => void } = {}
+): Promise<{ ok: boolean; error?: string }> {
+  const headers = buildRequestHeaders({ Accept: "text/calendar" });
+  const res = await fetch("/api/calendar/export.ics", { method: "GET", headers });
+  if (res.status === 401) {
+    options.onUnauthorized?.();
+    return { ok: false, error: "unauthorized" };
+  }
+  if (!res.ok) {
+    return { ok: false, error: `HTTP ${res.status}` };
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "engram-calendar.ics";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  return { ok: true };
 }
 
 function safeParseJson<T>(raw?: string | null): T | undefined {

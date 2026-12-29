@@ -92,6 +92,66 @@ pub fn tools_spec() -> Value {
                 },
                 "required": ["body"]
             }
+        },
+        {
+            "name": "calendar_list",
+            "description": "List calendar events, optionally filtered by date/timestamp range and search query. Recurring events starting on or before 'to' are included.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": ["string", "null"], "description": "Optional lower bound (RFC3339 UTC/offset timestamp or YYYY-MM-DD)" },
+                    "to": { "type": ["string", "null"], "description": "Optional upper bound (RFC3339 UTC/offset timestamp or YYYY-MM-DD)" },
+                    "query": { "type": ["string", "null"], "description": "Optional case-insensitive substring filter across title, description, and location" }
+                }
+            }
+        },
+        {
+            "name": "calendar_create",
+            "description": "Create a new calendar event or recurring schedule with title, timing, and optional comments/notes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Short event title" },
+                    "start_at": { "type": "string", "description": "Start timestamp (RFC3339 with timezone, e.g. 2026-05-10T14:00:00+03:00 or Z) or YYYY-MM-DD when all_day=true" },
+                    "end_at": { "type": ["string", "null"], "description": "Optional end timestamp (RFC3339) or inclusive YYYY-MM-DD when all_day=true" },
+                    "description": { "type": ["string", "null"], "description": "Optional comments, agenda, or notes for the event" },
+                    "all_day": { "type": "boolean", "default": false, "description": "True for all-day events using YYYY-MM-DD dates" },
+                    "rrule": { "type": ["string", "null"], "description": "Optional RFC 5545 recurrence rule (e.g. FREQ=WEEKLY;BYDAY=MO,WE)" },
+                    "location": { "type": ["string", "null"], "description": "Optional place or meeting link" },
+                    "color": { "type": ["string", "null"], "description": "Optional hex color (#RRGGBB) or preset (orange, blue, green, purple, red, yellow, teal, gray)" }
+                },
+                "required": ["title", "start_at"]
+            }
+        },
+        {
+            "name": "calendar_update",
+            "description": "Update an existing calendar event by id. Only provided fields are modified; pass null for optional fields (end_at, rrule, location, color) to clear them.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Calendar event UUID" },
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "start_at": { "type": "string" },
+                    "end_at": { "type": ["string", "null"] },
+                    "all_day": { "type": "boolean" },
+                    "rrule": { "type": ["string", "null"] },
+                    "location": { "type": ["string", "null"] },
+                    "color": { "type": ["string", "null"] }
+                },
+                "required": ["id"]
+            }
+        },
+        {
+            "name": "calendar_delete",
+            "description": "Delete a calendar event by id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Calendar event UUID" }
+                },
+                "required": ["id"]
+            }
         }
     ])
 }
@@ -131,6 +191,36 @@ impl CoreTasksHttpClient {
         } else {
             req.bearer_auth(&self.admin_token)
         }
+    }
+
+    async fn decode_json_response(resp: reqwest::Response) -> anyhow::Result<Value> {
+        let status = resp.status();
+        let text = resp.text().await?;
+        match serde_json::from_str::<Value>(&text) {
+            Ok(val) => {
+                if !status.is_success() && val.get("ok").is_none() {
+                    Ok(json!({ "ok": false, "status": status.as_u16(), "error": val }))
+                } else {
+                    Ok(val)
+                }
+            }
+            Err(_) if !status.is_success() => {
+                anyhow::bail!("HTTP {}: {}", status.as_u16(), text.trim())
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn validate_path_id(id: &str) -> anyhow::Result<&str> {
+        let clean = id.trim();
+        if clean.is_empty()
+            || !clean
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            anyhow::bail!("Invalid calendar event id");
+        }
+        Ok(clean)
     }
 
     pub async fn spawn(&self, title: &str, prompt: &str, cwd: Option<&str>) -> anyhow::Result<Value> {
@@ -209,7 +299,71 @@ impl CoreTasksHttpClient {
             }))
             .send()
             .await?;
-        Ok(resp.json().await?)
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn calendar_list(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+        query: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let mut params: Vec<(&str, &str)> = Vec::new();
+        if let Some(f) = from.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("from", f));
+        }
+        if let Some(t) = to.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("to", t));
+        }
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            params.push(("query", q));
+        }
+        let resp = self
+            .apply_auth(
+                self.client
+                    .get(format!("{}/api/calendar/events", self.base_url))
+                    .query(&params),
+            )
+            .send()
+            .await?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn calendar_create(&self, payload: Value) -> anyhow::Result<Value> {
+        let resp = self
+            .apply_auth(
+                self.client
+                    .post(format!("{}/api/calendar/events", self.base_url)),
+            )
+            .json(&payload)
+            .send()
+            .await?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn calendar_update(&self, id: &str, payload: Value) -> anyhow::Result<Value> {
+        let clean_id = Self::validate_path_id(id)?;
+        let resp = self
+            .apply_auth(
+                self.client
+                    .patch(format!("{}/api/calendar/events/{clean_id}", self.base_url)),
+            )
+            .json(&payload)
+            .send()
+            .await?;
+        Self::decode_json_response(resp).await
+    }
+
+    pub async fn calendar_delete(&self, id: &str) -> anyhow::Result<Value> {
+        let clean_id = Self::validate_path_id(id)?;
+        let resp = self
+            .apply_auth(
+                self.client
+                    .delete(format!("{}/api/calendar/events/{clean_id}", self.base_url)),
+            )
+            .send()
+            .await?;
+        Self::decode_json_response(resp).await
     }
 }
 
@@ -342,6 +496,74 @@ impl TasksMcpServer {
                 self.backend
                     .phone_notify(title, body, level, url, copy, group)
                     .await
+            }
+            "calendar_list" => {
+                let from = args.get("from").and_then(|v| v.as_str());
+                let to = args.get("to").and_then(|v| v.as_str());
+                let query = args.get("query").and_then(|v| v.as_str());
+                self.backend.calendar_list(from, to, query).await
+            }
+            "calendar_create" => {
+                let title = args
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing required argument 'title'"))?;
+                let start_at = args
+                    .get("start_at")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing required argument 'start_at'"))?;
+                let mut body = serde_json::Map::new();
+                body.insert("title".to_string(), Value::String(title.to_string()));
+                body.insert("start_at".to_string(), Value::String(start_at.to_string()));
+                body.insert("created_by".to_string(), Value::String("ai".to_string()));
+                if let Some(desc) = args.get("description").and_then(|v| v.as_str()) {
+                    body.insert("description".to_string(), Value::String(desc.to_string()));
+                }
+                if let Some(v) = args.get("end_at") {
+                    body.insert("end_at".to_string(), v.clone());
+                }
+                if let Some(v) = args.get("all_day").and_then(|v| v.as_bool()) {
+                    body.insert("all_day".to_string(), Value::Bool(v));
+                }
+                if let Some(v) = args.get("rrule") {
+                    body.insert("rrule".to_string(), v.clone());
+                }
+                if let Some(v) = args.get("location") {
+                    body.insert("location".to_string(), v.clone());
+                }
+                if let Some(v) = args.get("color") {
+                    body.insert("color".to_string(), v.clone());
+                }
+                self.backend.calendar_create(Value::Object(body)).await
+            }
+            "calendar_update" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing required argument 'id'"))?;
+                let mut body = serde_json::Map::new();
+                for key in [
+                    "title",
+                    "description",
+                    "start_at",
+                    "end_at",
+                    "all_day",
+                    "rrule",
+                    "location",
+                    "color",
+                ] {
+                    if let Some(v) = args.get(key) {
+                        body.insert(key.to_string(), v.clone());
+                    }
+                }
+                self.backend.calendar_update(id, Value::Object(body)).await
+            }
+            "calendar_delete" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Missing required argument 'id'"))?;
+                self.backend.calendar_delete(id).await
             }
             other => Err(anyhow::anyhow!("Unknown tool: {other}")),
         }

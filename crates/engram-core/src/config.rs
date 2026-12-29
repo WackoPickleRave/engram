@@ -2415,6 +2415,7 @@ pub fn render_opencode_config_json(
             { "action": "engram-memory_memory_search", "resource": "*", "effect": "allow" },
             { "action": "engram-memory_memory_get_node", "resource": "*", "effect": "allow" },
             { "action": "engram-media_station_led_get", "resource": "*", "effect": "allow" },
+            { "action": "engram-tasks_calendar_list", "resource": "*", "effect": "allow" },
             { "action": "websearch", "resource": "*", "effect": "deny" },
             { "action": "webfetch", "resource": "*", "effect": "deny" }
         ]),
@@ -2433,7 +2434,8 @@ pub fn render_opencode_config_json(
             { "action": "engram-media_cast_list_devices", "resource": "*", "effect": "allow" },
             { "action": "engram-media_station_led_get", "resource": "*", "effect": "allow" },
             { "action": "engram-tasks_task_list", "resource": "*", "effect": "allow" },
-            { "action": "engram-tasks_task_status", "resource": "*", "effect": "allow" }
+            { "action": "engram-tasks_task_status", "resource": "*", "effect": "allow" },
+            { "action": "engram-tasks_calendar_list", "resource": "*", "effect": "allow" }
         ]),
         _ => serde_json::json!([
             { "action": "*", "resource": "*", "effect": "deny" },
@@ -2456,7 +2458,7 @@ pub fn render_opencode_config_json(
 НИКОГДА не упоминай «фонового агента», «фонового исполнителя», «фоновую задачу», «воркера» или «делегирование». \
 Когда владелец говорит «в браузере», «открой в браузере» или «покажи в браузере», это ВСЕГДА встроенный общий видимый браузер (noVNC / agent-browser) — не спрашивай «в каком браузере». \
 Отвечай кратко, естественно и по-русски для озвучки вслух без Markdown-таблиц, ссылок и сырых URL. \
-Прямой диалог, поиск/запись в память, мгновенное управление воспроизведением и проверку статуса выполняй сразу. \
+Прямой диалог, поиск/запись в память, ведение календаря (calendar_list, calendar_create, calendar_update, calendar_delete), мгновенное управление воспроизведением и проверку статуса выполняй сразу. \
 Любые задачи с браузером, воспроизведением музыки в режиме browser, проверкой мессенджеров, исследованием, T3 Code, shell или несколькими шагами запускай через task_spawn с полной целью (если просят «в браузере», обязательно укажи «открой в общем видимом браузере через agent-browser») и кратко подтверди от первого лица в одном предложении.";
 
     let worker_base_system = "\

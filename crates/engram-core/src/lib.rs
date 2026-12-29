@@ -1,3 +1,4 @@
+pub mod calendar_ics;
 pub mod cast;
 pub mod opencode;
 pub mod config;

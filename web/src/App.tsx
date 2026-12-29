@@ -5,6 +5,7 @@ import { AppShellHeader } from "@/components/AppShellHeader";
 import { isBackgroundPanelTask } from "@/components/BackgroundTasksPanel";
 import { ConsoleView } from "@/components/ConsoleView";
 import { TasksView } from "@/components/TasksView";
+import { CalendarView } from "@/components/CalendarView";
 import { MemoryView } from "@/components/MemoryView";
 import { SkillsView } from "@/components/SkillsView";
 import {
@@ -428,6 +429,13 @@ export function App() {
               isDemoActive={core.isDemoActive}
               onUnauthorized={core.handleUnauthorized}
               onRefresh={() => void core.fetchStatus({ forceActivity: true })}
+            />
+          )}
+
+          {activeTab === "calendar" && (
+            <CalendarView
+              isDemoActive={core.isDemoActive}
+              onUnauthorized={core.handleUnauthorized}
             />
           )}
 

@@ -394,6 +394,7 @@ async fn main() -> anyhow::Result<()> {
         state_store.clone(),
         log_buffer,
     ));
+    http_server.set_conversation_db(Arc::clone(&conversation_db)).await;
     let active_yaml_path = loaded_yaml_path
         .or_else(|| {
             env_map

@@ -11,6 +11,7 @@ export type VoiceState =
 export type NavTabId =
   | "console"
   | "tasks"
+  | "calendar"
   | "memory"
   | "skills"
   | "system";
@@ -246,6 +247,53 @@ export interface T3Watch {
   created_at?: string;
   updated_at?: string;
   reply_preview?: string;
+}
+
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  description: string;
+  start_at: string;
+  end_at: string | null;
+  all_day: boolean;
+  rrule: string | null;
+  location: string | null;
+  color: string | null;
+  created_by: "user" | "ai" | string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CalendarEventInput {
+  title: string;
+  description?: string;
+  start_at: string;
+  end_at?: string | null;
+  all_day?: boolean;
+  rrule?: string | null;
+  location?: string | null;
+  color?: string | null;
+  created_by?: "user" | "ai";
+}
+
+export interface CalendarEventsResponse {
+  ok: boolean;
+  events: CalendarEvent[];
+  error?: string;
+}
+
+export interface CalendarEventResponse {
+  ok: boolean;
+  event?: CalendarEvent;
+  error?: string;
+}
+
+export interface CalendarSubscriptionResponse {
+  ok: boolean;
+  ics_token: string;
+  feed_path: string;
+  export_path: string;
+  error?: string;
 }
 
 export interface MediaState {
