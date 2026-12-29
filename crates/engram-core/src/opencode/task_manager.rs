@@ -1957,10 +1957,11 @@ impl BackgroundTaskManager {
         } else {
             ThinkingStepKind::Tool
         };
+        let had_prior_step = w.steps.iter().any(|s| s.id == ev.call_id);
+        if (!is_finished || !had_prior_step) && !w.output_chunks.is_empty() {
+            w.move_pending_output_to_reasoning();
+        }
         if !is_finished {
-            if !w.output_chunks.is_empty() {
-                w.move_pending_output_to_reasoning();
-            }
             info!(
                 target: "engram_core::opencode",
                 task_id = %task_id,

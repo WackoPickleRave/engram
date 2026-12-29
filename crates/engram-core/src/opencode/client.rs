@@ -3063,8 +3063,15 @@ impl OpenCodeClient {
                     .or(part_start_ms)
                     .unwrap_or(now_ms);
                 let prev_args = turn.tool_args.remove(call_id);
+                let inserted_new_tool = turn.started_tools.insert(call_id.to_string());
+                let first_complete = turn.completed_tools.insert(call_id.to_string());
+                if inserted_new_tool && !turn.visible_text.is_empty() {
+                    turn.visible_text.clear();
+                    turn.choice_filter = ChoiceBlockFilter::new();
+                    turn.has_unflushed_text = false;
+                }
                 (
-                    turn.completed_tools.insert(call_id.to_string()),
+                    first_complete,
                     started_ms,
                     args_json.or(prev_args),
                 )

@@ -892,6 +892,9 @@ impl StateStore {
     /// (no polling or external I/O).
     pub fn is_station_media_audible(&self) -> bool {
         let g = self.inner.read().unwrap();
+        if g.media.browser_streaming && g.media.browser_audio_active == Some(false) {
+            return false;
+        }
         g.media.browser_streaming
             || g.media.playback_state.eq_ignore_ascii_case("playing")
             || g.station.led_panel.media_playing

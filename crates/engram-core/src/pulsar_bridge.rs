@@ -556,6 +556,7 @@ impl EspHomeEventHandler for PulsarHandler {
                 } else {
                     let mut map = self.last_media_player_state.write().unwrap();
                     let (prev, next_seq) = match map.get(&key).copied() {
+                        Some((st, seq)) if st == state => (Some(st), seq),
                         Some((st, seq)) => (Some(st), seq.wrapping_add(1)),
                         None => (None, 1),
                     };

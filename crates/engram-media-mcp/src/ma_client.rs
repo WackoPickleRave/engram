@@ -782,32 +782,33 @@ impl MediaServiceClient {
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        let mut bridge_data: Value = if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
-            let norm_active = initial_active_url.trim().trim_end_matches('/');
-            let norm_req = u.trim_end_matches('/');
-            let same_url = !norm_active.is_empty() && norm_active == norm_req;
-            if initial_audio_active || same_url {
-                initial_status.clone()
-            } else {
-                let resp = self
-                    .client
-                    .post(format!("{}/session/open", self.bridge_url))
-                    .json(&json!({ "url": u, "label": label.unwrap_or("") }))
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let txt = resp.text().await.unwrap_or_default();
-                    return Ok(json!({
-                        "ok": false,
-                        "error": format!("Bridge HTTP {status}: {txt}"),
-                    }));
+        let (mut bridge_data, opened_session): (Value, bool) =
+            if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+                let norm_active = initial_active_url.trim().trim_end_matches('/');
+                let norm_req = u.trim_end_matches('/');
+                let same_url = !norm_active.is_empty() && norm_active == norm_req;
+                if initial_audio_active || same_url {
+                    (initial_status.clone(), false)
+                } else {
+                    let resp = self
+                        .client
+                        .post(format!("{}/session/open", self.bridge_url))
+                        .json(&json!({ "url": u, "label": label.unwrap_or("") }))
+                        .send()
+                        .await?;
+                    if !resp.status().is_success() {
+                        let status = resp.status();
+                        let txt = resp.text().await.unwrap_or_default();
+                        return Ok(json!({
+                            "ok": false,
+                            "error": format!("Bridge HTTP {status}: {txt}"),
+                        }));
+                    }
+                    (resp.json().await.unwrap_or_else(|_| json!({})), true)
                 }
-                resp.json().await.unwrap_or_else(|_| json!({}))
-            }
-        } else {
-            initial_status.clone()
-        };
+            } else {
+                (initial_status.clone(), false)
+            };
 
         let bridge_streaming = bridge_data
             .get("streaming")
@@ -844,7 +845,7 @@ impl MediaServiceClient {
         };
 
         let ok = play_res["ok"].as_bool().unwrap_or(false);
-        if newly_started && ok {
+        if (newly_started || opened_session) && ok {
             // shortcut: fixed 400ms wait before re-probing /status; upgrade to stream-ready polling if bridge startup jitter exceeds 400ms
             tokio::time::sleep(Duration::from_millis(400)).await;
             if let Some(fresh) = self.fetch_bridge_status().await {
