@@ -36,7 +36,11 @@ fn init_logging(level: &str, log_buffer: &LogBuffer) {
         .unwrap_or_else(|_| EnvFilter::new(level.to_ascii_lowercase()));
     tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_target(true))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout())),
+        )
         .with(log_buffer.layer())
         .init();
 }
@@ -791,11 +795,13 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or("")
                 .to_string();
             let br_paused = br_data.get("media_paused").and_then(|v| v.as_bool());
+            let br_audio_active = br_data.get("audio_active").and_then(|v| v.as_bool());
             probe_store.update_media(|m| {
                 m.browser_bridge_connected = br_ok;
                 m.browser_bridge_status = br_status_str.clone();
                 m.browser_active_url = br_url;
                 m.browser_streaming = br_streaming;
+                m.browser_audio_active = if br_ok { br_audio_active } else { None };
                 if br_ok && br_streaming {
                     if !br_title.is_empty() {
                         m.track_title = br_title;

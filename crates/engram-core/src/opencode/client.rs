@@ -1391,6 +1391,7 @@ struct ActiveSessionTurn {
     started_tools: HashSet<String>,
     completed_tools: HashSet<String>,
     choice_filter: ChoiceBlockFilter,
+    current_text_msg_id: Option<String>,
     visible_text: String,
     has_unflushed_text: bool,
     choices_emitted: bool,
@@ -1412,6 +1413,7 @@ impl ActiveSessionTurn {
             started_tools: HashSet::new(),
             completed_tools: HashSet::new(),
             choice_filter: ChoiceBlockFilter::new(),
+            current_text_msg_id: None,
             visible_text: String::new(),
             has_unflushed_text: false,
             choices_emitted: false,
@@ -2212,6 +2214,15 @@ impl OpenCodeClient {
                             let turn = turns
                                 .entry(sid.clone())
                                 .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
+                            if let Some(ref tid) = turn_id {
+                                if turn.current_text_msg_id.as_deref() != Some(tid.as_str())
+                                    && !turn.visible_text.is_empty()
+                                {
+                                    turn.visible_text.clear();
+                                    turn.choice_filter = ChoiceBlockFilter::new();
+                                    turn.has_unflushed_text = false;
+                                }
+                            }
                             let already = turn.visible_text.clone();
                             if full_text.len() > already.len() && full_text.starts_with(&already) {
                                 Some(full_text[already.len()..].to_string())
@@ -2726,8 +2737,14 @@ impl OpenCodeClient {
                                     if !tail.is_empty() {
                                         t.visible_text.push_str(&tail);
                                     }
-                                    if t.visible_text.is_empty() && !clean.is_empty() {
+                                    let switched_msg = msg_id
+                                        .as_deref()
+                                        .is_some_and(|id| t.current_text_msg_id.as_deref() != Some(id));
+                                    if (t.visible_text.is_empty() || switched_msg) && !clean.is_empty() {
                                         t.visible_text = clean.clone();
+                                        if msg_id.is_some() {
+                                            t.current_text_msg_id = msg_id.clone();
+                                        }
                                     }
                                     t.has_unflushed_text = false;
                                     let ch = if !t.choices_emitted {
@@ -2837,6 +2854,17 @@ impl OpenCodeClient {
                 .or_insert_with(|| ActiveSessionTurn::new(turn_id.clone()));
             if let Some(ref tid) = turn_id {
                 turn.seen_message_ids.insert(tid.clone());
+                let tid_trimmed = tid.trim();
+                if !tid_trimmed.is_empty() {
+                    if turn.current_text_msg_id.as_deref() != Some(tid_trimmed)
+                        && !turn.visible_text.is_empty()
+                    {
+                        turn.visible_text.clear();
+                        turn.choice_filter = ChoiceBlockFilter::new();
+                        turn.has_unflushed_text = false;
+                    }
+                    turn.current_text_msg_id = Some(tid_trimmed.to_string());
+                }
             }
             turn.completed_message_ids.remove("__anonymous__");
             let vis = turn.choice_filter.push(delta);
@@ -2931,6 +2959,11 @@ impl OpenCodeClient {
                     .cloned()
                     .or_else(|| args_json.clone());
                 let inserted_new = turn.started_tools.insert(call_id.to_string());
+                if inserted_new && !turn.visible_text.is_empty() {
+                    turn.visible_text.clear();
+                    turn.choice_filter = ChoiceBlockFilter::new();
+                    turn.has_unflushed_text = false;
+                }
                 (
                     inserted_new,
                     !inserted_new && !had_prev_args && args_json.is_some(),
@@ -5706,5 +5739,48 @@ mod tests {
             .as_deref()
             .is_some_and(|a| a.contains("nytimes.com")));
         assert_eq!(done.result_preview.as_deref(), Some("Opened page"));
+    }
+
+    #[tokio::test]
+    async fn visible_text_resets_on_tool_start_and_message_id_change() {
+        let client = OpenCodeClient::new(OpenCodeConfig::default(), None, None);
+        let (tx, rx) = oneshot::channel();
+        client
+            .turn_waiters
+            .lock()
+            .await
+            .insert("ses_multi".to_string(), tx);
+
+        client
+            .handle_text_delta("ses_multi", Some("msg_1".to_string()), "Thinking before tool. ")
+            .await;
+        client
+            .handle_tool_part(
+                "ses_multi",
+                Some("msg_1".to_string()),
+                "p_tool",
+                &json!({
+                    "id": "p_tool",
+                    "callID": "call_1",
+                    "tool": "webfetch",
+                    "state": { "status": "running", "input": { "url": "https://example.com" } }
+                }),
+            )
+            .await;
+        client
+            .handle_text_delta("ses_multi", Some("msg_2".to_string()), "Intermediate reply")
+            .await;
+        client
+            .handle_text_delta("ses_multi", Some("msg_3".to_string()), "Final answer.")
+            .await;
+        client
+            .finalize_turn("ses_multi", Some("msg_3".to_string()), json!({}))
+            .await;
+
+        let collected = rx.await.unwrap().unwrap();
+        assert_eq!(
+            collected, "Final answer.",
+            "run_prompt_and_collect must return only the final assistant message"
+        );
     }
 }

@@ -430,6 +430,8 @@ pub struct MediaSubsystemState {
     pub browser_bridge_status: String,
     pub browser_active_url: String,
     pub browser_streaming: bool,
+    #[serde(default)]
+    pub browser_audio_active: Option<bool>,
     pub playback_mode: String,
     pub browser_music_service: String,
     pub browser_music_service_url: Option<String>,
@@ -452,6 +454,7 @@ impl Default for MediaSubsystemState {
             browser_bridge_status: "disconnected".to_string(),
             browser_active_url: String::new(),
             browser_streaming: false,
+            browser_audio_active: None,
             playback_mode: mode.as_str().to_string(),
             browser_music_service: service.as_str().to_string(),
             browser_music_service_url: service.service_url().map(str::to_string),
@@ -878,6 +881,10 @@ impl StateStore {
 
     pub fn media_playback_settings(&self) -> MediaPlaybackSettings {
         self.inner.read().unwrap().playback_settings
+    }
+
+    pub fn browser_audio_active(&self) -> Option<bool> {
+        self.inner.read().unwrap().media.browser_audio_active
     }
 
     /// Returns `true` when media audio is currently playing or streaming on Station 2
@@ -2832,6 +2839,7 @@ impl StateStore {
                 browser_bridge_status: "offline".into(),
                 browser_active_url: String::new(),
                 browser_streaming: false,
+                browser_audio_active: None,
                 playback_mode: MediaPlaybackMode::Link.as_str().into(),
                 browser_music_service: BrowserMusicService::YoutubeMusic.as_str().into(),
                 browser_music_service_url: BrowserMusicService::YoutubeMusic

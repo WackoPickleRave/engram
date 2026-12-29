@@ -3829,31 +3829,35 @@ impl DialogueFsm {
                     && !superseded_ids.iter().any(|id| id == &m.message.id)
             })
             .map(|m| {
-                let mut content = m.message.content;
-                if m.message.role == "assistant" && !content.trim().is_empty() {
-                    if m.tool_calls.is_empty() {
-                        content.push_str(" [no_tool_called]");
-                    } else {
-                        let mut names: Vec<&str> = Vec::new();
-                        for tc in &m.tool_calls {
-                            let n = tc.name.trim();
-                            if !n.is_empty() && !names.contains(&n) {
-                                names.push(n);
-                                if names.len() >= 4 {
-                                    break;
+                let content = m.message.content;
+                let tool_annotation =
+                    if m.message.role == "assistant" && !content.trim().is_empty() {
+                        if m.tool_calls.is_empty() {
+                            Some("[no_tool_called]".to_string())
+                        } else {
+                            let mut names: Vec<&str> = Vec::new();
+                            for tc in &m.tool_calls {
+                                let n = tc.name.trim();
+                                if !n.is_empty() && !names.contains(&n) {
+                                    names.push(n);
+                                    if names.len() >= 4 {
+                                        break;
+                                    }
                                 }
                             }
+                            if names.is_empty() {
+                                Some("[no_tool_called]".to_string())
+                            } else {
+                                Some(format!("[tool: {}]", names.join(", ")))
+                            }
                         }
-                        if names.is_empty() {
-                            content.push_str(" [no_tool_called]");
-                        } else {
-                            content.push_str(&format!(" [tool: {}]", names.join(", ")));
-                        }
-                    }
-                }
+                    } else {
+                        None
+                    };
                 FrontHistoryMessage {
                     role: m.message.role,
                     content,
+                    tool_annotation,
                 }
             })
             .collect()
@@ -7492,7 +7496,13 @@ impl DialogueFsm {
             return;
         }
         let raw_summary = payload.summary.trim();
-        let text = if raw_summary.is_empty() || raw_summary == "Задача успешно выполнена." {
+        let has_cyrillic = raw_summary
+            .chars()
+            .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
+        let text = if raw_summary.is_empty()
+            || raw_summary == "Задача успешно выполнена."
+            || !has_cyrillic
+        {
             format!("Включил: {}.", payload.title)
         } else {
             raw_summary.to_string()
@@ -7816,6 +7826,16 @@ impl DialogueFsm {
         ApprovalAnnounceOutcome::Announced
     }
 
+    fn safe_narration_fallback_phrase(items: &[PendingNotification], is_ask_user: bool) -> String {
+        if is_ask_user {
+            "Мне нужно твоё уточнение, посмотри, пожалуйста, в чате.".to_string()
+        } else if items.iter().any(|i| i.status == "failed") {
+            "Не удалось выполнить запрос, подробности есть в чате.".to_string()
+        } else {
+            "Готово, я закончил — подробности можно посмотреть в чате.".to_string()
+        }
+    }
+
     async fn narrate_background_items(
         self: &Arc<Self>,
         voice_front: Arc<VoiceFrontClient>,
@@ -8072,6 +8092,39 @@ impl DialogueFsm {
                             }
                         }
                     }
+                    if g.assistant_full_text.trim().is_empty()
+                        && !completion.text.trim().is_empty()
+                    {
+                        let mut df = DialogueDirectiveFilter::new();
+                        let mut c = df.push(&completion.text);
+                        c.push_str(&df.finish());
+                        let mut cf = ChoiceBlockFilter::new();
+                        let mut clean = cf.push(&c);
+                        clean.push_str(&cf.finish());
+                        if !clean.trim().is_empty() {
+                            g.assistant_full_text.push_str(&clean);
+                            let extra = g.chunker.feed(&clean);
+                            if let Some(tx) = &g.phrase_tx {
+                                for p in extra {
+                                    let _ = tx.send(Some(p));
+                                }
+                            }
+                        }
+                    }
+                    if g.assistant_full_text.trim().is_empty() {
+                        warn!(
+                            task_id = %primary_task_id,
+                            "VoiceFront narration returned empty text; using safe Russian fallback phrase"
+                        );
+                        let fallback = Self::safe_narration_fallback_phrase(&items, is_ask_user);
+                        g.assistant_full_text = fallback.clone();
+                        let extra = g.chunker.feed(&fallback);
+                        if let Some(tx) = &g.phrase_tx {
+                            for p in extra {
+                                let _ = tx.send(Some(p));
+                            }
+                        }
+                    }
                     let tails = g.chunker.flush();
                     if let Some(tx) = g.phrase_tx.take() {
                         for tail in tails {
@@ -8081,19 +8134,7 @@ impl DialogueFsm {
                     }
                     g.current_item_has_deltas = false;
 
-                    let raw_full = if g.assistant_full_text.trim().is_empty()
-                        && !completion.text.trim().is_empty()
-                    {
-                        let mut df = DialogueDirectiveFilter::new();
-                        let mut c = df.push(&completion.text);
-                        c.push_str(&df.finish());
-                        let mut cf = ChoiceBlockFilter::new();
-                        let mut clean = cf.push(&c);
-                        clean.push_str(&cf.finish());
-                        clean
-                    } else {
-                        g.assistant_full_text.clone()
-                    };
+                    let raw_full = g.assistant_full_text.clone();
                     let full = Self::format_assistant_chat_text(&raw_full, norm_mode);
                     let total_ms = max_duration_ms.or_else(|| {
                         g.response_started_at
@@ -8190,7 +8231,10 @@ impl DialogueFsm {
                 true
             }
             Err(err) => {
-                warn!("VoiceFront narration failed, falling back to concise speech: {err}");
+                warn!(
+                    task_id = %primary_task_id,
+                    "VoiceFront narration failed ({err}); using safe Russian fallback phrase"
+                );
                 let is_current = {
                     let g = self.inner.lock().await;
                     g.turn_seq == epoch
@@ -8200,11 +8244,8 @@ impl DialogueFsm {
                 }
                 self.abort_active_response(false, false).await;
                 self.return_to_idle().await;
-                let fallback = if items.len() == 1 && !items[0].summary.trim().is_empty() {
-                    truncate_utf8_bytes(items[0].summary.trim(), 400)
-                } else {
-                    GentleNotificationQueue::format_batch_phrase(&items)
-                };
+                // Never speak raw brain summary/question verbatim via TTS on narration failure.
+                let fallback = Self::safe_narration_fallback_phrase(&items, is_ask_user);
                 if !fallback.is_empty() {
                     let mut ask_followup_epoch: Option<(u64, bool)> = None;
                     if should_speak {
@@ -14769,6 +14810,206 @@ mod tests {
             "preserved prefix must be re-submitted to VoiceFront on NoSpeechTimeout"
         );
         drop(reqs);
+
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn voice_front_narration_failure_and_empty_never_speak_raw_brain_text() {
+        use crate::dialogue::notifications::PendingNotification;
+        use crate::ml_client::{MlReadyzResponse, SttResult, TtsAudio, VadDecision};
+        use crate::opencode::voice_front::{
+            MockFrontResponse, MockVoiceFrontBackend, VoiceFrontBackend, VoiceFrontClient,
+        };
+
+        struct RecordingTtsMl {
+            spoken: tokio::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl MlBackend for RecordingTtsMl {
+            fn tts_sample_rate(&self) -> u32 {
+                24_000
+            }
+            async fn healthz(&self) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            async fn readyz(&self) -> anyhow::Result<MlReadyzResponse> {
+                unreachable!()
+            }
+            async fn vad_reset(&self, _session_id: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn vad_frame(
+                &self,
+                _session_id: &str,
+                _pcm16: &[u8],
+            ) -> anyhow::Result<VadDecision> {
+                unreachable!()
+            }
+            async fn stt_transcribe(&self, _pcm16: &[u8], _sr: u32) -> anyhow::Result<SttResult> {
+                unreachable!()
+            }
+            async fn tts_synthesize(&self, text: &str) -> anyhow::Result<TtsAudio> {
+                self.spoken.lock().await.push(text.to_string());
+                Ok(TtsAudio {
+                    pcm16: vec![1, 0, 2, 0].repeat(64),
+                    sample_rate: 24_000,
+                    latency_ms: 5.0,
+                    engine: "mock".to_string(),
+                })
+            }
+        }
+
+        struct NoopStation;
+        #[async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(&self, _: &str, _: &str, _: bool, _: Duration) -> bool {
+                true
+            }
+        }
+
+        let ml = Arc::new(RecordingTtsMl {
+            spoken: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        opencode.start().await.unwrap();
+
+        let mock_vf = MockVoiceFrontBackend::new(vec![
+            MockFrontResponse {
+                chunks: Vec::new(),
+                tool_calls: Vec::new(),
+                chunk_delay: Duration::ZERO,
+                error: Some("VoiceFront HTTP 503: upstream overloaded".to_string()),
+            },
+            MockFrontResponse::text_chunks([""]),
+        ]);
+        let vf_client = Arc::new(VoiceFrontClient::new(
+            Arc::clone(&mock_vf) as Arc<dyn VoiceFrontBackend>,
+            Arc::new(crate::config::OpenCodeConfig::default),
+        ));
+
+        let srv = crate::http_server::EngramHttpServer::new(
+            crate::config::AppConfig::default(),
+            store.clone(),
+        );
+        let fsm = DialogueFsm::new(
+            DialogueConfig::default(),
+            store.clone(),
+            Arc::clone(&ml) as Arc<dyn MlBackend>,
+            Arc::clone(&opencode),
+            Arc::new(NoopStation),
+            srv.clips(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+        fsm.set_voice_front(Arc::clone(&vf_client));
+
+        // 1. VoiceFront HTTP error on a worker result containing raw English error text:
+        //    TTS must speak safe Russian fallback, NEVER the raw brain summary.
+        let raw_brain_summary = "Click failed on #play-button: timeout after 15000ms";
+        let item_err = PendingNotification {
+            task_id: "t-err-1".to_string(),
+            title: "Музыка".to_string(),
+            status: "failed".to_string(),
+            summary: raw_brain_summary.to_string(),
+            priority: 0,
+            enqueued_at: Instant::now(),
+            audio_target: ResponseAudioTarget::Station,
+            ask_user: false,
+            is_media_playback: true,
+            approval_id: None,
+            approval_action: None,
+            steps: Vec::new(),
+            reasoning_summary: None,
+            duration_ms: Some(1200.0),
+            source: "worker".to_string(),
+        };
+        assert!(
+            fsm.deliver_background_notification_batch(
+                vec![item_err],
+                ResponseAudioTarget::Station,
+            )
+            .await
+        );
+        let spoken_after_err = ml.spoken.lock().await.clone();
+        assert!(
+            !spoken_after_err.is_empty(),
+            "fallback Russian phrase must be spoken on VoiceFront error"
+        );
+        for phrase in &spoken_after_err {
+            assert!(
+                !phrase.contains("Click failed") && !phrase.contains("#play-button"),
+                "raw brain summary must NEVER be spoken via TTS: {phrase}"
+            );
+        }
+
+        // Wait until FSM returns to Idle before delivering the next notification.
+        let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while fsm.state() != FsmState::Idle {
+            assert!(tokio::time::Instant::now() < idle_deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        ml.spoken.lock().await.clear();
+
+        // 2. VoiceFront returning empty text on an [ASK_USER] event with raw English question:
+        //    TTS must speak safe Russian clarification fallback, NEVER raw question text.
+        let raw_question = "Please sign in to YouTube Music in noVNC first";
+        let item_ask = PendingNotification {
+            task_id: "t-ask-1".to_string(),
+            title: "YouTube Music".to_string(),
+            status: "completed".to_string(),
+            summary: raw_question.to_string(),
+            priority: 0,
+            enqueued_at: Instant::now(),
+            audio_target: ResponseAudioTarget::Station,
+            ask_user: true,
+            is_media_playback: true,
+            approval_id: None,
+            approval_action: None,
+            steps: Vec::new(),
+            reasoning_summary: None,
+            duration_ms: Some(900.0),
+            source: "worker".to_string(),
+        };
+        assert!(
+            fsm.deliver_background_notification_batch(
+                vec![item_ask],
+                ResponseAudioTarget::Station,
+            )
+            .await
+        );
+        let wait_tts = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if !ml.spoken.lock().await.is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_tts,
+                "empty VoiceFront narration must still speak safe Russian fallback"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let spoken_after_empty = ml.spoken.lock().await.clone();
+        for phrase in &spoken_after_empty {
+            assert!(
+                !phrase.contains("Please sign in") && !phrase.contains("noVNC"),
+                "raw [ASK_USER] question must NEVER be spoken verbatim via TTS: {phrase}"
+            );
+        }
 
         opencode.stop().await;
     }

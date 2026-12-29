@@ -166,7 +166,7 @@ struct PulsarHandler {
     follow_up_duration_bounds: Arc<StdRwLock<Option<(f32, f32)>>>,
     follow_up_min_target: Arc<StdRwLock<f32>>,
     follow_up_sync_notify: Arc<tokio::sync::Notify>,
-    last_media_player_state: StdRwLock<HashMap<u32, i32>>,
+    last_media_player_state: Arc<StdRwLock<HashMap<u32, (i32, u64)>>>,
     last_announce_finished_at: Arc<StdRwLock<Option<Instant>>>,
     bg_led_overlay: Arc<Mutex<BgLedOverlayState>>,
     led_engine: LedEngineClient,
@@ -547,15 +547,20 @@ impl EspHomeEventHandler for PulsarHandler {
                 // IDLE = 1, PLAYING = 2, PAUSED = 3, ANNOUNCING = 4
                 // Preserve the last non-announcing playback state so transient ANNOUNCING (4)
                 // frames do not mask PLAYING (2) -> IDLE (1) / PAUSED (3) transitions.
-                let prev_state = if state == 4 {
-                    self.last_media_player_state
-                        .read()
-                        .unwrap()
-                        .get(&key)
-                        .copied()
+                let (prev_state, state_seq) = if state == 4 {
+                    let map = self.last_media_player_state.read().unwrap();
+                    match map.get(&key).copied() {
+                        Some((st, seq)) => (Some(st), seq),
+                        None => (None, 0),
+                    }
                 } else {
                     let mut map = self.last_media_player_state.write().unwrap();
-                    map.insert(key, state)
+                    let (prev, next_seq) = match map.get(&key).copied() {
+                        Some((st, seq)) => (Some(st), seq.wrapping_add(1)),
+                        None => (None, 1),
+                    };
+                    map.insert(key, (state, next_seq));
+                    (prev, next_seq)
                 };
                 let playing = state == 2;
                 self.state_store.update_station(|st| {
@@ -593,12 +598,38 @@ impl EspHomeEventHandler for PulsarHandler {
                     false
                 };
                 if should_sync_pause {
+                    const SENDSPIN_IDLE_DEBOUNCE: Duration = Duration::from_millis(400);
                     let mc = Arc::clone(&self.media_client);
                     let store = self.state_store.clone();
+                    let player_states = Arc::clone(&self.last_media_player_state);
+                    let player_key = key;
+                    let expected_seq = state_seq;
                     let is_sendspin_idle = state == 1;
                     tokio::spawn(async move {
+                        if is_sendspin_idle {
+                            // Debounce transient MA stream switches / rebuffers (2 -> 1 -> 2)
+                            // and ignore stale tasks superseded by any newer state transition.
+                            tokio::time::sleep(SENDSPIN_IDLE_DEBOUNCE).await;
+                            if player_states.read().unwrap().get(&player_key).copied()
+                                != Some((1, expected_seq))
+                            {
+                                debug!(
+                                    "Aborting browser pause: Station media player state changed during Sendspin IDLE debounce"
+                                );
+                                return;
+                            }
+                        }
                         let (br_ok, br_data) = mc.probe_browser_bridge().await;
                         if !br_ok {
+                            return;
+                        }
+                        if is_sendspin_idle
+                            && player_states.read().unwrap().get(&player_key).copied()
+                                != Some((1, expected_seq))
+                        {
+                            debug!(
+                                "Aborting browser pause: Station media player state changed during browser bridge probe"
+                            );
                             return;
                         }
                         let cast_only_audio = br_data
@@ -825,7 +856,7 @@ impl PulsarBridge {
             follow_up_duration_bounds: Arc::clone(&follow_up_duration_bounds),
             follow_up_min_target: Arc::clone(&follow_up_min_target),
             follow_up_sync_notify: Arc::clone(&follow_up_sync_notify),
-            last_media_player_state: StdRwLock::new(HashMap::new()),
+            last_media_player_state: Arc::new(StdRwLock::new(HashMap::new())),
             last_announce_finished_at: Arc::clone(&last_announce_finished_at),
             bg_led_overlay: Arc::clone(&bg_led_overlay),
             led_engine: led_engine.clone(),
@@ -1837,7 +1868,7 @@ mod tests {
             follow_up_duration_bounds: Arc::new(StdRwLock::new(None)),
             follow_up_min_target: Arc::new(StdRwLock::new(12.0)),
             follow_up_sync_notify: Arc::new(tokio::sync::Notify::new()),
-            last_media_player_state: StdRwLock::new(HashMap::new()),
+            last_media_player_state: Arc::new(StdRwLock::new(HashMap::new())),
             last_announce_finished_at: Arc::new(StdRwLock::new(None)),
             bg_led_overlay: Arc::new(Mutex::new(BgLedOverlayState::default())),
             led_engine: LedEngineClient::new(""),
@@ -1981,7 +2012,7 @@ mod tests {
             follow_up_duration_bounds: Arc::new(StdRwLock::new(None)),
             follow_up_min_target: Arc::new(StdRwLock::new(12.0)),
             follow_up_sync_notify: Arc::new(tokio::sync::Notify::new()),
-            last_media_player_state: StdRwLock::new(HashMap::new()),
+            last_media_player_state: Arc::new(StdRwLock::new(HashMap::new())),
             last_announce_finished_at: Arc::clone(&last_announce_finished_at),
             bg_led_overlay: Arc::new(Mutex::new(BgLedOverlayState::default())),
             led_engine: LedEngineClient::new(""),
@@ -2408,7 +2439,7 @@ mod tests {
             follow_up_duration_bounds: Arc::new(StdRwLock::new(None)),
             follow_up_min_target: Arc::new(StdRwLock::new(12.0)),
             follow_up_sync_notify: Arc::new(tokio::sync::Notify::new()),
-            last_media_player_state: StdRwLock::new(HashMap::new()),
+            last_media_player_state: Arc::new(StdRwLock::new(HashMap::new())),
             last_announce_finished_at,
             bg_led_overlay: Arc::new(Mutex::new(BgLedOverlayState::default())),
             led_engine: LedEngineClient::new(""),
@@ -2442,7 +2473,8 @@ mod tests {
                 muted: false,
             })
             .await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Wait past SENDSPIN_IDLE_DEBOUNCE (400 ms).
+        tokio::time::sleep(Duration::from_millis(480)).await;
         assert_eq!(*br.controls.lock().await, vec!["pause"]);
         assert!(media_client.is_paused_by_station());
         assert_eq!(
@@ -2483,7 +2515,7 @@ mod tests {
                 muted: false,
             })
             .await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(460)).await;
         assert!(
             br.controls.lock().await.is_empty(),
             "native MA PLAYING -> IDLE must not pause unrelated browser tab"
@@ -2533,11 +2565,51 @@ mod tests {
                 muted: false,
             })
             .await;
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        tokio::time::sleep(Duration::from_millis(460)).await;
         assert!(
             br.controls.lock().await.is_empty(),
             "cast-only playback must not be paused on Station PLAYING -> IDLE"
         );
+
+        // 5b. Transient Sendspin stream switch / rebuffer (PLAYING 2 -> IDLE 1 -> PLAYING 2
+        //     within 400 ms debounce window) must NOT pause browser media.
+        br.cast_active.store(false, std::sync::atomic::Ordering::SeqCst);
+        *br.cast_audio_output.lock().await = "station".to_string();
+        br.streaming.store(false, std::sync::atomic::Ordering::SeqCst);
+        *br.last_stream_ended_age_sec.lock().await = Some(0.05);
+        *br.media_paused.lock().await = Some(false);
+        *br.audio_active.lock().await = Some(true);
+        handler
+            .on_typed_entity_state(EntityState::MediaPlayerState {
+                key: 77,
+                state: 2,
+                volume: 0.5,
+                muted: false,
+            })
+            .await;
+        handler
+            .on_typed_entity_state(EntityState::MediaPlayerState {
+                key: 77,
+                state: 1,
+                volume: 0.5,
+                muted: false,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        handler
+            .on_typed_entity_state(EntityState::MediaPlayerState {
+                key: 77,
+                state: 2,
+                volume: 0.5,
+                muted: false,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            br.controls.lock().await.is_empty(),
+            "transient Sendspin 2 -> 1 -> 2 stream restart must not pause browser media"
+        );
+        assert!(!media_client.is_paused_by_station());
 
         // 6. Raced spawn_set_ducking(true) followed immediately by set_ducking(false)
         //    must not leave ducking active.
@@ -2647,7 +2719,7 @@ mod tests {
             follow_up_duration_bounds: Arc::clone(&bridge.follow_up_duration_bounds),
             follow_up_min_target: Arc::clone(&bridge.follow_up_min_target),
             follow_up_sync_notify: Arc::clone(&bridge.follow_up_sync_notify),
-            last_media_player_state: StdRwLock::new(HashMap::new()),
+            last_media_player_state: Arc::new(StdRwLock::new(HashMap::new())),
             last_announce_finished_at: Arc::clone(&bridge.last_announce_finished_at),
             bg_led_overlay: Arc::clone(&bridge.bg_led_overlay),
             led_engine: bridge.led_engine.clone(),
@@ -3057,7 +3129,7 @@ mod tests {
             follow_up_duration_bounds: Arc::clone(&bridge.follow_up_duration_bounds),
             follow_up_min_target: Arc::clone(&bridge.follow_up_min_target),
             follow_up_sync_notify: Arc::clone(&bridge.follow_up_sync_notify),
-            last_media_player_state: StdRwLock::new(HashMap::new()),
+            last_media_player_state: Arc::new(StdRwLock::new(HashMap::new())),
             last_announce_finished_at: Arc::clone(&bridge.last_announce_finished_at),
             bg_led_overlay: Arc::clone(&bridge.bg_led_overlay),
             led_engine: bridge.led_engine.clone(),
@@ -3452,7 +3524,7 @@ mod tests {
             follow_up_duration_bounds: Arc::clone(&bridge.follow_up_duration_bounds),
             follow_up_min_target: Arc::clone(&bridge.follow_up_min_target),
             follow_up_sync_notify: Arc::clone(&bridge.follow_up_sync_notify),
-            last_media_player_state: StdRwLock::new(HashMap::new()),
+            last_media_player_state: Arc::new(StdRwLock::new(HashMap::new())),
             last_announce_finished_at: Arc::clone(&bridge.last_announce_finished_at),
             bg_led_overlay: Arc::clone(&bridge.bg_led_overlay),
             led_engine: bridge.led_engine.clone(),

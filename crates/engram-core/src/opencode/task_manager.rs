@@ -22,12 +22,15 @@ use crate::state::{
 };
 
 pub const WORKER_INSTRUCTIONS: &str = "Выполни делегированную задачу автономно и без лишних шагов. \
+    НЕ пиши промежуточный текст или комментарии до вызова инструментов — сразу вызывай инструменты и пиши текст только в финальном ответе. \
     Для быстрого поиска информации, новостей, RSS и справок (только чтение) можно использовать webfetch; \
     для музыки, сайтов с авторизацией, мессенджеров, кликов, обхода 403/JS и явных просьб открыть сайт \
     используй agent-browser в общем видимом браузере (noVNC). Не утверждай, что открывал браузер, если данные получены через webfetch. \
     После открытия URL/вкладки (особенно прямой картинки .jpg/.png/cataas.com/cat) ответ (empty page) от snapshot -c \
     нормален для сырого медиа без DOM-текста. Не запускай agent-browser screenshot только ради проверки загрузки \
     (может зависнуть на 30 с на Xtigervnc/DRI3) — проверь через agent-browser tab list (показывает заголовок и размеры вроде cat (960×1280) за ~0.5 с) и сразу завершай. \
+    При запуске музыки или звука через agent-browser убедись, что воспроизведение реально началось (кнопка Pause или audio_active: true; если плеер перекрыт оверлеем или баннером — закрой его), \
+    и вызывай media_play_browser_audio(action=\"start\") БЕЗ параметра url. Если вернулось audio_active: true, звук подтверждён — не добавляй оговорок вроде «сам звук я не проверяла». \
     В финальном ответе СРАЗУ переходи к конкретному результату, фактам, заголовкам или итогам на русском языке \
     (до 1500 символов) — без мета-комментариев про cookie-баннеры, загрузку страниц, DOM, браузер или процесс поиска. \
     Если для продолжения обязательно нужно решение или уточнение владельца (например, вход в аккаунт или выбор варианта), \
@@ -131,6 +134,36 @@ fn is_media_playback_tool(name: &str) -> bool {
         || lower.contains("media_play_url")
 }
 
+fn is_browser_audio_tool(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("media_play_browser_audio")
+}
+
+fn extract_browser_audio_active_from_result(preview: &str) -> Option<bool> {
+    if let Ok(val) = serde_json::from_str::<Value>(preview) {
+        if let Some(active) = val
+            .get("audio_active")
+            .and_then(Value::as_bool)
+            .or_else(|| val.pointer("/bridge/audio_active").and_then(Value::as_bool))
+        {
+            return Some(active);
+        }
+        if val.get("action").and_then(Value::as_str) == Some("stop") {
+            return Some(false);
+        }
+        if val.get("ok") == Some(&Value::Bool(false)) {
+            return Some(false);
+        }
+    }
+    let compact: String = preview.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("\"audio_active\":true") {
+        Some(true)
+    } else if compact.contains("\"audio_active\":false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn is_media_playback_intent(title: &str, prompt: &str) -> bool {
     let combined = format!("{title} {prompt}").to_lowercase();
     const PATTERNS: &[&str] = &[
@@ -193,6 +226,7 @@ struct WorkerRuntime {
     turn_id: Option<String>,
     status: String,
     output_chunks: Vec<String>,
+    current_output_msg_id: Option<String>,
     progress: String,
     summary: String,
     error: Option<String>,
@@ -207,6 +241,7 @@ struct WorkerRuntime {
     created_at_ms: i64,
     finished_at_ms: Option<i64>,
     is_media_playback: bool,
+    used_browser_audio_tool: bool,
     last_db_sync_at: Option<Instant>,
 }
 
@@ -250,6 +285,24 @@ impl WorkerRuntime {
     fn clean_reasoning_summary(&self) -> Option<String> {
         let trimmed = self.reasoning_preview.trim();
         (!trimmed.is_empty()).then(|| truncate_utf8_bytes(trimmed, REASONING_MAX_BYTES))
+    }
+
+    /// Move intermediate pre-tool or earlier-message text out of `output_chunks` into
+    /// `reasoning_preview` so `summary` and `[ASK_USER]` only see the final assistant message.
+    fn move_pending_output_to_reasoning(&mut self) {
+        if self.output_chunks.is_empty() {
+            return;
+        }
+        let pre = self.output_chunks.concat();
+        let trimmed = pre.trim();
+        if !trimmed.is_empty() {
+            self.separate_reasoning_block();
+            self.append_reasoning(trimmed);
+        }
+        if !self.output_tail.is_empty() && !self.output_tail.ends_with('\n') {
+            self.output_tail.push('\n');
+        }
+        self.output_chunks.clear();
     }
 }
 
@@ -343,10 +396,10 @@ impl BackgroundTaskManager {
 
         let m1 = Arc::clone(&mgr);
         opencode
-            .on_agent_delta(Arc::new(move |sid, _turn_id, delta| {
+            .on_agent_delta(Arc::new(move |sid, turn_id, delta| {
                 let m = Arc::clone(&m1);
                 Box::pin(async move {
-                    m.on_delta(&sid, &delta).await;
+                    m.on_delta(&sid, turn_id.as_deref(), &delta).await;
                 })
             }))
             .await;
@@ -862,6 +915,7 @@ impl BackgroundTaskManager {
                 turn_id: None,
                 status: "running".to_string(),
                 output_chunks: Vec::new(),
+                current_output_msg_id: None,
                 progress: "Запуск...".to_string(),
                 summary: String::new(),
                 error: None,
@@ -876,6 +930,7 @@ impl BackgroundTaskManager {
                 created_at_ms: now_ms,
                 finished_at_ms: None,
                 is_media_playback: is_media_playback_intent(&clean_title, prompt),
+                used_browser_audio_tool: false,
                 last_db_sync_at: None,
             };
             self.sync_store(&mut worker);
@@ -1758,6 +1813,14 @@ impl BackgroundTaskManager {
         if is_media_playback_tool(&info.label) {
             w.is_media_playback = true;
         }
+        if is_browser_audio_tool(&info.label) {
+            w.used_browser_audio_tool = true;
+        }
+        if matches!(info.kind, ThinkingStepKind::Tool | ThinkingStepKind::Command)
+            && !w.output_chunks.is_empty()
+        {
+            w.move_pending_output_to_reasoning();
+        }
         if info.kind == ThinkingStepKind::Reasoning {
             w.separate_reasoning_block();
             w.reasoning_step_has_delta = false;
@@ -1862,6 +1925,9 @@ impl BackgroundTaskManager {
         if is_media_playback_tool(name) {
             w.is_media_playback = true;
         }
+        if is_browser_audio_tool(name) {
+            w.used_browser_audio_tool = true;
+        }
         let is_failed = summary.starts_with("failed");
         complete_thinking_step(&mut w.steps, name, summary, is_failed);
         self.sync_store(w);
@@ -1881,6 +1947,10 @@ impl BackgroundTaskManager {
         if is_media_playback_tool(&ev.name) {
             w.is_media_playback = true;
         }
+        let is_browser_audio = is_browser_audio_tool(&ev.name);
+        if is_browser_audio {
+            w.used_browser_audio_tool = true;
+        }
         let is_finished = ev.finished_at_ms.is_some() || ev.status != "running";
         let step_kind = if ev.kind == "command" {
             ThinkingStepKind::Command
@@ -1888,6 +1958,9 @@ impl BackgroundTaskManager {
             ThinkingStepKind::Tool
         };
         if !is_finished {
+            if !w.output_chunks.is_empty() {
+                w.move_pending_output_to_reasoning();
+            }
             info!(
                 target: "engram_core::opencode",
                 task_id = %task_id,
@@ -1939,6 +2012,18 @@ impl BackgroundTaskManager {
                 });
             }
         } else {
+            if is_browser_audio {
+                let parsed_active = ev
+                    .result_preview
+                    .as_deref()
+                    .and_then(extract_browser_audio_active_from_result)
+                    .or_else(|| (ev.status == "failed").then_some(false));
+                if let Some(active) = parsed_active {
+                    self.state.update_media(|m| {
+                        m.browser_audio_active = Some(active);
+                    });
+                }
+            }
             info!(
                 target: "engram_core::opencode",
                 task_id = %task_id,
@@ -2028,7 +2113,7 @@ impl BackgroundTaskManager {
         self.sync_store_throttled(w);
     }
 
-    async fn on_delta(&self, session_id: &str, delta: &str) {
+    async fn on_delta(&self, session_id: &str, msg_id: Option<&str>, delta: &str) {
         let mut g = self.inner.lock().await;
         let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
             return;
@@ -2038,6 +2123,12 @@ impl BackgroundTaskManager {
         };
         if w.status == "cancelled" {
             return;
+        }
+        if let Some(id) = msg_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if w.current_output_msg_id.as_deref() != Some(id) && !w.output_chunks.is_empty() {
+                w.move_pending_output_to_reasoning();
+            }
+            w.current_output_msg_id = Some(id.to_string());
         }
         w.output_chunks.push(delta.to_string());
         w.output_tail.push_str(delta);
@@ -2063,7 +2154,7 @@ impl BackgroundTaskManager {
     }
 
     async fn on_turn_completed(&self, session_id: &str, params: &Value) {
-        let (payload, ephemeral_sid_to_delete) = {
+        let (payload, ephemeral_sid_to_delete, used_browser_audio_tool) = {
             let mut g = self.inner.lock().await;
             let Some(task_id) = g.session_to_task.get(session_id).cloned() else {
                 return;
@@ -2118,6 +2209,7 @@ impl BackgroundTaskManager {
             }
             self.sync_store(w);
             let is_primary = w.is_primary;
+            let used_browser_audio_tool = w.used_browser_audio_tool;
             let succeeded = w.status == "completed";
             let payload = TaskCompletionPayload {
                 task_id: w.task_id.clone(),
@@ -2169,7 +2261,7 @@ impl BackgroundTaskManager {
                 active_workers = active_now,
                 "Background worker finished"
             );
-            (payload, delete_sid)
+            (payload, delete_sid, used_browser_audio_tool)
         };
 
         if let Some(sid) = ephemeral_sid_to_delete {
@@ -2189,9 +2281,12 @@ impl BackgroundTaskManager {
             payload.reasoning_summary.as_deref(),
             consolidate_eligible,
         );
+        let browser_audio_silent =
+            used_browser_audio_tool && self.state.browser_audio_active() == Some(false);
         if payload.status == "completed"
             && !payload.ask_user
             && payload.is_media_playback
+            && !browser_audio_silent
             && self.state.is_station_media_audible()
         {
             info!(
@@ -2201,6 +2296,13 @@ impl BackgroundTaskManager {
             );
             self.emit_silent_completion(payload).await;
             return;
+        }
+        if browser_audio_silent {
+            warn!(
+                task_id = %payload.task_id,
+                title = %payload.title,
+                "Browser audio worker finished with browser_audio_active=false; routing to VoiceFront narration instead of silent completion"
+            );
         }
         self.emit_completion(payload).await;
     }
@@ -2363,7 +2465,7 @@ mod tests {
             }
         }
         mgr.on_tool_progress("ses-db-1", "Читаю файлы").await;
-        mgr.on_delta("ses-db-1", "Отчёт готов.").await;
+        mgr.on_delta("ses-db-1", None, "Отчёт готов.").await;
         mgr.on_turn_completed("ses-db-1", &json!({})).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -2619,7 +2721,7 @@ mod tests {
         // Multi-byte Cyrillic string exceeding 8192 bytes
         let big_reasoning = "Думаю-".repeat(2000);
         mgr.on_reasoning_delta("ses-r1", &big_reasoning).await;
-        mgr.on_delta("ses-r1", "Найдено 2 устаревших параметра в конфиге.")
+        mgr.on_delta("ses-r1", None, "Найдено 2 устаревших параметра в конфиге.")
             .await;
         mgr.on_turn_completed("ses-r1", &json!({})).await;
 
@@ -2650,7 +2752,7 @@ mod tests {
             .unwrap()
             .to_string();
         bind_session(&mgr, &t2, "ses-r2").await;
-        mgr.on_delta("ses-r2", "Запустил Daft Punk в браузере.").await;
+        mgr.on_delta("ses-r2", None, "Запустил Daft Punk в браузере.").await;
         mgr.on_turn_completed("ses-r2", &json!({})).await;
 
         // 3. Completed non-media task with empty output (default summary) -> consolidate_eligible MUST be false
@@ -2845,9 +2947,9 @@ mod tests {
         // Complete both active tasks (t1 with >1000-char summary to verify 1500-char cap)
         let long_report = format!("Главные итоги: {}", "новость ".repeat(140));
         assert!(long_report.chars().count() > 1000 && long_report.chars().count() < 1500);
-        mgr.on_delta(&sid1, &long_report).await;
+        mgr.on_delta(&sid1, None, &long_report).await;
         mgr.on_turn_completed(&sid1, &json!({})).await;
-        mgr.on_delta(&sid_ov, "Главные новости NYT собраны.").await;
+        mgr.on_delta(&sid_ov, None, "Главные новости NYT собраны.").await;
         mgr.on_turn_completed(&sid_ov, &json!({})).await;
         assert_eq!(
             mgr.get_status(&tid1).await["summary"].as_str().unwrap(),
@@ -3161,6 +3263,236 @@ mod tests {
             "stale-session retry must reload [RECENT_DIALOGUE] from seq=0, got: {retry_prompt}"
         );
         mgr.on_turn_completed(&sid3, &json!({})).await;
+
+        mgr.stop_all().await;
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_pre_tool_and_multi_msg_id_text_excluded_from_summary_and_ask_user() {
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        opencode.start().await.unwrap();
+        let mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+
+        let completions: Arc<std::sync::Mutex<Vec<TaskCompletionPayload>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cc = Arc::clone(&completions);
+        mgr.set_completion_notify(Arc::new(move |payload| {
+            cc.lock().unwrap().push(payload);
+        }))
+        .await;
+
+        // 1. Pre-tool English commentary on msg-1 followed by a tool call and final Russian text on msg-2
+        let t1 = mgr.spawn("Поиск новостей", "Проверь новости", None).await;
+        let tid1 = t1["task_id"].as_str().unwrap().to_string();
+        {
+            let mut g = mgr.inner.lock().await;
+            if let Some(h) = g.spawn_tasks.remove(&tid1) {
+                h.abort();
+            }
+            g.session_to_task.insert("ses-iso-1".to_string(), tid1.clone());
+            let w = g.workers.get_mut(&tid1).unwrap();
+            w.status = "running".to_string();
+            w.session_id = Some("ses-iso-1".to_string());
+        }
+
+        mgr.on_delta("ses-iso-1", Some("msg-1"), "Let me open the page first.")
+            .await;
+        mgr.on_tool_call_event(
+            "ses-iso-1",
+            ToolCallEvent {
+                call_id: "c1".to_string(),
+                name: "webfetch".to_string(),
+                kind: "tool".to_string(),
+                args_json: Some("{\"url\":\"https://example.com\"}".to_string()),
+                result_preview: None,
+                status: "running".to_string(),
+                started_at_ms: 1000,
+                finished_at_ms: None,
+                duration_ms: None,
+            },
+        )
+        .await;
+        mgr.on_delta("ses-iso-1", Some("msg-2"), "Главные новости: сегодня солнечно.")
+            .await;
+        mgr.on_turn_completed("ses-iso-1", &json!({})).await;
+
+        let p1 = completions.lock().unwrap().remove(0);
+        assert_eq!(p1.summary, "Главные новости: сегодня солнечно.");
+        assert!(
+            !p1.summary.contains("Let me open"),
+            "pre-tool commentary must not leak into summary: {}",
+            p1.summary
+        );
+        assert!(
+            p1.reasoning_summary
+                .as_deref()
+                .is_some_and(|r| r.contains("Let me open the page first.")),
+            "pre-tool commentary should be preserved in reasoning_summary: {:?}",
+            p1.reasoning_summary
+        );
+
+        // 2. Multi-assistantMessageID switch directly before [ASK_USER] without a tool call in between
+        let t2 = mgr.spawn("Вход на сайт", "Открой личный кабинет", None).await;
+        let tid2 = t2["task_id"].as_str().unwrap().to_string();
+        {
+            let mut g = mgr.inner.lock().await;
+            if let Some(h) = g.spawn_tasks.remove(&tid2) {
+                h.abort();
+            }
+            g.session_to_task.insert("ses-iso-2".to_string(), tid2.clone());
+            let w = g.workers.get_mut(&tid2).unwrap();
+            w.status = "running".to_string();
+            w.session_id = Some("ses-iso-2".to_string());
+        }
+
+        mgr.on_delta("ses-iso-2", Some("msg-a"), "I see a login screen.")
+            .await;
+        mgr.on_delta(
+            "ses-iso-2",
+            Some("msg-b"),
+            "[ASK_USER] Войди, пожалуйста, в аккаунт в браузере?",
+        )
+        .await;
+        mgr.on_turn_completed("ses-iso-2", &json!({})).await;
+
+        let p2 = completions.lock().unwrap().remove(0);
+        assert!(
+            p2.ask_user,
+            "[ASK_USER] on new assistantMessageID must be detected cleanly"
+        );
+        assert_eq!(p2.summary, "Войди, пожалуйста, в аккаунт в браузере?");
+
+        mgr.stop_all().await;
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_silent_media_bypass_gated_on_browser_audio_active() {
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        opencode.start().await.unwrap();
+        let mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+
+        let spoken: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let silent: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sp = Arc::clone(&spoken);
+        mgr.set_completion_notify(Arc::new(move |payload| {
+            sp.lock().unwrap().push(payload.task_id);
+        }))
+        .await;
+        let sl = Arc::clone(&silent);
+        mgr.set_silent_completion(Arc::new(move |payload| {
+            sl.lock().unwrap().push(payload.task_id);
+        }))
+        .await;
+
+        // Station reports streaming=true/playing (MA connected to /stream.flac),
+        // but browser audio tool reports audio_active: false -> MUST NOT suppress narration!
+        store.update_media(|m| {
+            m.browser_streaming = true;
+            m.playback_state = "playing".to_string();
+        });
+
+        let t1 = mgr
+            .spawn("Включить техно", "Открой YouTube Music и включи техно", None)
+            .await;
+        let tid1 = t1["task_id"].as_str().unwrap().to_string();
+        {
+            let mut g = mgr.inner.lock().await;
+            if let Some(h) = g.spawn_tasks.remove(&tid1) {
+                h.abort();
+            }
+            g.session_to_task.insert("ses-ba-1".to_string(), tid1.clone());
+            let w = g.workers.get_mut(&tid1).unwrap();
+            w.status = "running".to_string();
+            w.session_id = Some("ses-ba-1".to_string());
+        }
+        mgr.on_tool_call_event(
+            "ses-ba-1",
+            ToolCallEvent {
+                call_id: "ba1".to_string(),
+                name: "engram-media_media_play_browser_audio".to_string(),
+                kind: "tool".to_string(),
+                args_json: Some("{\"action\":\"start\"}".to_string()),
+                result_preview: Some(
+                    r#"{"ok":true,"action":"start","bridge":{"streaming":true,"audio_active":false}}"#
+                        .to_string(),
+                ),
+                status: "completed".to_string(),
+                started_at_ms: 1000,
+                finished_at_ms: Some(1200),
+                duration_ms: Some(200),
+            },
+        )
+        .await;
+        assert_eq!(store.browser_audio_active(), Some(false));
+        mgr.on_delta("ses-ba-1", Some("m1"), "Трек не запустился из-за баннера.")
+            .await;
+        mgr.on_turn_completed("ses-ba-1", &json!({})).await;
+
+        assert_eq!(
+            spoken.lock().unwrap().as_slice(),
+            &[tid1],
+            "browser_audio_active=false must route to VoiceFront narration instead of silent completion"
+        );
+        assert!(silent.lock().unwrap().is_empty());
+
+        // When browser audio tool reports audio_active: true -> silent completion succeeds.
+        let t2 = mgr
+            .spawn("Включить джаз", "Открой YouTube Music и включи джаз", None)
+            .await;
+        let tid2 = t2["task_id"].as_str().unwrap().to_string();
+        {
+            let mut g = mgr.inner.lock().await;
+            if let Some(h) = g.spawn_tasks.remove(&tid2) {
+                h.abort();
+            }
+            g.session_to_task.insert("ses-ba-2".to_string(), tid2.clone());
+            let w = g.workers.get_mut(&tid2).unwrap();
+            w.status = "running".to_string();
+            w.session_id = Some("ses-ba-2".to_string());
+        }
+        mgr.on_tool_call_event(
+            "ses-ba-2",
+            ToolCallEvent {
+                call_id: "ba2".to_string(),
+                name: "engram-media_media_play_browser_audio".to_string(),
+                kind: "tool".to_string(),
+                args_json: Some("{\"action\":\"start\"}".to_string()),
+                result_preview: Some(
+                    r#"{"ok":true,"action":"start","bridge":{"streaming":true,"audio_active":true}}"#
+                        .to_string(),
+                ),
+                status: "completed".to_string(),
+                started_at_ms: 2000,
+                finished_at_ms: Some(2200),
+                duration_ms: Some(200),
+            },
+        )
+        .await;
+        assert_eq!(store.browser_audio_active(), Some(true));
+        mgr.on_delta("ses-ba-2", Some("m2"), "Включил джаз в браузере.")
+            .await;
+        mgr.on_turn_completed("ses-ba-2", &json!({})).await;
+
+        assert_eq!(silent.lock().unwrap().as_slice(), &[tid2]);
+        assert_eq!(spoken.lock().unwrap().len(), 1);
 
         mgr.stop_all().await;
         opencode.stop().await;

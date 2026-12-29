@@ -151,6 +151,7 @@ pub struct FrontCompletion {
 pub struct FrontHistoryMessage {
     pub role: String,
     pub content: String,
+    pub tool_annotation: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -250,7 +251,23 @@ pub fn build_front_messages(ctx: &FrontPromptContext) -> Vec<FrontMessage> {
         if trimmed.is_empty() {
             continue;
         }
-        let capped = truncate_utf8_bytes(trimmed, HISTORY_MSG_MAX_BYTES);
+        let annotation = entry
+            .tool_annotation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut capped = if let Some(ann) = annotation {
+            let body_budget = HISTORY_MSG_MAX_BYTES.saturating_sub(ann.len() + 1);
+            truncate_utf8_bytes(trimmed, body_budget)
+        } else {
+            truncate_utf8_bytes(trimmed, HISTORY_MSG_MAX_BYTES)
+        };
+        if let Some(ann) = annotation {
+            if !capped.is_empty() {
+                capped.push(' ');
+            }
+            capped.push_str(ann);
+        }
         if used_bytes + capped.len() > HISTORY_TOTAL_MAX_BYTES && !selected_rev.is_empty() {
             break;
         }
@@ -277,7 +294,8 @@ pub fn build_front_messages(ctx: &FrontPromptContext) -> Vec<FrontMessage> {
                 let capped = truncate_utf8_bytes(summary.trim(), BRAIN_SUMMARY_MAX_BYTES);
                 format!(
                     "[BRAIN_RESULT task_id={task_id} status={status}] Задача «{title}»:\n{capped}\n\n\
-                     Озвучь владельцу естественный и содержательный итог по-русски строго от первого лица (без служебных фраз про «фоновую задачу», «агента», «исполнителя» или «воркера»)."
+                     Прочитай результат выше и объясни его владельцу своими естественными словами строго по-русски от первого лица \
+                     (даже если в тексте выше есть английский или технические детали — перескажи суть по-русски, не читай сырой вывод дословно и без служебных фраз про «фоновую задачу», «агента», «исполнителя» или «воркера»)."
                 )
             }
             BrainNarrationEvent::AskUser {
@@ -287,8 +305,8 @@ pub fn build_front_messages(ctx: &FrontPromptContext) -> Vec<FrontMessage> {
             } => {
                 let capped = truncate_utf8_bytes(question.trim(), BRAIN_SUMMARY_MAX_BYTES);
                 format!(
-                    "[ASK_USER task_id={task_id}] По задаче «{title}» нужно уточнение: {capped}\n\n\
-                     Коротко и естественно задай этот вопрос владельцу по-русски с префиксом [[D:ASK]]."
+                    "[ASK_USER task_id={task_id}] По задаче «{title}» нужно уточнение:\n{capped}\n\n\
+                     Перескажи этот вопрос своими естественными словами строго по-русски (даже если исходный текст на английском) с префиксом [[D:ASK]]."
                 )
             }
         };
@@ -1627,6 +1645,7 @@ mod tests {
                 .map(|i| FrontHistoryMessage {
                     role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
                     content: format!("Сообщение номер {i}"),
+                    tool_annotation: None,
                 })
                 .collect(),
             user_text: None,
@@ -2216,5 +2235,51 @@ mod tests {
         let reqs = mock.requests.lock().await;
         assert_eq!(reqs.len(), 3);
         assert!(reqs.iter().all(|r| r.tool_choice.is_none()));
+    }
+
+    #[test]
+    fn build_front_messages_preserves_tool_annotation_under_truncation() {
+        let long_body = "Очень длинный ответ ассистента с множеством подробностей. ".repeat(15);
+        assert!(
+            long_body.len() > HISTORY_MSG_MAX_BYTES,
+            "test fixture must exceed HISTORY_MSG_MAX_BYTES"
+        );
+        let ann = "[tool: media_play_browser_audio, agent-browser]";
+        let ctx = FrontPromptContext {
+            recent_history: vec![
+                FrontHistoryMessage {
+                    role: "assistant".to_string(),
+                    content: long_body.clone(),
+                    tool_annotation: Some(ann.to_string()),
+                },
+                FrontHistoryMessage {
+                    role: "assistant".to_string(),
+                    content: long_body,
+                    tool_annotation: Some("[no_tool_called]".to_string()),
+                },
+            ],
+            user_text: Some("Что ты только что включил?".to_string()),
+            ..Default::default()
+        };
+
+        let msgs = build_front_messages(&ctx);
+        let assistants: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert_eq!(assistants.len(), 2);
+        assert!(
+            assistants[0].ends_with(&format!(" {ann}")),
+            "tool provenance must survive 450-byte truncation: {}",
+            assistants[0]
+        );
+        assert!(assistants[0].len() <= HISTORY_MSG_MAX_BYTES);
+        assert!(
+            assistants[1].ends_with(" [no_tool_called]"),
+            "[no_tool_called] must survive 450-byte truncation: {}",
+            assistants[1]
+        );
+        assert!(assistants[1].len() <= HISTORY_MSG_MAX_BYTES);
     }
 }
