@@ -769,48 +769,143 @@ impl MediaServiceClient {
             }));
         }
 
-        let bridge_data: Value = if let Some(u) = url.filter(|s| !s.trim().is_empty()) {
-            let resp = self
-                .client
-                .post(format!("{}/session/open", self.bridge_url))
-                .json(&json!({ "url": u, "label": label.unwrap_or("") }))
-                .send()
-                .await?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let txt = resp.text().await.unwrap_or_default();
-                return Ok(json!({
-                    "ok": false,
-                    "error": format!("Bridge HTTP {status}: {txt}"),
-                }));
+        let initial_status = self
+            .fetch_bridge_status()
+            .await
+            .unwrap_or_else(|| json!({}));
+        let initial_audio_active = initial_status
+            .get("audio_active")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let initial_active_url = initial_status
+            .get("active_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        let mut bridge_data: Value = if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm_active = initial_active_url.trim().trim_end_matches('/');
+            let norm_req = u.trim_end_matches('/');
+            let same_url = !norm_active.is_empty() && norm_active == norm_req;
+            if initial_audio_active || same_url {
+                initial_status.clone()
+            } else {
+                let resp = self
+                    .client
+                    .post(format!("{}/session/open", self.bridge_url))
+                    .json(&json!({ "url": u, "label": label.unwrap_or("") }))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let txt = resp.text().await.unwrap_or_default();
+                    return Ok(json!({
+                        "ok": false,
+                        "error": format!("Bridge HTTP {status}: {txt}"),
+                    }));
+                }
+                resp.json().await.unwrap_or_else(|_| json!({}))
             }
-            resp.json().await.unwrap_or_else(|_| json!({}))
         } else {
-            self.client
-                .get(format!("{}/status", self.bridge_url))
-                .send()
-                .await?
-                .json()
-                .await
-                .unwrap_or_else(|_| json!({}))
+            initial_status.clone()
         };
 
-        let play_res = self
-            .play_url_via_ma(&self.bridge_stream_url, Some(label.unwrap_or("Browser Audio")))
-            .await
-            .map_err(|err| {
-                anyhow!(
-                    "Failed to start browser audio stream ({}): {err}",
-                    self.bridge_stream_url
-                )
-            })?;
-        Ok(json!({
-            "ok": play_res["ok"].as_bool().unwrap_or(false),
+        let bridge_streaming = bridge_data
+            .get("streaming")
+            .and_then(|v| v.as_bool())
+            .or_else(|| initial_status.get("streaming").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+        let existing_player = if bridge_streaming {
+            self.ma_player_playing_bridge_stream().await
+        } else {
+            None
+        };
+        let (play_res, newly_started) = if let Some(player_id) = existing_player {
+            (
+                json!({
+                    "ok": true,
+                    "player_id": player_id,
+                    "url": self.bridge_stream_url,
+                    "title": label.filter(|s| !s.is_empty()).unwrap_or("Browser Audio"),
+                    "already_playing": true,
+                }),
+                false,
+            )
+        } else {
+            let res = self
+                .play_url_via_ma(&self.bridge_stream_url, Some(label.unwrap_or("Browser Audio")))
+                .await
+                .map_err(|err| {
+                    anyhow!(
+                        "Failed to start browser audio stream ({}): {err}",
+                        self.bridge_stream_url
+                    )
+                })?;
+            (res, true)
+        };
+
+        let ok = play_res["ok"].as_bool().unwrap_or(false);
+        if newly_started && ok {
+            // shortcut: fixed 400ms wait before re-probing /status; upgrade to stream-ready polling if bridge startup jitter exceeds 400ms
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if let Some(fresh) = self.fetch_bridge_status().await {
+                bridge_data = fresh;
+            }
+        }
+
+        let mut out = json!({
+            "ok": ok,
             "action": "start",
             "stream_url": self.bridge_stream_url,
             "bridge": bridge_data,
             "player": play_res,
-        }))
+        });
+        if bridge_data.get("audio_active").and_then(|v| v.as_bool()) == Some(false) {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "warning".to_string(),
+                    json!("no_browser_audio_detected"),
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    async fn ma_player_playing_bridge_stream(&self) -> Option<String> {
+        if self.bridge_stream_url.is_empty() {
+            return None;
+        }
+        let pid = self.resolve_player_id().await?;
+        let Ok(Value::Array(players)) = self.ma_command("players/all", json!({})).await else {
+            return None;
+        };
+        let player = players
+            .iter()
+            .find(|p| p.get("player_id").and_then(|v| v.as_str()) == Some(pid.as_str()))?;
+        let state = player
+            .get("state")
+            .or_else(|| player.get("playback_state"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !state.eq_ignore_ascii_case("playing") {
+            return None;
+        }
+        let current = player.get("current_media")?;
+        let uri = current
+            .get("uri")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let orig_uri = current
+            .get("custom_data")
+            .and_then(|cd| cd.get("original_uri"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if uri.contains(&self.bridge_stream_url) || orig_uri.contains(&self.bridge_stream_url) {
+            Some(pid)
+        } else {
+            None
+        }
     }
 
     pub async fn browser_credentials_find(&self, url: &str) -> Result<Value> {

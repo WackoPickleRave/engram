@@ -1361,3 +1361,160 @@ async fn test_station_led_tools_schema_and_routing() {
 
     core_task.abort();
 }
+
+#[tokio::test]
+async fn test_play_browser_audio_idempotency_and_audio_warning() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MockState {
+        status_payload: Mutex<Value>,
+        post_start_status: Mutex<Option<Value>>,
+        player_payload: Mutex<Value>,
+        session_open_calls: AtomicUsize,
+        play_media_calls: AtomicUsize,
+    }
+
+    let stream_url = "http://127.0.0.1:18098/stream.mp3";
+    let state = Arc::new(MockState {
+        status_payload: Mutex::new(json!({
+            "status": "ok",
+            "streaming": false,
+            "active_streams": 0,
+            "audio_active": true,
+            "active_url": "https://soundcloud.com/other/track"
+        })),
+        post_start_status: Mutex::new(None),
+        player_payload: Mutex::new(json!({
+            "player_id": "sendspin-station2",
+            "display_name": "Яндекс Станция 2",
+            "available": true,
+            "state": "idle",
+            "current_media": null
+        })),
+        session_open_calls: AtomicUsize::new(0),
+        play_media_calls: AtomicUsize::new(0),
+    });
+
+    let ma_router = Router::new()
+        .route(
+            "/api",
+            post(|State(st): State<Arc<MockState>>, Json(body): Json<Value>| async move {
+                match body["command"].as_str().unwrap_or("") {
+                    "players/all" => {
+                        let p = st.player_payload.lock().await.clone();
+                        Json(json!({ "result": [p] }))
+                    }
+                    "player_queues/play_media" => {
+                        st.play_media_calls.fetch_add(1, Ordering::SeqCst);
+                        if let Some(next) = st.post_start_status.lock().await.take() {
+                            *st.status_payload.lock().await = next;
+                        }
+                        Json(json!({ "result": { "ok": true } }))
+                    }
+                    _ => Json(json!({ "result": { "ok": true } })),
+                }
+            }),
+        )
+        .with_state(Arc::clone(&state));
+
+    let br_router = Router::new()
+        .route(
+            "/status",
+            get(|State(st): State<Arc<MockState>>| async move {
+                Json(st.status_payload.lock().await.clone())
+            }),
+        )
+        .route(
+            "/session/open",
+            post(|State(st): State<Arc<MockState>>, Json(body): Json<Value>| async move {
+                st.session_open_calls.fetch_add(1, Ordering::SeqCst);
+                Json(json!({ "ok": true, "active_url": body["url"] }))
+            }),
+        )
+        .with_state(Arc::clone(&state));
+
+    let ma_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ma_port = ma_listener.local_addr().unwrap().port();
+    let ma_task = tokio::spawn(async move {
+        let _ = axum::serve(ma_listener, ma_router).await;
+    });
+
+    let br_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let br_port = br_listener.local_addr().unwrap().port();
+    let br_task = tokio::spawn(async move {
+        let _ = axum::serve(br_listener, br_router).await;
+    });
+
+    let client = MediaServiceClient::new(
+        format!("http://127.0.0.1:{ma_port}"),
+        "ma-tok".into(),
+        "Яндекс Станция 2".into(),
+        format!("http://127.0.0.1:{br_port}"),
+        stream_url.into(),
+    )
+    .unwrap();
+
+    // (a1) audio_active == true -> skips POST /session/open even when url differs
+    let res_active = client
+        .play_browser_audio("start", Some("https://soundcloud.com/artist/song"), None)
+        .await
+        .unwrap();
+    assert_eq!(res_active["ok"], true);
+    assert_eq!(state.session_open_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state.play_media_calls.load(Ordering::SeqCst), 1);
+    assert!(res_active.get("warning").is_none());
+
+    // (a2) active_url matches requested url (modulo trailing slash) -> skips POST /session/open
+    // (c) post-start re-probe returns live bridge status with audio_active == false -> warning included
+    *state.status_payload.lock().await = json!({
+        "status": "ok",
+        "streaming": false,
+        "active_streams": 0,
+        "audio_active": false,
+        "active_url": "https://soundcloud.com/artist/song"
+    });
+    *state.post_start_status.lock().await = Some(json!({
+        "status": "ok",
+        "streaming": true,
+        "active_streams": 1,
+        "pulse_active_sink_inputs": 0,
+        "audio_active": false,
+        "active_url": "https://soundcloud.com/artist/song"
+    }));
+    let res_warn = client
+        .play_browser_audio("start", Some("https://soundcloud.com/artist/song/"), None)
+        .await
+        .unwrap();
+    assert_eq!(res_warn["ok"], true);
+    assert_eq!(state.session_open_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state.play_media_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(res_warn["bridge"]["active_streams"], 1);
+    assert_eq!(res_warn["warning"], "no_browser_audio_detected");
+
+    // (b) streaming == true and MA already playing bridge_stream_url -> skips play_media
+    *state.status_payload.lock().await = json!({
+        "status": "ok",
+        "streaming": true,
+        "active_streams": 1,
+        "audio_active": true,
+        "active_url": "https://soundcloud.com/artist/song"
+    });
+    *state.player_payload.lock().await = json!({
+        "player_id": "sendspin-station2",
+        "display_name": "Яндекс Станция 2",
+        "available": true,
+        "state": "playing",
+        "current_media": { "uri": stream_url }
+    });
+    let res_idem = client
+        .play_browser_audio("start", None, Some("SoundCloud"))
+        .await
+        .unwrap();
+    assert_eq!(res_idem["ok"], true);
+    assert_eq!(res_idem["player"]["already_playing"], true);
+    assert_eq!(state.play_media_calls.load(Ordering::SeqCst), 2);
+    assert!(res_idem.get("warning").is_none());
+
+    ma_task.abort();
+    br_task.abort();
+}

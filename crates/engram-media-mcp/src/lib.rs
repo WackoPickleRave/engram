@@ -63,7 +63,10 @@ pub fn tools_spec() -> Value {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["start", "stop"] },
-                    "url": { "type": "string", "description": "Optional URL to open in Browser Audio Bridge" },
+                    "url": {
+                        "type": "string",
+                        "description": "Optional URL to open in Browser Audio Bridge. Omit when the page is already open via agent-browser so it does not spawn a duplicate tab."
+                    },
                     "label": { "type": "string" }
                 },
                 "required": ["action"]
