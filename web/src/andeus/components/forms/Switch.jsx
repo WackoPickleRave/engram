@@ -2,7 +2,7 @@ import React from 'react';
 
 const { useState } = React;
 /** Braun slide switch with a status LED. */
-function Switch({ checked, defaultChecked = false, onChange, label, led = true, disabled, style }) {
+function Switch({ checked, defaultChecked = false, onChange, label, led = true, disabled, style, 'aria-label': ariaLabel }) {
   const [inner, setInner] = useState(defaultChecked);
   const on = checked ?? inner;
   const toggle = () => {
@@ -32,6 +32,7 @@ function Switch({ checked, defaultChecked = false, onChange, label, led = true, 
           type="button"
           role="switch"
           aria-checked={on}
+          aria-label={ariaLabel}
           onClick={toggle}
           style={{
             position: 'relative',

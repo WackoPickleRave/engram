@@ -18,42 +18,42 @@ import {
   fetchCalendarEvents,
   fetchCalendarSubscription,
   rotateCalendarSubscription,
+  runCalendarAiTask,
   updateCalendarEvent,
 } from "@/lib/api";
 import { copyTextWithFallback } from "@/lib/browserClipboard";
 import {
+  buildCalendarPatchFromDraft,
+  buildCalendarPayloadFromDraft,
   buildMonthGridDays,
   buildSubscriptionUrls,
   CALENDAR_COLORS,
   describeRruleRu,
   expandEventOccurrences,
+  filterCalendarEventsByKind,
+  formatDateTimeRu,
   formatFullDateRu,
   formatLocalDateKey,
   formatMonthTitleRu,
+  formatRandomWindowLabel,
+  formatRunStatusRu,
   formatShortDateRu,
-  localDateTimeInputToUtcIso,
+  hasAiTaskRandomWindow,
+  isAiTaskEvent,
+  isCalendarEventEnabled,
   resolveEventColor,
   RRULE_PRESET_OPTIONS,
   RU_WEEKDAYS_SHORT,
   utcIsoToLocalDateTimeInput,
+  type CalendarEventDraft,
+  type CalendarKindFilter,
   type CalendarOccurrence,
 } from "@/lib/calendar";
-import type { CalendarEvent, CalendarEventInput, CalendarSubscriptionResponse } from "@/types/engram";
-
-interface EventDraft {
-  id: string | null;
-  title: string;
-  description: string;
-  allDay: boolean;
-  startDate: string;
-  endDate: string;
-  startDateTime: string;
-  endDateTime: string;
-  location: string;
-  color: string;
-  rrulePreset: string;
-  customRrule: string;
-}
+import type {
+  CalendarEvent,
+  CalendarEventKind,
+  CalendarSubscriptionResponse,
+} from "@/types/engram";
 
 const PRESET_RRULE_VALUES = new Set<string>(
   RRULE_PRESET_OPTIONS.map((o) => o.value).filter((v) => v !== "__custom__")
@@ -65,29 +65,37 @@ function buildDemoEvents(): CalendarEvent[] {
   const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
   const tomorrowStart = new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 11, 0);
   const tomorrowEnd = new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 12, 0);
+  const morningRun = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 9, 0);
+  const nextMorningRun = new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 9, 0);
   const nowIso = today.toISOString().replace(/\.\d{3}Z$/, "Z");
   return [
     {
       id: "demo-1",
-      title: "Утренний обзор задач",
-      description: "Проверить план на день и заметки ENGRAM",
-      start_at: new Date(today.getFullYear(), today.getMonth(), today.getDate(), 9, 30)
-        .toISOString()
-        .replace(/\.\d{3}Z$/, "Z"),
-      end_at: new Date(today.getFullYear(), today.getMonth(), today.getDate(), 10, 0)
-        .toISOString()
-        .replace(/\.\d{3}Z$/, "Z"),
+      kind: "ai_task",
+      title: "Утренняя сводка сообщений",
+      task_prompt: "Проверь непрочитанные важные сообщения и кратко перечисли главное за ночь.",
+      enabled: true,
+      description: "Ежедневный дайджест по будням",
+      start_at: morningRun.toISOString().replace(/\.\d{3}Z$/, "Z"),
+      end_at: null,
       all_day: false,
       rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
-      location: "Дома",
-      color: "orange",
-      created_by: "ai",
+      location: null,
+      color: "purple",
+      created_by: "user",
       created_at: nowIso,
       updated_at: nowIso,
+      last_run_at: morningRun.toISOString().replace(/\.\d{3}Z$/, "Z"),
+      last_task_id: "worker_demo0001",
+      last_run_status: "triggered",
+      next_run_at: nextMorningRun.toISOString().replace(/\.\d{3}Z$/, "Z"),
     },
     {
       id: "demo-2",
+      kind: "event",
       title: "День без встреч",
+      task_prompt: null,
+      enabled: true,
       description: "Фокусная работа над проектом",
       start_at: todayKey,
       end_at: null,
@@ -98,10 +106,17 @@ function buildDemoEvents(): CalendarEvent[] {
       created_by: "user",
       created_at: nowIso,
       updated_at: nowIso,
+      last_run_at: null,
+      last_task_id: null,
+      last_run_status: null,
+      next_run_at: null,
     },
     {
       id: "demo-3",
+      kind: "event",
       title: "Созвон по релизу",
+      task_prompt: null,
+      enabled: true,
       description: "Сверить готовность обновлений и список проверок",
       start_at: tomorrowStart.toISOString().replace(/\.\d{3}Z$/, "Z"),
       end_at: tomorrowEnd.toISOString().replace(/\.\d{3}Z$/, "Z"),
@@ -112,28 +127,35 @@ function buildDemoEvents(): CalendarEvent[] {
       created_by: "ai",
       created_at: nowIso,
       updated_at: nowIso,
+      last_run_at: null,
+      last_task_id: null,
+      last_run_status: null,
+      next_run_at: null,
     },
   ];
 }
 
-function makeEmptyDraft(dateKey: string): EventDraft {
+function makeEmptyDraft(dateKey: string, kind: CalendarEventKind = "event"): CalendarEventDraft {
   return {
     id: null,
+    kind,
     title: "",
+    taskPrompt: "",
+    enabled: true,
     description: "",
     allDay: false,
     startDate: dateKey,
     endDate: "",
     startDateTime: `${dateKey}T10:00`,
-    endDateTime: `${dateKey}T11:00`,
+    endDateTime: kind === "ai_task" ? "" : `${dateKey}T11:00`,
     location: "",
-    color: "orange",
+    color: kind === "ai_task" ? "purple" : "orange",
     rrulePreset: "",
     customRrule: "",
   };
 }
 
-function eventToDraft(ev: CalendarEvent): EventDraft {
+function eventToDraft(ev: CalendarEvent): CalendarEventDraft {
   const rrule = ev.rrule?.trim() || "";
   const isPreset = PRESET_RRULE_VALUES.has(rrule);
   const startDt = ev.all_day ? `${ev.start_at}T10:00` : utcIsoToLocalDateTimeInput(ev.start_at);
@@ -151,7 +173,10 @@ function eventToDraft(ev: CalendarEvent): EventDraft {
 
   return {
     id: ev.id,
+    kind: isAiTaskEvent(ev) ? "ai_task" : "event",
     title: ev.title,
+    taskPrompt: ev.task_prompt || "",
+    enabled: isCalendarEventEnabled(ev),
     description: ev.description || "",
     allDay: ev.all_day,
     startDate,
@@ -159,7 +184,7 @@ function eventToDraft(ev: CalendarEvent): EventDraft {
     startDateTime: startDt || `${startDate}T10:00`,
     endDateTime: endDt,
     location: ev.location || "",
-    color: ev.color || "orange",
+    color: ev.color || (isAiTaskEvent(ev) ? "purple" : "orange"),
     rrulePreset: isPreset ? rrule : rrule ? "__custom__" : "",
     customRrule: isPreset ? "" : rrule,
   };
@@ -179,15 +204,19 @@ export function CalendarView({
   const [cursorMonth, setCursorMonth] = useState(today.getMonth());
   const [selectedDayKey, setSelectedDayKey] = useState(todayKey);
   const [viewMode, setViewMode] = useState<"month" | "agenda">("month");
+  const [kindFilter, setKindFilter] = useState<CalendarKindFilter>("all");
   const [searchQuery, setSearchQuery] = useState("");
 
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  const [noticeMsg, setNoticeMsg] = useState("");
+  const [busyEventId, setBusyEventId] = useState<string | null>(null);
 
   // Create / edit dialog state
   const [editorOpen, setEditorOpen] = useState(false);
-  const [draft, setDraft] = useState<EventDraft>(() => makeEmptyDraft(todayKey));
+  const [draft, setDraft] = useState<CalendarEventDraft>(() => makeEmptyDraft(todayKey));
+  const [initialDraft, setInitialDraft] = useState<CalendarEventDraft | null>(null);
   const [saveBusy, setSaveBusy] = useState(false);
   const [editorError, setEditorError] = useState("");
 
@@ -269,14 +298,24 @@ export function CalendarView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [editorOpen, subOpen, saveBusy]);
 
+  const filteredEvents = useMemo(
+    () => filterCalendarEventsByKind(events, kindFilter),
+    [events, kindFilter]
+  );
+
   const occurrences = useMemo(() => {
     const all: CalendarOccurrence[] = [];
-    for (const ev of events) {
+    for (const ev of filteredEvents) {
       all.push(...expandEventOccurrences(ev, rangeStart, rangeEnd));
     }
     all.sort((a, b) => a.startMs - b.startMs || a.event.title.localeCompare(b.event.title, "ru"));
     return all;
-  }, [events, rangeStart, rangeEnd]);
+  }, [filteredEvents, rangeStart, rangeEnd]);
+
+  const editingEvent = useMemo(
+    () => (draft.id ? events.find((e) => e.id === draft.id) ?? null : null),
+    [draft.id, events]
+  );
 
   const occurrencesByDay = useMemo(() => {
     const map = new Map<string, CalendarOccurrence[]>();
@@ -321,14 +360,19 @@ export function CalendarView({
     setSelectedDayKey(formatLocalDateKey(now));
   };
 
-  const openCreateDialog = (dateKey = selectedDayKey) => {
-    setDraft(makeEmptyDraft(dateKey));
+  const openCreateDialog = (dateKey = selectedDayKey, defaultKind?: CalendarEventKind) => {
+    const initialKind: CalendarEventKind =
+      defaultKind ?? (kindFilter === "ai_task" ? "ai_task" : "event");
+    setDraft(makeEmptyDraft(dateKey, initialKind));
+    setInitialDraft(null);
     setEditorError("");
     setEditorOpen(true);
   };
 
   const openEditDialog = (ev: CalendarEvent) => {
-    setDraft(eventToDraft(ev));
+    const nextDraft = eventToDraft(ev);
+    setDraft(nextDraft);
+    setInitialDraft(nextDraft);
     setEditorError("");
     setEditorOpen(true);
   };
@@ -337,94 +381,101 @@ export function CalendarView({
     e.preventDefault();
     if (isDemoActive) return;
 
-    const title = draft.title.trim();
-    if (!title) {
-      setEditorError("Укажите название события");
+    const built =
+      draft.id && initialDraft
+        ? buildCalendarPatchFromDraft(draft, initialDraft)
+        : buildCalendarPayloadFromDraft(draft);
+    if (!built.ok) {
+      setEditorError(built.error);
       return;
     }
 
-    let startAt = "";
-    let endAt: string | null = null;
-    if (draft.allDay) {
-      if (!draft.startDate.trim()) {
-        setEditorError("Укажите дату начала");
-        return;
-      }
-      startAt = draft.startDate.trim();
-      endAt = draft.endDate.trim() ? draft.endDate.trim() : null;
-      if (endAt && endAt < startAt) {
-        setEditorError("Дата окончания не может быть раньше даты начала");
-        return;
-      }
-    } else {
-      const startIso = localDateTimeInputToUtcIso(draft.startDateTime);
-      if (!startIso) {
-        setEditorError("Укажите корректные дату и время начала");
-        return;
-      }
-      startAt = startIso;
-      if (draft.endDateTime.trim()) {
-        const endIso = localDateTimeInputToUtcIso(draft.endDateTime);
-        if (!endIso) {
-          setEditorError("Укажите корректные дату и время окончания");
-          return;
-        }
-        if (new Date(endIso).getTime() < new Date(startIso).getTime()) {
-          setEditorError("Время окончания не может быть раньше начала");
-          return;
-        }
-        endAt = endIso;
-      }
-    }
-
-    const rrule =
-      draft.rrulePreset === "__custom__"
-        ? draft.customRrule.trim() || null
-        : draft.rrulePreset || null;
-
-    const payload: CalendarEventInput = {
-      title,
-      description: draft.description,
-      start_at: startAt,
-      end_at: endAt,
-      all_day: draft.allDay,
-      rrule,
-      location: draft.location.trim() || null,
-      color: draft.color || null,
-    };
-
     setSaveBusy(true);
     setEditorError("");
+    setNoticeMsg("");
     try {
       const res = draft.id
-        ? await updateCalendarEvent(draft.id, payload, { onUnauthorized })
-        : await createCalendarEvent({ ...payload, created_by: "user" }, { onUnauthorized });
+        ? await updateCalendarEvent(draft.id, built.payload, { onUnauthorized })
+        : await createCalendarEvent({ ...(built.payload as Parameters<typeof createCalendarEvent>[0]), created_by: "user" }, { onUnauthorized });
       if (res.ok && res.data?.ok !== false) {
         setEditorOpen(false);
         await loadEvents();
       } else if (!res.unauthorized) {
-        setEditorError(res.error || "Не удалось сохранить событие");
+        setEditorError(res.error || "Не удалось сохранить запись");
       }
     } catch (err) {
-      setEditorError(err instanceof Error ? err.message : "Ошибка сети при сохранении события");
+      setEditorError(err instanceof Error ? err.message : "Ошибка сети при сохранении записи");
     } finally {
       setSaveBusy(false);
     }
   };
 
+  const handleToggleEnabled = async (ev: CalendarEvent) => {
+    if (isDemoActive || busyEventId) return;
+    const nextEnabled = !isCalendarEventEnabled(ev);
+    setBusyEventId(ev.id);
+    setErrorMsg("");
+    setNoticeMsg("");
+    try {
+      const res = await updateCalendarEvent(ev.id, { enabled: nextEnabled }, { onUnauthorized });
+      if (res.ok && res.data?.ok !== false) {
+        setNoticeMsg(
+          nextEnabled
+            ? `Задача «${ev.title}» включена`
+            : `Задача «${ev.title}» поставлена на паузу`
+        );
+        await loadEvents();
+      } else if (!res.unauthorized) {
+        setErrorMsg(res.error || "Не удалось обновить статус задачи");
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Ошибка сети при обновлении задачи");
+    } finally {
+      setBusyEventId(null);
+    }
+  };
+
+  const handleRunAiTask = async (ev: CalendarEvent) => {
+    if (isDemoActive || busyEventId) return;
+    setBusyEventId(ev.id);
+    setErrorMsg("");
+    setEditorError("");
+    setNoticeMsg("");
+    try {
+      const res = await runCalendarAiTask(ev.id, { onUnauthorized });
+      if (res.ok && res.data?.ok !== false) {
+        const tid = res.data?.task_id ? ` (${res.data.task_id})` : "";
+        setNoticeMsg(`Фоновая задача «${ev.title}» запущена${tid}`);
+        await loadEvents();
+      } else if (!res.unauthorized) {
+        const msg = res.data?.message || res.error || "Не удалось запустить задачу ИИ";
+        if (editorOpen && draft.id === ev.id) setEditorError(msg);
+        else setErrorMsg(msg);
+        await loadEvents();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Ошибка сети при запуске задачи ИИ";
+      if (editorOpen && draft.id === ev.id) setEditorError(msg);
+      else setErrorMsg(msg);
+    } finally {
+      setBusyEventId(null);
+    }
+  };
+
   const handleDeleteEvent = async (ev: CalendarEvent) => {
     if (isDemoActive) return;
-    if (!window.confirm(`Удалить событие «${ev.title}»?`)) return;
+    const label = isAiTaskEvent(ev) ? "задачу ИИ" : "событие";
+    if (!window.confirm(`Удалить ${label} «${ev.title}»?`)) return;
     try {
       const res = await deleteCalendarEvent(ev.id, { onUnauthorized });
       if (res.ok && res.data?.ok !== false) {
         if (editorOpen && draft.id === ev.id) setEditorOpen(false);
         await loadEvents();
       } else if (!res.unauthorized) {
-        setErrorMsg(res.error || "Не удалось удалить событие");
+        setErrorMsg(res.error || "Не удалось удалить запись");
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Ошибка сети при удалении события");
+      setErrorMsg(err instanceof Error ? err.message : "Ошибка сети при удалении записи");
     }
   };
 
@@ -504,22 +555,39 @@ export function CalendarView({
 
   const renderEventRow = (occ: CalendarOccurrence, showDate = false) => {
     const ev = occ.event;
+    const aiTask = isAiTaskEvent(ev);
+    const enabled = isCalendarEventEnabled(ev);
     const accent = resolveEventColor(ev.color);
     const rruleLabel = describeRruleRu(ev.rrule);
+    const isRowBusy = busyEventId === ev.id;
 
     return (
       <div
         key={occ.key}
-        className="rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3"
-        style={{ borderLeftWidth: 3, borderLeftColor: accent }}
+        className="rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3 transition-opacity"
+        style={{
+          borderLeftWidth: 3,
+          borderLeftColor: accent,
+          opacity: aiTask && !enabled ? 0.62 : 1,
+        }}
       >
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-sm font-semibold text-[var(--text-1)]">{ev.title}</span>
-              <Badge tone={ev.created_by === "ai" ? "accent" : "neutral"}>
-                {ev.created_by === "ai" ? "ИИ" : "Вы"}
-              </Badge>
+              {aiTask ? (
+                <Badge tone="accent">
+                  <span className="inline-flex items-center gap-1">
+                    <Icon name="zap" size={11} />
+                    Задача ИИ
+                  </span>
+                </Badge>
+              ) : (
+                <Badge tone={ev.created_by === "ai" ? "accent" : "neutral"}>
+                  {ev.created_by === "ai" ? "ИИ" : "Вы"}
+                </Badge>
+              )}
+              {aiTask && !enabled && <Badge tone="neutral">Выкл</Badge>}
               {rruleLabel && (
                 <Badge tone="ink">
                   <span className="inline-flex items-center gap-1">
@@ -536,19 +604,32 @@ export function CalendarView({
                 {showDate ? `${formatShortDateRu(occ.dateKey)}, ` : ""}
                 {occ.timeLabel}
               </span>
-              {ev.location && (
+              {!aiTask && ev.location && (
                 <span className="inline-flex items-center gap-1">
                   <Icon name="bookmark" size={12} />
                   {ev.location}
                 </span>
               )}
+              {aiTask && ev.next_run_at && enabled && (
+                <span>След. запуск: {formatDateTimeRu(ev.next_run_at)}</span>
+              )}
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {aiTask && (
+              <IconButton
+                icon="play"
+                label="Запустить сейчас"
+                size="s"
+                variant="ghost"
+                disabled={isDemoActive || isRowBusy}
+                onClick={() => void handleRunAiTask(ev)}
+              />
+            )}
             <IconButton
               icon="edit"
-              label="Редактировать событие"
+              label={aiTask ? "Редактировать задачу ИИ" : "Редактировать событие"}
               size="s"
               variant="ghost"
               disabled={isDemoActive}
@@ -556,7 +637,7 @@ export function CalendarView({
             />
             <IconButton
               icon="trash"
-              label="Удалить событие"
+              label={aiTask ? "Удалить задачу ИИ" : "Удалить событие"}
               size="s"
               variant="ghost"
               disabled={isDemoActive}
@@ -565,10 +646,39 @@ export function CalendarView({
           </div>
         </div>
 
+        {aiTask && ev.task_prompt && (
+          <div className="mt-2 rounded-[4px] border border-[var(--border-hair)] bg-[var(--surface-raised)] px-2.5 py-1.5 text-xs leading-relaxed whitespace-pre-wrap text-[var(--text-1)]">
+            <span className="line-clamp-3 block">{ev.task_prompt}</span>
+          </div>
+        )}
+
         {ev.description && (
           <p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-[var(--text-2)]">
             {ev.description}
           </p>
+        )}
+
+        {aiTask && (
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hair)] pt-2">
+            <div className="tabular text-[11px] text-[var(--text-3)]">
+              {ev.last_run_at ? (
+                <>
+                  Посл. запуск: {formatDateTimeRu(ev.last_run_at)}
+                  {ev.last_run_status ? ` · ${formatRunStatusRu(ev.last_run_status)}` : ""}
+                </>
+              ) : (
+                "Ещё не запускалась"
+              )}
+            </div>
+            <div className="flex items-center">
+              <Switch
+                checked={enabled}
+                disabled={isDemoActive || isRowBusy}
+                aria-label={`Активность задачи: ${ev.title}`}
+                onChange={() => void handleToggleEnabled(ev)}
+              />
+            </div>
+          </div>
         )}
       </div>
     );
@@ -597,7 +707,7 @@ export function CalendarView({
               disabled={isDemoActive}
               onClick={() => openCreateDialog(selectedDayKey)}
             >
-              Добавить событие
+              Добавить
             </Button>
           </div>
         }
@@ -632,14 +742,24 @@ export function CalendarView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="w-48 sm:w-56">
+            <Segmented
+              size="s"
+              value={kindFilter}
+              onChange={(v) => setKindFilter(v as CalendarKindFilter)}
+              options={[
+                { value: "all", label: "Все" },
+                { value: "event", label: "События" },
+                { value: "ai_task", label: "Задачи ИИ" },
+              ]}
+            />
+            <div className="w-44 sm:w-52">
               <Input
                 size="s"
                 icon="search"
                 value={searchQuery}
                 onChange={setSearchQuery}
-                placeholder="Поиск по событиям…"
-                aria-label="Поиск по событиям"
+                placeholder="Поиск…"
+                aria-label="Поиск по календарю"
               />
             </div>
             <Segmented
@@ -653,6 +773,16 @@ export function CalendarView({
             />
           </div>
         </div>
+
+        {noticeMsg && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mt-3 rounded-[5px] border border-[var(--border-1)] bg-[var(--surface-panel)] px-3 py-2 text-xs text-[var(--text-1)]"
+          >
+            {noticeMsg}
+          </div>
+        )}
 
         {errorMsg && (
           <div
@@ -729,17 +859,27 @@ export function CalendarView({
                       </div>
 
                       <div className="mt-1 hidden flex-1 flex-col gap-0.5 overflow-hidden sm:flex">
-                        {dayEvents.slice(0, 3).map((occ) => (
-                          <span
-                            key={occ.key}
-                            className="truncate rounded-[3px] px-1 py-[1px] text-[10px] leading-tight font-medium text-white"
-                            style={{ background: resolveEventColor(occ.event.color) }}
-                            title={`${occ.timeLabel} — ${occ.event.title}`}
-                          >
-                            {occ.pillPrefix}
-                            {occ.event.title}
-                          </span>
-                        ))}
+                        {dayEvents.slice(0, 3).map((occ) => {
+                          const ai = isAiTaskEvent(occ.event);
+                          const paused = ai && !isCalendarEventEnabled(occ.event);
+                          return (
+                            <span
+                              key={occ.key}
+                              className="inline-flex items-center gap-0.5 truncate rounded-[3px] px-1 py-[1px] text-[10px] leading-tight font-medium text-white"
+                              style={{
+                                background: resolveEventColor(occ.event.color),
+                                opacity: paused ? 0.45 : 1,
+                              }}
+                              title={`${ai ? "[Задача ИИ] " : ""}${occ.timeLabel} — ${occ.event.title}${paused ? " (пауза)" : ""}`}
+                            >
+                              {ai && <Icon name="zap" size={9} />}
+                              <span className="truncate">
+                                {occ.pillPrefix}
+                                {occ.event.title}
+                              </span>
+                            </span>
+                          );
+                        })}
                         {dayEvents.length > 3 && (
                           <span className="px-0.5 text-[10px] text-[var(--text-3)]">
                             +{dayEvents.length - 3} ещё
@@ -750,13 +890,20 @@ export function CalendarView({
                       {/* Compact dots on small mobile screens */}
                       {dayEvents.length > 0 && (
                         <div className="mt-auto flex flex-wrap gap-0.5 pt-1 sm:hidden">
-                          {dayEvents.slice(0, 4).map((occ) => (
-                            <span
-                              key={occ.key}
-                              className="h-1.5 w-1.5 rounded-full"
-                              style={{ background: resolveEventColor(occ.event.color) }}
-                            />
-                          ))}
+                          {dayEvents.slice(0, 4).map((occ) => {
+                            const paused =
+                              isAiTaskEvent(occ.event) && !isCalendarEventEnabled(occ.event);
+                            return (
+                              <span
+                                key={occ.key}
+                                className="h-1.5 w-1.5 rounded-full"
+                                style={{
+                                  background: resolveEventColor(occ.event.color),
+                                  opacity: paused ? 0.4 : 1,
+                                }}
+                              />
+                            );
+                          })}
                         </div>
                       )}
                     </button>
@@ -824,11 +971,19 @@ export function CalendarView({
         </Card>
       )}
 
-      {/* Create / Edit Event Dialog */}
+      {/* Create / Edit Event or AI Task Dialog */}
       <Dialog
         open={editorOpen}
-        title={draft.id ? "Редактировать событие" : "Новое событие"}
-        width={520}
+        title={
+          draft.id
+            ? draft.kind === "ai_task"
+              ? "Редактировать задачу ИИ"
+              : "Редактировать событие"
+            : draft.kind === "ai_task"
+              ? "Новая задача для ИИ"
+              : "Новое событие"
+        }
+        width={540}
         onClose={() => {
           if (!saveBusy) setEditorOpen(false);
         }}
@@ -876,14 +1031,87 @@ export function CalendarView({
           onSubmit={(e) => void handleSaveEvent(e)}
           className="space-y-3"
         >
+          <div>
+            <label className="andeus-label">Тип записи</label>
+            <div className="mt-1">
+              <Segmented
+                size="s"
+                value={draft.kind}
+                onChange={(v) => {
+                  const nextKind = v as CalendarEventKind;
+                  setDraft((d) => ({
+                    ...d,
+                    kind: nextKind,
+                    endDateTime:
+                      !d.id && nextKind === "ai_task" && d.endDateTime === `${d.startDate}T11:00`
+                        ? ""
+                        : !d.id &&
+                            nextKind === "event" &&
+                            !d.endDateTime &&
+                            d.startDateTime === `${d.startDate}T10:00`
+                          ? `${d.startDate}T11:00`
+                          : d.endDateTime,
+                    color:
+                      !d.id && d.color === "orange" && nextKind === "ai_task"
+                        ? "purple"
+                        : !d.id && d.color === "purple" && nextKind === "event"
+                          ? "orange"
+                          : d.color,
+                  }));
+                }}
+                options={[
+                  { value: "event", label: "Напоминание / Событие" },
+                  { value: "ai_task", label: "Задача для ИИ" },
+                ]}
+              />
+            </div>
+          </div>
+
           <Input
             label="Название"
             value={draft.title}
             onChange={(val) => setDraft((d) => ({ ...d, title: val }))}
-            placeholder="Например: Встреча с врачом или тренировка"
+            placeholder={
+              draft.kind === "ai_task"
+                ? "Например: Утренняя сводка новостей и сообщений"
+                : "Например: Встреча с врачом или тренировка"
+            }
             disabled={saveBusy}
             required
           />
+
+          {draft.kind === "ai_task" && (
+            <>
+              <div>
+                <label htmlFor="cal-task-prompt" className="andeus-label">
+                  Промпт для ИИ
+                </label>
+                <textarea
+                  id="cal-task-prompt"
+                  rows={4}
+                  className="andeus-field"
+                  value={draft.taskPrompt}
+                  onChange={(e) => setDraft((d) => ({ ...d, taskPrompt: e.target.value }))}
+                  placeholder="Собери сводку важных сообщений за ночь и кратко перечисли"
+                  disabled={saveBusy}
+                  required
+                />
+                <p className="mt-1 text-[11px] text-[var(--text-3)]">
+                  Выполняется автономно в фоне по расписанию (результат придёт как обычная фоновая
+                  задача). Для задач «Весь день» запуск происходит в 09:00 по времени сервера.
+                </p>
+              </div>
+
+              <div className="pt-0.5">
+                <Switch
+                  checked={draft.enabled}
+                  onChange={(checked) => setDraft((d) => ({ ...d, enabled: checked }))}
+                  label="Включено (запускать автоматически)"
+                  disabled={saveBusy}
+                />
+              </div>
+            </>
+          )}
 
           <div className="pt-0.5">
             <Switch
@@ -914,79 +1142,82 @@ export function CalendarView({
           </div>
 
           {draft.allDay ? (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label htmlFor="cal-start-date" className="andeus-label">Дата начала</label>
-                <input
-                  id="cal-start-date"
-                  type="date"
-                  className="andeus-field"
-                  value={draft.startDate}
-                  onChange={(e) => setDraft((d) => ({ ...d, startDate: e.target.value }))}
-                  disabled={saveBusy}
-                  required
-                />
+            <div>
+              <div className={draft.kind === "ai_task" ? "" : "grid grid-cols-1 gap-3 sm:grid-cols-2"}>
+                <div>
+                  <label htmlFor="cal-start-date" className="andeus-label">
+                    {draft.kind === "ai_task" ? "Дата запуска (в 09:00)" : "Дата начала"}
+                  </label>
+                  <input
+                    id="cal-start-date"
+                    type="date"
+                    className="andeus-field"
+                    value={draft.startDate}
+                    onChange={(e) => setDraft((d) => ({ ...d, startDate: e.target.value }))}
+                    disabled={saveBusy}
+                    required
+                  />
+                </div>
+                {draft.kind !== "ai_task" && (
+                  <div>
+                    <label htmlFor="cal-end-date" className="andeus-label">Дата окончания (необяз.)</label>
+                    <input
+                      id="cal-end-date"
+                      type="date"
+                      className="andeus-field"
+                      value={draft.endDate}
+                      onChange={(e) => setDraft((d) => ({ ...d, endDate: e.target.value }))}
+                      disabled={saveBusy}
+                    />
+                  </div>
+                )}
               </div>
-              <div>
-                <label htmlFor="cal-end-date" className="andeus-label">Дата окончания (необяз.)</label>
-                <input
-                  id="cal-end-date"
-                  type="date"
-                  className="andeus-field"
-                  value={draft.endDate}
-                  onChange={(e) => setDraft((d) => ({ ...d, endDate: e.target.value }))}
-                  disabled={saveBusy}
-                />
-              </div>
+              {draft.kind === "ai_task" && (
+                <p className="mt-1 text-[11px] text-[var(--text-3)]">
+                  Задачи «Весь день» запускаются в 09:00 по времени сервера. Чтобы задать случайный
+                  интервал запуска, отключите «Весь день».
+                </p>
+              )}
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div>
-                <label htmlFor="cal-start-datetime" className="andeus-label">Начало</label>
-                <input
-                  id="cal-start-datetime"
-                  type="datetime-local"
-                  className="andeus-field"
-                  value={draft.startDateTime}
-                  onChange={(e) => setDraft((d) => ({ ...d, startDateTime: e.target.value }))}
-                  disabled={saveBusy}
-                  required
-                />
+            <div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label htmlFor="cal-start-datetime" className="andeus-label">
+                    {draft.kind === "ai_task" ? "Начало окна" : "Начало"}
+                  </label>
+                  <input
+                    id="cal-start-datetime"
+                    type="datetime-local"
+                    className="andeus-field"
+                    value={draft.startDateTime}
+                    onChange={(e) => setDraft((d) => ({ ...d, startDateTime: e.target.value }))}
+                    disabled={saveBusy}
+                    required
+                  />
+                </div>
+                <div>
+                  <label htmlFor="cal-end-datetime" className="andeus-label">
+                    {draft.kind === "ai_task" ? "Окончание окна (необяз.)" : "Окончание (необяз.)"}
+                  </label>
+                  <input
+                    id="cal-end-datetime"
+                    type="datetime-local"
+                    className="andeus-field"
+                    value={draft.endDateTime}
+                    onChange={(e) => setDraft((d) => ({ ...d, endDateTime: e.target.value }))}
+                    disabled={saveBusy}
+                  />
+                </div>
               </div>
-              <div>
-                <label htmlFor="cal-end-datetime" className="andeus-label">Окончание (необяз.)</label>
-                <input
-                  id="cal-end-datetime"
-                  type="datetime-local"
-                  className="andeus-field"
-                  value={draft.endDateTime}
-                  onChange={(e) => setDraft((d) => ({ ...d, endDateTime: e.target.value }))}
-                  disabled={saveBusy}
-                />
-              </div>
+              {draft.kind === "ai_task" && (
+                <p className="mt-1 text-[11px] text-[var(--text-3)]">
+                  Если окончание пустое — точный запуск в указанное время. Если задано — случайный
+                  момент в интервале (выбирается заново для каждого повторения).
+                </p>
+              )}
             </div>
           )}
-
-          <div>
-            <label htmlFor="cal-description" className="andeus-label">Комментарий / заметки</label>
-            <textarea
-              id="cal-description"
-              rows={3}
-              className="andeus-field"
-              value={draft.description}
-              onChange={(e) => setDraft((d) => ({ ...d, description: e.target.value }))}
-              placeholder="Детали, список вещей, ссылка на созвон…"
-              disabled={saveBusy}
-            />
-          </div>
-
-          <Input
-            label="Место (необяз.)"
-            value={draft.location}
-            onChange={(val) => setDraft((d) => ({ ...d, location: val }))}
-            placeholder="Адрес или онлайн-ссылка"
-            disabled={saveBusy}
-          />
 
           <Select
             label="Повторение"
@@ -1004,6 +1235,35 @@ export function CalendarView({
               value={draft.customRrule}
               onChange={(val) => setDraft((d) => ({ ...d, customRrule: val }))}
               placeholder="FREQ=WEEKLY;BYDAY=MO,WE,FR"
+              disabled={saveBusy}
+            />
+          )}
+
+          <div>
+            <label htmlFor="cal-description" className="andeus-label">
+              Комментарий / заметки (необяз.)
+            </label>
+            <textarea
+              id="cal-description"
+              rows={draft.kind === "ai_task" ? 2 : 3}
+              className="andeus-field"
+              value={draft.description}
+              onChange={(e) => setDraft((d) => ({ ...d, description: e.target.value }))}
+              placeholder={
+                draft.kind === "ai_task"
+                  ? "Опциональная заметка для себя"
+                  : "Детали, список вещей, ссылка на созвон…"
+              }
+              disabled={saveBusy}
+            />
+          </div>
+
+          {draft.kind !== "ai_task" && (
+            <Input
+              label="Место (необяз.)"
+              value={draft.location}
+              onChange={(val) => setDraft((d) => ({ ...d, location: val }))}
+              placeholder="Адрес или онлайн-ссылка"
               disabled={saveBusy}
             />
           )}
@@ -1034,6 +1294,52 @@ export function CalendarView({
             </div>
           </div>
 
+          {editingEvent && isAiTaskEvent(editingEvent) && draft.kind === "ai_task" && (
+            <div className="space-y-2 rounded-[6px] border border-[var(--border-hair)] bg-[var(--surface-panel)] p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-[var(--text-1)]">Состояние расписания</span>
+                <Button
+                  variant="secondary"
+                  size="s"
+                  icon="play"
+                  disabled={isDemoActive || saveBusy || busyEventId === editingEvent.id}
+                  onClick={() => void handleRunAiTask(editingEvent)}
+                >
+                  {busyEventId === editingEvent.id ? "Запуск…" : "Запустить сейчас"}
+                </Button>
+              </div>
+              <div className="tabular space-y-0.5 text-[11px] text-[var(--text-2)]">
+                {hasAiTaskRandomWindow(editingEvent) && editingEvent.end_at && (
+                  <div>
+                    Окно запуска:{" "}
+                    {formatRandomWindowLabel(
+                      new Date(editingEvent.start_at),
+                      new Date(editingEvent.end_at)
+                    )}
+                  </div>
+                )}
+                <div>
+                  Следующий запуск:{" "}
+                  {editingEvent.next_run_at
+                    ? formatDateTimeRu(editingEvent.next_run_at)
+                    : editingEvent.enabled === false
+                      ? "на паузе"
+                      : "нет запланированных запусков"}
+                </div>
+                <div>
+                  Последний запуск:{" "}
+                  {editingEvent.last_run_at
+                    ? `${formatDateTimeRu(editingEvent.last_run_at)}${
+                        editingEvent.last_run_status
+                          ? ` (${formatRunStatusRu(editingEvent.last_run_status)})`
+                          : ""
+                      }`
+                    : "ещё не запускалась"}
+                </div>
+              </div>
+            </div>
+          )}
+
           {editorError && (
             <div
               role="alert"
@@ -1059,8 +1365,9 @@ export function CalendarView({
       >
         <div className="space-y-4 text-xs">
           <p className="text-[var(--text-2)]">
-            Подключите календарь ENGRAM на телефоне по защищённой ссылке подписки (.ics). События,
-            созданные вами или ИИ, будут автоматически обновляться на устройствах.
+            Подключите календарь ENGRAM на телефоне по защищённой ссылке подписки (.ics). События и
+            активные задачи ИИ (с префиксом [AI]) будут автоматически обновляться на устройствах;
+            приостановленные задачи ИИ в ленту подписки не попадают.
           </p>
 
           {isDemoActive ? (

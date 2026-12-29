@@ -249,6 +249,8 @@ export interface T3Watch {
   reply_preview?: string;
 }
 
+export type CalendarEventKind = "event" | "ai_task";
+
 export interface CalendarEvent {
   id: string;
   title: string;
@@ -262,6 +264,13 @@ export interface CalendarEvent {
   created_by: "user" | "ai" | string;
   created_at: string;
   updated_at: string;
+  kind?: CalendarEventKind;
+  task_prompt?: string | null;
+  enabled?: boolean;
+  last_run_at?: string | null;
+  last_task_id?: string | null;
+  last_run_status?: string | null;
+  next_run_at?: string | null;
 }
 
 export interface CalendarEventInput {
@@ -274,6 +283,9 @@ export interface CalendarEventInput {
   location?: string | null;
   color?: string | null;
   created_by?: "user" | "ai";
+  kind?: CalendarEventKind;
+  task_prompt?: string | null;
+  enabled?: boolean;
 }
 
 export interface CalendarEventsResponse {
@@ -286,6 +298,15 @@ export interface CalendarEventResponse {
   ok: boolean;
   event?: CalendarEvent;
   error?: string;
+}
+
+export interface CalendarRunResponse {
+  ok: boolean;
+  task_id?: string | null;
+  status?: string;
+  event?: CalendarEvent;
+  error?: string;
+  message?: string;
 }
 
 export interface CalendarSubscriptionResponse {

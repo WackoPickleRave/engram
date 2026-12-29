@@ -275,6 +275,9 @@ async fn test_tasks_mcp_calendar_non_2xx_errors_path_validation_and_patch_semant
                             "id": "ev-2",
                             "title": body["title"],
                             "created_by": body["created_by"],
+                            "kind": body["kind"],
+                            "task_prompt": body["task_prompt"],
+                            "enabled": body["enabled"],
                             "has_description_key": body.get("description").is_some(),
                         }
                     })),
@@ -450,6 +453,105 @@ async fn test_tasks_mcp_calendar_non_2xx_errors_path_validation_and_patch_semant
         .await
         .unwrap();
     assert_eq!(patch_404["result"]["isError"], true);
+
+    // 7. calendar_create & calendar_update forward kind, task_prompt, and enabled
+    let create_ai = srv
+        .handle_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "calendar_create",
+                "arguments": {
+                    "title": "Утренняя сводка",
+                    "start_at": "2026-05-10T09:00:00+03:00",
+                    "rrule": "FREQ=DAILY",
+                    "kind": "ai_task",
+                    "task_prompt": "Собери новости за ночь",
+                    "enabled": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(create_ai["result"]["isError"], false);
+    let created_ai: Value =
+        serde_json::from_str(create_ai["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(created_ai["event"]["kind"], "ai_task");
+    assert_eq!(created_ai["event"]["task_prompt"], "Собери новости за ночь");
+    assert_eq!(created_ai["event"]["enabled"], true);
+
+    let patch_ai = srv
+        .handle_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "calendar_update",
+                "arguments": {
+                    "id": "ev-2",
+                    "kind": "ai_task",
+                    "task_prompt": "Обновлённый промпт",
+                    "enabled": false
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(patch_ai["result"]["isError"], false);
+    let forwarded_ai = last_patch_body.lock().await.clone();
+    assert_eq!(forwarded_ai["kind"], "ai_task");
+    assert_eq!(forwarded_ai["task_prompt"], "Обновлённый промпт");
+    assert_eq!(forwarded_ai["enabled"], false);
+    assert!(forwarded_ai.get("title").is_none());
+
+    // 8. calendar_update distinguishes explicit task_prompt=null (clears) vs omitted task_prompt (preserves)
+    let clear_prompt = srv
+        .handle_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "calendar_update",
+                "arguments": {
+                    "id": "ev-2",
+                    "kind": "event",
+                    "task_prompt": null
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(clear_prompt["result"]["isError"], false);
+    let forwarded_clear = last_patch_body.lock().await.clone();
+    assert_eq!(forwarded_clear["kind"], "event");
+    assert!(
+        forwarded_clear.get("task_prompt").is_some() && forwarded_clear["task_prompt"].is_null(),
+        "explicit null task_prompt must be forwarded to clear it"
+    );
+
+    let preserve_prompt = srv
+        .handle_rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "calendar_update",
+                "arguments": {
+                    "id": "ev-2",
+                    "enabled": true
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(preserve_prompt["result"]["isError"], false);
+    let forwarded_preserve = last_patch_body.lock().await.clone();
+    assert_eq!(forwarded_preserve["enabled"], true);
+    assert!(
+        forwarded_preserve.get("task_prompt").is_none(),
+        "omitted task_prompt must not be included in PATCH payload"
+    );
 
     core_task.abort();
 }

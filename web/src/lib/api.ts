@@ -2,6 +2,7 @@ import type {
   CalendarEventInput,
   CalendarEventResponse,
   CalendarEventsResponse,
+  CalendarRunResponse,
   CalendarSubscriptionResponse,
   DialogueResetResponse,
   MemoryConsolidateResponse,
@@ -320,6 +321,19 @@ export function deleteCalendarEvent(
     method: "DELETE",
     onUnauthorized: options.onUnauthorized,
   });
+}
+
+export function runCalendarAiTask(
+  id: string,
+  options: { onUnauthorized?: () => void } = {}
+): Promise<ApiResult<CalendarRunResponse>> {
+  return apiFetch<CalendarRunResponse>(
+    `/api/calendar/events/${encodeURIComponent(id)}/run`,
+    {
+      method: "POST",
+      onUnauthorized: options.onUnauthorized,
+    }
+  );
 }
 
 export function fetchCalendarSubscription(

@@ -1,4 +1,24 @@
-import type { CalendarEvent } from "@/types/engram";
+import type { CalendarEvent, CalendarEventInput, CalendarEventKind } from "@/types/engram";
+
+export type CalendarKindFilter = "all" | CalendarEventKind;
+
+export interface CalendarEventDraft {
+  id: string | null;
+  kind: CalendarEventKind;
+  title: string;
+  taskPrompt: string;
+  enabled: boolean;
+  description: string;
+  allDay: boolean;
+  startDate: string;
+  endDate: string;
+  startDateTime: string;
+  endDateTime: string;
+  location: string;
+  color: string;
+  rrulePreset: string;
+  customRrule: string;
+}
 
 export interface CalendarOccurrence {
   key: string;
@@ -201,7 +221,7 @@ export function describeRruleRu(rrule?: string | null): string {
 
 function parseRruleParts(rrule: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const part of rrule.toUpperCase().split(";")) {
+  for (const part of rrule.trim().replace(/^RRULE:/i, "").toUpperCase().split(";")) {
     const eq = part.indexOf("=");
     if (eq > 0) {
       out[part.slice(0, eq)] = part.slice(eq + 1);
@@ -230,6 +250,61 @@ function parseRruleUntil(raw?: string): Date | null {
     );
   }
   return null;
+}
+
+export function hasAiTaskRandomWindow(
+  ev: Pick<CalendarEvent, "kind" | "all_day" | "start_at" | "end_at">
+): boolean {
+  if (ev.kind !== "ai_task" || ev.all_day || !ev.end_at) return false;
+  const s = new Date(ev.start_at).getTime();
+  const e = new Date(ev.end_at).getTime();
+  return !Number.isNaN(s) && !Number.isNaN(e) && e > s;
+}
+
+export function formatRandomWindowLabel(start: Date, end: Date): string {
+  const fmt = (d: Date) => `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const endInclusive = new Date(end.getTime() - 1);
+  if (formatLocalDateKey(start) === formatLocalDateKey(endInclusive)) {
+    return `${fmt(start)}–${fmt(end)} · случайно`;
+  }
+  return `${fmt(start)} → ${formatShortDateRu(formatLocalDateKey(end))}, ${fmt(end)} · случайно`;
+}
+
+function minRruleIntervalMs(rrule: string): number | null {
+  const parts = parseRruleParts(rrule);
+  if (parts.COUNT && Number(parts.COUNT) === 1) return null;
+  const interval = Math.max(1, Number(parts.INTERVAL || "1") || 1);
+  const DAY_MS = 86_400_000;
+  switch (parts.FREQ) {
+    case "DAILY":
+      return interval * DAY_MS;
+    case "WEEKLY": {
+      if (parts.BYDAY) {
+        const days = Array.from(
+          new Set(
+            parts.BYDAY.split(",")
+              .map((tok) => BYDAY_TO_JS_DAY[tok.slice(-2)])
+              .filter((n): n is number => n !== undefined)
+              .map((jsDay) => (jsDay + 6) % 7)
+          )
+        ).sort((a, b) => a - b);
+        if (days.length > 1) {
+          let minGap = 7 * interval - (days[days.length - 1] - days[0]);
+          for (let i = 1; i < days.length; i++) {
+            minGap = Math.min(minGap, days[i] - days[i - 1]);
+          }
+          return Math.max(1, minGap) * DAY_MS;
+        }
+      }
+      return 7 * interval * DAY_MS;
+    }
+    case "MONTHLY":
+      return 28 * interval * DAY_MS;
+    case "YEARLY":
+      return 365 * interval * DAY_MS;
+    default:
+      return null;
+  }
 }
 
 function formatTimeRange(start: Date, end: Date | null): string {
@@ -290,7 +365,10 @@ function emitSpanOccurrences(
     ? new Date(endInclusive.getFullYear(), endInclusive.getMonth(), endInclusive.getDate())
     : startDay;
   const totalDays = Math.max(1, daysBetweenLocal(startDay, endDay) + 1);
-  const timeLabel = formatTimeRange(occStart, occEnd);
+  const timeLabel =
+    isAiTaskEvent(event) && occEnd && occEnd.getTime() > occStart.getTime()
+      ? formatRandomWindowLabel(occStart, occEnd)
+      : formatTimeRange(occStart, occEnd);
   const startTimePrefix = `${pad2(occStart.getHours())}:${pad2(occStart.getMinutes())} `;
 
   for (let offset = 0; offset < totalDays; offset++) {
@@ -553,6 +631,177 @@ export function expandEventOccurrences(
     0
   );
   return out;
+}
+
+export function isAiTaskEvent(ev: Pick<CalendarEvent, "kind">): boolean {
+  return ev.kind === "ai_task";
+}
+
+export function isCalendarEventEnabled(ev: Pick<CalendarEvent, "enabled">): boolean {
+  return ev.enabled !== false;
+}
+
+export function filterCalendarEventsByKind(
+  events: CalendarEvent[],
+  filter: CalendarKindFilter
+): CalendarEvent[] {
+  if (filter === "all") return events;
+  return events.filter((ev) => (isAiTaskEvent(ev) ? "ai_task" : "event") === filter);
+}
+
+export function formatDateTimeRu(iso?: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("ru-RU", {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+export function formatRunStatusRu(status?: string | null): string {
+  switch (status) {
+    case "spawning":
+      return "Запуск…";
+    case "triggered":
+      return "Запущена";
+    case "skipped_busy":
+      return "Пропущена (воркер занят)";
+    case "error":
+      return "Ошибка запуска";
+    default:
+      return status || "";
+  }
+}
+
+export function buildCalendarPayloadFromDraft(
+  draft: CalendarEventDraft
+): { ok: true; payload: CalendarEventInput } | { ok: false; error: string } {
+  const isAiTask = draft.kind === "ai_task";
+  const title = draft.title.trim();
+  if (!title) {
+    return {
+      ok: false,
+      error: isAiTask ? "Укажите название задачи" : "Укажите название события",
+    };
+  }
+
+  const taskPrompt = draft.taskPrompt.trim();
+  if (isAiTask && !taskPrompt) {
+    return { ok: false, error: "Укажите промпт для фоновой задачи ИИ" };
+  }
+
+  let startAt = "";
+  let endAt: string | null = null;
+  if (draft.allDay) {
+    if (!draft.startDate.trim()) {
+      return { ok: false, error: "Укажите дату начала" };
+    }
+    startAt = draft.startDate.trim();
+    if (!isAiTask) {
+      endAt = draft.endDate.trim() ? draft.endDate.trim() : null;
+      if (endAt && endAt < startAt) {
+        return { ok: false, error: "Дата окончания не может быть раньше даты начала" };
+      }
+    }
+  } else {
+    const startIso = localDateTimeInputToUtcIso(draft.startDateTime);
+    if (!startIso) {
+      return { ok: false, error: "Укажите корректные дату и время начала" };
+    }
+    startAt = startIso;
+    if (draft.endDateTime.trim()) {
+      const endIso = localDateTimeInputToUtcIso(draft.endDateTime);
+      if (!endIso) {
+        return { ok: false, error: "Укажите корректные дату и время окончания" };
+      }
+      if (new Date(endIso).getTime() < new Date(startIso).getTime()) {
+        return {
+          ok: false,
+          error: isAiTask
+            ? "Окончание окна не может быть раньше начала"
+            : "Время окончания не может быть раньше начала",
+        };
+      }
+      endAt = endIso;
+    }
+  }
+
+  const rrule =
+    draft.rrulePreset === "__custom__"
+      ? draft.customRrule.trim() || null
+      : draft.rrulePreset || null;
+
+  if (isAiTask && !draft.allDay && endAt && rrule) {
+    const windowMs = new Date(endAt).getTime() - new Date(startAt).getTime();
+    const minGapMs = minRruleIntervalMs(rrule);
+    if (windowMs > 0 && minGapMs !== null && windowMs >= minGapMs) {
+      return {
+        ok: false,
+        error: "Длительность окна запуска должна быть меньше интервала повторения",
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    payload: {
+      kind: draft.kind,
+      title,
+      task_prompt: isAiTask ? taskPrompt : null,
+      enabled: isAiTask ? draft.enabled : true,
+      description: draft.description,
+      start_at: startAt,
+      end_at: endAt,
+      all_day: draft.allDay,
+      rrule,
+      location: isAiTask ? null : draft.location.trim() || null,
+      color: draft.color || null,
+    },
+  };
+}
+
+function resolveDraftRrule(draft: CalendarEventDraft): string | null {
+  return draft.rrulePreset === "__custom__"
+    ? draft.customRrule.trim() || null
+    : draft.rrulePreset || null;
+}
+
+/**
+ * Build a PATCH payload for editing an existing event, omitting schedule fields
+ * (`start_at`, `end_at`, `all_day`, `rrule`) that the user did not modify so
+ * non-zero seconds and backend `last_run_slot` / `next_run_at` state stay intact.
+ */
+export function buildCalendarPatchFromDraft(
+  draft: CalendarEventDraft,
+  initialDraft: CalendarEventDraft
+): { ok: true; payload: Partial<CalendarEventInput> } | { ok: false; error: string } {
+  const built = buildCalendarPayloadFromDraft(draft);
+  if (!built.ok) return built;
+
+  const payload: Partial<CalendarEventInput> = { ...built.payload };
+  const allDayChanged = draft.allDay !== initialDraft.allDay;
+  const startChanged =
+    allDayChanged ||
+    (draft.allDay
+      ? draft.startDate.trim() !== initialDraft.startDate.trim()
+      : draft.startDateTime.trim() !== initialDraft.startDateTime.trim());
+  const endChanged =
+    allDayChanged ||
+    draft.kind !== initialDraft.kind ||
+    (draft.allDay
+      ? draft.endDate.trim() !== initialDraft.endDate.trim()
+      : draft.endDateTime.trim() !== initialDraft.endDateTime.trim());
+  const rruleChanged = resolveDraftRrule(draft) !== resolveDraftRrule(initialDraft);
+
+  if (!allDayChanged) delete payload.all_day;
+  if (!startChanged) delete payload.start_at;
+  if (!endChanged) delete payload.end_at;
+  if (!rruleChanged) delete payload.rrule;
+
+  return { ok: true, payload };
 }
 
 export function buildSubscriptionUrls(

@@ -107,25 +107,28 @@ pub fn tools_spec() -> Value {
         },
         {
             "name": "calendar_create",
-            "description": "Create a new calendar event or recurring schedule with title, timing, and optional comments/notes.",
+            "description": "Create a new calendar event/reminder or a scheduled one-shot/recurring background AI task (set kind='ai_task' with task_prompt).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "title": { "type": "string", "description": "Short event title" },
-                    "start_at": { "type": "string", "description": "Start timestamp (RFC3339 with timezone, e.g. 2026-05-10T14:00:00+03:00 or Z) or YYYY-MM-DD when all_day=true" },
-                    "end_at": { "type": ["string", "null"], "description": "Optional end timestamp (RFC3339) or inclusive YYYY-MM-DD when all_day=true" },
-                    "description": { "type": ["string", "null"], "description": "Optional comments, agenda, or notes for the event" },
-                    "all_day": { "type": "boolean", "default": false, "description": "True for all-day events using YYYY-MM-DD dates" },
-                    "rrule": { "type": ["string", "null"], "description": "Optional RFC 5545 recurrence rule (e.g. FREQ=WEEKLY;BYDAY=MO,WE)" },
+                    "title": { "type": "string", "description": "Short event or AI task title" },
+                    "start_at": { "type": "string", "description": "Start timestamp (RFC3339 with timezone, e.g. 2026-05-10T14:00:00+03:00 or Z) or YYYY-MM-DD when all_day=true (all-day AI tasks trigger at 09:00 local time)" },
+                    "end_at": { "type": ["string", "null"], "description": "Optional end timestamp (RFC3339) or inclusive YYYY-MM-DD when all_day=true. For timed kind='ai_task', setting end_at after start_at defines a random execution window [start_at, end_at] (must be shorter than the recurrence interval if rrule is set); omit or leave null for an exact start_at trigger." },
+                    "description": { "type": ["string", "null"], "description": "Optional comments, agenda, or notes" },
+                    "all_day": { "type": "boolean", "default": false, "description": "True for all-day entries using YYYY-MM-DD dates" },
+                    "rrule": { "type": ["string", "null"], "description": "Optional RFC 5545 recurrence rule (e.g. FREQ=DAILY or FREQ=WEEKLY;BYDAY=MO,WE)" },
                     "location": { "type": ["string", "null"], "description": "Optional place or meeting link" },
-                    "color": { "type": ["string", "null"], "description": "Optional hex color (#RRGGBB) or preset (orange, blue, green, purple, red, yellow, teal, gray)" }
+                    "color": { "type": ["string", "null"], "description": "Optional hex color (#RRGGBB) or preset (orange, blue, green, purple, red, yellow, teal, gray)" },
+                    "kind": { "type": ["string", "null"], "enum": ["event", "ai_task", null], "description": "Entry type: 'event' (default reminder/event) or 'ai_task' (scheduled background AI task)" },
+                    "task_prompt": { "type": ["string", "null"], "description": "Required instruction prompt executed by the background AI worker when kind='ai_task'" },
+                    "enabled": { "type": "boolean", "default": true, "description": "Whether a scheduled ai_task is active (true) or paused (false)" }
                 },
                 "required": ["title", "start_at"]
             }
         },
         {
             "name": "calendar_update",
-            "description": "Update an existing calendar event by id. Only provided fields are modified; pass null for optional fields (end_at, rrule, location, color) to clear them.",
+            "description": "Update an existing calendar event or scheduled AI task by id. Only provided fields are modified; pass null for optional fields (end_at, rrule, location, color, task_prompt) to clear them.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -133,11 +136,14 @@ pub fn tools_spec() -> Value {
                     "title": { "type": "string" },
                     "description": { "type": "string" },
                     "start_at": { "type": "string" },
-                    "end_at": { "type": ["string", "null"] },
+                    "end_at": { "type": ["string", "null"], "description": "Optional end timestamp (RFC3339) or inclusive YYYY-MM-DD when all_day=true; pass null to clear. For timed kind='ai_task', setting end_at after start_at defines a random execution window [start_at, end_at] (re-rolls next_run_at); clearing reverts to exact start_at trigger." },
                     "all_day": { "type": "boolean" },
                     "rrule": { "type": ["string", "null"] },
                     "location": { "type": ["string", "null"] },
-                    "color": { "type": ["string", "null"] }
+                    "color": { "type": ["string", "null"] },
+                    "kind": { "type": "string", "enum": ["event", "ai_task"] },
+                    "task_prompt": { "type": ["string", "null"] },
+                    "enabled": { "type": "boolean" }
                 },
                 "required": ["id"]
             }
@@ -534,6 +540,15 @@ impl TasksMcpServer {
                 if let Some(v) = args.get("color") {
                     body.insert("color".to_string(), v.clone());
                 }
+                if let Some(v) = args.get("kind").and_then(|v| v.as_str()) {
+                    body.insert("kind".to_string(), Value::String(v.to_string()));
+                }
+                if let Some(v) = args.get("task_prompt") {
+                    body.insert("task_prompt".to_string(), v.clone());
+                }
+                if let Some(v) = args.get("enabled").and_then(|v| v.as_bool()) {
+                    body.insert("enabled".to_string(), Value::Bool(v));
+                }
                 self.backend.calendar_create(Value::Object(body)).await
             }
             "calendar_update" => {
@@ -551,6 +566,9 @@ impl TasksMcpServer {
                     "rrule",
                     "location",
                     "color",
+                    "kind",
+                    "task_prompt",
+                    "enabled",
                 ] {
                     if let Some(v) = args.get(key) {
                         body.insert(key.to_string(), v.clone());

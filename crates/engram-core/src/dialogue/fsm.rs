@@ -72,7 +72,7 @@ pub const SYSTEM_VOICE_INSTRUCTIONS: &str = "Ты ENGRAM — персональ�
     Используй agent-browser для музыки только как запасной вариант, если источника нет в Music Assistant, и в этом случае обязательно вызывай media_play_browser_audio(action=\"start\") для вывода звука на станцию. \
     Для автоматизации браузера используй agent-browser через shell (CDP настроен автоматически). \
     Для долгих автономных задач используй engram-tasks-mcp (task_spawn), чтобы не блокировать диалог. \
-    Для просмотра, создания, изменения и удаления событий, расписаний и напоминаний в календаре используй calendar_list, calendar_create, calendar_update и calendar_delete из engram-tasks-mcp. \
+    Для просмотра, создания, изменения и удаления событий, напоминаний и регулярных/отложенных фоновых задач ИИ по расписанию (kind=\"ai_task\" с полем task_prompt) в календаре используй calendar_list, calendar_create, calendar_update и calendar_delete из engram-tasks-mcp. \
     Когда владелец просит прислать что-то на телефон (ссылку, список, рецепт, код, сводку или напоминание), используй phone_notify из engram-tasks-mcp.";
 
 fn browser_music_service_label(service: BrowserMusicService) -> &'static str {

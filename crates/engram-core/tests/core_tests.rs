@@ -14875,6 +14875,7 @@ async fn test_acceptance_calendar_v2_migration_all_day_switching_ics_boundaries_
             location: None,
             color: None,
             created_by: "user".into(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -14927,6 +14928,7 @@ async fn test_acceptance_calendar_v2_migration_all_day_switching_ics_boundaries_
             location: None,
             color: Some("#2563eb".into()),
             created_by: "ai".into(),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -15010,5 +15012,1051 @@ async fn test_acceptance_calendar_v2_migration_all_day_switching_ics_boundaries_
     let null_desc_json: Value = null_desc_resp.json().await.unwrap();
     assert_eq!(null_desc_json["event"]["description"], "");
 
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn test_calendar_ai_task_http_crud_manual_run_scheduler_and_ics() {
+    use chrono::{Duration as ChronoDuration, Utc};
+    use engram_core::calendar_ics::format_utc_rfc3339;
+    use engram_core::calendar_scheduler::run_scheduler_tick;
+    use engram_core::db::ConversationDb;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(tmp.path().join("engram.db")).unwrap());
+    let state = StateStore::new(false);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.host = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.admin_host = "127.0.0.1".into();
+    cfg.server.admin_port = 0;
+    cfg.server.admin_token = engram_core::config::SecretString::secret("ai-cal-sec");
+    cfg.opencode.mock_mode = true;
+
+    let srv = EngramHttpServer::new(cfg.clone(), state.clone());
+    srv.set_conversation_db(Arc::clone(&db)).await;
+    srv.start().await.unwrap();
+    let base = format!("http://127.0.0.1:{}", srv.admin_bound_port());
+    let http = reqwest::Client::new();
+
+    // 1. POST ai_task without task_prompt -> 400
+    let bad_ai = http
+        .post(format!("{base}/api/calendar/events"))
+        .bearer_auth("ai-cal-sec")
+        .json(&serde_json::json!({
+            "kind": "ai_task",
+            "title": "Пустой промпт",
+            "start_at": "2030-05-10T09:00:00Z"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ai.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. POST normal event + valid recurring ai_task
+    let future_start = format_utc_rfc3339(&(Utc::now() + ChronoDuration::hours(3)));
+    let normal_resp: Value = http
+        .post(format!("{base}/api/calendar/events"))
+        .bearer_auth("ai-cal-sec")
+        .json(&serde_json::json!({
+            "title": "Обычное событие",
+            "start_at": future_start
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let normal_id = normal_resp["event"]["id"].as_str().unwrap().to_string();
+    assert_eq!(normal_resp["event"]["kind"], "event");
+    assert_eq!(normal_resp["event"]["enabled"], true);
+
+    let ai_resp = http
+        .post(format!("{base}/api/calendar/events"))
+        .bearer_auth("ai-cal-sec")
+        .json(&serde_json::json!({
+            "kind": "ai_task",
+            "title": "Утренняя сводка",
+            "task_prompt": "Проверь новости и сделай краткий обзор",
+            "start_at": future_start,
+            "rrule": "FREQ=DAILY",
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ai_resp.status(), reqwest::StatusCode::CREATED);
+    let ai_json: Value = ai_resp.json().await.unwrap();
+    let ai_id = ai_json["event"]["id"].as_str().unwrap().to_string();
+    assert_eq!(ai_json["event"]["kind"], "ai_task");
+    assert_eq!(ai_json["event"]["next_run_at"], future_start);
+
+    // 3. POST /run returns 503 before task_manager is wired
+    let run_unavail = http
+        .post(format!("{base}/api/calendar/events/{ai_id}/run"))
+        .bearer_auth("ai-cal-sec")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_unavail.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+    // Wire mock OpenCodeClient + BackgroundTaskManager
+    let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(state.clone()), None);
+    opencode.start().await.unwrap();
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), state.clone(), None).await;
+    task_mgr.set_db(Arc::clone(&db));
+    srv.set_task_manager(Arc::clone(&task_mgr)).await;
+
+    // 4. POST /run rejects normal event with 400 and missing id with 404
+    let run_normal = http
+        .post(format!("{base}/api/calendar/events/{normal_id}/run"))
+        .bearer_auth("ai-cal-sec")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_normal.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let run_missing = http
+        .post(format!("{base}/api/calendar/events/no-such-id/run"))
+        .bearer_auth("ai-cal-sec")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 5. Manual run on ai_task triggers BackgroundTaskManager & preserves scheduled next_run_at
+    let run_ok = http
+        .post(format!("{base}/api/calendar/events/{ai_id}/run"))
+        .bearer_auth("ai-cal-sec")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_ok.status(), reqwest::StatusCode::OK);
+    let run_json: Value = run_ok.json().await.unwrap();
+    assert_eq!(run_json["ok"], true);
+    assert_eq!(run_json["status"], "triggered");
+    let spawned_tid = run_json["task_id"].as_str().unwrap().to_string();
+    assert!(!spawned_tid.is_empty());
+    assert_eq!(run_json["event"]["last_task_id"], spawned_tid);
+    assert_eq!(run_json["event"]["last_run_status"], "triggered");
+    assert_eq!(run_json["event"]["next_run_at"], future_start);
+    assert!(state.get_task(&spawned_tid).is_some());
+
+    // 6. PATCH toggling enabled=false omits paused ai_task from .ics feed while enabled ai_task appears
+    let sub: Value = http
+        .get(format!("{base}/api/calendar/subscription"))
+        .bearer_auth("ai-cal-sec")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let feed_path = sub["feed_path"].as_str().unwrap().to_string();
+
+    let ics_active = http
+        .get(format!("{base}{feed_path}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+        .replace("\r\n ", "");
+    assert!(ics_active.contains("CATEGORIES:ENGRAM-AI-TASK"));
+    assert!(ics_active.contains("SUMMARY:[AI] Утренняя сводка"));
+
+    let pause_resp: Value = http
+        .patch(format!("{base}/api/calendar/events/{ai_id}"))
+        .bearer_auth("ai-cal-sec")
+        .json(&serde_json::json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pause_resp["event"]["enabled"], false);
+    assert!(pause_resp["event"]["next_run_at"].is_null());
+
+    let ics_paused = http
+        .get(format!("{base}{feed_path}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+        .replace("\r\n ", "");
+    assert!(!ics_paused.contains("Утренняя сводка"));
+
+    // 7. PATCH switching normal event -> ai_task without prompt fails 400, with prompt succeeds
+    let bad_promote = http
+        .patch(format!("{base}/api/calendar/events/{normal_id}"))
+        .bearer_auth("ai-cal-sec")
+        .json(&serde_json::json!({ "kind": "ai_task" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_promote.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let ok_promote: Value = http
+        .patch(format!("{base}/api/calendar/events/{normal_id}"))
+        .bearer_auth("ai-cal-sec")
+        .json(&serde_json::json!({
+            "kind": "ai_task",
+            "task_prompt": "Выполни проверку статуса"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ok_promote["event"]["kind"], "ai_task");
+    assert!(ok_promote["event"]["next_run_at"].as_str().is_some());
+
+    // 8. Scheduler tick catches up an already-armed ai_task within 900s after downtime once and does NOT double-fire
+    // Wait briefly so the mock manual worker finishes and frees a worker slot.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let due_dt = Utc::now() + ChronoDuration::seconds(30);
+    let due_start = format_utc_rfc3339(&due_dt);
+    let due_ev: Value = http
+        .post(format!("{base}/api/calendar/events"))
+        .bearer_auth("ai-cal-sec")
+        .json(&serde_json::json!({
+            "kind": "ai_task",
+            "title": "Плановый запуск",
+            "task_prompt": "Сделай быструю проверку",
+            "start_at": due_start,
+            "rrule": "FREQ=DAILY",
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let due_id = due_ev["event"]["id"].as_str().unwrap().to_string();
+    assert_eq!(due_ev["event"]["next_run_at"], due_start);
+
+    // Tick 120s after the armed slot (well within 900s catch-up window) -> fires once
+    let tick_after_downtime = due_dt + ChronoDuration::seconds(120);
+    let fired_1 = run_scheduler_tick(&db, &task_mgr, tick_after_downtime).await;
+    assert_eq!(fired_1, 1);
+    let fired_2 = run_scheduler_tick(&db, &task_mgr, tick_after_downtime).await;
+    assert_eq!(fired_2, 0, "scheduler must not double-fire the same slot");
+
+    let after = db.get_calendar_event(&due_id).await.unwrap().unwrap();
+    assert_eq!(after.last_run_slot.as_deref(), Some(due_start.as_str()));
+    assert_eq!(after.last_run_status.as_deref(), Some("triggered"));
+    assert!(after.last_task_id.is_some());
+    assert_ne!(after.next_run_at.as_deref(), Some(due_start.as_str()));
+
+    task_mgr.stop_all().await;
+    opencode.stop().await;
+    srv.stop().await;
+}
+
+#[test]
+fn test_acceptance_calendar_scheduler_rrule_edge_cases_and_dst() {
+    use chrono::{DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Utc};
+    use engram_core::calendar_scheduler::{compute_next_run_at_in_tz, parse_and_validate_rrule};
+
+    let utc = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+
+    // 1. Adversarial & malformed RRULE rejection
+    for bad in [
+        "FREQ=DAILY;INTERVAL=0",
+        "FREQ=DAILY;INTERVAL=1000",
+        "FREQ=DAILY;INTERVAL=99999999999999999999",
+        "FREQ=DAILY;COUNT=0",
+        "FREQ=DAILY;COUNT=10000",
+        "FREQ=DAILY;COUNT=99999999999999999999",
+        "FREQ=WEEKLY;BYDAY=0MO",
+        "FREQ=WEEKLY;BYDAY=6MO",
+        "FREQ=WEEKLY;BYDAY=-6FR",
+        "FREQ=WEEKLY;BYDAY=MO,",
+        "FREQ=WEEKLY;BYDAY=,MO",
+        "FREQ=DAILY\0;INTERVAL=1",
+        "FREQ=DAILY; INTERVAL=1",
+        &format!("FREQ=DAILY;BYDAY={}", "MO,".repeat(100)),
+    ] {
+        assert!(
+            parse_and_validate_rrule(Some(bad), false).is_err(),
+            "expected parse_and_validate_rrule to reject {bad:?}"
+        );
+    }
+
+    // Unsupported scheduler modifiers are flagged and return None from compute_next_run_at_in_tz
+    for unsupported in [
+        "FREQ=MONTHLY;BYDAY=2MO",
+        "FREQ=WEEKLY;BYDAY=1MO",
+        "FREQ=DAILY;BYDAY=MO",
+        "FREQ=MONTHLY;BYMONTHDAY=15",
+        "FREQ=WEEKLY;WKST=SU",
+    ] {
+        let parsed = parse_and_validate_rrule(Some(unsupported), false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            parsed.has_unsupported_scheduler_modifiers,
+            "expected unsupported modifier flag for {unsupported}"
+        );
+        assert_eq!(
+            compute_next_run_at_in_tz(
+                "2026-05-01T09:00:00Z",
+                false,
+                Some(unsupported),
+                utc("2026-05-01T08:00:00Z"),
+                None,
+                &Utc,
+            ),
+            None
+        );
+    }
+
+    // 2. MONTHLY with COUNT=3 on Jan 31 skips Feb/Apr without burning COUNT (Jan 31, Mar 31, May 31)
+    assert_eq!(
+        compute_next_run_at_in_tz(
+            "2026-01-31T10:00:00Z",
+            false,
+            Some("FREQ=MONTHLY;COUNT=3"),
+            utc("2026-04-01T00:00:00Z"),
+            Some("2026-03-31T10:00:00Z"),
+            &Utc,
+        ),
+        Some(utc("2026-05-31T10:00:00Z"))
+    );
+    assert_eq!(
+        compute_next_run_at_in_tz(
+            "2026-01-31T10:00:00Z",
+            false,
+            Some("FREQ=MONTHLY;COUNT=3"),
+            utc("2026-05-31T10:00:01Z"),
+            Some("2026-05-31T10:00:00Z"),
+            &Utc,
+        ),
+        None
+    );
+
+    // 3. YEARLY on leap day with COUNT=2 and INTERVAL=2
+    assert_eq!(
+        compute_next_run_at_in_tz(
+            "2024-02-29",
+            true,
+            Some("FREQ=YEARLY;COUNT=2"),
+            utc("2025-01-01T00:00:00Z"),
+            Some("2024-02-29T09:00:00Z"),
+            &Utc,
+        ),
+        Some(utc("2028-02-29T09:00:00Z"))
+    );
+    assert_eq!(
+        compute_next_run_at_in_tz(
+            "2024-02-29",
+            true,
+            Some("FREQ=YEARLY;COUNT=2"),
+            utc("2028-02-29T09:00:01Z"),
+            Some("2028-02-29T09:00:00Z"),
+            &Utc,
+        ),
+        None
+    );
+    assert_eq!(
+        compute_next_run_at_in_tz(
+            "2024-02-29",
+            true,
+            Some("FREQ=YEARLY;INTERVAL=2"),
+            utc("2025-01-01T00:00:00Z"),
+            None,
+            &Utc,
+        ),
+        Some(utc("2028-02-29T09:00:00Z"))
+    );
+
+    // 4. WEEKLY;BYDAY starting on Saturday (not in BYDAY) with COUNT=3 and fast-forward
+    // 2026-05-09 is Saturday -> occurrences: Mon May 11 (1), Wed May 13 (2), Mon May 18 (3)
+    assert_eq!(
+        compute_next_run_at_in_tz(
+            "2026-05-09T09:00:00Z",
+            false,
+            Some("FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3"),
+            utc("2026-05-14T00:00:00Z"),
+            Some("2026-05-13T09:00:00Z"),
+            &Utc,
+        ),
+        Some(utc("2026-05-18T09:00:00Z"))
+    );
+    assert_eq!(
+        compute_next_run_at_in_tz(
+            "2026-05-09T09:00:00Z",
+            false,
+            Some("FREQ=WEEKLY;BYDAY=MO,WE;COUNT=3"),
+            utc("2026-05-25T00:00:00Z"),
+            None,
+            &Utc,
+        ),
+        None
+    );
+
+    // 5. Synthetic EU-like DST timezone (2026-03-29 02:00..03:00 spring-forward gap; 2026-10-25 02:00..03:00 fall-back)
+    #[derive(Clone, Copy)]
+    struct SyntheticEuTz;
+
+    impl SyntheticEuTz {
+        fn cet() -> FixedOffset {
+            FixedOffset::east_opt(3600).unwrap()
+        }
+        fn cest() -> FixedOffset {
+            FixedOffset::east_opt(7200).unwrap()
+        }
+        fn is_summer_utc(utc_dt: NaiveDateTime) -> bool {
+            let spring_utc = NaiveDate::from_ymd_opt(2026, 3, 29)
+                .unwrap()
+                .and_hms_opt(1, 0, 0)
+                .unwrap();
+            let fall_utc = NaiveDate::from_ymd_opt(2026, 10, 25)
+                .unwrap()
+                .and_hms_opt(1, 0, 0)
+                .unwrap();
+            utc_dt >= spring_utc && utc_dt < fall_utc
+        }
+    }
+
+    impl TimeZone for SyntheticEuTz {
+        type Offset = FixedOffset;
+        fn from_offset(offset: &Self::Offset) -> Self {
+            let _ = offset;
+            SyntheticEuTz
+        }
+        fn offset_from_local_date(&self, local: &NaiveDate) -> LocalResult<Self::Offset> {
+            let mid = local.and_hms_opt(12, 0, 0).unwrap();
+            LocalResult::Single(if Self::is_summer_utc(mid) {
+                Self::cest()
+            } else {
+                Self::cet()
+            })
+        }
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<Self::Offset> {
+            let spring_start = NaiveDate::from_ymd_opt(2026, 3, 29)
+                .unwrap()
+                .and_hms_opt(2, 0, 0)
+                .unwrap();
+            let spring_end = NaiveDate::from_ymd_opt(2026, 3, 29)
+                .unwrap()
+                .and_hms_opt(3, 0, 0)
+                .unwrap();
+            if *local >= spring_start && *local < spring_end {
+                return LocalResult::None;
+            }
+            let fall_start = NaiveDate::from_ymd_opt(2026, 10, 25)
+                .unwrap()
+                .and_hms_opt(2, 0, 0)
+                .unwrap();
+            let fall_end = NaiveDate::from_ymd_opt(2026, 10, 25)
+                .unwrap()
+                .and_hms_opt(3, 0, 0)
+                .unwrap();
+            if *local >= fall_start && *local < fall_end {
+                return LocalResult::Ambiguous(Self::cest(), Self::cet());
+            }
+            if *local >= spring_end && *local < fall_start {
+                LocalResult::Single(Self::cest())
+            } else {
+                LocalResult::Single(Self::cet())
+            }
+        }
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(12, 0, 0).unwrap())
+        }
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+            if Self::is_summer_utc(*utc) {
+                Self::cest()
+            } else {
+                Self::cet()
+            }
+        }
+    }
+
+    // Spring-forward gap: 02:30 on 2026-03-29 shifts +1h to 03:30 CEST (01:30Z), then 2026-03-30 returns to 02:30 CEST (00:30Z)
+    let spring_next = compute_next_run_at_in_tz(
+        "2026-03-28T01:30:00Z", // 02:30 CET
+        false,
+        Some("FREQ=DAILY"),
+        utc("2026-03-28T01:30:01Z"),
+        Some("2026-03-28T01:30:00Z"),
+        &SyntheticEuTz,
+    );
+    assert_eq!(spring_next, Some(utc("2026-03-29T01:30:00Z")));
+
+    let after_spring = compute_next_run_at_in_tz(
+        "2026-03-28T01:30:00Z",
+        false,
+        Some("FREQ=DAILY"),
+        utc("2026-03-29T01:30:01Z"),
+        Some("2026-03-29T01:30:00Z"),
+        &SyntheticEuTz,
+    );
+    assert_eq!(after_spring, Some(utc("2026-03-30T00:30:00Z")));
+
+    // Fall-back ambiguous hour: 02:30 on 2026-10-25 fires once at earliest (00:30Z), then advances to 2026-10-26 02:30 CET (01:30Z)
+    let fall_first = compute_next_run_at_in_tz(
+        "2026-10-24T00:30:00Z", // 02:30 CEST
+        false,
+        Some("FREQ=DAILY"),
+        utc("2026-10-24T00:30:01Z"),
+        Some("2026-10-24T00:30:00Z"),
+        &SyntheticEuTz,
+    );
+    assert_eq!(fall_first, Some(utc("2026-10-25T00:30:00Z")));
+
+    let fall_no_dup = compute_next_run_at_in_tz(
+        "2026-10-24T00:30:00Z",
+        false,
+        Some("FREQ=DAILY"),
+        utc("2026-10-25T00:30:01Z"),
+        Some("2026-10-25T00:30:00Z"),
+        &SyntheticEuTz,
+    );
+    assert_eq!(fall_no_dup, Some(utc("2026-10-26T01:30:00Z")));
+}
+
+#[tokio::test]
+async fn test_acceptance_calendar_ai_task_auth_stale_busy_validation_index_and_ics_safety() {
+    use chrono::{Duration as ChronoDuration, Utc};
+    use engram_core::calendar_ics::{format_utc_rfc3339, render_ics_calendar};
+    use engram_core::calendar_scheduler::{run_scheduler_tick, CATCHUP_WINDOW_SECS};
+    use engram_core::config::render_opencode_config_json;
+    use engram_core::db::{CalendarEventRow, ConversationDb, NewCalendarEvent, CALENDAR_KIND_AI_TASK};
+    use engram_core::opencode::client::InMemoryMockOpenCodeBackend;
+    use std::collections::HashMap;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db_path = tmp.path().join("engram.db");
+    let db = Arc::new(ConversationDb::open(&db_path).unwrap());
+    let state = StateStore::new(false);
+
+    // 1. Verify partial index idx_calendar_events_due_ai_tasks is used by SQLite query planner
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id FROM calendar_events
+                 WHERE kind = 'ai_task' AND enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?1
+                 ORDER BY next_run_at ASC",
+            )
+            .unwrap();
+        let plan_lines: Vec<String> = stmt
+            .query_map(["2026-05-10T10:00:00Z"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan_lines
+                .iter()
+                .any(|line| line.contains("idx_calendar_events_due_ai_tasks")),
+            "expected due ai_tasks query to use partial index, got plan: {plan_lines:?}"
+        );
+    }
+
+    // 2. Verify read-only OpenCode permission mode blocks calendar_create, calendar_update, and calendar_delete
+    let ro_out = tmp.path().join("opencode-ro.json");
+    let ro_env = HashMap::from([("OPENCODE_PERMISSION_MODE".to_string(), "read-only".to_string())]);
+    let ro_cfg = AppConfig::load_from_map(&ro_env);
+    render_opencode_config_json(&ro_cfg.opencode, &ro_out, &ro_env).unwrap();
+    let ro_doc: Value = serde_json::from_str(&std::fs::read_to_string(&ro_out).unwrap()).unwrap();
+    for agent_name in ["engram_voice", "engram_worker"] {
+        let rules = ro_doc["agents"][agent_name]["permissions"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            eval_opencode_permission_effect(rules, "engram-tasks_calendar_list"),
+            "allow",
+            "{agent_name} read-only must allow calendar_list"
+        );
+        for blocked in [
+            "engram-tasks_calendar_create",
+            "engram-tasks_calendar_update",
+            "engram-tasks_calendar_delete",
+        ] {
+            assert_eq!(
+                eval_opencode_permission_effect(rules, blocked),
+                "deny",
+                "{agent_name} read-only must deny {blocked}"
+            );
+        }
+    }
+
+    // 3. Start HTTP server with auth and non-auto-reply mock backend so worker capacity can be tested deterministically
+    let mut cfg = AppConfig::default();
+    cfg.server.host = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.admin_host = "127.0.0.1".into();
+    cfg.server.admin_port = 0;
+    cfg.server.admin_token = engram_core::config::SecretString::secret("ai-sec-2");
+    cfg.opencode.mock_mode = true;
+
+    let mock_backend = InMemoryMockOpenCodeBackend::new(false);
+    let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(state.clone()), Some(mock_backend));
+    opencode.start().await.unwrap();
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), state.clone(), None).await;
+    task_mgr.set_db(Arc::clone(&db));
+
+    let srv = EngramHttpServer::new(cfg.clone(), state.clone());
+    srv.set_conversation_db(Arc::clone(&db)).await;
+    srv.set_task_manager(Arc::clone(&task_mgr)).await;
+    srv.start().await.unwrap();
+    let base = format!("http://127.0.0.1:{}", srv.admin_bound_port());
+    let http = reqwest::Client::new();
+
+    // 4. Unauthorized POST /run is rejected with 401
+    let unauth_run = http
+        .post(format!("{base}/api/calendar/events/any-id/run"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_run.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 5. Security & input validation bounds on task_prompt and ai_task RRULE modifiers
+    let future_start = format_utc_rfc3339(&(Utc::now() + ChronoDuration::hours(4)));
+    for payload in [
+        serde_json::json!({
+            "kind": "ai_task",
+            "title": "NUL prompt",
+            "task_prompt": "hello\0world",
+            "start_at": future_start,
+        }),
+        serde_json::json!({
+            "kind": "ai_task",
+            "title": "Oversized prompt",
+            "task_prompt": "a".repeat(16_001),
+            "start_at": future_start,
+        }),
+        serde_json::json!({
+            "kind": "ai_task",
+            "title": "Unsupported BYDAY ordinal",
+            "task_prompt": "check",
+            "start_at": future_start,
+            "rrule": "FREQ=MONTHLY;BYDAY=2MO",
+        }),
+        serde_json::json!({
+            "kind": "ai_task",
+            "title": "Unsupported BYMONTHDAY",
+            "task_prompt": "check",
+            "start_at": future_start,
+            "rrule": "FREQ=MONTHLY;BYMONTHDAY=15",
+        }),
+    ] {
+        let resp = http
+            .post(format!("{base}/api/calendar/events"))
+            .bearer_auth("ai-sec-2")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "expected 400 for payload {payload}"
+        );
+    }
+
+    // 6. PATCH clearing task_prompt=null on ai_task fails 400, while downgrading ai_task -> event succeeds and clears next_run_at
+    let created_ai: Value = http
+        .post(format!("{base}/api/calendar/events"))
+        .bearer_auth("ai-sec-2")
+        .json(&serde_json::json!({
+            "kind": "ai_task",
+            "title": "Convertible task",
+            "task_prompt": "Initial prompt",
+            "start_at": future_start,
+            "enabled": true,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv_id = created_ai["event"]["id"].as_str().unwrap().to_string();
+
+    let clear_prompt_err = http
+        .patch(format!("{base}/api/calendar/events/{conv_id}"))
+        .bearer_auth("ai-sec-2")
+        .json(&serde_json::json!({ "task_prompt": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(clear_prompt_err.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let downgrade_ok: Value = http
+        .patch(format!("{base}/api/calendar/events/{conv_id}"))
+        .bearer_auth("ai-sec-2")
+        .json(&serde_json::json!({ "kind": "event", "task_prompt": null }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(downgrade_ok["event"]["kind"], "event");
+    assert!(downgrade_ok["event"]["task_prompt"].is_null());
+    assert!(downgrade_ok["event"]["next_run_at"].is_null());
+
+    // 7. One-shot ai_task fires once, clears next_run_at, and editing title/prompt does NOT re-fire it
+    let now = Utc::now();
+    let oneshot_dt = now + ChronoDuration::seconds(20);
+    let oneshot_slot = format_utc_rfc3339(&oneshot_dt);
+    let oneshot = db
+        .create_calendar_event(NewCalendarEvent {
+            title: "One-shot check".into(),
+            start_at: oneshot_slot.clone(),
+            kind: CALENDAR_KIND_AI_TASK.into(),
+            task_prompt: Some("Run once".into()),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(oneshot.next_run_at.as_deref(), Some(oneshot_slot.as_str()));
+    assert_eq!(
+        run_scheduler_tick(&db, &task_mgr, oneshot_dt + ChronoDuration::seconds(30)).await,
+        1
+    );
+    let oneshot_after = db.get_calendar_event(&oneshot.id).await.unwrap().unwrap();
+    assert_eq!(oneshot_after.last_run_slot.as_deref(), Some(oneshot_slot.as_str()));
+    assert_eq!(oneshot_after.next_run_at, None);
+
+    let edited_oneshot: Value = http
+        .patch(format!("{base}/api/calendar/events/{}", oneshot.id))
+        .bearer_auth("ai-sec-2")
+        .json(&serde_json::json!({
+            "title": "One-shot renamed",
+            "task_prompt": "Updated prompt"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        edited_oneshot["event"]["next_run_at"].is_null(),
+        "editing non-schedule fields on completed one-shot must not re-arm next_run_at"
+    );
+    assert_eq!(
+        run_scheduler_tick(&db, &task_mgr, oneshot_dt + ChronoDuration::seconds(60)).await,
+        0
+    );
+
+    // 7b. Creating a daily task with start_at 5 min in the past schedules tomorrow (not immediate);
+    //     pausing & resuming after a past slot also does NOT fire the skipped slot.
+    let past_5m = now - ChronoDuration::minutes(5);
+    let past_daily = db
+        .create_calendar_event(NewCalendarEvent {
+            title: "Daily created past slot".into(),
+            start_at: format_utc_rfc3339(&past_5m),
+            rrule: Some("FREQ=DAILY".into()),
+            kind: CALENDAR_KIND_AI_TASK.into(),
+            task_prompt: Some("Daily check".into()),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let expected_tomorrow = format_utc_rfc3339(&(past_5m + ChronoDuration::days(1)));
+    assert_eq!(
+        past_daily.next_run_at.as_deref(),
+        Some(expected_tomorrow.as_str()),
+        "daily task created 5m after start_at must schedule tomorrow, not fire immediately"
+    );
+    let resumed_past_oneshot = db
+        .create_calendar_event(NewCalendarEvent {
+            title: "Paused past one-shot".into(),
+            start_at: format_utc_rfc3339(&(now - ChronoDuration::minutes(5))),
+            kind: CALENDAR_KIND_AI_TASK.into(),
+            task_prompt: Some("Should not backfill".into()),
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let resumed_row = db
+        .update_calendar_event(
+            &resumed_past_oneshot.id,
+            engram_core::db::UpdateCalendarEvent {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed_row.next_run_at, None,
+        "resuming a paused one-shot within 15m after start_at must not backfill-fire it"
+    );
+
+    // 8. Stale slots older than CATCHUP_WINDOW_SECS (900s) are skipped without firing and advanced cleanly
+    let stale_recurring_start = format_utc_rfc3339(&(now + ChronoDuration::hours(1)));
+    let stale_rec = db
+        .create_calendar_event(NewCalendarEvent {
+            title: "Stale recurring".into(),
+            start_at: stale_recurring_start,
+            rrule: Some("FREQ=DAILY".into()),
+            kind: CALENDAR_KIND_AI_TASK.into(),
+            task_prompt: Some("Daily check".into()),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let stale_oneshot = db
+        .create_calendar_event(NewCalendarEvent {
+            title: "Stale one-shot".into(),
+            start_at: format_utc_rfc3339(&(now + ChronoDuration::hours(1))),
+            kind: CALENDAR_KIND_AI_TASK.into(),
+            task_prompt: Some("One-shot stale".into()),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let future_after_stale = now + ChronoDuration::hours(1) + ChronoDuration::seconds(CATCHUP_WINDOW_SECS + 120);
+    assert_eq!(run_scheduler_tick(&db, &task_mgr, future_after_stale).await, 0);
+    let stale_rec_after = db.get_calendar_event(&stale_rec.id).await.unwrap().unwrap();
+    assert!(stale_rec_after.last_run_at.is_none(), "stale recurring slot must not fire");
+    assert!(
+        stale_rec_after.next_run_at.as_deref() > stale_rec.next_run_at.as_deref(),
+        "stale recurring task must advance next_run_at"
+    );
+    let stale_oneshot_after = db.get_calendar_event(&stale_oneshot.id).await.unwrap().unwrap();
+    assert!(stale_oneshot_after.last_run_at.is_none(), "stale one-shot slot must not fire");
+    assert_eq!(stale_oneshot_after.next_run_at, None, "stale one-shot must clear next_run_at");
+
+    // 9. Paused ai_task is skipped by scheduler tick, can still be manually triggered via POST /run,
+    //    and once both worker slots are busy, a 3rd manual POST /run returns 429 skipped_busy
+    let paused_ai = db
+        .create_calendar_event(NewCalendarEvent {
+            title: "Paused manual task".into(),
+            start_at: format_utc_rfc3339(&(now - ChronoDuration::seconds(10))),
+            kind: CALENDAR_KIND_AI_TASK.into(),
+            task_prompt: Some("Manual test".into()),
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(paused_ai.next_run_at, None);
+    assert_eq!(run_scheduler_tick(&db, &task_mgr, now).await, 0);
+
+    // Slot 1 is already occupied by `oneshot`; manual run on paused task takes slot 2 -> 200 OK
+    let manual_paused = http
+        .post(format!("{base}/api/calendar/events/{}/run", paused_ai.id))
+        .bearer_auth("ai-sec-2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(manual_paused.status(), reqwest::StatusCode::OK);
+    let manual_paused_json: Value = manual_paused.json().await.unwrap();
+    assert_eq!(manual_paused_json["status"], "triggered");
+    assert!(manual_paused_json["event"]["next_run_at"].is_null());
+
+    // Both worker slots are now occupied -> next manual POST /run returns 429 TOO_MANY_REQUESTS with skipped_busy
+    let busy_resp = http
+        .post(format!("{base}/api/calendar/events/{}/run", paused_ai.id))
+        .bearer_auth("ai-sec-2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    let busy_json: Value = busy_resp.json().await.unwrap();
+    assert_eq!(busy_json["ok"], false);
+    assert_eq!(busy_json["status"], "skipped_busy");
+    assert_eq!(busy_json["error"], "worker_capacity_reached");
+    assert_eq!(busy_json["event"]["last_run_status"], "skipped_busy");
+
+    // 10. ICS rendering safety: CRLF injection in task_prompt, >1000 char truncation, no double [AI]/[ИИ] prefix, 75-octet fold
+    let hostile_ai = CalendarEventRow {
+        id: "ai-ics-hostile".to_string(),
+        title: "[AI] Уже с префиксом".to_string(),
+        description: String::new(),
+        start_at: "2026-05-10T09:00:00Z".to_string(),
+        end_at: None,
+        all_day: false,
+        rrule: Some("FREQ=DAILY".to_string()),
+        location: None,
+        color: None,
+        created_by: "user".to_string(),
+        created_at: "2026-05-01T00:00:00Z".to_string(),
+        updated_at: "2026-05-01T00:00:00Z".to_string(),
+        kind: CALENDAR_KIND_AI_TASK.to_string(),
+        task_prompt: Some(format!(
+            "Строка 1\r\nBEGIN:VEVENT\rSUMMARY:INJECTED\n{}",
+            "Я".repeat(1200)
+        )),
+        enabled: true,
+        last_run_at: None,
+        last_run_slot: None,
+        last_task_id: None,
+        last_run_status: None,
+        next_run_at: None,
+    };
+    let ru_prefix_ai = CalendarEventRow {
+        id: "ai-ics-ru".to_string(),
+        title: "[ИИ] Сводка".to_string(),
+        task_prompt: Some("Короткий промпт".to_string()),
+        ..hostile_ai.clone()
+    };
+    let ics = render_ics_calendar(&[hostile_ai, ru_prefix_ai], "ENGRAM");
+    for line in ics.split("\r\n") {
+        assert!(line.len() <= 75, "ICS line exceeded 75 octets: {line:?}");
+    }
+    let unfolded = ics.replace("\r\n ", "");
+    assert_eq!(
+        unfolded.matches("BEGIN:VEVENT\r\n").count(),
+        2,
+        "CRLF injection in task_prompt must not create extra VEVENTs"
+    );
+    assert!(unfolded.contains("SUMMARY:[AI] Уже с префиксом\r\n"));
+    assert!(!unfolded.contains("SUMMARY:[AI] [AI]"));
+    assert!(unfolded.contains("SUMMARY:[ИИ] Сводка\r\n"));
+    assert!(unfolded.contains("…\r\n"));
+
+    task_mgr.stop_all().await;
+    opencode.stop().await;
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn test_acceptance_calendar_ai_task_random_window_end_to_end() {
+    use chrono::{DateTime, Duration as ChronoDuration, Utc};
+    use engram_core::calendar_ics::{format_utc_rfc3339, render_ics_calendar};
+    use engram_core::calendar_scheduler::{run_scheduler_tick, CATCHUP_WINDOW_SECS};
+    use engram_core::db::{ConversationDb, NewCalendarEvent, CALENDAR_KIND_AI_TASK};
+    use engram_core::opencode::client::InMemoryMockOpenCodeBackend;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = Arc::new(ConversationDb::open(&tmp.path().join("window_e2e.db")).unwrap());
+    let state = StateStore::new(false);
+
+    let mut cfg = AppConfig::default();
+    cfg.server.host = "127.0.0.1".into();
+    cfg.server.port = 0;
+    cfg.server.admin_host = "127.0.0.1".into();
+    cfg.server.admin_port = 0;
+    cfg.server.admin_token = engram_core::config::SecretString::secret("win-tok");
+    cfg.opencode.mock_mode = true;
+
+    let mock_backend = InMemoryMockOpenCodeBackend::new(true);
+    let opencode = OpenCodeClient::new(cfg.opencode.clone(), Some(state.clone()), Some(mock_backend));
+    opencode.start().await.unwrap();
+    let task_mgr = BackgroundTaskManager::new(Arc::clone(&opencode), state.clone(), None).await;
+    task_mgr.set_db(Arc::clone(&db));
+
+    let srv = EngramHttpServer::new(cfg.clone(), state.clone());
+    srv.set_conversation_db(Arc::clone(&db)).await;
+    srv.set_task_manager(Arc::clone(&task_mgr)).await;
+    srv.start().await.unwrap();
+    let base = format!("http://127.0.0.1:{}", srv.admin_bound_port());
+    let http = reqwest::Client::new();
+
+    // 1. HTTP rejects recurring ai_task with window >= recurrence interval (400)
+    let base_start = Utc::now() + ChronoDuration::hours(2);
+    let bad_resp = http
+        .post(format!("{base}/api/calendar/events"))
+        .bearer_auth("win-tok")
+        .json(&serde_json::json!({
+            "kind": "ai_task",
+            "title": "Invalid 25h daily window",
+            "task_prompt": "Check",
+            "start_at": format_utc_rfc3339(&base_start),
+            "end_at": format_utc_rfc3339(&(base_start + ChronoDuration::hours(25))),
+            "rrule": "FREQ=DAILY",
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 2. Recurring daily windowed ai_task fires within catch-up of jittered next_run_at,
+    //    then advances cleanly to tomorrow's canonical window [day2_start, day2_end]
+    let day1_start = Utc::now() + ChronoDuration::minutes(30);
+    let day1_end = day1_start + ChronoDuration::hours(3);
+    let rec = db
+        .create_calendar_event(NewCalendarEvent {
+            title: "Daily windowed task".into(),
+            start_at: format_utc_rfc3339(&day1_start),
+            end_at: Some(format_utc_rfc3339(&day1_end)),
+            rrule: Some("FREQ=DAILY".into()),
+            kind: CALENDAR_KIND_AI_TASK.into(),
+            task_prompt: Some("Daily check".into()),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let fire1 = DateTime::parse_from_rfc3339(rec.next_run_at.as_deref().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    let day1_start_sec = DateTime::parse_from_rfc3339(&rec.start_at)
+        .unwrap()
+        .with_timezone(&Utc);
+    let day1_end_sec = DateTime::parse_from_rfc3339(rec.end_at.as_deref().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    assert!(fire1 >= day1_start_sec && fire1 <= day1_end_sec);
+
+    // Trigger within 15m catch-up of chosen jittered fire time
+    assert_eq!(
+        run_scheduler_tick(&db, &task_mgr, fire1 + ChronoDuration::seconds(60)).await,
+        1
+    );
+    let after_fire1 = db.get_calendar_event(&rec.id).await.unwrap().unwrap();
+    let fire2 = DateTime::parse_from_rfc3339(after_fire1.next_run_at.as_deref().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    let day2_start = day1_start_sec + ChronoDuration::days(1);
+    let day2_end = day2_start + ChronoDuration::hours(3);
+    assert!(
+        fire2 >= day2_start && fire2 <= day2_end,
+        "day2 fire time {fire2} must lie inside canonical [{day2_start}, {day2_end}]"
+    );
+
+    // 3. Stale skip (> 900s past jittered fire2) skips day2 without firing and advances to day3 window
+    assert_eq!(
+        run_scheduler_tick(
+            &db,
+            &task_mgr,
+            fire2 + ChronoDuration::seconds(CATCHUP_WINDOW_SECS + 120)
+        )
+        .await,
+        0
+    );
+    let after_stale = db.get_calendar_event(&rec.id).await.unwrap().unwrap();
+    let fire3 = DateTime::parse_from_rfc3339(after_stale.next_run_at.as_deref().unwrap())
+        .unwrap()
+        .with_timezone(&Utc);
+    let day3_start = day1_start_sec + ChronoDuration::days(2);
+    let day3_end = day3_start + ChronoDuration::hours(3);
+    assert!(
+        fire3 >= day3_start && fire3 <= day3_end,
+        "day3 fire time {fire3} must lie inside canonical [{day3_start}, {day3_end}]"
+    );
+
+    // 4. ICS export includes DTSTART..DTEND and notes random window in DESCRIPTION
+    let ics = render_ics_calendar(&[after_stale], "ENGRAM");
+    let unfolded = ics.replace("\r\n ", "");
+    assert!(unfolded.contains("DTSTART:"));
+    assert!(unfolded.contains("DTEND:"));
+    assert!(unfolded.contains("Запуск: в случайное время внутри указанного интервала."));
+
+    task_mgr.stop_all().await;
+    opencode.stop().await;
     srv.stop().await;
 }

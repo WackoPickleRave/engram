@@ -101,6 +101,7 @@ export const Switch: React.FC<{
   led?: boolean;
   disabled?: boolean;
   style?: React.CSSProperties;
+  'aria-label'?: string;
 }>;
 
 export const Slider: React.FC<{

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,20 +11,25 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::calendar_ics::format_utc_rfc3339;
+use crate::calendar_scheduler::{
+    compute_event_next_run_at, parse_and_validate_rrule, validate_ai_task_window,
+};
 use crate::cast::generate_session_token;
 use crate::memory::{
     load_voice_thread_record, redact_secrets, truncate_head_tail_utf8, truncate_utf8_cap,
     TOOL_ARGS_MAX_BYTES, TOOL_RESULT_HEAD_BYTES, TOOL_RESULT_TAIL_BYTES,
 };
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 const READ_POOL_SIZE: usize = 2;
 const ERROR_PREVIEW_MAX_BYTES: usize = 2048;
 const CALENDAR_ICS_TOKEN_META_KEY: &str = "calendar_ics_token";
+pub const CALENDAR_KIND_EVENT: &str = "event";
+pub const CALENDAR_KIND_AI_TASK: &str = "ai_task";
 const CALENDAR_TITLE_MAX_CHARS: usize = 200;
 const CALENDAR_DESCRIPTION_MAX_CHARS: usize = 8000;
+const CALENDAR_TASK_PROMPT_MAX_CHARS: usize = 16_000;
 const CALENDAR_LOCATION_MAX_CHARS: usize = 300;
-const CALENDAR_RRULE_MAX_CHARS: usize = 256;
 
 const SCHEMA_V3_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS calendar_events (
@@ -377,6 +382,14 @@ pub struct CalendarEventRow {
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
+    pub kind: String,
+    pub task_prompt: Option<String>,
+    pub enabled: bool,
+    pub last_run_at: Option<String>,
+    pub last_run_slot: Option<String>,
+    pub last_task_id: Option<String>,
+    pub last_run_status: Option<String>,
+    pub next_run_at: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -390,6 +403,28 @@ pub struct NewCalendarEvent {
     pub location: Option<String>,
     pub color: Option<String>,
     pub created_by: String,
+    pub kind: String,
+    pub task_prompt: Option<String>,
+    pub enabled: bool,
+}
+
+impl Default for NewCalendarEvent {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            description: String::new(),
+            start_at: String::new(),
+            end_at: None,
+            all_day: false,
+            rrule: None,
+            location: None,
+            color: None,
+            created_by: "user".to_string(),
+            kind: CALENDAR_KIND_EVENT.to_string(),
+            task_prompt: None,
+            enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -402,6 +437,9 @@ pub struct UpdateCalendarEvent {
     pub rrule: Option<Option<String>>,
     pub location: Option<Option<String>>,
     pub color: Option<Option<String>>,
+    pub kind: Option<String>,
+    pub task_prompt: Option<Option<String>>,
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Error)]
@@ -548,9 +586,50 @@ fn migrate_schema(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction().context("failed to start schema v3 migration")?;
         tx.execute_batch(SCHEMA_V3_SQL)
             .context("failed to apply schema v3 DDL")?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        tx.pragma_update(None, "user_version", 3)
             .context("failed to update PRAGMA user_version to 3")?;
         tx.commit().context("failed to commit schema v3 migration")?;
+    }
+    if current < 4 {
+        let tx = conn.transaction().context("failed to start schema v4 migration")?;
+        let existing_cols: Vec<String> = {
+            let mut stmt = tx
+                .prepare("PRAGMA table_info(calendar_events)")
+                .context("failed to inspect calendar_events columns")?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            cols
+        };
+        const V4_COLUMNS: &[(&str, &str)] = &[
+            ("kind", "TEXT NOT NULL DEFAULT 'event'"),
+            ("task_prompt", "TEXT"),
+            ("enabled", "INTEGER NOT NULL DEFAULT 1"),
+            ("last_run_at", "TEXT"),
+            ("last_run_slot", "TEXT"),
+            ("last_task_id", "TEXT"),
+            ("last_run_status", "TEXT"),
+            ("next_run_at", "TEXT"),
+        ];
+        for (col, def) in V4_COLUMNS {
+            if !existing_cols.iter().any(|c| c == col) {
+                tx.execute(
+                    &format!("ALTER TABLE calendar_events ADD COLUMN {col} {def}"),
+                    [],
+                )
+                .with_context(|| format!("failed to add {col} column to calendar_events"))?;
+            }
+        }
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_calendar_events_due_ai_tasks
+             ON calendar_events(next_run_at)
+             WHERE kind = 'ai_task' AND enabled = 1 AND next_run_at IS NOT NULL",
+            [],
+        )
+        .context("failed to create idx_calendar_events_due_ai_tasks")?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .context("failed to update PRAGMA user_version to 4")?;
+        tx.commit().context("failed to commit schema v4 migration")?;
     }
     Ok(())
 }
@@ -652,7 +731,9 @@ fn row_to_background_task(row: &Row<'_>) -> rusqlite::Result<BackgroundTaskRow> 
 
 const CALENDAR_EVENT_SELECT_COLS: &str = "\
     id, title, description, start_at, end_at, all_day, rrule, \
-    location, color, created_by, created_at, updated_at";
+    location, color, created_by, created_at, updated_at, \
+    kind, task_prompt, enabled, last_run_at, last_run_slot, \
+    last_task_id, last_run_status, next_run_at";
 
 fn row_to_calendar_event(row: &Row<'_>) -> rusqlite::Result<CalendarEventRow> {
     Ok(CalendarEventRow {
@@ -668,6 +749,14 @@ fn row_to_calendar_event(row: &Row<'_>) -> rusqlite::Result<CalendarEventRow> {
         created_by: row.get(9)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
+        kind: row.get(12)?,
+        task_prompt: row.get(13)?,
+        enabled: row.get::<_, i64>(14)? != 0,
+        last_run_at: row.get(15)?,
+        last_run_slot: row.get(16)?,
+        last_task_id: row.get(17)?,
+        last_run_status: row.get(18)?,
+        next_run_at: row.get(19)?,
     })
 }
 
@@ -681,6 +770,9 @@ struct ValidatedCalendarFields {
     location: Option<String>,
     color: Option<String>,
     created_by: String,
+    kind: String,
+    task_prompt: Option<String>,
+    enabled: bool,
 }
 
 fn normalize_single_line(raw: &str, field: &str, max_chars: usize) -> std::result::Result<String, CalendarDbError> {
@@ -719,177 +811,6 @@ fn validate_color(raw: Option<&str>) -> std::result::Result<Option<String>, Cale
     Ok(Some(lower))
 }
 
-fn validate_rrule(
-    raw: Option<&str>,
-    all_day: bool,
-) -> std::result::Result<Option<String>, CalendarDbError> {
-    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(None);
-    };
-    let stripped = s
-        .strip_prefix("RRULE:")
-        .or_else(|| s.strip_prefix("rrule:"))
-        .unwrap_or(s);
-    if stripped.len() > CALENDAR_RRULE_MAX_CHARS {
-        return Err(CalendarDbError::InvalidInput(format!(
-            "rrule exceeds maximum length of {CALENDAR_RRULE_MAX_CHARS} characters"
-        )));
-    }
-    if !stripped.is_ascii() || stripped.bytes().any(|b| b <= 0x20 || b == 0x7F) {
-        return Err(CalendarDbError::InvalidInput(
-            "rrule must contain only printable ASCII without whitespace".to_string(),
-        ));
-    }
-
-    let mut normalized_parts: Vec<String> = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut has_freq = false;
-    let mut has_count = false;
-    let mut has_until = false;
-    for part in stripped.split(';') {
-        if part.is_empty() {
-            return Err(CalendarDbError::InvalidInput(
-                "rrule contains an empty component".to_string(),
-            ));
-        }
-        let Some((k, v)) = part.split_once('=') else {
-            return Err(CalendarDbError::InvalidInput(format!(
-                "invalid rrule part '{part}': expected KEY=VALUE"
-            )));
-        };
-        let key = k.to_ascii_uppercase();
-        let val = v.to_ascii_uppercase();
-        if val.is_empty()
-            || !val
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b',' | b'+' | b'-'))
-        {
-            return Err(CalendarDbError::InvalidInput(format!(
-                "invalid rrule value for {key}"
-            )));
-        }
-        if !seen_keys.insert(key.clone()) {
-            return Err(CalendarDbError::InvalidInput(format!(
-                "duplicate {key} in rrule"
-            )));
-        }
-        match key.as_str() {
-            "FREQ" => {
-                if !matches!(val.as_str(), "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY") {
-                    return Err(CalendarDbError::InvalidInput(format!(
-                        "unsupported rrule FREQ '{val}'"
-                    )));
-                }
-                has_freq = true;
-            }
-            "INTERVAL" => {
-                let n: u32 = val.parse().map_err(|_| {
-                    CalendarDbError::InvalidInput("rrule INTERVAL must be a positive integer".to_string())
-                })?;
-                if !(1..=999).contains(&n) {
-                    return Err(CalendarDbError::InvalidInput(
-                        "rrule INTERVAL must be between 1 and 999".to_string(),
-                    ));
-                }
-            }
-            "COUNT" => {
-                let n: u32 = val.parse().map_err(|_| {
-                    CalendarDbError::InvalidInput("rrule COUNT must be a positive integer".to_string())
-                })?;
-                if !(1..=9999).contains(&n) {
-                    return Err(CalendarDbError::InvalidInput(
-                        "rrule COUNT must be between 1 and 9999".to_string(),
-                    ));
-                }
-                has_count = true;
-            }
-            "UNTIL" => {
-                let is_date_fmt = val.len() == 8 && val.bytes().all(|b| b.is_ascii_digit());
-                let is_utc_fmt = val.len() == 16
-                    && val.as_bytes()[8] == b'T'
-                    && val.as_bytes()[15] == b'Z'
-                    && val[..8].bytes().all(|b| b.is_ascii_digit())
-                    && val[9..15].bytes().all(|b| b.is_ascii_digit());
-                if !is_date_fmt && !is_utc_fmt {
-                    return Err(CalendarDbError::InvalidInput(
-                        "rrule UNTIL must be YYYYMMDD or YYYYMMDDTHHMMSSZ".to_string(),
-                    ));
-                }
-                if all_day {
-                    if !is_date_fmt {
-                        return Err(CalendarDbError::InvalidInput(
-                            "rrule UNTIL must be YYYYMMDD for all-day events".to_string(),
-                        ));
-                    }
-                    NaiveDate::parse_from_str(&val, "%Y%m%d").map_err(|_| {
-                        CalendarDbError::InvalidInput(format!("invalid rrule UNTIL date '{val}'"))
-                    })?;
-                } else {
-                    if !is_utc_fmt {
-                        return Err(CalendarDbError::InvalidInput(
-                            "rrule UNTIL must be YYYYMMDDTHHMMSSZ for timed events".to_string(),
-                        ));
-                    }
-                    NaiveDateTime::parse_from_str(&val[..15], "%Y%m%dT%H%M%S").map_err(|_| {
-                        CalendarDbError::InvalidInput(format!(
-                            "invalid rrule UNTIL timestamp '{val}'"
-                        ))
-                    })?;
-                }
-                has_until = true;
-            }
-            "BYDAY" => {
-                for item in val.split(',') {
-                    if item.len() < 2 {
-                        return Err(CalendarDbError::InvalidInput(format!(
-                            "invalid rrule BYDAY token '{item}'"
-                        )));
-                    }
-                    let (prefix, day) = item.split_at(item.len() - 2);
-                    if !matches!(day, "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU") {
-                        return Err(CalendarDbError::InvalidInput(format!(
-                            "invalid rrule BYDAY weekday '{item}'"
-                        )));
-                    }
-                    if !prefix.is_empty() {
-                        let ord: i32 = prefix.parse().map_err(|_| {
-                            CalendarDbError::InvalidInput(format!(
-                                "invalid rrule BYDAY ordinal '{item}'"
-                            ))
-                        })?;
-                        if ord == 0 || !(-5..=5).contains(&ord) {
-                            return Err(CalendarDbError::InvalidInput(format!(
-                                "rrule BYDAY ordinal out of range in '{item}'"
-                            )));
-                        }
-                    }
-                }
-            }
-            "BYMONTHDAY" | "BYMONTH" | "WKST" | "BYYEARDAY" | "BYWEEKNO" | "BYHOUR"
-            | "BYMINUTE" | "BYSECOND" | "BYSETPOS" => {}
-            _ => {
-                return Err(CalendarDbError::InvalidInput(format!(
-                    "unsupported rrule key '{key}'"
-                )));
-            }
-        }
-        normalized_parts.push(format!("{key}={val}"));
-    }
-
-    if !has_freq {
-        return Err(CalendarDbError::InvalidInput(
-            "rrule must include FREQ".to_string(),
-        ));
-    }
-    if has_count && has_until {
-        return Err(CalendarDbError::InvalidInput(
-            "rrule cannot specify both COUNT and UNTIL".to_string(),
-        ));
-    }
-
-    Ok(Some(normalized_parts.join(";")))
-}
-
 fn validate_calendar_fields(
     title: &str,
     description: &str,
@@ -900,6 +821,9 @@ fn validate_calendar_fields(
     location: Option<&str>,
     color: Option<&str>,
     created_by: &str,
+    kind: &str,
+    task_prompt: Option<&str>,
+    enabled: bool,
 ) -> std::result::Result<ValidatedCalendarFields, CalendarDbError> {
     let clean_title = normalize_single_line(title, "title", CALENDAR_TITLE_MAX_CHARS)?;
     if clean_title.is_empty() {
@@ -917,6 +841,43 @@ fn validate_calendar_fields(
             "description exceeds maximum length of {CALENDAR_DESCRIPTION_MAX_CHARS} characters"
         )));
     }
+    let clean_kind = {
+        let trimmed = kind.trim().to_ascii_lowercase();
+        if trimmed.is_empty() || trimmed == CALENDAR_KIND_EVENT {
+            CALENDAR_KIND_EVENT.to_string()
+        } else if trimmed == CALENDAR_KIND_AI_TASK {
+            CALENDAR_KIND_AI_TASK.to_string()
+        } else {
+            return Err(CalendarDbError::InvalidInput(
+                "kind must be 'event' or 'ai_task'".to_string(),
+            ));
+        }
+    };
+    let clean_task_prompt = match task_prompt {
+        Some(raw) => {
+            if raw.contains('\0') {
+                return Err(CalendarDbError::InvalidInput(
+                    "task_prompt must not contain NUL bytes".to_string(),
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > CALENDAR_TASK_PROMPT_MAX_CHARS {
+                return Err(CalendarDbError::InvalidInput(format!(
+                    "task_prompt exceeds maximum length of {CALENDAR_TASK_PROMPT_MAX_CHARS} characters"
+                )));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+    if clean_kind == CALENDAR_KIND_AI_TASK && clean_task_prompt.is_none() {
+        return Err(CalendarDbError::InvalidInput(
+            "task_prompt must not be empty when kind is 'ai_task'".to_string(),
+        ));
+    }
     let clean_location = match location {
         Some(raw) => {
             let loc = normalize_single_line(raw, "location", CALENDAR_LOCATION_MAX_CHARS)?;
@@ -925,7 +886,17 @@ fn validate_calendar_fields(
         None => None,
     };
     let clean_color = validate_color(color)?;
-    let clean_rrule = validate_rrule(rrule, all_day)?;
+    let parsed_rrule = parse_and_validate_rrule(rrule, all_day)?;
+    if clean_kind == CALENDAR_KIND_AI_TASK {
+        if let Some(ref parsed) = parsed_rrule {
+            if parsed.has_unsupported_scheduler_modifiers {
+                return Err(CalendarDbError::InvalidInput(
+                    "ai_task rrule supports DAILY, WEEKLY (with plain BYDAY), MONTHLY, and YEARLY with INTERVAL, COUNT, or UNTIL".to_string(),
+                ));
+            }
+        }
+    }
+    let clean_rrule = parsed_rrule.as_ref().map(|p| p.normalized.clone());
 
     let clean_created_by = {
         let trimmed = created_by.trim().to_ascii_lowercase();
@@ -992,6 +963,10 @@ fn validate_calendar_fields(
         (format_utc_rfc3339(&start_dt), end_norm)
     };
 
+    if clean_kind == CALENDAR_KIND_AI_TASK {
+        validate_ai_task_window(&norm_start, norm_end.as_deref(), all_day, parsed_rrule.as_ref())?;
+    }
+
     Ok(ValidatedCalendarFields {
         title: clean_title,
         description: description.to_string(),
@@ -1002,6 +977,9 @@ fn validate_calendar_fields(
         location: clean_location,
         color: clean_color,
         created_by: clean_created_by,
+        kind: clean_kind,
+        task_prompt: clean_task_prompt,
+        enabled,
     })
 }
 
@@ -2235,6 +2213,10 @@ impl ConversationDb {
                 ev.title.to_lowercase().contains(q)
                     || ev.description.to_lowercase().contains(q)
                     || ev
+                        .task_prompt
+                        .as_deref()
+                        .is_some_and(|p| p.to_lowercase().contains(q))
+                    || ev
                         .location
                         .as_deref()
                         .is_some_and(|l| l.to_lowercase().contains(q))
@@ -2277,8 +2259,22 @@ impl ConversationDb {
             input.location.as_deref(),
             input.color.as_deref(),
             &input.created_by,
+            &input.kind,
+            input.task_prompt.as_deref(),
+            input.enabled,
         )?;
-        let now_iso = format_utc_rfc3339(&Utc::now());
+        let now_utc = Utc::now();
+        let now_iso = format_utc_rfc3339(&now_utc);
+        let next_run_at = compute_event_next_run_at(
+            &validated.kind,
+            validated.enabled,
+            &validated.start_at,
+            validated.end_at.as_deref(),
+            validated.all_day,
+            validated.rrule.as_deref(),
+            now_utc,
+            None,
+        );
         let id = uuid::Uuid::new_v4().to_string();
         let row = CalendarEventRow {
             id,
@@ -2293,14 +2289,24 @@ impl ConversationDb {
             created_by: validated.created_by,
             created_at: now_iso.clone(),
             updated_at: now_iso,
+            kind: validated.kind,
+            task_prompt: validated.task_prompt,
+            enabled: validated.enabled,
+            last_run_at: None,
+            last_run_slot: None,
+            last_task_id: None,
+            last_run_status: None,
+            next_run_at,
         };
         let to_insert = row.clone();
         self.with_writer(move |conn| {
             conn.execute(
                 "INSERT INTO calendar_events (
                     id, title, description, start_at, end_at, all_day, rrule,
-                    location, color, created_by, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    location, color, created_by, created_at, updated_at,
+                    kind, task_prompt, enabled, last_run_at, last_run_slot,
+                    last_task_id, last_run_status, next_run_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                 params![
                     to_insert.id,
                     to_insert.title,
@@ -2314,6 +2320,14 @@ impl ConversationDb {
                     to_insert.created_by,
                     to_insert.created_at,
                     to_insert.updated_at,
+                    to_insert.kind,
+                    to_insert.task_prompt,
+                    i64::from(to_insert.enabled),
+                    to_insert.last_run_at,
+                    to_insert.last_run_slot,
+                    to_insert.last_task_id,
+                    to_insert.last_run_status,
+                    to_insert.next_run_at,
                 ],
             )
             .context("failed to insert calendar event")?;
@@ -2348,14 +2362,17 @@ impl ConversationDb {
                 .map_err(CalendarDbError::Storage)?
                 .ok_or(CalendarDbError::NotFound)?;
 
-            let title = patch.title.unwrap_or(existing.title);
-            let description = patch.description.unwrap_or(existing.description);
-            let start_at = patch.start_at.unwrap_or(existing.start_at);
-            let end_at = patch.end_at.unwrap_or(existing.end_at);
+            let title = patch.title.unwrap_or_else(|| existing.title.clone());
+            let description = patch.description.unwrap_or_else(|| existing.description.clone());
+            let start_at = patch.start_at.unwrap_or_else(|| existing.start_at.clone());
+            let end_at = patch.end_at.unwrap_or_else(|| existing.end_at.clone());
             let all_day = patch.all_day.unwrap_or(existing.all_day);
-            let rrule = patch.rrule.unwrap_or(existing.rrule);
-            let location = patch.location.unwrap_or(existing.location);
-            let color = patch.color.unwrap_or(existing.color);
+            let rrule = patch.rrule.unwrap_or_else(|| existing.rrule.clone());
+            let location = patch.location.unwrap_or_else(|| existing.location.clone());
+            let color = patch.color.unwrap_or_else(|| existing.color.clone());
+            let kind = patch.kind.unwrap_or_else(|| existing.kind.clone());
+            let task_prompt = patch.task_prompt.unwrap_or_else(|| existing.task_prompt.clone());
+            let enabled = patch.enabled.unwrap_or(existing.enabled);
 
             let validated = validate_calendar_fields(
                 &title,
@@ -2367,13 +2384,48 @@ impl ConversationDb {
                 location.as_deref(),
                 color.as_deref(),
                 &existing.created_by,
+                &kind,
+                task_prompt.as_deref(),
+                enabled,
             )?;
 
-            let updated_at = format_utc_rfc3339(&Utc::now());
+            let now_utc = Utc::now();
+            let updated_at = format_utc_rfc3339(&now_utc);
+            let end_at_schedule_changed = validated.kind == CALENDAR_KIND_AI_TASK
+                && !validated.all_day
+                && validated.end_at != existing.end_at;
+            let schedule_changed = validated.kind != existing.kind
+                || validated.start_at != existing.start_at
+                || end_at_schedule_changed
+                || validated.all_day != existing.all_day
+                || validated.rrule != existing.rrule;
+            let enabled_changed = validated.enabled != existing.enabled;
+            let last_run_slot = if schedule_changed {
+                None
+            } else {
+                existing.last_run_slot.clone()
+            };
+            let next_run_at = if schedule_changed || enabled_changed {
+                compute_event_next_run_at(
+                    &validated.kind,
+                    validated.enabled,
+                    &validated.start_at,
+                    validated.end_at.as_deref(),
+                    validated.all_day,
+                    validated.rrule.as_deref(),
+                    now_utc,
+                    last_run_slot.as_deref(),
+                )
+            } else {
+                existing.next_run_at.clone()
+            };
+
             conn.execute(
                 "UPDATE calendar_events
                  SET title = ?2, description = ?3, start_at = ?4, end_at = ?5,
-                     all_day = ?6, rrule = ?7, location = ?8, color = ?9, updated_at = ?10
+                     all_day = ?6, rrule = ?7, location = ?8, color = ?9, updated_at = ?10,
+                     kind = ?11, task_prompt = ?12, enabled = ?13,
+                     last_run_slot = ?14, next_run_at = ?15
                  WHERE id = ?1",
                 params![
                     id,
@@ -2386,6 +2438,11 @@ impl ConversationDb {
                     validated.location,
                     validated.color,
                     updated_at,
+                    validated.kind,
+                    validated.task_prompt,
+                    i64::from(validated.enabled),
+                    last_run_slot,
+                    next_run_at,
                 ],
             )
             .context("failed to update calendar event")
@@ -2404,10 +2461,137 @@ impl ConversationDb {
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 updated_at,
+                kind: validated.kind,
+                task_prompt: validated.task_prompt,
+                enabled: validated.enabled,
+                last_run_at: existing.last_run_at,
+                last_run_slot,
+                last_task_id: existing.last_task_id,
+                last_run_status: existing.last_run_status,
+                next_run_at,
             })
         })
         .await
         .map_err(|e| CalendarDbError::Storage(anyhow!("SQLite writer task join error: {e}")))?
+    }
+
+    pub async fn list_due_calendar_ai_tasks(
+        &self,
+        now_iso: &str,
+    ) -> std::result::Result<Vec<CalendarEventRow>, CalendarDbError> {
+        let now_iso = now_iso.to_string();
+        self.with_reader(move |conn| {
+            let sql = format!(
+                "SELECT {CALENDAR_EVENT_SELECT_COLS} FROM calendar_events \
+                 WHERE kind = 'ai_task' AND enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?1 \
+                 ORDER BY next_run_at ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![now_iso], row_to_calendar_event)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+        .map_err(CalendarDbError::Storage)
+    }
+
+    pub async fn claim_calendar_ai_task_slot(
+        &self,
+        id: &str,
+        expected_slot: &str,
+        run_at_iso: &str,
+        next_run_at: Option<&str>,
+        initial_status: &str,
+    ) -> std::result::Result<bool, CalendarDbError> {
+        let id = id.to_string();
+        let expected_slot = expected_slot.to_string();
+        let run_at_iso = run_at_iso.to_string();
+        let next_run_at = next_run_at.map(ToString::to_string);
+        let initial_status = initial_status.to_string();
+        let changed = self
+            .with_writer(move |conn| {
+                let n = conn
+                    .execute(
+                        "UPDATE calendar_events
+                         SET last_run_slot = ?2,
+                             last_run_at = ?3,
+                             next_run_at = ?4,
+                             last_task_id = NULL,
+                             last_run_status = ?5,
+                             updated_at = ?3
+                         WHERE id = ?1
+                           AND kind = 'ai_task'
+                           AND enabled = 1
+                           AND next_run_at = ?2
+                           AND (last_run_slot IS NULL OR last_run_slot != ?2)",
+                        params![id, expected_slot, run_at_iso, next_run_at, initial_status],
+                    )
+                    .context("failed to claim calendar AI task slot")?;
+                Ok(n)
+            })
+            .await
+            .map_err(CalendarDbError::Storage)?;
+        Ok(changed > 0)
+    }
+
+    pub async fn advance_calendar_task_next_run(
+        &self,
+        id: &str,
+        expected_slot: &str,
+        next_run_at: Option<&str>,
+    ) -> std::result::Result<bool, CalendarDbError> {
+        let id = id.to_string();
+        let expected_slot = expected_slot.to_string();
+        let next_run_at = next_run_at.map(ToString::to_string);
+        let updated_at = format_utc_rfc3339(&Utc::now());
+        let changed = self
+            .with_writer(move |conn| {
+                let n = conn
+                    .execute(
+                        "UPDATE calendar_events
+                         SET next_run_at = ?3,
+                             updated_at = ?4
+                         WHERE id = ?1
+                           AND kind = 'ai_task'
+                           AND enabled = 1
+                           AND next_run_at = ?2",
+                        params![id, expected_slot, next_run_at, updated_at],
+                    )
+                    .context("failed to advance calendar AI task next_run_at")?;
+                Ok(n)
+            })
+            .await
+            .map_err(CalendarDbError::Storage)?;
+        Ok(changed > 0)
+    }
+
+    pub async fn record_calendar_ai_task_run_result(
+        &self,
+        id: &str,
+        run_at_iso: &str,
+        task_id: Option<&str>,
+        status: &str,
+    ) -> std::result::Result<(), CalendarDbError> {
+        let id = id.to_string();
+        let run_at_iso = run_at_iso.to_string();
+        let task_id = task_id.map(ToString::to_string);
+        let status = status.to_string();
+        self.with_writer(move |conn| {
+            conn.execute(
+                "UPDATE calendar_events
+                 SET last_run_at = ?2,
+                     last_task_id = ?3,
+                     last_run_status = ?4,
+                     updated_at = ?2
+                 WHERE id = ?1",
+                params![id, run_at_iso, task_id, status],
+            )
+            .context("failed to record calendar AI task run result")?;
+            Ok(())
+        })
+        .await
+        .map_err(CalendarDbError::Storage)
     }
 
     pub async fn delete_calendar_event(
@@ -2899,14 +3083,8 @@ mod tests {
         let empty_title = db
             .create_calendar_event(NewCalendarEvent {
                 title: "   ".into(),
-                description: String::new(),
                 start_at: "2026-05-10T10:00:00Z".into(),
-                end_at: None,
-                all_day: false,
-                rrule: None,
-                location: None,
-                color: None,
-                created_by: "user".into(),
+                ..Default::default()
             })
             .await;
         assert!(matches!(empty_title, Err(CalendarDbError::InvalidInput(_))));
@@ -2914,14 +3092,9 @@ mod tests {
         let bad_order = db
             .create_calendar_event(NewCalendarEvent {
                 title: "Inverted".into(),
-                description: String::new(),
                 start_at: "2026-05-10T12:00:00Z".into(),
                 end_at: Some("2026-05-10T11:00:00Z".into()),
-                all_day: false,
-                rrule: None,
-                location: None,
-                color: None,
-                created_by: "user".into(),
+                ..Default::default()
             })
             .await;
         assert!(matches!(bad_order, Err(CalendarDbError::InvalidInput(_))));
@@ -2929,14 +3102,9 @@ mod tests {
         let bad_all_day_date = db
             .create_calendar_event(NewCalendarEvent {
                 title: "Bad date".into(),
-                description: String::new(),
                 start_at: "2026-05-10T10:00:00Z".into(),
-                end_at: None,
                 all_day: true,
-                rrule: None,
-                location: None,
-                color: None,
-                created_by: "user".into(),
+                ..Default::default()
             })
             .await;
         assert!(matches!(bad_all_day_date, Err(CalendarDbError::InvalidInput(_))));
@@ -2944,14 +3112,10 @@ mod tests {
         let bad_rrule = db
             .create_calendar_event(NewCalendarEvent {
                 title: "Injected RRULE".into(),
-                description: String::new(),
                 start_at: "2026-05-10T10:00:00Z".into(),
-                end_at: None,
-                all_day: false,
                 rrule: Some("FREQ=DAILY\r\nSUMMARY:HACK".into()),
-                location: None,
-                color: None,
                 created_by: "ai".into(),
+                ..Default::default()
             })
             .await;
         assert!(matches!(bad_rrule, Err(CalendarDbError::InvalidInput(_))));
@@ -2968,6 +3132,7 @@ mod tests {
                 location: Some("Клиника №2".into()),
                 color: Some("#f97316".into()),
                 created_by: "ai".into(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2982,10 +3147,8 @@ mod tests {
                 start_at: "2026-05-18".into(),
                 end_at: Some("2026-05-20".into()),
                 all_day: true,
-                rrule: None,
-                location: None,
                 color: Some("blue".into()),
-                created_by: "user".into(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2996,11 +3159,9 @@ mod tests {
                 description: "Статус".into(),
                 start_at: "2026-04-01T09:00:00Z".into(),
                 end_at: Some("2026-04-01T09:30:00Z".into()),
-                all_day: false,
                 rrule: Some("freq=weekly;byday=mo,we".into()),
-                location: None,
-                color: None,
                 created_by: "ai".into(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -3077,14 +3238,10 @@ mod tests {
             let res = db
                 .create_calendar_event(NewCalendarEvent {
                     title: "Invalid".into(),
-                    description: String::new(),
                     start_at: start_at.into(),
-                    end_at: None,
                     all_day,
                     rrule: Some(rrule.into()),
-                    location: None,
-                    color: None,
-                    created_by: "user".into(),
+                    ..Default::default()
                 })
                 .await;
             assert!(
@@ -3097,28 +3254,20 @@ mod tests {
         let expired = db
             .create_calendar_event(NewCalendarEvent {
                 title: "Expired series".into(),
-                description: String::new(),
                 start_at: "2026-01-01".into(),
-                end_at: None,
                 all_day: true,
                 rrule: Some("FREQ=DAILY;UNTIL=20260115".into()),
-                location: None,
-                color: None,
-                created_by: "user".into(),
+                ..Default::default()
             })
             .await
             .unwrap();
         let active = db
             .create_calendar_event(NewCalendarEvent {
                 title: "Active timed series".into(),
-                description: String::new(),
                 start_at: "2026-01-01T09:00:00Z".into(),
                 end_at: Some("2026-01-01T10:00:00Z".into()),
-                all_day: false,
                 rrule: Some("FREQ=DAILY;UNTIL=20260601T090000Z".into()),
-                location: None,
-                color: None,
-                created_by: "user".into(),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -3130,5 +3279,256 @@ mod tests {
         let may_ids: Vec<&str> = may_rows.iter().map(|e| e.id.as_str()).collect();
         assert!(!may_ids.contains(&expired.id.as_str()));
         assert!(may_ids.contains(&active.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn migrates_v3_calendar_to_v4_idempotently_and_validates_ai_tasks_and_atomic_claim() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_v3.db");
+
+        // Build a v3 SQLite database without the v4 ai_task columns
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+            conn.execute_batch(SCHEMA_V3_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO calendar_events (
+                    id, title, description, start_at, end_at, all_day, rrule,
+                    location, color, created_by, created_at, updated_at
+                 ) VALUES (
+                    'legacy-ev-1', 'Старое событие', 'Заметка', '2026-05-10T10:00:00Z',
+                    NULL, 0, NULL, 'Дом', 'orange', 'user',
+                    '2026-05-01T00:00:00Z', '2026-05-01T00:00:00Z'
+                 )",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+        }
+
+        let db = ConversationDb::open(&db_path).unwrap();
+        let legacy = db
+            .get_calendar_event("legacy-ev-1")
+            .await
+            .unwrap()
+            .expect("legacy v3 row preserved");
+        assert_eq!(legacy.kind, "event");
+        assert!(legacy.enabled);
+        assert_eq!(legacy.task_prompt, None);
+        assert_eq!(legacy.next_run_at, None);
+
+        // Re-opening is idempotent
+        drop(db);
+        let db = ConversationDb::open(&db_path).unwrap();
+
+        // ai_task requires non-empty task_prompt
+        let empty_prompt = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Утренняя сводка".into(),
+                start_at: "2030-05-10T07:00:00Z".into(),
+                kind: CALENDAR_KIND_AI_TASK.into(),
+                task_prompt: Some("   ".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(empty_prompt, Err(CalendarDbError::InvalidInput(_))));
+
+        // PATCH switching event -> ai_task without task_prompt is rejected
+        let bad_switch = db
+            .update_calendar_event(
+                "legacy-ev-1",
+                UpdateCalendarEvent {
+                    kind: Some(CALENDAR_KIND_AI_TASK.into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(bad_switch, Err(CalendarDbError::InvalidInput(_))));
+
+        // Create valid recurring ai_task and verify next_run_at + atomic slot claim
+        let future_slot = format_utc_rfc3339(&(Utc::now() + ChronoDuration::hours(2)));
+        let task = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Проверка сообщений".into(),
+                start_at: future_slot.clone(),
+                rrule: Some("FREQ=DAILY".into()),
+                kind: CALENDAR_KIND_AI_TASK.into(),
+                task_prompt: Some("Проверь непрочитанные сообщения".into()),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(task.kind, "ai_task");
+        assert_eq!(task.next_run_at.as_deref(), Some(future_slot.as_str()));
+
+        // Seed a previous run's task_id so we verify claim clears stale last_task_id
+        let prev_run_at = format_utc_rfc3339(&(Utc::now() - ChronoDuration::days(1)));
+        db.record_calendar_ai_task_run_result(&task.id, &prev_run_at, Some("worker_stale_prev"), "triggered")
+            .await
+            .unwrap();
+
+        // Atomic claim succeeds once, clears stale last_task_id, sets "spawning", and rejects double-claim
+        let run_at = format_utc_rfc3339(&Utc::now());
+        let next_day = format_utc_rfc3339(&(Utc::now() + ChronoDuration::hours(26)));
+        let first_claim = db
+            .claim_calendar_ai_task_slot(&task.id, &future_slot, &run_at, Some(&next_day), "spawning")
+            .await
+            .unwrap();
+        assert!(first_claim);
+        let claimed_row = db.get_calendar_event(&task.id).await.unwrap().unwrap();
+        assert_eq!(claimed_row.last_task_id, None, "claim must clear stale last_task_id");
+        assert_eq!(claimed_row.last_run_status.as_deref(), Some("spawning"));
+
+        let second_claim = db
+            .claim_calendar_ai_task_slot(&task.id, &future_slot, &run_at, Some(&next_day), "spawning")
+            .await
+            .unwrap();
+        assert!(!second_claim, "same slot must never be claimed twice");
+
+        // Non-schedule edit preserves existing next_run_at and last_run_slot
+        let title_only = db
+            .update_calendar_event(
+                &task.id,
+                UpdateCalendarEvent {
+                    title: Some("Проверка сообщений (обновл.)".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(title_only.next_run_at.as_deref(), Some(next_day.as_str()));
+        assert_eq!(title_only.last_run_slot.as_deref(), Some(future_slot.as_str()));
+
+        // Disabling clears next_run_at; re-enabling restores it
+        let paused = db
+            .update_calendar_event(
+                &task.id,
+                UpdateCalendarEvent {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!paused.enabled);
+        assert_eq!(paused.next_run_at, None);
+
+        let resumed = db
+            .update_calendar_event(
+                &task.id,
+                UpdateCalendarEvent {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(resumed.enabled);
+        assert!(resumed.next_run_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn ai_task_random_window_preserves_next_run_on_metadata_edit_and_recomputes_on_end_at_change() {
+        let dir = TempDir::new().unwrap();
+        let db = ConversationDb::open(&dir.path().join("window.db")).unwrap();
+
+        let win_start = Utc::now() + ChronoDuration::hours(2);
+        let win_end = win_start + ChronoDuration::hours(3);
+        let win_start_iso = format_utc_rfc3339(&win_start);
+        let win_end_iso = format_utc_rfc3339(&win_end);
+
+        // Reject recurring ai_task whose window >= recurrence interval (24h for DAILY)
+        let bad_window = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Too wide".into(),
+                start_at: win_start_iso.clone(),
+                end_at: Some(format_utc_rfc3339(&(win_start + ChronoDuration::hours(24)))),
+                rrule: Some("FREQ=DAILY".into()),
+                kind: CALENDAR_KIND_AI_TASK.into(),
+                task_prompt: Some("Check".into()),
+                enabled: true,
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(bad_window, Err(CalendarDbError::InvalidInput(_))));
+
+        // Create windowed ai_task: next_run_at lands inside [win_start, win_end]
+        let created = db
+            .create_calendar_event(NewCalendarEvent {
+                title: "Случайная проверка".into(),
+                start_at: win_start_iso.clone(),
+                end_at: Some(win_end_iso.clone()),
+                rrule: Some("FREQ=DAILY".into()),
+                kind: CALENDAR_KIND_AI_TASK.into(),
+                task_prompt: Some("Проверь уведомления".into()),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let initial_next = created.next_run_at.clone().expect("windowed next_run_at");
+        let initial_dt = DateTime::parse_from_rfc3339(&initial_next)
+            .unwrap()
+            .with_timezone(&Utc);
+        let start_dt = DateTime::parse_from_rfc3339(&win_start_iso)
+            .unwrap()
+            .with_timezone(&Utc);
+        let end_dt = DateTime::parse_from_rfc3339(&win_end_iso)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(
+            initial_dt >= start_dt && initial_dt <= end_dt,
+            "initial next_run_at {initial_next} must fall in [{win_start_iso}, {win_end_iso}]"
+        );
+
+        // Editing title & task_prompt must NOT re-roll next_run_at
+        let meta_edited = db
+            .update_calendar_event(
+                &created.id,
+                UpdateCalendarEvent {
+                    title: Some("Новое название".into()),
+                    task_prompt: Some(Some("Обновлённый промпт".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta_edited.next_run_at.as_deref(), Some(initial_next.as_str()));
+
+        // Narrowing end_at to a disjoint 1-minute window recomputes next_run_at inside the new window
+        let narrow_end_iso = format_utc_rfc3339(&(start_dt + ChronoDuration::seconds(60)));
+        let narrowed = db
+            .update_calendar_event(
+                &created.id,
+                UpdateCalendarEvent {
+                    end_at: Some(Some(narrow_end_iso.clone())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let narrowed_next = narrowed.next_run_at.clone().unwrap();
+        let narrowed_dt = DateTime::parse_from_rfc3339(&narrowed_next)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(
+            narrowed_dt >= start_dt && narrowed_dt <= start_dt + ChronoDuration::seconds(60),
+            "narrowed next_run_at {narrowed_next} must fall in [{win_start_iso}, {narrow_end_iso}]"
+        );
+
+        // Clearing end_at reverts to exact start_at
+        let cleared = db
+            .update_calendar_event(
+                &created.id,
+                UpdateCalendarEvent {
+                    end_at: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cleared.end_at, None);
+        assert_eq!(cleared.next_run_at.as_deref(), Some(win_start_iso.as_str()));
     }
 }

@@ -709,6 +709,7 @@ impl EngramHttpServer {
                     .put(handle_calendar_update)
                     .delete(handle_calendar_delete),
             )
+            .route("/api/calendar/events/{id}/run", post(handle_calendar_run))
             .route(
                 "/api/calendar/subscription",
                 get(handle_calendar_subscription_get),
@@ -4490,6 +4491,12 @@ struct CalendarCreateBody {
     color: Option<String>,
     #[serde(default, alias = "source")]
     created_by: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    task_prompt: Option<String>,
+    #[serde(default)]
+    enabled: Option<bool>,
 }
 
 fn deserialize_patch_opt<'de, D>(
@@ -4519,6 +4526,12 @@ struct CalendarUpdateBody {
     location: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_patch_opt")]
     color: Option<Option<String>>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_patch_opt")]
+    task_prompt: Option<Option<String>>,
+    #[serde(default)]
+    enabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4628,6 +4641,11 @@ async fn handle_calendar_create(
         location: body.location,
         color: body.color,
         created_by: body.created_by.unwrap_or_else(|| "user".to_string()),
+        kind: body
+            .kind
+            .unwrap_or_else(|| crate::db::CALENDAR_KIND_EVENT.to_string()),
+        task_prompt: body.task_prompt,
+        enabled: body.enabled.unwrap_or(true),
     };
     match db.create_calendar_event(input).await {
         Ok(event) => (
@@ -4666,6 +4684,9 @@ async fn handle_calendar_update(
         rrule: body.rrule,
         location: body.location,
         color: body.color,
+        kind: body.kind,
+        task_prompt: body.task_prompt,
+        enabled: body.enabled,
     };
     match db.update_calendar_event(&id, patch).await {
         Ok(event) => (
@@ -4691,6 +4712,56 @@ async fn handle_calendar_delete(
         )
             .into_response(),
         Ok(false) => calendar_error_response(CalendarDbError::NotFound),
+        Err(err) => calendar_error_response(err),
+    }
+}
+
+async fn handle_calendar_run(
+    State(state): State<ServerAppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some(db) = resolve_calendar_db(&state).await else {
+        return calendar_db_unavailable_response();
+    };
+    let Some(task_manager) = state.task_manager.read().await.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "error": "task_manager_unavailable" })),
+        )
+            .into_response();
+    };
+    match crate::calendar_scheduler::trigger_calendar_ai_task_now(&db, &task_manager, &id).await {
+        Ok(outcome) => {
+            if outcome.status == "triggered" {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "task_id": outcome.task_id,
+                        "status": outcome.status,
+                        "event": outcome.event,
+                    })),
+                )
+                    .into_response()
+            } else {
+                let code = if outcome.status == "skipped_busy" {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                (
+                    code,
+                    Json(json!({
+                        "ok": false,
+                        "status": outcome.status,
+                        "error": outcome.error.unwrap_or_else(|| "task_spawn_failed".to_string()),
+                        "message": outcome.message,
+                        "event": outcome.event,
+                    })),
+                )
+                    .into_response()
+            }
+        }
         Err(err) => calendar_error_response(err),
     }
 }

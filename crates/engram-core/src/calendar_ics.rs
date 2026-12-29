@@ -1,6 +1,48 @@
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, Utc};
 
-use crate::db::CalendarEventRow;
+use crate::db::{CalendarEventRow, CALENDAR_KIND_AI_TASK};
+
+const ICS_PROMPT_PREVIEW_MAX_CHARS: usize = 1000;
+
+fn format_ics_ai_task_summary(title: &str) -> String {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("[ai]") || trimmed.starts_with("[ИИ]") {
+        trimmed.to_string()
+    } else {
+        format!("[AI] {trimmed}")
+    }
+}
+
+fn format_ics_ai_task_description(
+    description: &str,
+    task_prompt: Option<&str>,
+    has_random_window: bool,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let desc = description.trim();
+    if !desc.is_empty() {
+        parts.push(desc.to_string());
+    }
+    if has_random_window {
+        parts.push("Запуск: в случайное время внутри указанного интервала.".to_string());
+    }
+    if let Some(prompt) = task_prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.chars().count() > ICS_PROMPT_PREVIEW_MAX_CHARS {
+                let head: String = s.chars().take(ICS_PROMPT_PREVIEW_MAX_CHARS).collect();
+                format!("{head}…")
+            } else {
+                s.to_string()
+            }
+        })
+    {
+        parts.push(format!("Задача ИИ: {prompt}"));
+    }
+    parts.join("\n\n")
+}
 
 /// Render a full RFC 5545 `VCALENDAR` document for the given calendar events.
 pub fn render_ics_calendar(events: &[CalendarEventRow], cal_name: &str) -> String {
@@ -22,6 +64,11 @@ pub fn render_ics_calendar(events: &[CalendarEventRow], cal_name: &str) -> Strin
     let fallback_stamp = format_ics_utc(&Utc::now());
 
     for ev in events {
+        let is_ai_task = ev.kind == CALENDAR_KIND_AI_TASK;
+        if is_ai_task && !ev.enabled {
+            // Skip paused AI tasks from ICS feeds so disabled schedules do not alert the phone.
+            continue;
+        }
         let uid = format!("{}@engram.local", sanitize_ics_token(&ev.id));
         let created = parse_rfc3339_utc(&ev.created_at)
             .map(|dt| format_ics_utc(&dt))
@@ -68,13 +115,31 @@ pub fn render_ics_calendar(events: &[CalendarEventRow], cal_name: &str) -> Strin
         lines.push(format!("DTSTAMP:{updated}"));
         lines.push(format!("CREATED:{created}"));
         lines.push(format!("LAST-MODIFIED:{updated}"));
+        let has_random_window = is_ai_task && !ev.all_day && dtend_line.is_some();
         lines.push(dtstart_line);
         if let Some(dtend) = dtend_line {
             lines.push(dtend);
         }
-        lines.push(format!("SUMMARY:{}", escape_ics_text(&ev.title)));
-        if !ev.description.is_empty() {
-            lines.push(format!("DESCRIPTION:{}", escape_ics_text(&ev.description)));
+        let summary = if is_ai_task {
+            format_ics_ai_task_summary(&ev.title)
+        } else {
+            ev.title.clone()
+        };
+        lines.push(format!("SUMMARY:{}", escape_ics_text(&summary)));
+        if is_ai_task {
+            lines.push("CATEGORIES:ENGRAM-AI-TASK".to_string());
+        }
+        let desc = if is_ai_task {
+            format_ics_ai_task_description(
+                &ev.description,
+                ev.task_prompt.as_deref(),
+                has_random_window,
+            )
+        } else {
+            ev.description.clone()
+        };
+        if !desc.is_empty() {
+            lines.push(format!("DESCRIPTION:{}", escape_ics_text(&desc)));
         }
         if let Some(loc) = ev.location.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             lines.push(format!("LOCATION:{}", escape_ics_text(loc)));
@@ -191,6 +256,14 @@ mod tests {
             created_by: "ai".to_string(),
             created_at: "2026-05-01T10:00:00Z".to_string(),
             updated_at: "2026-05-02T12:00:00Z".to_string(),
+            kind: "event".to_string(),
+            task_prompt: None,
+            enabled: true,
+            last_run_at: None,
+            last_run_slot: None,
+            last_task_id: None,
+            last_run_status: None,
+            next_run_at: None,
         }
     }
 
@@ -240,6 +313,14 @@ mod tests {
             created_by: "user".to_string(),
             created_at: "2026-05-01T10:00:00Z".to_string(),
             updated_at: "2026-05-01T10:00:00Z".to_string(),
+            kind: "event".to_string(),
+            task_prompt: None,
+            enabled: true,
+            last_run_at: None,
+            last_run_slot: None,
+            last_task_id: None,
+            last_run_status: None,
+            next_run_at: None,
         };
         let all_day_multi = CalendarEventRow {
             id: "allday-2".to_string(),
@@ -254,6 +335,14 @@ mod tests {
             created_by: "user".to_string(),
             created_at: "2026-05-01T10:00:00Z".to_string(),
             updated_at: "2026-05-01T10:00:00Z".to_string(),
+            kind: "event".to_string(),
+            task_prompt: None,
+            enabled: true,
+            last_run_at: None,
+            last_run_slot: None,
+            last_task_id: None,
+            last_run_status: None,
+            next_run_at: None,
         };
 
         let ics = render_ics_calendar(&[timed, all_day_single, all_day_multi], "ENGRAM");
@@ -292,5 +381,48 @@ mod tests {
         let ics = render_ics_calendar(&[zero_dur], "ENGRAM");
         assert!(ics.contains("DTSTART:20260510T143000Z\r\n"));
         assert!(!ics.contains("DTEND:"));
+    }
+
+    #[test]
+    fn renders_enabled_ai_task_with_category_and_skips_paused_ai_task() {
+        let mut active_exact = sample_event();
+        active_exact.id = "ai-active-exact".to_string();
+        active_exact.title = "Утренняя сводка".to_string();
+        active_exact.description = "Коротко".to_string();
+        active_exact.end_at = None;
+        active_exact.kind = "ai_task".to_string();
+        active_exact.task_prompt = Some("Собери новости; кратко".to_string());
+        active_exact.enabled = true;
+
+        let mut active_window = sample_event();
+        active_window.id = "ai-active-window".to_string();
+        active_window.title = "Случайная проверка".to_string();
+        active_window.description = "Окно".to_string();
+        active_window.kind = "ai_task".to_string();
+        active_window.task_prompt = Some("Проверь почту".to_string());
+        active_window.enabled = true;
+
+        let mut paused = active_exact.clone();
+        paused.id = "ai-paused-2".to_string();
+        paused.title = "Приостановленная задача".to_string();
+        paused.enabled = false;
+
+        let ics = render_ics_calendar(&[active_exact, active_window, paused], "ENGRAM");
+        for line in ics.split("\r\n") {
+            assert!(line.len() <= 75, "ICS line exceeded 75 octets: {line:?}");
+        }
+        let unfolded = ics.replace("\r\n ", "");
+        assert!(unfolded.contains("UID:ai-active-exact@engram.local\r\n"));
+        assert!(unfolded.contains("SUMMARY:[AI] Утренняя сводка\r\n"));
+        assert!(unfolded.contains("CATEGORIES:ENGRAM-AI-TASK\r\n"));
+        assert!(unfolded.contains("DESCRIPTION:Коротко\\n\\nЗадача ИИ: Собери новости\\; кратко\r\n"));
+        assert!(unfolded.contains("UID:ai-active-window@engram.local\r\n"));
+        assert!(unfolded.contains("DTSTART:20260510T143000Z\r\n"));
+        assert!(unfolded.contains("DTEND:20260510T154500Z\r\n"));
+        assert!(unfolded.contains(
+            "DESCRIPTION:Окно\\n\\nЗапуск: в случайное время внутри указанного интервала.\\n\\nЗадача ИИ: Проверь почту\r\n"
+        ));
+        assert!(!unfolded.contains("ai-paused-2"));
+        assert!(!unfolded.contains("Приостановленная задача"));
     }
 }

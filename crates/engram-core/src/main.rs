@@ -751,6 +751,12 @@ async fn main() -> anyhow::Result<()> {
 
     let stop_notify = Arc::new(Notify::new());
 
+    let calendar_scheduler_task = engram_core::calendar_scheduler::spawn_calendar_scheduler(
+        Arc::clone(&conversation_db),
+        Arc::clone(&task_manager),
+        Arc::clone(&stop_notify),
+    );
+
     // Background probe loop for ML worker, Music Assistant, and Browser Audio Bridge
     let probe_stop = Arc::clone(&stop_notify);
     let probe_ml = Arc::clone(&ml);
@@ -833,6 +839,8 @@ async fn main() -> anyhow::Result<()> {
     info!("Shutting down ENGRAM Core...");
 
     stop_notify.notify_waiters();
+    calendar_scheduler_task.abort();
+    let _ = calendar_scheduler_task.await;
     probe_task.abort();
     let _ = probe_task.await;
     notifications.stop().await;
