@@ -80,11 +80,11 @@ voice:
     streaming_single_http: true
     normalization: "tts"    # none | tts | chat_and_tts
     chunker:
-      min_first_chars: 18         # 10..150; min chars before first TTS chunk splits
-      min_first_words: 3          # 1..12; min words in first TTS chunk before early clause split
+      min_first_chars: 36         # 10..150; min chars before first TTS chunk splits
+      min_first_words: 5          # 1..12; min words in first TTS chunk before early clause split
       min_next_chars: 12          # 10..250; min chars for subsequent TTS chunks
       clause_split_chars: 80      # 30..350; split long subsequent chunks on clause breaks past this length
-      short_message_max_chars: 60 # 20..300; web "Озвучить" keeps messages <= this length in one chunk
+      short_message_max_chars: 60 # 20..300; keep single-sentence / short messages <= this length in one chunk
     silence_trim:
       threshold: 0.008            # 0.001..0.1; amplitude threshold for leading/trailing silence trimming
       lead_pad_ms: 30             # 0..200; kept silence before first audible sample (ms)

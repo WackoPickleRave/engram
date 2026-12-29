@@ -28,7 +28,7 @@ use crate::opencode::voice_front::{
     FrontTurnOutcome, VoiceFrontClient,
 };
 use crate::opencode::realtime_ws::{
-    apply_soft_gain, normalize_local_tts_pcm16_in_place, RealtimeEvent, RealtimeWsConfig,
+    apply_soft_gain, normalize_local_tts_pcm16_smoothed_in_place, RealtimeEvent, RealtimeWsConfig,
     RealtimeWsSession, DEFAULT_WS_CONNECT_TIMEOUT, NON_SILENCE_PEAK_THRESHOLD,
     REALTIME_STREAM_SAMPLE_RATE,
 };
@@ -37,7 +37,7 @@ use crate::config::{
     DialogueRuntimeSettings, MediaPlaybackMode, MediaPlaybackSettings, MemoryConfig, SecretString,
     TtsNormalizationMode, VoiceConfig, VoiceLocalSettings, VoicePipelineMode,
 };
-use crate::dialogue::chunker::SentenceChunker;
+use crate::dialogue::chunker::{BoundaryKind, SentenceChunker, SpeechChunk};
 use crate::dialogue::local_commands::{
     classify_approval_utterance, match_local_command, LocalCommandMatch,
 };
@@ -62,9 +62,9 @@ use crate::state::{
 };
 
 pub const SYSTEM_VOICE_INSTRUCTIONS: &str = "Ты ENGRAM — персональный голосовой ассистент. \
-    Отвечай кратко, естественно и по-русски для озвучки вслух: без markdown-таблиц, \
-    без markdown-ссылок, без сырых URL и без названий сайтов или источников в квадратных скобках. \
-    Формулируй числа, даты, температуру и иностранные названия так, чтобы их было легко и естественно произнести вслух на русском языке, без сырых символов. \
+    Отвечай кратко, естественно и по-русски для озвучки вслух: без блоков кода, markdown-таблиц, \
+    нумерованных списков, markdown-ссылок, сырых URL и названий сайтов или источников в квадратных скобках. \
+    Пиши для русского слуха: всегда ставь букву «ё» (ещё, всё, включён, объём, счёт, придёт), избегай канцелярских сокращений («5-м», «2026-го», «г.», «т.к.», «др.») и формулируй фразы так, как их говорят вслух; английские бренды, названия и технические термины оставляй латиницей без транслитерации. \
     Долговременная графовая память в Qdrant: если не знаешь ответа, не уверен в контексте, предпочтениях, именах, проектах или прошлых разговорах — ОБЯЗАТЕЛЬНО сначала ищи в памяти через MCP engram-memory-mcp (memory_search / memory_get_node), прежде чем говорить «не знаю» или угадывать. \
     Когда владелец просит запомнить или обновить факт, сохраняй его через memory_upsert в engram-memory-mcp с непустыми tags, смысловыми весами concepts (включая название конкретной игры/сервиса/проекта), минимум одной взвешенной связью в edges к крупной устойчивой теме topic:... (например topic:music, topic:browser, topic:engram, topic:personal, topic:smart-home) и supersedes для устаревших фактов (базовый профиль владельца также хранится в ENGRAM/Profile.md; никогда не сохраняй секреты и токены). \
     Для музыки, радио и управления воспроизведением сначала используй engram-media-mcp (media_search_and_play, media_control, media_now_playing) через Music Assistant. \
@@ -745,7 +745,7 @@ struct FsmInner {
     first_token_seen: bool,
     first_audio_seen: bool,
     chunker: SentenceChunker,
-    phrase_tx: Option<mpsc::UnboundedSender<Option<String>>>,
+    phrase_tx: Option<mpsc::UnboundedSender<Option<SpeechChunk>>>,
     assistant_full_text: String,
     current_turn_user_text: Option<String>,
     current_turn_reasoning: Vec<String>,
@@ -1346,6 +1346,11 @@ impl DialogueFsm {
     fn format_assistant_chat_text(raw: &str, mode: TtsNormalizationMode) -> String {
         let trimmed = raw.trim();
         if trimmed.is_empty() || !mode.normalizes_chat() {
+            return trimmed.to_string();
+        }
+        // Keep chat display untouched when the reply contains fenced code blocks or pipe tables
+        // (TTS strips them, while chat should preserve them intact).
+        if crate::dialogue::tts_normalizer::has_fenced_code_or_pipe_table(trimmed) {
             return trimmed.to_string();
         }
         let normalized = crate::dialogue::tts_normalizer::normalize_for_tts(trimmed);
@@ -6961,7 +6966,7 @@ impl DialogueFsm {
             }
             piece.push_str(&clean);
             g.assistant_full_text.push_str(&piece);
-            let phrases = g.chunker.feed(&piece);
+            let phrases = g.chunker.feed_chunks(&piece);
             if let Some(tx) = &g.phrase_tx {
                 for p in phrases {
                     let _ = tx.send(Some(p));
@@ -7019,7 +7024,7 @@ impl DialogueFsm {
                     let clean_rem = g.choice_filter.push(&rem);
                     if !clean_rem.is_empty() {
                         g.assistant_full_text.push_str(&clean_rem);
-                        let phrases = g.chunker.feed(&clean_rem);
+                        let phrases = g.chunker.feed_chunks(&clean_rem);
                         if let Some(tx) = &g.phrase_tx {
                             for p in phrases {
                                 let _ = tx.send(Some(p));
@@ -7237,14 +7242,14 @@ impl DialogueFsm {
             rem.push_str(&g.choice_filter.finish());
             if !rem.is_empty() {
                 g.assistant_full_text.push_str(&rem);
-                let extra = g.chunker.feed(&rem);
+                let extra = g.chunker.feed_chunks(&rem);
                 if let Some(tx) = &g.phrase_tx {
                     for p in extra {
                         let _ = tx.send(Some(p));
                     }
                 }
             }
-            let tails = g.chunker.flush();
+            let tails = g.chunker.flush_chunks();
             if let Some(tx) = g.phrase_tx.take() {
                 for tail in tails {
                     let _ = tx.send(Some(tail));
@@ -8086,7 +8091,7 @@ impl DialogueFsm {
                     rem.push_str(&g.choice_filter.finish());
                     if !rem.is_empty() {
                         g.assistant_full_text.push_str(&rem);
-                        let extra = g.chunker.feed(&rem);
+                        let extra = g.chunker.feed_chunks(&rem);
                         if let Some(tx) = &g.phrase_tx {
                             for p in extra {
                                 let _ = tx.send(Some(p));
@@ -8104,7 +8109,7 @@ impl DialogueFsm {
                         clean.push_str(&cf.finish());
                         if !clean.trim().is_empty() {
                             g.assistant_full_text.push_str(&clean);
-                            let extra = g.chunker.feed(&clean);
+                            let extra = g.chunker.feed_chunks(&clean);
                             if let Some(tx) = &g.phrase_tx {
                                 for p in extra {
                                     let _ = tx.send(Some(p));
@@ -8119,14 +8124,14 @@ impl DialogueFsm {
                         );
                         let fallback = Self::safe_narration_fallback_phrase(&items, is_ask_user);
                         g.assistant_full_text = fallback.clone();
-                        let extra = g.chunker.feed(&fallback);
+                        let extra = g.chunker.feed_chunks(&fallback);
                         if let Some(tx) = &g.phrase_tx {
                             for p in extra {
                                 let _ = tx.send(Some(p));
                             }
                         }
                     }
-                    let tails = g.chunker.flush();
+                    let tails = g.chunker.flush_chunks();
                     if let Some(tx) = g.phrase_tx.take() {
                         for tail in tails {
                             let _ = tx.send(Some(tail));
@@ -8704,7 +8709,7 @@ impl DialogueFsm {
             }
         });
         let mut g = self.inner.lock().await;
-        let phrases = g.chunker.feed(&clean_delta);
+        let phrases = g.chunker.feed_chunks(&clean_delta);
         if let Some(tx) = &g.phrase_tx {
             for p in phrases {
                 let _ = tx.send(Some(p));
@@ -8784,7 +8789,7 @@ impl DialogueFsm {
                             g.assistant_full_text.push(' ');
                         }
                         g.assistant_full_text.push_str(&clean_item);
-                        let phrases = g.chunker.feed(&clean_item);
+                        let phrases = g.chunker.feed_chunks(&clean_item);
                         if let Some(tx) = &g.phrase_tx {
                             for p in phrases {
                                 let _ = tx.send(Some(p));
@@ -8802,7 +8807,7 @@ impl DialogueFsm {
             rem.push_str(&g.choice_filter.finish());
             if !rem.is_empty() {
                 g.assistant_full_text.push_str(&rem);
-                let phrases = g.chunker.feed(&rem);
+                let phrases = g.chunker.feed_chunks(&rem);
                 if let Some(tx) = &g.phrase_tx {
                     for p in phrases {
                         let _ = tx.send(Some(p));
@@ -8811,7 +8816,7 @@ impl DialogueFsm {
             }
         }
 
-        let flushed = g.chunker.flush();
+        let flushed = g.chunker.flush_chunks();
         if let Some(tx) = &g.phrase_tx {
             for p in flushed {
                 let _ = tx.send(Some(p));
@@ -9161,14 +9166,14 @@ impl DialogueFsm {
             rem.push_str(&g.choice_filter.finish());
             if !rem.is_empty() {
                 g.assistant_full_text.push_str(&rem);
-                let extra = g.chunker.feed(&rem);
+                let extra = g.chunker.feed_chunks(&rem);
                 if let Some(tx) = &g.phrase_tx {
                     for p in extra {
                         let _ = tx.send(Some(p));
                     }
                 }
             }
-            let tails = g.chunker.flush();
+            let tails = g.chunker.flush_chunks();
             if let Some(tx) = g.phrase_tx.take() {
                 for tail in tails {
                     let _ = tx.send(Some(tail));
@@ -9357,14 +9362,32 @@ impl DialogueFsm {
 
     // --- Streaming TTS pipeline ---
 
-    async fn apply_local_tts_output_gain(&self, tts_audio: &mut crate::ml_client::TtsAudio) {
+    async fn apply_local_tts_output_gain_smoothed(
+        &self,
+        tts_audio: &mut crate::ml_client::TtsAudio,
+        prev_auto_gain: Option<&mut Option<f32>>,
+    ) {
         let output_gain = self.realtime_output_gain().await;
-        normalize_local_tts_pcm16_in_place(&mut tts_audio.pcm16, output_gain);
+        normalize_local_tts_pcm16_smoothed_in_place(
+            &mut tts_audio.pcm16,
+            output_gain,
+            prev_auto_gain,
+        );
     }
 
-    async fn synthesize_with_metrics(&self, phrase: &str) -> anyhow::Result<crate::ml_client::TtsAudio> {
+    async fn apply_local_tts_output_gain(&self, tts_audio: &mut crate::ml_client::TtsAudio) {
+        self.apply_local_tts_output_gain_smoothed(tts_audio, None)
+            .await;
+    }
+
+    async fn synthesize_with_metrics_smoothed(
+        &self,
+        phrase: &str,
+        prev_auto_gain: Option<&mut Option<f32>>,
+    ) -> anyhow::Result<crate::ml_client::TtsAudio> {
         let mut tts_audio = self.ml.tts_synthesize(phrase).await?;
-        self.apply_local_tts_output_gain(&mut tts_audio).await;
+        self.apply_local_tts_output_gain_smoothed(&mut tts_audio, prev_auto_gain)
+            .await;
         info!(
             chunk_ms = format_args!("{:.1}", tts_audio.latency_ms),
             bytes = tts_audio.pcm16.len(),
@@ -9393,12 +9416,21 @@ impl DialogueFsm {
         Ok(tts_audio)
     }
 
+    #[cfg(test)]
+    async fn synthesize_with_metrics(
+        &self,
+        phrase: &str,
+    ) -> anyhow::Result<crate::ml_client::TtsAudio> {
+        self.synthesize_with_metrics_smoothed(phrase, None).await
+    }
+
     async fn run_tts_pipeline(
         self: Arc<Self>,
-        mut phrase_rx: mpsc::UnboundedReceiver<Option<String>>,
+        mut phrase_rx: mpsc::UnboundedReceiver<Option<SpeechChunk>>,
         epoch: u64,
     ) {
         let mut current_clip_id: Option<String> = None;
+        let mut prev_auto_gain: Option<f32> = None;
 
         let target = self.inner.lock().await.turn_audio_target;
         if target == ResponseAudioTarget::None {
@@ -9418,8 +9450,9 @@ impl DialogueFsm {
         if use_streaming {
             let mut clip_id_opt: Option<String> = None;
             let mut audio_suppressed = false;
+            let mut pending_pause: Option<BoundaryKind> = None;
             while let Some(item) = phrase_rx.recv().await {
-                let Some(phrase) = item else {
+                let Some(chunk) = item else {
                     break;
                 };
                 if self.inner.lock().await.turn_seq != epoch {
@@ -9428,7 +9461,10 @@ impl DialogueFsm {
                 if audio_suppressed {
                     continue;
                 }
-                let tts_audio = match self.synthesize_with_metrics(&phrase).await {
+                let tts_audio = match self
+                    .synthesize_with_metrics_smoothed(&chunk.text, Some(&mut prev_auto_gain))
+                    .await
+                {
                     Ok(a) => a,
                     Err(err) => {
                         warn!("TTS synthesis failed in streaming pipeline: {err}");
@@ -9439,6 +9475,9 @@ impl DialogueFsm {
                 };
                 if self.inner.lock().await.turn_seq != epoch {
                     break;
+                }
+                if tts_audio.pcm16.is_empty() {
+                    continue;
                 }
                 if clip_id_opt.is_none() {
                     self.flush_deferred_station_stt_end().await;
@@ -9483,7 +9522,7 @@ impl DialogueFsm {
                         }
                     };
                     let this = Arc::clone(&self);
-                    let p_clone = phrase.clone();
+                    let p_clone = chunk.text.clone();
                     let handle = tokio::spawn(async move {
                         this.dispatch_announce(&url, &p_clone, expect_follow_up, epoch, web_done_rx)
                             .await;
@@ -9491,7 +9530,16 @@ impl DialogueFsm {
                     self.inner.lock().await.announce_task = Some(handle);
                 }
                 if let Some(cid) = clip_id_opt.as_deref() {
+                    if let Some(prev_boundary) = pending_pause.take() {
+                        let silence_bytes =
+                            prev_boundary.silence_pcm16_bytes(tts_audio.sample_rate);
+                        if silence_bytes > 0 {
+                            self.publish_stream_chunk(cid, vec![0u8; silence_bytes])
+                                .await;
+                        }
+                    }
                     self.publish_stream_chunk(cid, tts_audio.pcm16).await;
+                    pending_pause = Some(chunk.boundary);
                 }
             }
 
@@ -9518,7 +9566,7 @@ impl DialogueFsm {
             }
         } else {
             // Sequential finite WAV fallback with 1-item lookahead
-            let Some(Some(mut current_phrase)) = phrase_rx.recv().await else {
+            let Some(Some(mut current_chunk)) = phrase_rx.recv().await else {
                 let should_idle = {
                     let g = self.inner.lock().await;
                     g.turn_seq == epoch
@@ -9535,7 +9583,10 @@ impl DialogueFsm {
                 if self.inner.lock().await.turn_seq != epoch {
                     break;
                 }
-                let tts_audio = match self.synthesize_with_metrics(&current_phrase).await {
+                let tts_audio = match self
+                    .synthesize_with_metrics_smoothed(&current_chunk.text, Some(&mut prev_auto_gain))
+                    .await
+                {
                     Ok(a) => a,
                     Err(err) => {
                         warn!("TTS synthesis failed in sequential pipeline: {err}");
@@ -9544,8 +9595,8 @@ impl DialogueFsm {
                         return;
                     }
                 };
-                let next_phrase = phrase_rx.recv().await.flatten();
-                let is_last = next_phrase.is_none();
+                let next_chunk = phrase_rx.recv().await.flatten();
+                let is_last = next_chunk.is_none();
 
                 if current_clip_id.is_none() {
                     self.flush_deferred_station_stt_end().await;
@@ -9590,15 +9641,20 @@ impl DialogueFsm {
                 }
                 let _ = self
                     .station
-                    .announce(&url, &current_phrase, expect_follow_up, Duration::from_secs(60))
+                    .announce(
+                        &url,
+                        &current_chunk.text,
+                        expect_follow_up,
+                        Duration::from_secs(60),
+                    )
                     .await;
                 if is_last {
                     self.handle_announcement_finished(expect_follow_up, Some(epoch))
                         .await;
                     break;
                 }
-                if let Some(np) = next_phrase {
-                    current_phrase = np;
+                if let Some(nc) = next_chunk {
+                    current_chunk = nc;
                 } else {
                     break;
                 }
@@ -13776,6 +13832,25 @@ mod tests {
             expected_norm
         );
 
+        // ChatAndTts preserves fenced code blocks and pipe tables intact for chat display
+        // while TTS normalization still strips them.
+        let code_reply = "Вот пример:\n```rust\nfn main() {}\n```\nГотово.";
+        assert_eq!(
+            DialogueFsm::format_assistant_chat_text(code_reply, TtsNormalizationMode::ChatAndTts),
+            code_reply
+        );
+        let table_reply = "Сводка:\n| Параметр | Значение |\n|---|---|\n| Порт | 8099 |";
+        assert_eq!(
+            DialogueFsm::format_assistant_chat_text(table_reply, TtsNormalizationMode::ChatAndTts),
+            table_reply
+        );
+        assert!(
+            !crate::dialogue::tts_normalizer::normalize_for_tts(code_reply).contains("main")
+        );
+        assert!(
+            !crate::dialogue::tts_normalizer::normalize_for_tts(table_reply).contains("Параметр")
+        );
+
         // 2. SentenceChunker respects normalize flag
         let mut raw_chunker = SentenceChunker::default();
         raw_chunker.set_normalize(false);
@@ -13991,6 +14066,307 @@ mod tests {
         assert!(peak_of(&web_loud.pcm16) > peak_of(&web_unity.pcm16) * 2);
         assert!(peak_of(&web_loud.pcm16) < 32_767);
         assert_eq!(peak_of(&web_loud.pcm16), peak_of(&stream_loud.pcm16));
+    }
+
+    #[tokio::test]
+    async fn streaming_tts_pipeline_injects_boundary_silence_without_trailing_pad() {
+        use crate::ml_client::{MlReadyzResponse, SttResult, TtsAudio, VadDecision};
+
+        struct FixedChunkMl;
+        #[async_trait]
+        impl MlBackend for FixedChunkMl {
+            fn tts_sample_rate(&self) -> u32 {
+                24_000
+            }
+            async fn healthz(&self) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            async fn readyz(&self) -> anyhow::Result<MlReadyzResponse> {
+                unreachable!()
+            }
+            async fn vad_reset(&self, _session_id: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn vad_frame(&self, _s: &str, _p: &[u8]) -> anyhow::Result<VadDecision> {
+                unreachable!()
+            }
+            async fn stt_transcribe(&self, _p: &[u8], _sr: u32) -> anyhow::Result<SttResult> {
+                unreachable!()
+            }
+            async fn tts_synthesize(&self, _text: &str) -> anyhow::Result<TtsAudio> {
+                let mut pcm16 = Vec::with_capacity(200);
+                for _ in 0..100 {
+                    pcm16.extend_from_slice(&4000_i16.to_le_bytes());
+                }
+                Ok(TtsAudio {
+                    pcm16,
+                    sample_rate: 24_000,
+                    latency_ms: 1.0,
+                    engine: "mock".to_string(),
+                })
+            }
+        }
+
+        struct RecordingPublisher {
+            chunks: tokio::sync::Mutex<Vec<Vec<u8>>>,
+        }
+        #[async_trait]
+        impl AudioClipPublisher for RecordingPublisher {
+            fn create_static_wav_clip(&self, _pcm16: &[u8], _sr: u32) -> (String, String) {
+                ("s1".to_string(), "http://127.0.0.1/s1.wav".to_string())
+            }
+            fn create_stream_clip(&self, _sr: u32) -> (String, String) {
+                ("st1".to_string(), "http://127.0.0.1/st1.wav".to_string())
+            }
+            async fn push_pcm_chunk(&self, _clip_id: &str, pcm16: Vec<u8>) {
+                self.chunks.lock().await.push(pcm16);
+            }
+            async fn finish_clip(&self, _clip_id: &str) {}
+            async fn abort_clip(&self, _clip_id: &str) {}
+        }
+
+        struct NoopStation;
+        #[async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(&self, _u: &str, _t: &str, _c: bool, _to: Duration) -> bool {
+                true
+            }
+        }
+
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        let publisher = Arc::new(RecordingPublisher {
+            chunks: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let fsm = DialogueFsm::new(
+            DialogueConfig::default(),
+            store,
+            Arc::new(FixedChunkMl),
+            opencode,
+            Arc::new(NoopStation),
+            Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+
+        let epoch = {
+            let mut g = fsm.inner.lock().await;
+            g.turn_seq += 1;
+            g.state = FsmState::Thinking;
+            g.turn_audio_target = ResponseAudioTarget::Station;
+            g.turn_seq
+        };
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(Some(SpeechChunk {
+            text: "Первая часть,".to_string(),
+            boundary: BoundaryKind::Clause,
+        }))
+        .unwrap();
+        tx.send(Some(SpeechChunk {
+            text: "вторая часть.".to_string(),
+            boundary: BoundaryKind::Sentence,
+        }))
+        .unwrap();
+        tx.send(Some(SpeechChunk {
+            text: "Вопрос?".to_string(),
+            boundary: BoundaryKind::QuestionExclamation,
+        }))
+        .unwrap();
+        tx.send(Some(SpeechChunk {
+            text: "Абзац.".to_string(),
+            boundary: BoundaryKind::Paragraph,
+        }))
+        .unwrap();
+        tx.send(Some(SpeechChunk {
+            text: "Финал.".to_string(),
+            boundary: BoundaryKind::Sentence,
+        }))
+        .unwrap();
+        tx.send(None).unwrap();
+
+        Arc::clone(&fsm).run_tts_pipeline(rx, epoch).await;
+
+        let pushed = publisher.chunks.lock().await;
+        // 5 speech chunks + 4 inter-chunk silence pads = 9 pushed buffers (NO trailing pad after final chunk)
+        assert_eq!(
+            pushed.len(),
+            9,
+            "expected 5 speech + 4 silence chunks, got {}",
+            pushed.len()
+        );
+        assert_eq!(pushed[0].len(), 200);
+        assert_eq!(
+            pushed[1],
+            vec![0u8; BoundaryKind::Clause.silence_pcm16_bytes(24_000)]
+        );
+        assert_eq!(pushed[2].len(), 200);
+        assert_eq!(
+            pushed[3],
+            vec![0u8; BoundaryKind::Sentence.silence_pcm16_bytes(24_000)]
+        );
+        assert_eq!(pushed[4].len(), 200);
+        assert_eq!(
+            pushed[5],
+            vec![0u8; BoundaryKind::QuestionExclamation.silence_pcm16_bytes(24_000)]
+        );
+        assert_eq!(pushed[6].len(), 200);
+        assert_eq!(
+            pushed[7],
+            vec![0u8; BoundaryKind::Paragraph.silence_pcm16_bytes(24_000)]
+        );
+        assert_eq!(pushed[8].len(), 200);
+        assert!(pushed[8].iter().any(|&b| b != 0));
+    }
+
+    #[tokio::test]
+    async fn streaming_tts_skips_empty_pcm16_chunks_without_leading_or_trailing_silence() {
+        use crate::ml_client::{MlReadyzResponse, SttResult, TtsAudio, VadDecision};
+
+        struct SelectiveEmptyMl {
+            empty_text: &'static str,
+        }
+        #[async_trait]
+        impl MlBackend for SelectiveEmptyMl {
+            fn tts_sample_rate(&self) -> u32 {
+                24_000
+            }
+            async fn healthz(&self) -> anyhow::Result<bool> {
+                Ok(true)
+            }
+            async fn readyz(&self) -> anyhow::Result<MlReadyzResponse> {
+                unreachable!()
+            }
+            async fn vad_reset(&self, _session_id: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn vad_frame(&self, _s: &str, _p: &[u8]) -> anyhow::Result<VadDecision> {
+                unreachable!()
+            }
+            async fn stt_transcribe(&self, _p: &[u8], _sr: u32) -> anyhow::Result<SttResult> {
+                unreachable!()
+            }
+            async fn tts_synthesize(&self, text: &str) -> anyhow::Result<TtsAudio> {
+                let pcm16 = if text == self.empty_text {
+                    Vec::new()
+                } else {
+                    let mut buf = Vec::with_capacity(200);
+                    for _ in 0..100 {
+                        buf.extend_from_slice(&4000_i16.to_le_bytes());
+                    }
+                    buf
+                };
+                Ok(TtsAudio {
+                    pcm16,
+                    sample_rate: 24_000,
+                    latency_ms: 1.0,
+                    engine: "mock".to_string(),
+                })
+            }
+        }
+
+        struct RecordingPublisher {
+            chunks: tokio::sync::Mutex<Vec<Vec<u8>>>,
+        }
+        #[async_trait]
+        impl AudioClipPublisher for RecordingPublisher {
+            fn create_static_wav_clip(&self, _pcm16: &[u8], _sr: u32) -> (String, String) {
+                ("s1".to_string(), "http://127.0.0.1/s1.wav".to_string())
+            }
+            fn create_stream_clip(&self, _sr: u32) -> (String, String) {
+                ("st1".to_string(), "http://127.0.0.1/st1.wav".to_string())
+            }
+            async fn push_pcm_chunk(&self, _clip_id: &str, pcm16: Vec<u8>) {
+                self.chunks.lock().await.push(pcm16);
+            }
+            async fn finish_clip(&self, _clip_id: &str) {}
+            async fn abort_clip(&self, _clip_id: &str) {}
+        }
+
+        struct NoopStation;
+        #[async_trait]
+        impl StationBridge for NoopStation {
+            async fn send_run_start(&self) {}
+            async fn send_stt_end(&self, _text: &str) {}
+            async fn send_run_end(&self) {}
+            async fn announce(&self, _u: &str, _t: &str, _c: bool, _to: Duration) -> bool {
+                true
+            }
+        }
+
+        for empty_text in ["пустой", "финал"] {
+            let store = StateStore::new(false);
+            let opencode = OpenCodeClient::new(
+                crate::config::OpenCodeConfig {
+                    mock_mode: true,
+                    ..Default::default()
+                },
+                Some(store.clone()),
+                None,
+            );
+            let publisher = Arc::new(RecordingPublisher {
+                chunks: tokio::sync::Mutex::new(Vec::new()),
+            });
+            let fsm = DialogueFsm::new(
+                DialogueConfig::default(),
+                store,
+                Arc::new(SelectiveEmptyMl { empty_text }),
+                opencode,
+                Arc::new(NoopStation),
+                Arc::clone(&publisher) as Arc<dyn AudioClipPublisher>,
+                None,
+                None,
+                None,
+                true,
+            )
+            .await;
+
+            let epoch = {
+                let mut g = fsm.inner.lock().await;
+                g.turn_seq += 1;
+                g.state = FsmState::Thinking;
+                g.turn_audio_target = ResponseAudioTarget::Station;
+                g.turn_seq
+            };
+
+            let (tx, rx) = mpsc::unbounded_channel();
+            tx.send(Some(SpeechChunk {
+                text: "пустой".to_string(),
+                boundary: BoundaryKind::Sentence,
+            }))
+            .unwrap();
+            tx.send(Some(SpeechChunk {
+                text: "финал".to_string(),
+                boundary: BoundaryKind::Sentence,
+            }))
+            .unwrap();
+            tx.send(None).unwrap();
+
+            Arc::clone(&fsm).run_tts_pipeline(rx, epoch).await;
+
+            let pushed = publisher.chunks.lock().await;
+            assert_eq!(
+                pushed.len(),
+                1,
+                "empty_text={empty_text:?}: expected exactly 1 audio chunk with no leading/trailing silence, got {}",
+                pushed.len()
+            );
+            assert_eq!(pushed[0].len(), 200);
+            assert!(pushed[0].iter().any(|&b| b != 0));
+        }
     }
 
     #[tokio::test]

@@ -381,13 +381,128 @@ fn format_signed_number_with_unit(
     }
 }
 
+pub(crate) fn is_markdown_pipe_table_line(trimmed: &str) -> bool {
+    if let Some(rest) = trimmed.strip_prefix('|') {
+        return rest.contains('|');
+    }
+    // Also catch GFM separator lines without outer pipes (e.g. `--- | ---`, `:-- | --:`).
+    trimmed.contains('|')
+        && trimmed
+            .bytes()
+            .all(|b| matches!(b, b'-' | b':' | b'|' | b' ' | b'\t'))
+        && trimmed.bytes().filter(|&b| b == b'-').count() >= 2
+}
+
+pub(crate) fn has_fenced_code_or_pipe_table(input: &str) -> bool {
+    if input.contains("```") {
+        return true;
+    }
+    if input.contains('|') {
+        return input
+            .lines()
+            .any(|line| is_markdown_pipe_table_line(line.trim()));
+    }
+    false
+}
+
+fn strip_fenced_code_and_pipe_tables(input: &str) -> Cow<'_, str> {
+    if !input.contains("```") && !input.contains('|') {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut in_fence: Option<usize> = None;
+    let mut changed = false;
+
+    for line in input.split_inclusive('\n') {
+        let trimmed = line.trim();
+
+        if let Some(fence_len) = in_fence {
+            changed = true;
+            let close_ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+            if close_ticks >= fence_len && trimmed[close_ticks..].is_empty() {
+                in_fence = None;
+            }
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+
+        // Line-start fenced code block (``` or longer)
+        if trimmed.starts_with("```") {
+            let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+            let rest = &trimmed[ticks..];
+            changed = true;
+            let close_seq = "`".repeat(ticks);
+            if let Some(close_pos) = rest.find(&close_seq) {
+                let tail = rest[close_pos + ticks..].trim_start();
+                if !tail.is_empty() {
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    out.push_str(tail);
+                    if line.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    continue;
+                }
+            } else {
+                in_fence = Some(ticks);
+            }
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+
+        // Mid-line fenced code block (e.g. `Вот код: ```rust\n...``` ` or inline ```` ```x``` ````)
+        if let Some(pos) = line.find("```") {
+            changed = true;
+            out.push_str(&line[..pos]);
+            let after_start = &line[pos..];
+            let ticks = after_start.bytes().take_while(|&b| b == b'`').count();
+            let rest = &after_start[ticks..];
+            let close_seq = "`".repeat(ticks);
+            if let Some(close_pos) = rest.find(&close_seq) {
+                let tail = &rest[close_pos + ticks..];
+                if !out.ends_with(char::is_whitespace) && !tail.starts_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                out.push_str(tail);
+            } else {
+                in_fence = Some(ticks);
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            continue;
+        }
+
+        if is_markdown_pipe_table_line(trimmed) {
+            changed = true;
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+
+        out.push_str(line);
+    }
+
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
 fn strip_markdown_and_urls(input: &str) -> Cow<'_, str> {
     static IMG_RE: OnceLock<Regex> = OnceLock::new();
     static LINK_RE: OnceLock<Regex> = OnceLock::new();
     static REF_DEF_RE: OnceLock<Regex> = OnceLock::new();
     static REF_LINK_RE: OnceLock<Regex> = OnceLock::new();
     static URL_RE: OnceLock<Regex> = OnceLock::new();
-    static FENCE_RE: OnceLock<Regex> = OnceLock::new();
     static HR_RE: OnceLock<Regex> = OnceLock::new();
     static HEADING_RE: OnceLock<Regex> = OnceLock::new();
     static QUOTE_RE: OnceLock<Regex> = OnceLock::new();
@@ -408,7 +523,6 @@ fn strip_markdown_and_urls(input: &str) -> Cow<'_, str> {
     let url_re = URL_RE.get_or_init(|| {
         Regex::new(r#"(?i)\b(?:https?://|www\.)[^\s\)\]\}>"']+"#).unwrap()
     });
-    let fence_re = FENCE_RE.get_or_init(|| Regex::new(r"```[a-zA-Z0-9_-]*").unwrap());
     let hr_re = HR_RE.get_or_init(|| Regex::new(r"(?m)^\s*(?:[-*_]\s*){3,}$").unwrap());
     let heading_re = HEADING_RE.get_or_init(|| Regex::new(r"(?m)^\s{0,3}#{1,6}\s+").unwrap());
     let quote_re = QUOTE_RE.get_or_init(|| {
@@ -424,7 +538,7 @@ fn strip_markdown_and_urls(input: &str) -> Cow<'_, str> {
     let empty_parens_re =
         EMPTY_PARENS_RE.get_or_init(|| Regex::new(r"\(\s*\)|\[\s*\]").unwrap());
 
-    let mut s: Cow<'_, str> = Cow::Borrowed(input);
+    let mut s: Cow<'_, str> = strip_fenced_code_and_pipe_tables(input);
     if s.contains('[') {
         if let Cow::Owned(next) = img_re.replace_all(&s, "$1") {
             s = Cow::Owned(next);
@@ -444,11 +558,6 @@ fn strip_markdown_and_urls(input: &str) -> Cow<'_, str> {
             s = Cow::Owned(next);
         }
         if let Cow::Owned(next) = empty_parens_re.replace_all(&s, "") {
-            s = Cow::Owned(next);
-        }
-    }
-    if s.contains("```") {
-        if let Cow::Owned(next) = fence_re.replace_all(&s, " ") {
             s = Cow::Owned(next);
         }
     }

@@ -160,19 +160,43 @@ pub fn active_speech_rms(pcm16: &[u8]) -> Option<f64> {
     (rms.is_finite() && rms > 0.0).then_some(rms)
 }
 
+/// Leaky-integrator retention factor for cross-chunk local TTS RMS smoothing (`prev * 0.7 + target * 0.3`).
+pub const LOCAL_TTS_GAIN_SMOOTH_PREV_WEIGHT: f32 = 0.7;
+
 /// Normalize local TTS active-speech RMS toward `-18.0 dBFS` (capped at `+9.0 dB` boost /
-/// `-6.0 dB` attenuation), then apply the user's `output_gain` trim (`3.0` = `0 dB` unity)
-/// through the `0.90` soft-knee limiter.
+/// `-6.0 dB` attenuation), optionally smoothing auto-gain across chunks of one utterance
+/// via a leaky integrator (`prev * 0.7 + target * 0.3`), then apply the user's `output_gain`
+/// trim (`3.0` = `0 dB` unity) through the `0.90` soft-knee limiter.
 ///
-/// shortcut: per-chunk active-speech RMS normalization without cross-chunk envelope smoothing; add leaky-integrator cross-chunk AGC if multi-sentence local TTS shows audible level jumps
-pub fn normalize_local_tts_pcm16_in_place(pcm16: &mut [u8], output_gain: f32) {
+/// Initialize `*prev_auto_gain = None` at the start of an utterance (Chunk 0 latches `target`
+/// directly; subsequent chunks smooth from the previous auto-gain).
+pub fn normalize_local_tts_pcm16_smoothed_in_place(
+    pcm16: &mut [u8],
+    output_gain: f32,
+    prev_auto_gain: Option<&mut Option<f32>>,
+) {
     if pcm16.len() < 2 {
         return;
     }
     let auto_gain = match active_speech_rms(pcm16) {
         Some(rms) => {
-            (LOCAL_TTS_TARGET_RMS / rms).clamp(LOCAL_TTS_MIN_AUTO_GAIN, LOCAL_TTS_MAX_AUTO_GAIN)
-                as f32
+            let target =
+                (LOCAL_TTS_TARGET_RMS / rms).clamp(LOCAL_TTS_MIN_AUTO_GAIN, LOCAL_TTS_MAX_AUTO_GAIN)
+                    as f32;
+            match prev_auto_gain {
+                Some(prev) => {
+                    let smoothed = match *prev {
+                        Some(p) if p.is_finite() => {
+                            p * LOCAL_TTS_GAIN_SMOOTH_PREV_WEIGHT
+                                + target * (1.0 - LOCAL_TTS_GAIN_SMOOTH_PREV_WEIGHT)
+                        }
+                        _ => target,
+                    };
+                    *prev = Some(smoothed);
+                    smoothed
+                }
+                None => target,
+            }
         }
         None => 1.0,
     };
@@ -181,6 +205,11 @@ pub fn normalize_local_tts_pcm16_in_place(pcm16: &mut [u8], output_gain: f32) {
     if total_gain.is_finite() {
         apply_pcm16_soft_gain_in_place(pcm16, total_gain);
     }
+}
+
+/// Normalize a standalone local TTS chunk without cross-chunk gain history.
+pub fn normalize_local_tts_pcm16_in_place(pcm16: &mut [u8], output_gain: f32) {
+    normalize_local_tts_pcm16_smoothed_in_place(pcm16, output_gain, None);
 }
 
 /// Apply soft-limited gain in-place to little-endian mono PCM16 bytes at any sample rate.
@@ -1689,5 +1718,61 @@ mod tests {
             "expected capped ~+9 dB boost on very quiet short chunk, got {boost_db:.2} dB"
         );
         assert!(peak_of(&short_norm) < i16::MAX as u16);
+    }
+
+    #[test]
+    fn test_local_tts_cross_chunk_rms_smoothing_ramps_and_resets_between_turns() {
+        let make_sine = |amp: f64| -> Vec<u8> {
+            let samples: Vec<i16> = (0..2400)
+                .map(|i| ((i as f64 * 0.17).sin() * amp).round() as i16)
+                .collect();
+            i16_to_pcm16_le_bytes(&samples)
+        };
+
+        let loud_raw = make_sine(11_000.0); // ~-12.5 dBFS active RMS -> target gain < 1.0
+        let quiet_raw = make_sine(2_200.0); // ~-26.5 dBFS active RMS -> target gain > 2.0
+
+        let loud_target = (LOCAL_TTS_TARGET_RMS / active_speech_rms(&loud_raw).unwrap())
+            .clamp(LOCAL_TTS_MIN_AUTO_GAIN, LOCAL_TTS_MAX_AUTO_GAIN)
+            as f32;
+        let quiet_target = (LOCAL_TTS_TARGET_RMS / active_speech_rms(&quiet_raw).unwrap())
+            .clamp(LOCAL_TTS_MIN_AUTO_GAIN, LOCAL_TTS_MAX_AUTO_GAIN)
+            as f32;
+        assert!(loud_target < 0.8 && quiet_target > 2.0);
+
+        // Turn 1: Chunk 0 (loud) latches loud_target; Chunk 1 (quiet) smooths `0.7 * prev + 0.3 * target`.
+        let mut prev_gain: Option<f32> = None;
+        let mut c0 = loud_raw.clone();
+        normalize_local_tts_pcm16_smoothed_in_place(&mut c0, 3.0, Some(&mut prev_gain));
+        let g0 = prev_gain.expect("chunk 0 latches gain");
+        assert!((g0 - loud_target).abs() < 1e-4);
+
+        let mut c1 = quiet_raw.clone();
+        normalize_local_tts_pcm16_smoothed_in_place(&mut c1, 3.0, Some(&mut prev_gain));
+        let g1 = prev_gain.expect("chunk 1 updates smoothed gain");
+        let expected_g1 = g0 * 0.7 + quiet_target * 0.3;
+        assert!((g1 - expected_g1).abs() < 1e-4, "g1={g1} expected={expected_g1}");
+        assert!(g1 > g0 && g1 < quiet_target);
+
+        let mut c2 = quiet_raw.clone();
+        normalize_local_tts_pcm16_smoothed_in_place(&mut c2, 3.0, Some(&mut prev_gain));
+        let g2 = prev_gain.unwrap();
+        let expected_g2 = g1 * 0.7 + quiet_target * 0.3;
+        assert!((g2 - expected_g2).abs() < 1e-4);
+        assert!(g2 > g1 && g2 < quiet_target);
+
+        // Silent chunk in between does not corrupt smoothed gain state.
+        let mut silent = vec![0_u8; 480];
+        normalize_local_tts_pcm16_smoothed_in_place(&mut silent, 3.0, Some(&mut prev_gain));
+        assert_eq!(prev_gain, Some(g2));
+
+        // Turn 2: resetting `prev_gain = None` latches quiet_target immediately on new Chunk 0.
+        let mut next_turn_gain: Option<f32> = None;
+        let mut fresh_c0 = quiet_raw.clone();
+        normalize_local_tts_pcm16_smoothed_in_place(&mut fresh_c0, 3.0, Some(&mut next_turn_gain));
+        assert!((next_turn_gain.unwrap() - quiet_target).abs() < 1e-4);
+        let fresh_rms = active_speech_rms(&fresh_c0).unwrap();
+        let c1_rms = active_speech_rms(&c1).unwrap();
+        assert!(fresh_rms > c1_rms * 1.5);
     }
 }

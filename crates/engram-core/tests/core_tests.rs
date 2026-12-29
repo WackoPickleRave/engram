@@ -276,8 +276,8 @@ fn test_sentence_chunker_abbreviations_clauses_and_streaming() {
     let mut c = SentenceChunker::default();
     assert!(c.feed("Привет! ").is_empty());
     assert_eq!(
-        c.feed("Погода сегодня отличная. "),
-        vec!["Привет! Погода сегодня отличная."]
+        c.feed("Погода сегодня в городе просто отличная. "),
+        vec!["Привет! Погода сегодня в городе просто отличная."]
     );
     assert!(c.flush().is_empty());
 
@@ -2171,6 +2171,22 @@ fn test_ru_tts_normalizer_and_speed() {
         // Abbreviation period after `ч.`
         ("2 ч. назад", "два часа назад"),
         ("Прошло 2 ч. Потом ушли.", "Прошло два часа. Потом ушли."),
+        // Fenced code blocks and Markdown pipe tables stripped; inline code & single-`|` prose intact
+        (
+            "Вот пример:\n```rust\nfn main() { println!(\"hello\"); }\n```\nГотово.",
+            "Вот пример: Готово.",
+        ),
+        ("```cargo test``` работает.\n", "работает."),
+        (
+            "Сводка:\n| Параметр | Значение |\n|---|---|\n| Порт | 8099 |\nВсё работает.",
+            "Сводка: Всё работает.",
+        ),
+        (
+            "Запусти `cargo test` для проверки A | B.",
+            "Запусти cargo test для проверки A B.",
+        ),
+        ("```python\nprint(123)\n```", ""),
+        ("| A | B |\n|---|---|\n| 1 | 2 |", ""),
     ];
     for (input, expected) in cases {
         let got = normalize_for_tts(input);
@@ -13470,8 +13486,8 @@ async fn test_phase4_local_voice_defaults_and_hold_cue_pcm_precache() {
     assert_eq!(vc.tts_normalization, TtsNormalizationMode::Tts);
 
     let chunker = TtsChunkerSettings::default();
-    assert_eq!(chunker.min_first_chars, 18);
-    assert_eq!(chunker.min_first_words, 3);
+    assert_eq!(chunker.min_first_chars, 36);
+    assert_eq!(chunker.min_first_words, 5);
 
     let store = StateStore::new(false);
     let opencode = OpenCodeClient::new(OpenCodeConfig::default(), Some(store.clone()), None);

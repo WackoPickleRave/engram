@@ -8940,8 +8940,8 @@ mod tests {
         assert_eq!(get_json["settings"]["vad"]["threshold"], 0.45);
         assert_eq!(get_json["settings"]["tts"]["voice"], "F1");
         assert_eq!(get_json["settings"]["tts"]["normalization"], "tts");
-        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_chars"], 18);
-        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_words"], 3);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_chars"], 36);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_words"], 5);
         assert_eq!(get_json["settings"]["tts"]["chunker"]["min_next_chars"], 12);
         assert_eq!(get_json["settings"]["tts"]["chunker"]["clause_split_chars"], 80);
         assert_eq!(get_json["settings"]["tts"]["chunker"]["short_message_max_chars"], 60);
