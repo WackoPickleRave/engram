@@ -2016,8 +2016,8 @@ fn test_ru_tts_normalizer_and_speed() {
         ("+11 °C", "плюс одиннадцать градусов Цельсия"),
         ("−1 °C", "минус один градус Цельсия"),
         ("72 °F", "семьдесят два градуса Фаренгейта"),
-        ("18:30", "восемнадцать тридцать"),
-        ("09:05", "девять ноль пять"),
+        ("18:30", "восемнадцать часов тридцать минут"),
+        ("09:05", "девять часов пять минут"),
         ("2 декабря", "второго декабря"),
         ("02.12.2026", "второго декабря две тысячи двадцать шестого года"),
         ("2026 г.", "две тысячи двадцать шестого года"),
@@ -2035,7 +2035,7 @@ fn test_ru_tts_normalizer_and_speed() {
         ("т.д., т.п., т.е.", "так далее, тому подобное, то есть"),
         ("3.5", "три целых пять десятых"),
         ("1,05", "одна целая пять сотых"),
-        ("1000", "одна тысяча"),
+        ("1000", "тысяча"),
         ("2000000", "два миллиона"),
         ("Wi-Fi и Docker на Home Assistant", "Wi-Fi и Docker на Home Assistant"),
         ("API, USB, HTTP и HTTPS", "API, USB, HTTP и HTTPS"),
@@ -2063,7 +2063,7 @@ fn test_ru_tts_normalizer_and_speed() {
         // Alphanumeric, hyphens & underscores
         (
             "MP3, ARM64, 5G, 1080p, H2O, CO2, 4K",
-            "MP три, ARM шестьдесят четыре, пять G, одна тысяча восемьдесят p, H два O, CO два, четыре K",
+            "MP три, ARM шестьдесят четыре, пять G, тысяча восемьдесят p, H два O, CO два, четыре K",
         ),
         ("2ГИС, 1С, А4 и М11", "два ГИС, один С, А четыре и М одиннадцать"),
         ("GPT-4, UTF-8, Wi-Fi 6", "GPT-четыре, UTF-восемь, Wi-Fi шесть"),
@@ -2095,13 +2095,13 @@ fn test_ru_tts_normalizer_and_speed() {
         ),
         (
             "1920×1080 и 10 × 5 = 50",
-            "одна тысяча девятьсот двадцать на одна тысяча восемьдесят и десять умножить на пять равно пятьдесят",
+            "тысяча девятьсот двадцать на тысяча восемьдесят и десять умножить на пять равно пятьдесят",
         ),
         ("C++ и C#", "C плюс плюс и C шарп"),
         ("18+ и ~5 мин", "восемнадцать плюс и примерно пять минут"),
         (
             "> 50% и < 12 мс",
-            "больше пятьдесят процентов и меньше двенадцать миллисекунд",
+            "больше пятидесяти процентов и меньше двенадцати миллисекунд",
         ),
         (
             "AT&T, 24/7, 1/2, km/h, foo/bar",
@@ -2117,7 +2117,7 @@ fn test_ru_tts_normalizer_and_speed() {
             "пятьдесят фунтов, десять долларов и ноль целых пять десятых промилле",
         ),
         // Russian abbreviations & units
-        ("В 2026 г. Москва", "В две тысячи двадцать шестого года Москва"),
+        ("В 2026 г. Москва", "В две тысячи двадцать шестом году Москва"),
         ("200 г. Муку просейте.", "двести граммов. Муку просейте."),
         ("(500 руб.) и (2 сек.)", "(пятьсот рублей) и (две секунды)"),
         (
@@ -2130,25 +2130,25 @@ fn test_ru_tts_normalizer_and_speed() {
         ("*bold* и **strong** и ~~strike~~", "bold и strong и strike"),
         ("5г и 10-5 и a+b", "пять граммов и десять-пять и a плюс b"),
         ("-5 и −5", "минус пять и минус пять"),
-        (">= 50% и <= 10", "больше или равно пятьдесят процентов и меньше или равно десять"),
+        (">= 50% и <= 10", "больше или равно пятидесяти процентов и меньше или равно десяти"),
         ("e.g. Docker, i.e. Linux", "e.g. Docker, i.e. Linux"),
         ("first_last@example.com", "first last собака example.com"),
         // Spaceless comparisons before units, currencies, %, temperatures, and signs
-        (">50%", "больше пятьдесят процентов"),
-        ("<12 мс", "меньше двенадцать миллисекунд"),
-        ("<100 руб.", "меньше сто рублей"),
-        (">$10", "больше десять долларов"),
-        ("<$10", "меньше десять долларов"),
-        (">20 °C", "больше двадцать градусов Цельсия"),
-        ("<=50%", "меньше или равно пятьдесят процентов"),
-        (">=100 руб.", "больше или равно сто рублей"),
-        (">-5 °C", "больше минус пять градусов Цельсия"),
-        (">+10%", "больше плюс десять процентов"),
+        (">50%", "больше пятидесяти процентов"),
+        ("<12 мс", "меньше двенадцати миллисекунд"),
+        ("<100 руб.", "меньше ста рублей"),
+        (">$10", "больше десяти долларов"),
+        ("<$10", "меньше десяти долларов"),
+        (">20 °C", "больше двадцати градусов Цельсия"),
+        ("<=50%", "меньше или равно пятидесяти процентов"),
+        (">=100 руб.", "больше или равно ста рублей"),
+        (">-5 °C", "больше минус пяти градусов Цельсия"),
+        (">+10%", "больше плюс десяти процентов"),
         // Line-leading `>` before signed numbers & nested blockquotes
         (">> Цитата", "Цитата"),
         ("> Цитата", "Цитата"),
-        ("> -5 °C", "больше минус пять градусов Цельсия"),
-        ("> +10%", "больше плюс десять процентов"),
+        ("> -5 °C", "больше минус пяти градусов Цельсия"),
+        ("> +10%", "больше плюс десяти процентов"),
         // Exponentiation, chained `&` and `-`, IP:port
         ("2**3", "два в степени три"),
         ("A & B & C", "A and B and C"),
@@ -2157,7 +2157,7 @@ fn test_ru_tts_normalizer_and_speed() {
             "192.168.1.1:22",
             "сто девяносто два точка сто шестьдесят восемь точка один точка один: двадцать два",
         ),
-        ("в 18:30", "в восемнадцать тридцать"),
+        ("в 18:30", "в восемнадцать часов тридцать минут"),
         // Case-sensitivity & pre-check guard fixes
         ("500 РУБ.", "пятьсот рублей"),
         ("760 мм рт ст", "семьсот шестьдесят миллиметров ртутного столба"),
@@ -2187,6 +2187,18 @@ fn test_ru_tts_normalizer_and_speed() {
         ),
         ("```python\nprint(123)\n```", ""),
         ("| A | B |\n|---|---|\n| 1 | 2 |", ""),
+        // Tier 1B review fixes: boundary guards, signed currencies/units, area/volume, cases, compact phones
+        ("MP3 320 Кбит/с", "MP три триста двадцать килобит в секунду"),
+        ("X5 ГБ", "X пять гигабайт"),
+        ("2.5 м²", "две целых пять десятых квадратного метра"),
+        ("< -$10", "меньше минус десяти долларов"),
+        ("планы на 2026 г.", "планы на две тысячи двадцать шестой год"),
+        ("в 2026-м г. Москва", "в две тысячи двадцать шестом году Москва"),
+        ("сегодня 22 декабря", "сегодня двадцать второе декабря"),
+        (
+            "+79991234567",
+            "плюс семь, девятьсот девяносто девять, сто двадцать три, сорок пять, шестьдесят семь",
+        ),
     ];
     for (input, expected) in cases {
         let got = normalize_for_tts(input);
@@ -2204,10 +2216,10 @@ fn test_ru_tts_normalizer_and_speed() {
     );
     assert!(normalized.contains("Weather Underground"));
     assert!(normalized.contains("ENGRAM на Linux (Docker, Wi-Fi, v четыре)"));
-    assert!(normalized.contains("плюс семь градусов Цельсия"));
+    assert!(normalized.contains("около плюс семи градусов Цельсия"));
     assert!(normalized.contains("восемь километров в час"));
     assert!(normalized.contains("второго декабря"));
-    assert!(normalized.contains("плюс одиннадцать градусов Цельсия"));
+    assert!(normalized.contains("до плюс одиннадцати градусов Цельсия"));
     assert!(!normalized.contains("https://"));
     assert!(!normalized.contains("wunderground.com"));
 
@@ -2223,6 +2235,87 @@ fn test_ru_tts_normalizer_and_speed() {
     assert!(avg_ms < 1.0, "normalizer too slow in release: {avg_ms:.4} ms");
     #[cfg(debug_assertions)]
     assert!(avg_ms < 5.0, "normalizer too slow in debug: {avg_ms:.4} ms");
+}
+
+#[test]
+fn test_tts_golden_corpus() {
+    #[derive(serde::Deserialize)]
+    struct GoldenCase {
+        domain: String,
+        input: String,
+        expected: String,
+        #[serde(default)]
+        preserve_latin: Vec<String>,
+    }
+
+    let raw = include_str!("fixtures/tts_golden_ru_en.jsonl");
+    let mut domains = std::collections::HashSet::new();
+    let mut count = 0usize;
+
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let case: GoldenCase = serde_json::from_str(trimmed)
+            .unwrap_or_else(|e| panic!("invalid JSONL on line {}: {e}", idx + 1));
+        domains.insert(case.domain.clone());
+        count += 1;
+
+        let got = normalize_for_tts(&case.input);
+        assert_eq!(
+            got,
+            case.expected,
+            "golden mismatch [line {}, domain={}] input={:?}",
+            idx + 1,
+            case.domain,
+            case.input
+        );
+        assert!(
+            !got.chars().any(|c| c.is_ascii_digit()),
+            "ASCII digit leaked [line {}, domain={}]: {:?}",
+            idx + 1,
+            case.domain,
+            got
+        );
+        assert!(
+            !got.contains("http://") && !got.contains("https://") && !got.to_ascii_lowercase().contains("www."),
+            "URL leaked [line {}, domain={}]: {:?}",
+            idx + 1,
+            case.domain,
+            got
+        );
+        assert!(
+            !got.contains("```"),
+            "code fence leaked [line {}, domain={}]: {:?}",
+            idx + 1,
+            case.domain,
+            got
+        );
+        assert!(
+            !got.lines().any(|l| {
+                let t = l.trim();
+                t.starts_with('|') && t[1..].contains('|')
+            }),
+            "pipe table leaked [line {}, domain={}]: {:?}",
+            idx + 1,
+            case.domain,
+            got
+        );
+        for token in &case.preserve_latin {
+            assert!(
+                got.contains(token),
+                "Latin token {:?} not preserved [line {}, domain={}]: got={:?}",
+                token,
+                idx + 1,
+                case.domain,
+                got
+            );
+        }
+    }
+
+    assert!(count >= 80, "expected >= 80 golden cases, got {count}");
+    assert_eq!(domains.len(), 8, "expected 8 domains, got {:?}", domains);
 }
 
 #[tokio::test]

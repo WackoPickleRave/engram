@@ -1,0 +1,95 @@
+{"domain":"weather_units","input":"Сейчас на улице +7 °C, ветер 8 км/ч.","expected":"Сейчас на улице плюс семь градусов Цельсия, ветер восемь километров в час."}
+{"domain":"weather_units","input":"Днём до +11 °C, ночью ниже -5 °C.","expected":"Днём до плюс одиннадцати градусов Цельсия, ночью ниже минус пяти градусов Цельсия."}
+{"domain":"weather_units","input":"Давление около 755 мм рт. ст.","expected":"Давление около семисот пятидесяти пяти миллиметров ртутного столба"}
+{"domain":"weather_units","input":"Влажность от 40 до 65%.","expected":"Влажность от сорока до шестидесяти пяти процентов."}
+{"domain":"weather_units","input":"Температура от 5 до 7 °C.","expected":"Температура от пяти до семи градусов Цельсия."}
+{"domain":"weather_units","input":"Похолодает с 5 до 7 °C.","expected":"Похолодает с пяти до семи градусов Цельсия."}
+{"domain":"weather_units","input":"Температура 5-7 °C и ветер 3-5 м/с.","expected":"Температура пять-семь градусов Цельсия и ветер три-пять метров в секунду."}
+{"domain":"weather_units","input":"Около 5-7 °C и ±2 °C.","expected":"Около пяти-семи градусов Цельсия и плюс-минус два градуса Цельсия."}
+{"domain":"weather_units","input":"Ниже 0 °C возможен гололед и лед.","expected":"Ниже нуля градусов Цельсия возможен гололед и лёд."}
+{"domain":"weather_units","input":"Около 1 500 км до моря.","expected":"Около тысячи пятисот километров до моря."}
+{"domain":"weather_units","input":"Потребление 2.5 кВт и площадь 45 м².","expected":"Потребление две целых пять десятых киловатта и площадь сорок пять квадратных метров."}
+{"domain":"weather_units","input":"Налей 250 мл воды и добавь 200 г. Муку просейте.","expected":"Налей двести пятьдесят миллилитров воды и добавь двести граммов. Муку просейте."}
+{"domain":"grouped_money","input":"10 000 ₽","expected":"десять тысяч рублей"}
+{"domain":"grouped_money","input":"10\u00a0000 ₽","expected":"десять тысяч рублей"}
+{"domain":"grouped_money","input":"10\u202f000 ₽","expected":"десять тысяч рублей"}
+{"domain":"grouped_money","input":"1 500 км","expected":"тысяча пятьсот километров"}
+{"domain":"grouped_money","input":"2 000 000 человек","expected":"два миллиона человек"}
+{"domain":"grouped_money","input":"1000","expected":"тысяча"}
+{"domain":"grouped_money","input":"1500","expected":"тысяча пятьсот"}
+{"domain":"grouped_money","input":"2 001 000","expected":"два миллиона тысяча"}
+{"domain":"grouped_money","input":"От 10 000 ₽ до 25 000 ₽.","expected":"От десяти тысяч рублей до двадцати пяти тысяч рублей."}
+{"domain":"grouped_money","input":"Более 1 000 ₽ и меньше $10.","expected":"Более тысячи рублей и меньше десяти долларов."}
+{"domain":"grouped_money","input":"Скидка до €50, цена £20 и ¥1000.","expected":"Скидка до пятидесяти евро, цена двадцать фунтов и тысяча иен."}
+{"domain":"grouped_money","input":"В 2026 5 штук и 10 20 30.","expected":"В две тысячи двадцать шесть пять штук и десять двадцать тридцать."}
+{"domain":"cases_ordinals","input":"В 2026 г. Москва обновила транспорт.","expected":"В две тысячи двадцать шестом году Москва обновила транспорт."}
+{"domain":"cases_ordinals","input":"в 2026 году выйдет релиз.","expected":"в две тысячи двадцать шестом году выйдет релиз."}
+{"domain":"cases_ordinals","input":"К 2026 году всё будет готово.","expected":"К две тысячи двадцать шестому году всё будет готово."}
+{"domain":"cases_ordinals","input":"С 2026-го на 2027-й.","expected":"С две тысячи двадцать шестого на две тысячи двадцать седьмой."}
+{"domain":"cases_ordinals","input":"В 2026-м и на 5-м этаже.","expected":"В две тысячи двадцать шестом и на пятом этаже."}
+{"domain":"cases_ordinals","input":"Подойди к 5-му подъезду и к 1-й двери.","expected":"Подойди к пятому подъезду и к первой двери."}
+{"domain":"cases_ordinals","input":"1-я задача, 2-й шаг, 3-е место, 5-ю кнопку.","expected":"первая задача, второй шаг, третье место, пятую кнопку."}
+{"domain":"cases_ordinals","input":"Музыка 90-х и 10-е годы.","expected":"Музыка девяностых и десятые годы."}
+{"domain":"cases_ordinals","input":"Выбирай из 3 вариантов.","expected":"Выбирай из трёх вариантов."}
+{"domain":"cases_ordinals","input":"Уложимся за 5 минут и через 2 минуты начнём.","expected":"Уложимся за пять минут и через две минуты начнём."}
+{"domain":"cases_ordinals","input":"Остановка в 5 минутах ходьбы.","expected":"Остановка в пяти минутах ходьбы."}
+{"domain":"cases_ordinals","input":"Встреча в 1 минуте от входа.","expected":"Встреча в одной минуте от входа."}
+{"domain":"cases_ordinals","input":"Подожди к 5 часам и по 3 параметрам.","expected":"Подожди к пяти часам и по трём параметрам."}
+{"domain":"cases_ordinals","input":"Задержка 5-минутный тест без сбоя.","expected":"Задержка пять-минутный тест без сбоя."}
+{"domain":"dates_times_phones","input":"Встреча в 18:00.","expected":"Встреча в восемнадцать часов."}
+{"domain":"dates_times_phones","input":"Поезд отправляется в 09:05.","expected":"Поезд отправляется в девять часов пять минут."}
+{"domain":"dates_times_phones","input":"Сейчас 18:30, успеем к 19:00.","expected":"Сейчас восемнадцать часов тридцать минут, успеем к девятнадцати часам."}
+{"domain":"dates_times_phones","input":"Работаем с 9:00 до 18:00.","expected":"Работаем с девяти часов до восемнадцати часов."}
+{"domain":"dates_times_phones","input":"Жду до 18:30.","expected":"Жду до восемнадцати часов тридцати минут."}
+{"domain":"dates_times_phones","input":"Звони по номеру +7 (999) 123-45-67.","expected":"Звони по номеру плюс семь, девятьсот девяносто девять, сто двадцать три, сорок пять, шестьдесят семь."}
+{"domain":"dates_times_phones","input":"Горячая линия 8 (999) 123-45-67.","expected":"Горячая линия восемь, девятьсот девяносто девять, сто двадцать три, сорок пять, шестьдесят семь."}
+{"domain":"dates_times_phones","input":"Контакт +7 999 123 45 67.","expected":"Контакт плюс семь, девятьсот девяносто девять, сто двадцать три, сорок пять, шестьдесят семь."}
+{"domain":"dates_times_phones","input":"Номер +7 (800) 005-00-07.","expected":"Номер плюс семь, восемьсот, ноль ноль пять, ноль ноль, ноль семь."}
+{"domain":"dates_times_phones","input":"Дата релиза 02.12.2026.","expected":"Дата релиза второго декабря две тысячи двадцать шестого года."}
+{"domain":"dates_times_phones","input":"Концерт 2 декабря 2026 г. в г. Москва.","expected":"Концерт второго декабря две тысячи двадцать шестого года в город Москва."}
+{"domain":"dates_times_phones","input":"Прошло 2 ч. назад, потом ушли.","expected":"Прошло два часа назад, потом ушли."}
+{"domain":"mixed_ru_en","input":"Сервер ENGRAM на Linux (Docker, Wi-Fi 6, v1.2.3).","expected":"Сервер ENGRAM на Linux (Docker, Wi-Fi шесть, v один точка два точка три).","preserve_latin":["ENGRAM","Linux","Docker","Wi-Fi","v"]}
+{"domain":"mixed_ru_en","input":"Обновили Python 3.12 и Qwen 3.8 до версии 2.0.","expected":"Обновили Python три точка двенадцать и Qwen три точка восемь до версии два точка ноль.","preserve_latin":["Python","Qwen"]}
+{"domain":"mixed_ru_en","input":"GPT-4, UTF-8, MP3, ARM64, 5G, 1080p, 4K.","expected":"GPT-четыре, UTF-восемь, MP три, ARM шестьдесят четыре, пять G, тысяча восемьдесят p, четыре K.","preserve_latin":["GPT","UTF","MP","ARM","G","p","K"]}
+{"domain":"mixed_ru_en","input":"128 GB, 10m, 5kg, 100ms, 200px, km/h.","expected":"сто двадцать восемь GB, десять m, пять kg, сто ms, двести px, km h.","preserve_latin":["GB","m","kg","ms","px","km","h"]}
+{"domain":"mixed_ru_en","input":"Пиши на info@engram.lan или @admin_bot.","expected":"Пиши на info собака engram.lan или собака admin bot.","preserve_latin":["info","engram.lan","admin","bot"]}
+{"domain":"mixed_ru_en","input":"SSH на 192.168.1.1:22 работает стабильно.","expected":"SSH на сто девяносто два точка сто шестьдесят восемь точка один точка один: двадцать два работает стабильно.","preserve_latin":["SSH"]}
+{"domain":"mixed_ru_en","input":"Код на C++ и C# для AT&T работает 24/7.","expected":"Код на C плюс плюс и C шарп для AT and T работает двадцать четыре на семь.","preserve_latin":["C","AT","and","T"]}
+{"domain":"mixed_ru_en","input":"It's okay, don't worry about snake_case.","expected":"It's okay, don't worry about snake case.","preserve_latin":["It's","okay","don't","worry","about","snake","case"]}
+{"domain":"mixed_ru_en","input":"Открой 2ГИС и распечатай на А4.","expected":"Открой два ГИС и распечатай на А четыре."}
+{"domain":"mixed_ru_en","input":"Задержка в Music Assistant <12 мс и скорость 100 МБ/с.","expected":"Задержка в Music Assistant меньше двенадцати миллисекунд и скорость сто мегабайт в секунду.","preserve_latin":["Music","Assistant"]}
+{"domain":"yo_restoration","input":"Он еще не включен, но скоро придет отчет.","expected":"Он ещё не включён, но скоро придёт отчёт."}
+{"domain":"yo_restoration","input":"Еще раз проверь объем и расчет.","expected":"Ещё раз проверь объём и расчёт."}
+{"domain":"yo_restoration","input":"ЕЩЕ РАЗ: ПОЛЕТ И САМОЛЕТ ГОТОВЫ.","expected":"ЕЩЁ РАЗ: ПОЛЕТ И САМОЛЁТ ГОТОВЫ."}
+{"domain":"yo_restoration","input":"Берет, берете, заряжен, разряжен, заем, наем, проем и полет, но потек, принес и трем.","expected":"Берет, берете, заряжен, разряжен, заем, наем, проем и полет, но потёк, принёс и трём."}
+{"domain":"yo_restoration","input":"Все смотрят на небо, узнаем вечером летом.","expected":"Все смотрят на небо, узнаем вечером летом."}
+{"domain":"yo_restoration","input":"Осел, падеж, ведро, мел, стекла, поджег и совершенный.","expected":"Осел, падеж, ведро, мел, стекла, поджег и совершенный."}
+{"domain":"yo_restoration","input":"Причем остается надежный и серьезный вариант.","expected":"Причём остаётся надёжный и серьёзный вариант."}
+{"domain":"yo_restoration","input":"Черный, зеленый, желтый, теплый, легкий и темный.","expected":"Чёрный, зелёный, жёлтый, тёплый, лёгкий и тёмный."}
+{"domain":"yo_restoration","input":"Четвертый раз идем вперед вдвоем.","expected":"Четвёртый раз идём вперёд вдвоём."}
+{"domain":"yo_restoration","input":"Ребенок, актер, режиссер, тренажер и партнер.","expected":"Ребёнок, актёр, режиссёр, тренажёр и партнёр."}
+{"domain":"yo_restoration","input":"Компьютер выйдет из сна и поможет третьему.","expected":"Компьютер выйдет из сна и поможет третьему."}
+{"domain":"yo_restoration","input":"Затем вернемся, возьмем разъем и пришлем счет.","expected":"Затем вернёмся, возьмём разъём и пришлём счёт."}
+{"domain":"yo_restoration","input":"Docker еще работает, причем с теплом и без черт сбоя.","expected":"Docker ещё работает, причём с теплом и без черт сбоя.","preserve_latin":["Docker"]}
+{"domain":"code_tables_urls","input":"Run ```a``` and ```b``` now.","expected":"Run and now.","preserve_latin":["Run","and","now"]}
+{"domain":"code_tables_urls","input":"```cargo test``` работает.\n","expected":"работает."}
+{"domain":"code_tables_urls","input":"Вот пример:\n```rust\nfn main() { println!(\"hello\"); }\n```\nГотово.","expected":"Вот пример: Готово."}
+{"domain":"code_tables_urls","input":"Сводка:\n| Параметр | Значение |\n|---|---|\n| Порт | 8099 |\nВсё работает.","expected":"Сводка: Всё работает."}
+{"domain":"code_tables_urls","input":"Источник: [Docs](https://example.com/a/b?x=1) и Www.example.com готово.","expected":"Источник: Docs и готово.","preserve_latin":["Docs"]}
+{"domain":"code_tables_urls","input":"Запусти `cargo test` для проверки A | B.","expected":"Запусти cargo test для проверки A B.","preserve_latin":["cargo","test","A","B"]}
+{"domain":"code_tables_urls","input":"### Заголовок\n>> Цитата\n> Цитата\n*bold* и **strong** и ~~strike~~.","expected":"Заголовок Цитата Цитата bold и strong и strike.","preserve_latin":["bold","strong","strike"]}
+{"domain":"code_tables_urls","input":"```python\nprint(123)\n```","expected":""}
+{"domain":"code_tables_urls","input":"| A | B |\n|---|---|\n| 1 | 2 |","expected":""}
+{"domain":"code_tables_urls","input":"```x``` и ```y``` и ```z``` готово.","expected":"и и готово."}
+{"domain":"math_symbols_ranges","input":"> 50% и < 12 мс","expected":"больше пятидесяти процентов и меньше двенадцати миллисекунд"}
+{"domain":"math_symbols_ranges","input":">50% и <100 руб. и >$10","expected":"больше пятидесяти процентов и меньше ста рублей и больше десяти долларов"}
+{"domain":"math_symbols_ranges","input":">= 50% и <= 10","expected":"больше или равно пятидесяти процентов и меньше или равно десяти"}
+{"domain":"math_symbols_ranges","input":"> -5 °C и > +10%","expected":"больше минус пяти градусов Цельсия и больше плюс десяти процентов"}
+{"domain":"math_symbols_ranges","input":"2**3 = 8 и 10 - 5 - 2 = 3","expected":"два в степени три равно восемь и десять минус пять минус два равно три"}
+{"domain":"math_symbols_ranges","input":"1920×1080 и 10 × 5 = 50","expected":"тысяча девятьсот двадцать на тысяча восемьдесят и десять умножить на пять равно пятьдесят"}
+{"domain":"math_symbols_ranges","input":"Подожди 1-2 мин и 1-2 сек.","expected":"Подожди одна-две минуты и одна-две секунды"}
+{"domain":"math_symbols_ranges","input":"Возьми 1–2 минуты и 1-2 шт.","expected":"Возьми одна — две минуты и одна-две штуки"}
+{"domain":"math_symbols_ranges","input":"От 1-2 мин до 5-7 мин.","expected":"От одной-двух минут до пяти-семи минут"}
+{"domain":"math_symbols_ranges","input":"От 1 до 2 мин.","expected":"От одной до двух минут"}
+{"domain":"math_symbols_ranges","input":"A & B & C и 1/2 и ~5 мин.","expected":"A and B and C и один дробь два и примерно пять минут","preserve_latin":["A","and","B","C"]}
+{"domain":"math_symbols_ranges","input":"Задача №5, PR #42, § 3, e.g. Rust.","expected":"Задача номер пять, PR номер сорок два, параграф три, e.g. Rust.","preserve_latin":["PR","e.g.","Rust"]}
