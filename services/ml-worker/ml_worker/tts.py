@@ -193,11 +193,21 @@ class SileroTTS:
             pcm = _synthetic_placeholder_pcm(text, self._sample_rate)
         else:
             model = self._ensure_loaded()
-            audio_tensor = model.apply_tts(
-                text=text, speaker=self._speaker, sample_rate=self._sample_rate
-            )
-            arr = np.clip(audio_tensor.cpu().numpy(), -1.0, 1.0)
-            pcm = (arr * 32767.0).astype(np.int16).tobytes()
+            try:
+                audio_tensor = model.apply_tts(
+                    text=text, speaker=self._speaker, sample_rate=self._sample_rate
+                )
+            except ValueError as exc:
+                logger.warning(
+                    "Silero TTS rejected text (len=%d, preview=%r): %s; returning 20 ms silence.",
+                    len(text),
+                    text[:80],
+                    exc,
+                )
+                pcm = bytes(max(1, self._sample_rate // 50) * 2)
+            else:
+                arr = np.clip(audio_tensor.cpu().numpy(), -1.0, 1.0)
+                pcm = (arr * 32767.0).astype(np.int16).tobytes()
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return TTSAudio(
             pcm16=pcm, sample_rate=self._sample_rate, engine=self.name, latency_ms=elapsed_ms

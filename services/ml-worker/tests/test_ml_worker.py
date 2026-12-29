@@ -982,3 +982,27 @@ async def test_config_reload_supertonic_in_place_and_engine_switch(
             assert svc.tts is silero_inst
     finally:
         await runner.cleanup()
+
+
+def test_silero_tts_returns_silent_pcm_on_value_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class _FailingSileroModel:
+        def apply_tts(self, *, text: str, speaker: str, sample_rate: int) -> Any:
+            raise ValueError(f"unsupported text: {text!r}")
+
+    tts = SileroTTS(speaker="baya", sample_rate=24000)
+    monkeypatch.setattr(tts, "is_available", lambda: (True, "ready"))
+    tts._model = _FailingSileroModel()
+
+    with caplog.at_level("WARNING", logger="ml_worker.tts"):
+        audio = tts.synthesize_sync("OK!")
+    expected_len = (24000 // 50) * 2
+    assert len(audio.pcm16) == expected_len
+    assert audio.pcm16 == b"\x00" * expected_len
+    assert audio.sample_rate == 24000
+    assert audio.engine == "silero:baya"
+    assert any(
+        rec.levelname == "WARNING" and "unsupported text" in rec.message
+        for rec in caplog.records
+    )

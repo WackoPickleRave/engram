@@ -119,7 +119,7 @@ make check-config
 | `voice.tts.steps` | `TTS_SUPERTONIC_STEPS` | `5` | int `1–100` | Число шагов диффузии Supertonic 3 (`5` — быстрый CPU-баланс, `8–12` — выше качество). |
 | `voice.tts.num_threads` | `TTS_NUM_THREADS` | `null` | int `>= 1` или `null` | Число CPU-потоков для TTS (`null` = авто, `min(4, cpu_count)`). |
 | `voice.tts.streaming_single_http` | `TTS_STREAMING_SINGLE_HTTP` | `true` | bool | Стримить ответ по предложениям в рамках одного HTTP-соединения для снижения задержки первого слова. |
-| `voice.tts.normalization` | `TTS_NORMALIZATION` | `"tts"` | `none`, `tts`, `chat_and_tts` | Нормализация текста для озвучки (числа, единицы измерения, латиница). |
+| `voice.tts.normalization` | `TTS_NORMALIZATION` | `"tts"` | `none`, `tts`, `chat_and_tts` | Нормализация текста для озвучки (числа, символы, единицы измерения). |
 | `voice.tts.chunker.min_first_chars` | `TTS_CHUNKER_MIN_FIRST_CHARS` | `18` | int `10–150` | Минимальная длина первого фрагмента до раннего разбиения по клаузе. |
 | `voice.tts.chunker.min_first_words` | `TTS_CHUNKER_MIN_FIRST_WORDS` | `3` | int `1–12` | Минимальное число слов в первом фрагменте до раннего разбиения. |
 
