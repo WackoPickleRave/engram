@@ -16,9 +16,10 @@ use crate::opencode::client::{
     ToolCallEvent, AGENT_WORKER,
 };
 use crate::state::{
-    complete_thinking_step, iso_utc, tail_utf8_bytes, truncate_utf8_bytes, unix_ms_now,
-    BackgroundTaskRecord, StateStore, TaskEventRef, ThinkingStep, ThinkingStepKind,
-    ThinkingStepStatus, TranscriptKind, TASK_KIND_BACKGROUND,
+    background_task_record_from_row, complete_thinking_step, iso_utc, tail_utf8_bytes,
+    truncate_utf8_bytes, unix_ms_now, BackgroundTaskRecord, StateStore, TaskEventRef,
+    ThinkingStep, ThinkingStepKind, ThinkingStepStatus, TranscriptKind, MAX_TASK_STEPS,
+    TASK_KIND_BACKGROUND,
 };
 
 pub const WORKER_INSTRUCTIONS: &str = "Выполни делегированную задачу автономно и без лишних шагов. \
@@ -114,6 +115,15 @@ fn is_consolidate_eligible_task_event(
     summary: Option<&str>,
 ) -> bool {
     status == "completed" && !is_media_playback && is_substantive_task_summary(summary)
+}
+
+#[derive(Debug, Clone)]
+pub struct TasksPage {
+    pub tasks: Vec<BackgroundTaskRecord>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -636,9 +646,12 @@ impl BackgroundTaskManager {
         if worker.output_tail.len() > 1500 {
             worker.output_tail = tail_utf8_bytes(&worker.output_tail, 1500);
         }
-        if worker.steps.len() > 15 {
-            let drain_count = worker.steps.len() - 15;
+        if worker.steps.len() > MAX_TASK_STEPS {
+            let drain_count = worker.steps.len() - MAX_TASK_STEPS;
             worker.steps.drain(0..drain_count);
+        }
+        for step in &mut worker.steps {
+            step.sanitize_bounds();
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.state.upsert_task(BackgroundTaskRecord {
@@ -1367,6 +1380,14 @@ impl BackgroundTaskManager {
     }
 
     pub fn list_tasks(&self, include_completed: bool) -> Vec<BackgroundTaskRecord> {
+        self.list_tasks_with_step_cap(include_completed, STATUS_MAX_STEPS)
+    }
+
+    fn list_tasks_with_step_cap(
+        &self,
+        include_completed: bool,
+        max_steps: usize,
+    ) -> Vec<BackgroundTaskRecord> {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut records = self.state.list_tasks(include_completed);
         let workers_guard = self.inner.try_lock().ok();
@@ -1380,7 +1401,7 @@ impl BackgroundTaskManager {
                     .steps
                     .iter()
                     .rev()
-                    .take(STATUS_MAX_STEPS)
+                    .take(max_steps)
                     .rev()
                     .cloned()
                     .collect();
@@ -1388,8 +1409,8 @@ impl BackgroundTaskManager {
                     .then(|| tail_utf8_bytes(&w.output_tail, STATUS_OUTPUT_TAIL_BYTES));
                 rec.elapsed_sec = Some(w.elapsed_sec(now_ms));
             } else {
-                if rec.steps.len() > STATUS_MAX_STEPS {
-                    let keep_from = rec.steps.len() - STATUS_MAX_STEPS;
+                if rec.steps.len() > max_steps {
+                    let keep_from = rec.steps.len() - max_steps;
                     rec.steps = rec.steps[keep_from..].to_vec();
                 }
                 if let Some(ref tail) = rec.output_tail {
@@ -1416,6 +1437,75 @@ impl BackgroundTaskManager {
             }
         }
         records
+    }
+
+    /// Paginated task listing backed by SQLite when `include_completed` is true and DB is attached,
+    /// overlaid with live in-memory worker state so active tasks reflect real-time progress.
+    pub async fn list_tasks_page(
+        &self,
+        include_completed: bool,
+        limit: usize,
+        offset: usize,
+    ) -> TasksPage {
+        let clamped_limit = limit.clamp(1, 100);
+        let live_records = self.list_tasks_with_step_cap(include_completed, MAX_TASK_STEPS);
+
+        if include_completed {
+            if let Some(db) = self.db() {
+                let live_ids: Vec<String> = live_records.iter().map(|r| r.task_id.clone()).collect();
+                match db
+                    .list_background_tasks_page_with_live_ids(live_ids, clamped_limit, offset)
+                    .await
+                {
+                    Ok((unpersisted_ids, rows, db_total)) => {
+                        let live_map: HashMap<String, BackgroundTaskRecord> = live_records
+                            .into_iter()
+                            .map(|r| (r.task_id.clone(), r))
+                            .collect();
+                        let total = db_total.saturating_add(unpersisted_ids.len());
+                        let mut tasks: Vec<BackgroundTaskRecord> = unpersisted_ids
+                            .into_iter()
+                            .skip(offset)
+                            .take(clamped_limit)
+                            .filter_map(|id| live_map.get(&id).cloned())
+                            .collect();
+                        tasks.extend(rows.into_iter().map(|row| {
+                            live_map
+                                .get(&row.task_id)
+                                .cloned()
+                                .unwrap_or_else(|| background_task_record_from_row(row))
+                        }));
+
+                        let has_more = offset.saturating_add(tasks.len()) < total;
+                        return TasksPage {
+                            tasks,
+                            total,
+                            limit: clamped_limit,
+                            offset,
+                            has_more,
+                        };
+                    }
+                    Err(err) => {
+                        warn!("Failed to query paginated background tasks from SQLite, falling back to in-memory store: {err}");
+                    }
+                }
+            }
+        }
+
+        let total = live_records.len();
+        let tasks: Vec<BackgroundTaskRecord> = live_records
+            .into_iter()
+            .skip(offset)
+            .take(clamped_limit)
+            .collect();
+        let has_more = offset.saturating_add(tasks.len()) < total;
+        TasksPage {
+            tasks,
+            total,
+            limit: clamped_limit,
+            offset,
+            has_more,
+        }
     }
 
     pub async fn active_tasks_snapshot(&self) -> Vec<ActiveTaskSummary> {
@@ -1725,6 +1815,9 @@ impl BackgroundTaskManager {
                 detail: Some(action.to_string()),
                 args_json: None,
                 result_preview: None,
+                command: None,
+                exit_code: None,
+                error: None,
                 status: ThinkingStepStatus::Running,
                 started_at: unix_ms_now(),
                 finished_at: None,
@@ -1830,9 +1923,14 @@ impl BackgroundTaskManager {
             ThinkingStepKind::Tool => format!("MCP: {}", info.label),
             ThinkingStepKind::Command => {
                 if info.label.starts_with("agent-browser") {
-                    info.label.clone()
+                    crate::memory::redact_secrets(&info.label)
                 } else {
-                    format!("Команда: {}", info.detail.as_deref().unwrap_or(&info.label))
+                    format!(
+                        "Команда: {}",
+                        crate::memory::redact_secrets(
+                            info.detail.as_deref().unwrap_or(&info.label)
+                        )
+                    )
                 }
             }
             ThinkingStepKind::Approval => "Ожидает подтверждения".to_string(),
@@ -1843,18 +1941,23 @@ impl BackgroundTaskManager {
             info.item_id
         };
         if !w.steps.iter().any(|s| s.id == step_id) {
-            w.steps.push(ThinkingStep {
+            let mut step = ThinkingStep {
                 id: step_id,
                 kind: info.kind,
                 label: info.label,
                 detail: info.detail,
                 args_json: None,
                 result_preview: None,
+                command: info.command,
+                exit_code: None,
+                error: None,
                 status: ThinkingStepStatus::Running,
                 started_at: unix_ms_now(),
                 finished_at: None,
                 duration_ms: None,
-            });
+            };
+            step.sanitize_bounds();
+            w.steps.push(step);
         }
         self.sync_store(w);
     }
@@ -1978,9 +2081,17 @@ impl BackgroundTaskManager {
                     step.kind = step_kind.clone();
                     w.current_step = Some(if step_kind == ThinkingStepKind::Command {
                         if ev.name.starts_with("agent-browser") {
-                            ev.name.clone()
+                            crate::memory::redact_secrets(&ev.name)
                         } else {
-                            format!("Команда: {}", ev.name)
+                            let preview = ev
+                                .command
+                                .as_deref()
+                                .map(|c| {
+                                    let redacted = crate::memory::redact_secrets(c.trim());
+                                    truncate_utf8_bytes(&redacted, 100)
+                                })
+                                .unwrap_or_else(|| ev.name.clone());
+                            format!("Команда: {preview}")
                         }
                     } else {
                         format!("MCP: {}", ev.name)
@@ -1989,13 +2100,34 @@ impl BackgroundTaskManager {
                 if ev.args_json.is_some() {
                     step.args_json = ev.args_json.clone();
                 }
+                if let Some(ref cmd) = ev.command {
+                    step.command = Some(cmd.clone());
+                    if step.detail.is_none() {
+                        step.detail = Some(truncate_utf8_bytes(cmd.trim(), 160));
+                    }
+                    if step.kind == ThinkingStepKind::Command
+                        && w.current_step.as_deref().is_some_and(|s| {
+                            s == "Команда: shell" || s == "Команда: bash"
+                        })
+                    {
+                        let redacted = crate::memory::redact_secrets(cmd.trim());
+                        w.current_step =
+                            Some(format!("Команда: {}", truncate_utf8_bytes(&redacted, 100)));
+                    }
+                }
+                step.sanitize_bounds();
             } else {
                 let detail = ev
-                    .args_json
+                    .command
                     .as_deref()
-                    .filter(|s| !s.trim().is_empty() && s.trim() != "{}")
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        ev.args_json
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty() && s.trim() != "{}")
+                    })
                     .map(|s| truncate_utf8_bytes(s.trim(), 160));
-                w.steps.push(ThinkingStep {
+                let mut step = ThinkingStep {
                     id: if ev.call_id.is_empty() {
                         format!("tool-{}", w.steps.len() + 1)
                     } else {
@@ -2006,11 +2138,16 @@ impl BackgroundTaskManager {
                     detail,
                     args_json: ev.args_json.clone(),
                     result_preview: None,
+                    command: ev.command.clone(),
+                    exit_code: None,
+                    error: None,
                     status: ThinkingStepStatus::Running,
                     started_at: ev.started_at_ms.max(0) as u64,
                     finished_at: None,
                     duration_ms: None,
-                });
+                };
+                step.sanitize_bounds();
+                w.steps.push(step);
             }
         } else {
             if is_browser_audio {
@@ -2063,19 +2200,34 @@ impl BackgroundTaskManager {
                 if ev.result_preview.is_some() {
                     step.result_preview = ev.result_preview.clone();
                 }
+                if ev.command.is_some() {
+                    step.command = ev.command.clone();
+                }
+                if ev.exit_code.is_some() {
+                    step.exit_code = ev.exit_code;
+                }
+                if ev.error.is_some() {
+                    step.error = ev.error.clone();
+                }
                 if step.status == ThinkingStepStatus::Running {
                     step.status = next_status;
                     step.finished_at = ev.finished_at_ms.map(|v| v.max(0) as u64);
                     step.duration_ms = ev.duration_ms.map(|v| v.max(0) as u64);
                 }
+                step.sanitize_bounds();
             } else {
                 let detail = ev
-                    .args_json
+                    .command
                     .as_deref()
-                    .filter(|s| !s.trim().is_empty() && s.trim() != "{}")
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        ev.args_json
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty() && s.trim() != "{}")
+                    })
                     .or(ev.result_preview.as_deref())
                     .map(|s| truncate_utf8_bytes(s.trim(), 160));
-                w.steps.push(ThinkingStep {
+                let mut step = ThinkingStep {
                     id: if ev.call_id.is_empty() {
                         format!("tool-{}", w.steps.len() + 1)
                     } else {
@@ -2086,11 +2238,16 @@ impl BackgroundTaskManager {
                     detail,
                     args_json: ev.args_json,
                     result_preview: ev.result_preview,
+                    command: ev.command,
+                    exit_code: ev.exit_code,
+                    error: ev.error,
                     status: next_status,
                     started_at: ev.started_at_ms.max(0) as u64,
                     finished_at: ev.finished_at_ms.map(|v| v.max(0) as u64),
                     duration_ms: ev.duration_ms.map(|v| v.max(0) as u64),
-                });
+                };
+                step.sanitize_bounds();
+                w.steps.push(step);
             }
         }
         self.sync_store(w);
@@ -3315,6 +3472,9 @@ mod tests {
                 kind: "tool".to_string(),
                 args_json: Some("{\"url\":\"https://example.com\"}".to_string()),
                 result_preview: None,
+                command: None,
+                exit_code: None,
+                error: None,
                 status: "running".to_string(),
                 started_at_ms: 1000,
                 finished_at_ms: None,
@@ -3435,6 +3595,9 @@ mod tests {
                     r#"{"ok":true,"action":"start","bridge":{"streaming":true,"audio_active":false}}"#
                         .to_string(),
                 ),
+                command: None,
+                exit_code: None,
+                error: None,
                 status: "completed".to_string(),
                 started_at_ms: 1000,
                 finished_at_ms: Some(1200),
@@ -3480,6 +3643,9 @@ mod tests {
                     r#"{"ok":true,"action":"start","bridge":{"streaming":true,"audio_active":true}}"#
                         .to_string(),
                 ),
+                command: None,
+                exit_code: None,
+                error: None,
                 status: "completed".to_string(),
                 started_at_ms: 2000,
                 finished_at_ms: Some(2200),
@@ -3494,6 +3660,269 @@ mod tests {
 
         assert_eq!(silent.lock().unwrap().as_slice(), &[tid2]);
         assert_eq!(spoken.lock().unwrap().len(), 1);
+
+        mgr.stop_all().await;
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn test_shell_command_step_persisted_bounded_and_redacted_and_paginated() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ConversationDb::open(dir.path().join("engram.db")).unwrap());
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        opencode.start().await.unwrap();
+        let mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+        mgr.set_db(Arc::clone(&db));
+
+        // Seed 12 older historical tasks directly into SQLite (more than one page)
+        for i in 1..=12 {
+            db.upsert_background_task(BackgroundTaskRow {
+                task_id: format!("hist_{i:02}"),
+                title: Some(format!("Historical {i}")),
+                status: "completed".into(),
+                kind: "background".into(),
+                summary: Some(format!("Done {i}")),
+                progress: None,
+                error: None,
+                steps_json: None,
+                output_tail: None,
+                created_at_ms: i * 1000,
+                updated_at_ms: i * 1000,
+            })
+            .await
+            .unwrap();
+        }
+
+        // Spawn live task and record a shell command with secret + oversized output
+        let spawned = mgr.spawn("Диагностика", "Запусти команду", None).await;
+        let tid = spawned["task_id"].as_str().unwrap().to_string();
+        {
+            let mut g = mgr.inner.lock().await;
+            if let Some(h) = g.spawn_tasks.remove(&tid) {
+                h.abort();
+            }
+            g.session_to_task.insert("ses-sh-1".to_string(), tid.clone());
+            let w = g.workers.get_mut(&tid).unwrap();
+            w.status = "running".to_string();
+            w.session_id = Some("ses-sh-1".to_string());
+        }
+
+        let long_cmd = format!(
+            "curl -H 'Authorization: Bearer sk-secret-token-1234567890' https://example.com/{}",
+            "a".repeat(3000)
+        );
+        let long_out = format!("HEAD-{}-TAIL", "x".repeat(6000));
+        mgr.on_tool_call_event(
+            "ses-sh-1",
+            ToolCallEvent {
+                call_id: "sh-1".to_string(),
+                name: "bash".to_string(),
+                kind: "command".to_string(),
+                args_json: Some(json!({ "command": long_cmd }).to_string()),
+                result_preview: Some(long_out),
+                command: Some(long_cmd),
+                exit_code: Some(2),
+                error: Some("stderr: failed with exit 2".to_string()),
+                status: "failed".to_string(),
+                started_at_ms: 50_000,
+                finished_at_ms: Some(50_250),
+                duration_ms: Some(250),
+            },
+        )
+        .await;
+
+        // Wait for async SQLite writer flush
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let persisted_row = loop {
+            let (rows, _) = db.list_background_tasks_page(5, 0).await.unwrap();
+            if let Some(r) = rows.into_iter().find(|r| r.task_id == tid && r.steps_json.is_some()) {
+                break r;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for SQLite flush");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+
+        let persisted_steps: Vec<ThinkingStep> =
+            serde_json::from_str(persisted_row.steps_json.as_deref().unwrap()).unwrap();
+        assert_eq!(persisted_steps.len(), 1);
+        let step = &persisted_steps[0];
+        let cmd = step.command.as_deref().expect("command persisted");
+        assert!(cmd.len() <= crate::state::STEP_COMMAND_MAX_BYTES);
+        assert!(
+            !cmd.contains("sk-secret-token-1234567890"),
+            "secret must be redacted in persisted command: {cmd}"
+        );
+        let out = step.result_preview.as_deref().expect("output persisted");
+        assert!(out.starts_with("HEAD-"));
+        assert!(out.ends_with("-TAIL"));
+        assert!(
+            out.len()
+                <= crate::state::STEP_RESULT_HEAD_BYTES
+                    + crate::state::STEP_RESULT_TAIL_BYTES
+                    + 64
+        );
+        assert_eq!(step.exit_code, Some(2));
+        assert_eq!(step.error.as_deref(), Some("stderr: failed with exit 2"));
+
+        // Verify pagination across SQLite + live overlay (12 historical + 1 live = 13)
+        let p1 = mgr.list_tasks_page(true, 10, 0).await;
+        assert_eq!(p1.total, 13);
+        assert_eq!(p1.tasks.len(), 10);
+        assert!(p1.has_more);
+        assert_eq!(p1.tasks[0].task_id, tid);
+        assert_eq!(p1.tasks[0].steps.len(), 1);
+        assert!(p1.tasks[0].steps[0].command.is_some());
+
+        let p2 = mgr.list_tasks_page(true, 10, 10).await;
+        assert_eq!(p2.total, 13);
+        assert_eq!(p2.tasks.len(), 3);
+        assert!(!p2.has_more);
+        assert_eq!(p2.tasks[0].task_id, "hist_03");
+        assert_eq!(p2.tasks[2].task_id, "hist_01");
+
+        // Add 2 unpersisted live tasks directly in StateStore (not yet flushed to SQLite)
+        // and verify page 1 -> page 2 boundary has no dropped or duplicated rows.
+        for id in ["live_unpersisted_1", "live_unpersisted_2"] {
+            store.upsert_task(BackgroundTaskRecord {
+                task_id: id.to_string(),
+                title: id.to_string(),
+                status: "running".to_string(),
+                kind: TASK_KIND_BACKGROUND.to_string(),
+                summary: String::new(),
+                progress: "running".to_string(),
+                created_at: iso_utc(None),
+                updated_at: iso_utc(None),
+                error: None,
+                current_step: None,
+                reasoning_preview: None,
+                steps: Vec::new(),
+                output_tail: None,
+                approval_id: None,
+                elapsed_sec: Some(0),
+            });
+        }
+
+        let up1 = mgr.list_tasks_page(true, 10, 0).await;
+        let up2 = mgr.list_tasks_page(true, 10, 10).await;
+        assert_eq!(up1.total, 15);
+        assert_eq!(up2.total, 15);
+        assert_eq!(up1.tasks.len(), 10);
+        assert_eq!(up2.tasks.len(), 5);
+        assert!(up1.has_more);
+        assert!(!up2.has_more);
+
+        let combined_ids: Vec<String> = up1
+            .tasks
+            .iter()
+            .chain(up2.tasks.iter())
+            .map(|t| t.task_id.clone())
+            .collect();
+        let unique_ids: std::collections::HashSet<&String> = combined_ids.iter().collect();
+        assert_eq!(combined_ids.len(), 15);
+        assert_eq!(unique_ids.len(), 15, "no duplicate or dropped tasks across pages");
+        assert!(combined_ids[..2].contains(&"live_unpersisted_1".to_string()));
+        assert!(combined_ids[..2].contains(&"live_unpersisted_2".to_string()));
+        assert_eq!(combined_ids.last().map(String::as_str), Some("hist_01"));
+
+        mgr.stop_all().await;
+        opencode.stop().await;
+    }
+
+    #[tokio::test]
+    async fn redacts_secrets_in_current_step_for_shell_commands() {
+        let store = StateStore::new(false);
+        let opencode = OpenCodeClient::new(
+            OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        opencode.start().await.unwrap();
+        let mgr = BackgroundTaskManager::new(Arc::clone(&opencode), store.clone(), None).await;
+
+        let spawned = mgr.spawn("Секретная команда", "Запусти shell", None).await;
+        let tid = spawned["task_id"].as_str().unwrap().to_string();
+        {
+            let mut g = mgr.inner.lock().await;
+            if let Some(h) = g.spawn_tasks.remove(&tid) {
+                h.abort();
+            }
+            g.session_to_task.insert("ses-redact".to_string(), tid.clone());
+            let w = g.workers.get_mut(&tid).unwrap();
+            w.status = "running".to_string();
+            w.session_id = Some("ses-redact".to_string());
+        }
+
+        let secret_cmd = r#"export OPENAI_API_KEY="my_super_secret_value" && curl https://example.com"#;
+
+        mgr.on_item_started(
+            "ses-redact",
+            &json!({
+                "id": "cmd-1",
+                "type": "commandExecution",
+                "command": secret_cmd,
+            }),
+        )
+        .await;
+        let step1 = store
+            .list_tasks(true)
+            .into_iter()
+            .find(|t| t.task_id == tid)
+            .and_then(|t| t.current_step)
+            .expect("current_step set on item start");
+        assert!(
+            !step1.contains("my_super_secret_value"),
+            "secret leaked in on_item_started current_step: {step1}"
+        );
+
+        // Also verify on_tool_call_event path when upgrading "Команда: bash"
+        mgr.on_item_started(
+            "ses-redact",
+            &json!({
+                "id": "cmd-2",
+                "type": "commandExecution",
+                "command": "bash",
+            }),
+        )
+        .await;
+        mgr.on_tool_call_event(
+            "ses-redact",
+            ToolCallEvent {
+                call_id: "cmd-2".to_string(),
+                name: "bash".to_string(),
+                kind: "command".to_string(),
+                args_json: None,
+                result_preview: None,
+                command: Some(secret_cmd.to_string()),
+                exit_code: None,
+                error: None,
+                status: "running".to_string(),
+                started_at_ms: 1000,
+                finished_at_ms: None,
+                duration_ms: None,
+            },
+        )
+        .await;
+        let step2 = store
+            .list_tasks(true)
+            .into_iter()
+            .find(|t| t.task_id == tid)
+            .and_then(|t| t.current_step)
+            .expect("current_step set on tool call event");
+        assert!(
+            !step2.contains("my_super_secret_value"),
+            "secret leaked in on_tool_call_event current_step: {step2}"
+        );
 
         mgr.stop_all().await;
         opencode.stop().await;

@@ -220,6 +220,25 @@ pub fn clear_voice_thread_id(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+const SECRET_KEY_NAMES_PATTERN: &str = concat!(
+    r"[A-Za-z0-9_]+_(?:API_KEY|TOKEN|SECRET|PASSWORD)",
+    r"|ENGRAM_ADMIN_TOKEN|MUSIC_ASSISTANT_TOKEN|CODEX_WS_BEARER_TOKEN",
+    r"|LISTENBRAINZ_TOKEN|LASTFM_API_KEY|OPENAI_API_KEY|DASHSCOPE_API_KEY",
+    r"|OPENCODE_API_KEY|OPENCODE_PASSWORD|OPENCODE_SERVER_PASSWORD",
+    r"|OPENCODE_PROVIDER_API_KEY|BARK_DEVICE_KEY|STATION_ESPHOME_NOISE_PSK",
+    r"|REALTIME_API_KEY|QDRANT_API_KEY|T3_BRIDGE_TOKEN",
+    r"|api_key|admin_token|access_token|password"
+);
+
+fn is_secret_key(key: &str) -> bool {
+    static KEY_RE: OnceLock<Regex> = OnceLock::new();
+    let re = KEY_RE.get_or_init(|| {
+        Regex::new(&format!("^(?i)(?:{SECRET_KEY_NAMES_PATTERN})$"))
+            .expect("valid secret key regex")
+    });
+    re.is_match(key.trim())
+}
+
 pub fn redact_secrets(input: &str) -> String {
     static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
@@ -234,9 +253,9 @@ pub fn redact_secrets(input: &str) -> String {
                 "[REDACTED_KEY]",
             ),
             (
-                Regex::new(
-                    r#"(?i)\b([A-Za-z0-9_]+_(?:API_KEY|TOKEN|SECRET|PASSWORD)|ENGRAM_ADMIN_TOKEN|MUSIC_ASSISTANT_TOKEN|CODEX_WS_BEARER_TOKEN|LISTENBRAINZ_TOKEN|LASTFM_API_KEY|OPENAI_API_KEY|DASHSCOPE_API_KEY|OPENCODE_API_KEY|OPENCODE_PASSWORD|OPENCODE_SERVER_PASSWORD|OPENCODE_PROVIDER_API_KEY|BARK_DEVICE_KEY|STATION_ESPHOME_NOISE_PSK|REALTIME_API_KEY|QDRANT_API_KEY|T3_BRIDGE_TOKEN|api_key|admin_token|access_token|password)(["']?\s*[=:]\s*["']?)([^\s"',}\]]{4,})"#,
-                )
+                Regex::new(&format!(
+                    r#"(?i)\b({SECRET_KEY_NAMES_PATTERN})((?:\\*["'])?\s*[=:]\s*(?:\\*["'])?)([^\s"',}}\]\\]{{4,}})"#
+                ))
                 .expect("valid kv secret regex"),
                 "$1$2[REDACTED]",
             ),
@@ -253,6 +272,57 @@ pub fn redact_secrets(input: &str) -> String {
         out = re.replace_all(&out, *replacement).into_owned();
     }
     out
+}
+
+fn redact_json_value(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_secret_key(k) {
+                    if let serde_json::Value::String(s) = v {
+                        if !s.trim().is_empty() {
+                            *s = "[REDACTED]".to_string();
+                            continue;
+                        }
+                    }
+                }
+                redact_json_value(v);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_json_value(item);
+            }
+        }
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            {
+                if let Ok(mut nested) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    redact_json_value(&mut nested);
+                    if let Ok(reencoded) = serde_json::to_string(&nested) {
+                        *s = reencoded;
+                        return;
+                    }
+                }
+            }
+            *s = redact_secrets(s);
+        }
+        _ => {}
+    }
+}
+
+/// Redact secrets inside JSON payloads by walking decoded string values and secret-named object keys,
+/// avoiding JSON quote-escaping (`\"`, `\\\"`) bypasses; falls back to `redact_secrets` for non-JSON text.
+pub fn redact_secrets_json(input: &str) -> String {
+    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(input) {
+        redact_json_value(&mut val);
+        if let Ok(serialized) = serde_json::to_string(&val) {
+            return serialized;
+        }
+    }
+    redact_secrets(input)
 }
 
 fn preview_text(text: &str, max_chars: usize) -> String {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,13 +16,15 @@ use crate::calendar_scheduler::{
 };
 use crate::cast::generate_session_token;
 use crate::memory::{
-    load_voice_thread_record, redact_secrets, truncate_head_tail_utf8, truncate_utf8_cap,
-    TOOL_ARGS_MAX_BYTES, TOOL_RESULT_HEAD_BYTES, TOOL_RESULT_TAIL_BYTES,
+    load_voice_thread_record, redact_secrets, redact_secrets_json, truncate_head_tail_utf8,
+    truncate_utf8_cap, TOOL_ARGS_MAX_BYTES, TOOL_RESULT_HEAD_BYTES, TOOL_RESULT_TAIL_BYTES,
 };
+use crate::state::ThinkingStep;
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 const READ_POOL_SIZE: usize = 2;
 const ERROR_PREVIEW_MAX_BYTES: usize = 2048;
+const STEPS_JSON_MAX_BYTES: usize = 128 * 1024;
 const CALENDAR_ICS_TOKEN_META_KEY: &str = "calendar_ics_token";
 pub const CALENDAR_KIND_EVENT: &str = "event";
 pub const CALENDAR_KIND_AI_TASK: &str = "ai_task";
@@ -476,7 +478,115 @@ fn redact_opt(value: Option<&str>) -> Option<String> {
 }
 
 fn sanitize_tool_args(value: Option<&str>) -> Option<String> {
-    value.map(|raw| truncate_utf8_cap(&redact_secrets(raw), TOOL_ARGS_MAX_BYTES))
+    value.map(|raw| truncate_utf8_cap(&redact_secrets_json(raw), TOOL_ARGS_MAX_BYTES))
+}
+
+fn sanitize_steps_json(value: Option<&str>, task_id: &str) -> Option<String> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    if let Ok(mut steps) = serde_json::from_str::<Vec<ThinkingStep>>(raw) {
+        if steps.is_empty() {
+            return None;
+        }
+        for step in &mut steps {
+            step.sanitize_bounds();
+        }
+        if let Ok(serialized) = serde_json::to_string(&steps) {
+            if serialized.len() <= STEPS_JSON_MAX_BYTES {
+                return Some(serialized);
+            }
+        }
+
+        // First gracefully shrink verbose previews/args while preserving all steps.
+        for step in &mut steps {
+            step.result_preview = step
+                .result_preview
+                .as_deref()
+                .map(|s| truncate_head_tail_utf8(s, 512, 512));
+            step.args_json = step
+                .args_json
+                .as_deref()
+                .map(|s| truncate_utf8_cap(s, 512));
+        }
+        if let Ok(serialized) = serde_json::to_string(&steps) {
+            if serialized.len() <= STEPS_JSON_MAX_BYTES {
+                tracing::debug!(
+                    task_id = %task_id,
+                    bytes = serialized.len(),
+                    steps = steps.len(),
+                    "Trimmed background task step previews to fit STEPS_JSON_MAX_BYTES"
+                );
+                return Some(serialized);
+            }
+        }
+
+        // Next drop previews/args across steps before shedding any step history.
+        for step in &mut steps {
+            step.result_preview = None;
+            step.args_json = None;
+        }
+        if let Ok(serialized) = serde_json::to_string(&steps) {
+            if serialized.len() <= STEPS_JSON_MAX_BYTES {
+                tracing::debug!(
+                    task_id = %task_id,
+                    bytes = serialized.len(),
+                    steps = steps.len(),
+                    "Dropped background task step previews/args to fit STEPS_JSON_MAX_BYTES"
+                );
+                return Some(serialized);
+            }
+        }
+
+        // Finally drop oldest steps until the payload fits under STEPS_JSON_MAX_BYTES.
+        while steps.len() > 1 {
+            steps.remove(0);
+            if let Ok(serialized) = serde_json::to_string(&steps) {
+                if serialized.len() <= STEPS_JSON_MAX_BYTES {
+                    tracing::warn!(
+                        task_id = %task_id,
+                        bytes = serialized.len(),
+                        remaining_steps = steps.len(),
+                        cap = STEPS_JSON_MAX_BYTES,
+                        "Dropped oldest background task steps to fit hard DB cap"
+                    );
+                    return Some(serialized);
+                }
+            }
+        }
+
+        tracing::warn!(
+            task_id = %task_id,
+            cap = STEPS_JSON_MAX_BYTES,
+            "Dropping oversized background task steps_json exceeding hard DB cap"
+        );
+        return None;
+    }
+
+    let redacted = redact_secrets_json(raw);
+    if redacted.len() <= STEPS_JSON_MAX_BYTES {
+        return Some(redacted);
+    }
+    if let Ok(serde_json::Value::Array(mut arr)) = serde_json::from_str::<serde_json::Value>(&redacted)
+    {
+        while arr.len() > 1 {
+            arr.remove(0);
+            if let Ok(serialized) = serde_json::to_string(&arr) {
+                if serialized.len() <= STEPS_JSON_MAX_BYTES {
+                    return Some(serialized);
+                }
+            }
+        }
+    }
+    tracing::warn!(
+        task_id = %task_id,
+        bytes = redacted.len(),
+        cap = STEPS_JSON_MAX_BYTES,
+        "Dropping oversized background task steps_json exceeding hard DB cap"
+    );
+    None
 }
 
 fn sanitize_tool_result(value: Option<&str>) -> Option<String> {
@@ -627,9 +737,21 @@ fn migrate_schema(conn: &mut Connection) -> Result<()> {
             [],
         )
         .context("failed to create idx_calendar_events_due_ai_tasks")?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        tx.pragma_update(None, "user_version", 4)
             .context("failed to update PRAGMA user_version to 4")?;
         tx.commit().context("failed to commit schema v4 migration")?;
+    }
+    if current < 5 {
+        let tx = conn.transaction().context("failed to start schema v5 migration")?;
+        tx.execute(
+            "CREATE INDEX IF NOT EXISTS idx_background_tasks_updated_at
+             ON background_tasks(updated_at_ms DESC, task_id DESC)",
+            [],
+        )
+        .context("failed to create idx_background_tasks_updated_at")?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+            .context("failed to update PRAGMA user_version to 5")?;
+        tx.commit().context("failed to commit schema v5 migration")?;
     }
     Ok(())
 }
@@ -1964,7 +2086,7 @@ impl ConversationDb {
             let summary = redact_opt(task.summary.as_deref());
             let progress = redact_opt(task.progress.as_deref());
             let error = task.error.as_deref().map(sanitize_error);
-            let steps_json = redact_opt(task.steps_json.as_deref());
+            let steps_json = sanitize_steps_json(task.steps_json.as_deref(), &task.task_id);
             let output_tail = sanitize_tool_result(task.output_tail.as_deref());
 
             let kind = if task.kind.trim().is_empty() {
@@ -2016,13 +2138,131 @@ impl ConversationDb {
                         summary, progress, error, steps_json, output_tail,
                         created_at_ms, updated_at_ms
                  FROM background_tasks
-                 ORDER BY updated_at_ms DESC
+                 ORDER BY updated_at_ms DESC, task_id DESC
                  LIMIT ?1",
             )?;
             let rows = stmt
                 .query_map(params![cap], row_to_background_task)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
+        })
+        .await
+    }
+
+    pub async fn list_background_tasks_page(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<BackgroundTaskRow>, usize)> {
+        let cap = limit.clamp(1, 100) as i64;
+        let off = offset.min(i64::MAX as usize) as i64;
+        self.with_reader(move |conn| {
+            let total_raw: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM background_tasks",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT task_id, title, status, COALESCE(NULLIF(kind, ''), 'background'),
+                        summary, progress, error, steps_json, output_tail,
+                        created_at_ms, updated_at_ms
+                 FROM background_tasks
+                 ORDER BY updated_at_ms DESC, task_id DESC
+                 LIMIT ?1 OFFSET ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![cap, off], row_to_background_task)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((rows, total_raw.max(0) as usize))
+        })
+        .await
+    }
+
+    pub async fn background_task_exists(&self, task_id: &str) -> Result<bool> {
+        let tid = task_id.to_string();
+        self.with_reader(move |conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM background_tasks WHERE task_id = ?1 LIMIT 1",
+                    params![tid],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(exists.is_some())
+        })
+        .await
+    }
+
+    /// Single-snapshot paginated read of `background_tasks` combined with a batched lookup
+    /// identifying which `live_task_ids` are not yet persisted in SQLite.
+    /// Returns `(unpersisted_live_ids_in_order, db_rows_for_window, db_total)`.
+    pub async fn list_background_tasks_page_with_live_ids(
+        &self,
+        live_task_ids: Vec<String>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<String>, Vec<BackgroundTaskRow>, usize)> {
+        let cap = limit.clamp(1, 100);
+        self.with_reader(move |conn| {
+            let tx = conn
+                .unchecked_transaction()
+                .context("failed to start background tasks page read snapshot")?;
+
+            let mut existing = HashSet::new();
+            for chunk in live_task_ids.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT task_id FROM background_tasks WHERE task_id IN ({placeholders})"
+                );
+                let mut stmt = tx.prepare(&sql)?;
+                let found = stmt
+                    .query_map(params_from_iter(chunk.iter()), |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                existing.extend(found);
+            }
+
+            let unpersisted_ids: Vec<String> = live_task_ids
+                .into_iter()
+                .filter(|id| !existing.contains(id))
+                .collect();
+            let unpersisted_count = unpersisted_ids.len();
+
+            let total_raw: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM background_tasks",
+                [],
+                |row| row.get(0),
+            )?;
+            let db_total = total_raw.max(0) as usize;
+
+            let (db_offset, db_limit) = if offset < unpersisted_count {
+                let from_unpersisted = (unpersisted_count - offset).min(cap);
+                (0usize, cap.saturating_sub(from_unpersisted))
+            } else {
+                (offset - unpersisted_count, cap)
+            };
+
+            let rows = if db_limit > 0 {
+                let mut stmt = tx.prepare(
+                    "SELECT task_id, title, status, COALESCE(NULLIF(kind, ''), 'background'),
+                            summary, progress, error, steps_json, output_tail,
+                            created_at_ms, updated_at_ms
+                     FROM background_tasks
+                     ORDER BY updated_at_ms DESC, task_id DESC
+                     LIMIT ?1 OFFSET ?2",
+                )?;
+                let mapped = stmt
+                    .query_map(
+                        params![db_limit as i64, db_offset.min(i64::MAX as usize) as i64],
+                        row_to_background_task,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                mapped
+            } else {
+                Vec::new()
+            };
+
+            let _ = tx.finish();
+            Ok((unpersisted_ids, rows, db_total))
         })
         .await
     }
@@ -3530,5 +3770,248 @@ mod tests {
             .unwrap();
         assert_eq!(cleared.end_at, None);
         assert_eq!(cleared.next_run_at.as_deref(), Some(win_start_iso.as_str()));
+    }
+
+    #[tokio::test]
+    async fn background_tasks_pagination_orders_desc_and_reports_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ConversationDb::open(dir.path().join("tasks_page.db")).unwrap();
+
+        for i in 1..=15 {
+            db.upsert_background_task(BackgroundTaskRow {
+                task_id: format!("task_{i:02}"),
+                title: Some(format!("Task {i}")),
+                status: "completed".into(),
+                kind: "background".into(),
+                summary: Some(format!("Summary {i}")),
+                progress: None,
+                error: None,
+                steps_json: None,
+                output_tail: None,
+                created_at_ms: i * 1000,
+                updated_at_ms: i * 1000,
+            })
+            .await
+            .unwrap();
+        }
+
+        let (page1, total1) = db.list_background_tasks_page(6, 0).await.unwrap();
+        assert_eq!(total1, 15);
+        assert_eq!(page1.len(), 6);
+        assert_eq!(page1[0].task_id, "task_15");
+        assert_eq!(page1[5].task_id, "task_10");
+
+        let (page2, total2) = db.list_background_tasks_page(6, 6).await.unwrap();
+        assert_eq!(total2, 15);
+        assert_eq!(page2.len(), 6);
+        assert_eq!(page2[0].task_id, "task_09");
+        assert_eq!(page2[5].task_id, "task_04");
+
+        let (page3, total3) = db.list_background_tasks_page(6, 12).await.unwrap();
+        assert_eq!(total3, 15);
+        assert_eq!(page3.len(), 3);
+        assert_eq!(page3[0].task_id, "task_03");
+        assert_eq!(page3[2].task_id, "task_01");
+
+        let (empty, total_empty) = db.list_background_tasks_page(6, 50).await.unwrap();
+        assert_eq!(total_empty, 15);
+        assert!(empty.is_empty());
+
+        assert!(db.background_task_exists("task_01").await.unwrap());
+        assert!(!db.background_task_exists("task_99").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn background_task_steps_redact_escaped_secrets_and_fit_20_max_steps_under_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ConversationDb::open(dir.path().join("steps_cap.db")).unwrap();
+
+        let secret_steps = vec![
+            ThinkingStep {
+                id: "s-cmd".into(),
+                kind: crate::state::ThinkingStepKind::Command,
+                label: "bash".into(),
+                detail: None,
+                args_json: Some(
+                    serde_json::json!({
+                        "command": r#"export OPENAI_API_KEY="my_super_secret_value""#
+                    })
+                    .to_string(),
+                ),
+                result_preview: Some(r#"{"password":"my_secret_password"}"#.into()),
+                command: Some(
+                    r#"export OPENAI_API_KEY="my_super_secret_value" && curl -d '{"password":"my_secret_password"}' https://example.com"#
+                        .into(),
+                ),
+                exit_code: Some(0),
+                error: None,
+                status: crate::state::ThinkingStepStatus::Completed,
+                started_at: 100,
+                finished_at: Some(200),
+                duration_ms: Some(100),
+            },
+            ThinkingStep {
+                id: "s-tool".into(),
+                kind: crate::state::ThinkingStepKind::Tool,
+                label: "mcp_call".into(),
+                detail: None,
+                args_json: Some(
+                    serde_json::json!({
+                        "payload": r#"curl -d '{"password":"my_secret_password"}' https://example.com"#,
+                        "cmd": r#"export OPENAI_API_KEY="my_super_secret_value""#
+                    })
+                    .to_string(),
+                ),
+                result_preview: None,
+                command: None,
+                exit_code: None,
+                error: None,
+                status: crate::state::ThinkingStepStatus::Completed,
+                started_at: 200,
+                finished_at: Some(300),
+                duration_ms: Some(100),
+            },
+        ];
+
+        db.upsert_background_task(BackgroundTaskRow {
+            task_id: "task_secrets".into(),
+            title: Some("Secrets test".into()),
+            status: "completed".into(),
+            kind: "background".into(),
+            summary: None,
+            progress: None,
+            error: None,
+            steps_json: Some(serde_json::to_string(&secret_steps).unwrap()),
+            output_tail: None,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+        })
+        .await
+        .unwrap();
+
+        let rows = db.list_background_tasks(10).await.unwrap();
+        let stored = rows
+            .iter()
+            .find(|r| r.task_id == "task_secrets")
+            .unwrap()
+            .steps_json
+            .as_deref()
+            .expect("steps_json persisted");
+        assert!(!stored.contains("my_super_secret_value"), "leaked: {stored}");
+        assert!(!stored.contains("my_secret_password"), "leaked: {stored}");
+        let parsed: Vec<ThinkingStep> = serde_json::from_str(stored).unwrap();
+        assert_eq!(parsed[0].args_json, None);
+
+        // Build 20 max-sized verbose shell steps (~160+ KB raw) and ensure graceful trimming instead of NULL wipe.
+        let big_steps: Vec<ThinkingStep> = (0..crate::state::MAX_TASK_STEPS)
+            .map(|i| ThinkingStep {
+                id: format!("sh-{i:02}"),
+                kind: crate::state::ThinkingStepKind::Command,
+                label: "bash".into(),
+                detail: Some("d".repeat(300)),
+                args_json: Some(serde_json::json!({ "command": "c".repeat(2200) }).to_string()),
+                result_preview: Some(format!("HEAD-{i}-{}-TAIL", "x".repeat(4000))),
+                command: Some(format!("echo step_{i} && {}", "a".repeat(2200))),
+                exit_code: Some(1),
+                error: Some("e".repeat(1200)),
+                status: crate::state::ThinkingStepStatus::Failed,
+                started_at: 1000 + i as u64,
+                finished_at: Some(2000 + i as u64),
+                duration_ms: Some(1000),
+            })
+            .collect();
+        let raw_big = serde_json::to_string(&big_steps).unwrap();
+        assert!(
+            raw_big.len() > STEPS_JSON_MAX_BYTES,
+            "fixture must exceed cap before sanitization (was {})",
+            raw_big.len()
+        );
+
+        db.upsert_background_task(BackgroundTaskRow {
+            task_id: "task_big".into(),
+            title: Some("20 verbose steps".into()),
+            status: "failed".into(),
+            kind: "background".into(),
+            summary: None,
+            progress: None,
+            error: None,
+            steps_json: Some(raw_big),
+            output_tail: None,
+            created_at_ms: 2000,
+            updated_at_ms: 2000,
+        })
+        .await
+        .unwrap();
+
+        let rows2 = db.list_background_tasks(10).await.unwrap();
+        let stored_big = rows2
+            .iter()
+            .find(|r| r.task_id == "task_big")
+            .unwrap()
+            .steps_json
+            .as_deref()
+            .expect("oversized 20 steps must be trimmed, not wiped to None");
+        assert!(stored_big.len() <= STEPS_JSON_MAX_BYTES);
+        let parsed_big: Vec<ThinkingStep> = serde_json::from_str(stored_big).unwrap();
+        assert!(!parsed_big.is_empty());
+        assert_eq!(parsed_big.last().unwrap().id, "sh-19");
+    }
+
+    #[tokio::test]
+    async fn schema_v4_to_v5_migration_is_idempotent_and_breaks_updated_at_ties_by_task_id_desc() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mig_v4_v5.db");
+
+        // Create a v5 DB, downgrade user_version to 4 (keeping the index to also test IF NOT EXISTS),
+        // then reopen twice to verify idempotent v4 -> v5 migration.
+        {
+            let _db = ConversationDb::open(&db_path).unwrap();
+        }
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "user_version", 4).unwrap();
+        }
+        let db = ConversationDb::open(&db_path).unwrap();
+        drop(db);
+        let db = ConversationDb::open(&db_path).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, SCHEMA_VERSION);
+            let idx_exists: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_background_tasks_updated_at'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            assert_eq!(idx_exists.as_deref(), Some("idx_background_tasks_updated_at"));
+        }
+
+        // Equal updated_at_ms must tie-break deterministically by task_id DESC
+        for id in ["task_a", "task_c", "task_b"] {
+            db.upsert_background_task(BackgroundTaskRow {
+                task_id: id.into(),
+                title: Some(id.into()),
+                status: "completed".into(),
+                kind: "background".into(),
+                summary: None,
+                progress: None,
+                error: None,
+                steps_json: None,
+                output_tail: None,
+                created_at_ms: 5000,
+                updated_at_ms: 5000,
+            })
+            .await
+            .unwrap();
+        }
+        let (rows, total) = db.list_background_tasks_page(10, 0).await.unwrap();
+        assert_eq!(total, 3);
+        let ids: Vec<String> = rows.into_iter().map(|r| r.task_id).collect();
+        assert_eq!(ids, vec!["task_c", "task_b", "task_a"]);
     }
 }

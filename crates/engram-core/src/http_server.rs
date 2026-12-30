@@ -4194,12 +4194,53 @@ async fn handle_task_spawn(
 #[derive(Deserialize)]
 struct TaskListQuery {
     include_completed: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    page: Option<usize>,
+    demo: Option<String>,
 }
 
 async fn handle_task_list(
     State(state): State<ServerAppState>,
     Query(q): Query<TaskListQuery>,
 ) -> Response {
+    let include = q
+        .include_completed
+        .as_deref()
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let paginated = q.limit.is_some() || q.offset.is_some() || q.page.is_some();
+
+    if is_demo_param(q.demo.as_deref(), state.config.server.demo_mode) {
+        let all = state.state_store.demo_tasks_list(include);
+        let total = all.len();
+        if paginated {
+            let limit = q.limit.unwrap_or(20).clamp(1, 100);
+            let offset = q
+                .offset
+                .unwrap_or_else(|| q.page.unwrap_or(1).saturating_sub(1).saturating_mul(limit));
+            let tasks: Vec<_> = all.into_iter().skip(offset).take(limit).collect();
+            let has_more = offset.saturating_add(tasks.len()) < total;
+            return Json(json!({
+                "ok": true,
+                "tasks": tasks,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "has_more": has_more,
+            }))
+            .into_response();
+        }
+        return Json(json!({
+            "ok": true,
+            "tasks": all,
+            "total": total,
+            "limit": total,
+            "offset": 0,
+            "has_more": false,
+        }))
+        .into_response();
+    }
+
     let mgr_opt = state.task_manager.read().await.clone();
     let Some(mgr) = mgr_opt else {
         return (
@@ -4208,12 +4249,33 @@ async fn handle_task_list(
         )
             .into_response();
     };
-    let include = q
-        .include_completed
-        .as_deref()
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    if paginated {
+        let limit = q.limit.unwrap_or(20).clamp(1, 100);
+        let offset = q
+            .offset
+            .unwrap_or_else(|| q.page.unwrap_or(1).saturating_sub(1).saturating_mul(limit));
+        let page = mgr.list_tasks_page(include, limit, offset).await;
+        return Json(json!({
+            "ok": true,
+            "tasks": page.tasks,
+            "total": page.total,
+            "limit": page.limit,
+            "offset": page.offset,
+            "has_more": page.has_more,
+        }))
+        .into_response();
+    }
     let tasks = mgr.list_tasks(include);
-    Json(json!({ "ok": true, "tasks": tasks })).into_response()
+    let total = tasks.len();
+    Json(json!({
+        "ok": true,
+        "tasks": tasks,
+        "total": total,
+        "limit": total,
+        "offset": 0,
+        "has_more": false,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -11682,5 +11744,98 @@ voice:
             .await
             .unwrap();
         assert_eq!(del_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn tasks_api_supports_pagination_legacy_mode_and_demo_mode() {
+        use tower::ServiceExt;
+
+        let mut cfg = AppConfig::default();
+        cfg.server.admin_token = crate::config::SecretString::default();
+        let store = StateStore::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ConversationDb::open(dir.path().join("engram.db")).unwrap());
+        for i in 1..=12 {
+            db.upsert_background_task(crate::db::BackgroundTaskRow {
+                task_id: format!("t_{i:02}"),
+                title: Some(format!("Задача {i}")),
+                status: "completed".into(),
+                kind: "background".into(),
+                summary: Some(format!("Итог {i}")),
+                progress: None,
+                error: None,
+                steps_json: None,
+                output_tail: None,
+                created_at_ms: i * 1000,
+                updated_at_ms: i * 1000,
+            })
+            .await
+            .unwrap();
+        }
+        let opencode = crate::opencode::client::OpenCodeClient::new(
+            crate::config::OpenCodeConfig {
+                mock_mode: true,
+                ..Default::default()
+            },
+            Some(store.clone()),
+            None,
+        );
+        let mgr = BackgroundTaskManager::new(opencode, store.clone(), None).await;
+        mgr.set_db(Arc::clone(&db));
+
+        let server = EngramHttpServer::new(cfg, store);
+        server.set_task_manager(mgr).await;
+        let router = server.build_admin_router();
+
+        // 1. Paginated limit + offset
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/tasks?include_completed=1&limit=5&offset=5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["total"], 12);
+        assert_eq!(body["limit"], 5);
+        assert_eq!(body["offset"], 5);
+        assert_eq!(body["has_more"], true);
+        let tasks = body["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 5);
+        assert_eq!(tasks[0]["task_id"], "t_07");
+
+        // 2. Demo mode pagination with page=2&limit=2
+        let demo_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/tasks?include_completed=1&demo=degraded&limit=2&page=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(demo_resp.status(), StatusCode::OK);
+        let demo_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(demo_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(demo_body["ok"], true);
+        assert_eq!(demo_body["total"], 5);
+        assert_eq!(demo_body["offset"], 2);
+        assert_eq!(demo_body["has_more"], true);
+        assert_eq!(demo_body["tasks"].as_array().unwrap().len(), 2);
     }
 }

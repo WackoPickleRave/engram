@@ -140,6 +140,9 @@ export interface ThinkingStep {
   detail?: string;
   args_json?: string | null;
   result_preview?: string | null;
+  command?: string | null;
+  exit_code?: number | null;
+  error?: string | null;
   duration_ms?: number;
   started_at?: string | number;
   finished_at?: string | number;
@@ -236,6 +239,16 @@ export interface BackgroundTask {
   output_tail?: string;
   approval_id?: string;
   elapsed_sec?: number | null;
+  error?: string;
+}
+
+export interface TasksListResponse {
+  ok: boolean;
+  tasks: BackgroundTask[];
+  total?: number;
+  limit?: number;
+  offset?: number;
+  has_more?: boolean;
   error?: string;
 }
 

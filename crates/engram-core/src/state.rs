@@ -198,6 +198,18 @@ pub enum ThinkingStepStatus {
     Failed,
 }
 
+use crate::memory::{
+    redact_secrets, redact_secrets_json, truncate_head_tail_utf8, truncate_utf8_cap,
+};
+
+pub const STEP_COMMAND_MAX_BYTES: usize = 2048;
+pub const STEP_ARGS_MAX_BYTES: usize = 2048;
+pub const STEP_RESULT_HEAD_BYTES: usize = 1536;
+pub const STEP_RESULT_TAIL_BYTES: usize = 1536;
+pub const STEP_ERROR_MAX_BYTES: usize = 1024;
+pub const STEP_DETAIL_MAX_BYTES: usize = 256;
+pub const MAX_TASK_STEPS: usize = 20;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ThinkingStep {
     pub id: String,
@@ -209,12 +221,64 @@ pub struct ThinkingStep {
     pub args_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub status: ThinkingStepStatus,
     pub started_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+}
+
+impl ThinkingStep {
+    /// Redact secrets and cap field sizes so persisted `steps_json` and SSE payloads stay bounded.
+    pub fn sanitize_bounds(&mut self) {
+        self.detail = self
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_cap(&redact_secrets(s), STEP_DETAIL_MAX_BYTES));
+        self.command = self
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_cap(&redact_secrets(s), STEP_COMMAND_MAX_BYTES));
+        if self.kind == ThinkingStepKind::Command && self.command.is_some() {
+            self.args_json = None;
+        } else {
+            self.args_json = self
+                .args_json
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_utf8_cap(&redact_secrets_json(s), STEP_ARGS_MAX_BYTES));
+        }
+        self.result_preview = self
+            .result_preview
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                truncate_head_tail_utf8(
+                    &redact_secrets(s),
+                    STEP_RESULT_HEAD_BYTES,
+                    STEP_RESULT_TAIL_BYTES,
+                )
+            });
+        self.error = self
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_cap(&redact_secrets(s), STEP_ERROR_MAX_BYTES));
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -295,6 +359,9 @@ pub fn complete_thinking_step(
             detail: (!is_bare_status).then(|| trimmed.to_string()),
             args_json: None,
             result_preview: None,
+            command: None,
+            exit_code: None,
+            error: None,
             status: next_status,
             started_at: now,
             finished_at: Some(now),
@@ -1074,7 +1141,11 @@ impl StateStore {
 
     fn sorted_tasks_inner(g: &StateInner) -> Vec<BackgroundTaskRecord> {
         let mut tasks: Vec<BackgroundTaskRecord> = g.tasks.values().cloned().collect();
-        tasks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        tasks.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.task_id.cmp(&a.task_id))
+        });
         tasks
     }
 
@@ -1264,6 +1335,9 @@ impl StateStore {
                     detail,
                     args_json: None,
                     result_preview: None,
+                    command: None,
+                    exit_code: None,
+                    error: None,
                     status: ThinkingStepStatus::Running,
                     started_at: unix_ms_now(),
                     finished_at: None,
@@ -1330,6 +1404,9 @@ impl StateStore {
                     detail,
                     args_json: None,
                     result_preview: None,
+                    command: None,
+                    exit_code: None,
+                    error: None,
                     status: next_status,
                     started_at: now,
                     finished_at: Some(now),
@@ -1754,6 +1831,9 @@ impl StateStore {
                         detail,
                         args_json: tc.args_json,
                         result_preview: tc.result_preview,
+                        command: None,
+                        exit_code: None,
+                        error: None,
                         status,
                         started_at: tc.started_at_ms.max(0) as u64,
                         finished_at: tc.finished_at_ms.map(|v| v.max(0) as u64),
@@ -2129,9 +2209,12 @@ impl StateStore {
             .output_tail
             .map(|s| tail_utf8_bytes(&s, 1500))
             .filter(|s| !s.is_empty());
-        if record.steps.len() > 15 {
-            let drain_count = record.steps.len() - 15;
+        if record.steps.len() > MAX_TASK_STEPS {
+            let drain_count = record.steps.len() - MAX_TASK_STEPS;
             record.steps.drain(0..drain_count);
+        }
+        for step in &mut record.steps {
+            step.sanitize_bounds();
         }
         let tasks_snapshot = {
             let mut g = self.inner.write().unwrap();
@@ -2177,7 +2260,11 @@ impl StateStore {
             })
             .cloned()
             .collect();
-        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        items.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.task_id.cmp(&a.task_id))
+        });
         items
     }
 
@@ -2185,39 +2272,21 @@ impl StateStore {
     pub fn hydrate_tasks_from_db(&self, rows: Vec<crate::db::BackgroundTaskRow>) {
         let mut g = self.inner.write().unwrap();
         for row in rows.into_iter().take(50) {
-            let steps: Vec<ThinkingStep> = row
-                .steps_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok())
-                .unwrap_or_default();
-            let created_at = iso_utc(DateTime::from_timestamp_millis(row.created_at_ms));
-            let updated_at = iso_utc(DateTime::from_timestamp_millis(row.updated_at_ms));
-            let rec = BackgroundTaskRecord {
-                task_id: row.task_id.clone(),
-                title: row.title.unwrap_or_else(|| row.task_id.clone()),
-                status: row.status,
-                kind: if row.kind.trim().is_empty() {
-                    TASK_KIND_BACKGROUND.to_string()
-                } else {
-                    row.kind
-                },
-                summary: row.summary.unwrap_or_default(),
-                progress: row.progress.unwrap_or_default(),
-                created_at,
-                updated_at,
-                error: row.error,
-                current_step: None,
-                reasoning_preview: None,
-                steps,
-                output_tail: row.output_tail,
-                approval_id: None,
-                elapsed_sec: None,
-            };
+            let rec = background_task_record_from_row(row);
             let seq = g.next_task_seq;
             g.next_task_seq = g.next_task_seq.wrapping_add(1);
             g.task_seq.insert(rec.task_id.clone(), seq);
             g.tasks.insert(rec.task_id.clone(), rec);
         }
+    }
+
+    pub fn demo_tasks_list(&self, include_completed: bool) -> Vec<BackgroundTaskRecord> {
+        build_demo_tasks(Utc::now())
+            .into_iter()
+            .filter(|t| {
+                include_completed || t.status == "running" || t.status == "waiting_approval"
+            })
+            .collect()
     }
 
     // --- T3 Watches ---
@@ -2521,6 +2590,9 @@ impl StateStore {
                         detail: None,
                         args_json: None,
                         result_preview: None,
+                        command: None,
+                        exit_code: None,
+                        error: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(480_000),
                         finished_at: Some(now_ms.saturating_sub(479_680)),
@@ -2533,6 +2605,9 @@ impl StateStore {
                         detail: None,
                         args_json: None,
                         result_preview: None,
+                        command: None,
+                        exit_code: None,
+                        error: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(479_680),
                         finished_at: Some(now_ms.saturating_sub(479_635)),
@@ -2572,6 +2647,9 @@ impl StateStore {
                         detail: None,
                         args_json: None,
                         result_preview: None,
+                        command: None,
+                        exit_code: None,
+                        error: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(300_000),
                         finished_at: Some(now_ms.saturating_sub(299_810)),
@@ -2613,6 +2691,9 @@ impl StateStore {
                         detail: None,
                         args_json: None,
                         result_preview: None,
+                        command: None,
+                        exit_code: None,
+                        error: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(58_000),
                         finished_at: Some(now_ms.saturating_sub(57_860)),
@@ -2625,6 +2706,9 @@ impl StateStore {
                         detail: None,
                         args_json: None,
                         result_preview: None,
+                        command: Some("docker ps --filter name=browser-audio-bridge".into()),
+                        exit_code: Some(0),
+                        error: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(57_860),
                         finished_at: Some(now_ms.saturating_sub(57_580)),
@@ -2637,6 +2721,9 @@ impl StateStore {
                         detail: None,
                         args_json: None,
                         result_preview: None,
+                        command: Some("curl -sf http://127.0.0.1:18098/healthz".into()),
+                        exit_code: Some(7),
+                        error: Some("Failed to connect to 127.0.0.1 port 18098: Connection refused".into()),
                         status: ThinkingStepStatus::Failed,
                         started_at: now_ms.saturating_sub(57_580),
                         finished_at: Some(now_ms.saturating_sub(57_485)),
@@ -2649,6 +2736,9 @@ impl StateStore {
                         detail: None,
                         args_json: None,
                         result_preview: None,
+                        command: None,
+                        exit_code: None,
+                        error: None,
                         status: ThinkingStepStatus::Completed,
                         started_at: now_ms.saturating_sub(57_485),
                         finished_at: Some(now_ms.saturating_sub(57_425)),
@@ -2660,93 +2750,7 @@ impl StateStore {
             },
         ];
 
-        let demo_tasks = vec![
-            BackgroundTaskRecord {
-                task_id: "worker_a1b2c3".into(),
-                title: "Анализ логов сборки ARM64".into(),
-                status: "running".into(),
-                kind: TASK_KIND_BACKGROUND.into(),
-                summary: "Проверяет зависимости ONNX Runtime".into(),
-                progress: "Шаг 2/4".into(),
-                created_at: iso_utc(Some(now - ChronoDuration::minutes(3))),
-                updated_at: iso_utc(Some(now - ChronoDuration::seconds(12))),
-                error: None,
-                current_step: Some("MCP: obsidian.search".into()),
-                reasoning_preview: Some("Проверяю совместимость ONNX Runtime для aarch64...".into()),
-                steps: Vec::new(),
-                output_tail: None,
-                approval_id: None,
-                elapsed_sec: Some(180),
-            },
-            BackgroundTaskRecord {
-                task_id: "worker_d4e5f6".into(),
-                title: "Перезапуск медиа-моста".into(),
-                status: "waiting_approval".into(),
-                kind: TASK_KIND_BACKGROUND.into(),
-                summary: "Ожидает подтверждения пользователя".into(),
-                progress: "Ожидание подтверждения".into(),
-                created_at: iso_utc(Some(now - ChronoDuration::minutes(1))),
-                updated_at: iso_utc(Some(now - ChronoDuration::seconds(4))),
-                error: None,
-                current_step: Some("Ожидает подтверждения".into()),
-                reasoning_preview: None,
-                steps: Vec::new(),
-                output_tail: None,
-                approval_id: Some("demo-appr-1".into()),
-                elapsed_sec: Some(60),
-            },
-            BackgroundTaskRecord {
-                task_id: "worker_g7h8i9".into(),
-                title: "Проверка расписания на завтра".into(),
-                status: "completed".into(),
-                kind: TASK_KIND_BACKGROUND.into(),
-                summary: "Собрано 3 события календаря".into(),
-                progress: "Готово".into(),
-                created_at: iso_utc(Some(now - ChronoDuration::minutes(9))),
-                updated_at: iso_utc(Some(now - ChronoDuration::minutes(7))),
-                error: None,
-                current_step: None,
-                reasoning_preview: None,
-                steps: Vec::new(),
-                output_tail: None,
-                approval_id: None,
-                elapsed_sec: Some(120),
-            },
-            BackgroundTaskRecord {
-                task_id: "worker_j0k1l2".into(),
-                title: "Загрузка веб-страницы с аудио".into(),
-                status: "failed".into(),
-                kind: TASK_KIND_BACKGROUND.into(),
-                summary: "Browser Audio Bridge недоступен".into(),
-                progress: "Ошибка подключения".into(),
-                created_at: iso_utc(Some(now - ChronoDuration::minutes(12))),
-                updated_at: iso_utc(Some(now - ChronoDuration::minutes(11))),
-                error: Some("Connection refused".into()),
-                current_step: None,
-                reasoning_preview: None,
-                steps: Vec::new(),
-                output_tail: None,
-                approval_id: None,
-                elapsed_sec: Some(60),
-            },
-            BackgroundTaskRecord {
-                task_id: "worker_m3n4o5".into(),
-                title: "Поиск подкаста".into(),
-                status: "cancelled".into(),
-                kind: TASK_KIND_BACKGROUND.into(),
-                summary: "Отменено голосовой командой".into(),
-                progress: "Отменено".into(),
-                created_at: iso_utc(Some(now - ChronoDuration::minutes(15))),
-                updated_at: iso_utc(Some(now - ChronoDuration::minutes(14))),
-                error: None,
-                current_step: None,
-                reasoning_preview: None,
-                steps: Vec::new(),
-                output_tail: None,
-                approval_id: None,
-                elapsed_sec: Some(60),
-            },
-        ];
+        let demo_tasks = build_demo_tasks(now);
 
         let demo_services = vec![
             ServiceHealthItem::new("engram-core", "ok", "HTTP and FSM active (demo degraded mode)"),
@@ -2874,6 +2878,182 @@ impl StateStore {
     }
 }
 
+pub fn background_task_record_from_row(row: crate::db::BackgroundTaskRow) -> BackgroundTaskRecord {
+    let mut steps: Vec<ThinkingStep> = row
+        .steps_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    if steps.len() > MAX_TASK_STEPS {
+        let drain_count = steps.len() - MAX_TASK_STEPS;
+        steps.drain(0..drain_count);
+    }
+    let created_at = iso_utc(DateTime::from_timestamp_millis(row.created_at_ms));
+    let updated_at = iso_utc(DateTime::from_timestamp_millis(row.updated_at_ms));
+    let is_terminal = matches!(
+        row.status.as_str(),
+        "completed" | "failed" | "cancelled" | "interrupted"
+    );
+    let elapsed_sec = is_terminal.then(|| ((row.updated_at_ms - row.created_at_ms).max(0) / 1000) as u64);
+    BackgroundTaskRecord {
+        task_id: row.task_id.clone(),
+        title: row.title.unwrap_or_else(|| row.task_id.clone()),
+        status: row.status,
+        kind: if row.kind.trim().is_empty() {
+            TASK_KIND_BACKGROUND.to_string()
+        } else {
+            row.kind
+        },
+        summary: row.summary.unwrap_or_default(),
+        progress: row.progress.unwrap_or_default(),
+        created_at,
+        updated_at,
+        error: row.error,
+        current_step: None,
+        reasoning_preview: None,
+        steps,
+        output_tail: row.output_tail,
+        approval_id: None,
+        elapsed_sec,
+    }
+}
+
+fn build_demo_tasks(now: DateTime<Utc>) -> Vec<BackgroundTaskRecord> {
+    let now_ms = now.timestamp_millis().max(0) as u64;
+    vec![
+        BackgroundTaskRecord {
+            task_id: "worker_a1b2c3".into(),
+            title: "Анализ логов сборки ARM64".into(),
+            status: "running".into(),
+            kind: TASK_KIND_BACKGROUND.into(),
+            summary: "Проверяет зависимости ONNX Runtime".into(),
+            progress: "Шаг 2/4".into(),
+            created_at: iso_utc(Some(now - ChronoDuration::minutes(3))),
+            updated_at: iso_utc(Some(now - ChronoDuration::seconds(12))),
+            error: None,
+            current_step: Some("Команда: ldd ./target/aarch64-unknown-linux-gnu/release/engram-core".into()),
+            reasoning_preview: Some("Проверяю совместимость ONNX Runtime для aarch64...".into()),
+            steps: vec![
+                ThinkingStep {
+                    id: "demo-task-s1".into(),
+                    kind: ThinkingStepKind::Command,
+                    label: "shell".into(),
+                    detail: Some("uname -m && cargo --version".into()),
+                    args_json: Some("{\"command\":\"uname -m && cargo --version\"}".into()),
+                    result_preview: Some("aarch64\ncargo 1.85.0".into()),
+                    command: Some("uname -m && cargo --version".into()),
+                    exit_code: Some(0),
+                    error: None,
+                    status: ThinkingStepStatus::Completed,
+                    started_at: now_ms.saturating_sub(170_000),
+                    finished_at: Some(now_ms.saturating_sub(169_820)),
+                    duration_ms: Some(180),
+                },
+                ThinkingStep {
+                    id: "demo-task-s2".into(),
+                    kind: ThinkingStepKind::Command,
+                    label: "shell".into(),
+                    detail: Some("ldd ./target/aarch64-unknown-linux-gnu/release/engram-core".into()),
+                    args_json: Some("{\"command\":\"ldd ./target/aarch64-unknown-linux-gnu/release/engram-core\"}".into()),
+                    result_preview: None,
+                    command: Some("ldd ./target/aarch64-unknown-linux-gnu/release/engram-core".into()),
+                    exit_code: None,
+                    error: None,
+                    status: ThinkingStepStatus::Running,
+                    started_at: now_ms.saturating_sub(12_000),
+                    finished_at: None,
+                    duration_ms: None,
+                },
+            ],
+            output_tail: None,
+            approval_id: None,
+            elapsed_sec: Some(180),
+        },
+        BackgroundTaskRecord {
+            task_id: "worker_d4e5f6".into(),
+            title: "Перезапуск медиа-моста".into(),
+            status: "waiting_approval".into(),
+            kind: TASK_KIND_BACKGROUND.into(),
+            summary: "Ожидает подтверждения пользователя".into(),
+            progress: "Ожидание подтверждения".into(),
+            created_at: iso_utc(Some(now - ChronoDuration::minutes(1))),
+            updated_at: iso_utc(Some(now - ChronoDuration::seconds(4))),
+            error: None,
+            current_step: Some("Ожидает подтверждения".into()),
+            reasoning_preview: None,
+            steps: Vec::new(),
+            output_tail: None,
+            approval_id: Some("demo-appr-1".into()),
+            elapsed_sec: Some(60),
+        },
+        BackgroundTaskRecord {
+            task_id: "worker_g7h8i9".into(),
+            title: "Проверка расписания на завтра".into(),
+            status: "completed".into(),
+            kind: TASK_KIND_BACKGROUND.into(),
+            summary: "Собрано 3 события календаря".into(),
+            progress: "Готово".into(),
+            created_at: iso_utc(Some(now - ChronoDuration::minutes(9))),
+            updated_at: iso_utc(Some(now - ChronoDuration::minutes(7))),
+            error: None,
+            current_step: None,
+            reasoning_preview: None,
+            steps: Vec::new(),
+            output_tail: None,
+            approval_id: None,
+            elapsed_sec: Some(120),
+        },
+        BackgroundTaskRecord {
+            task_id: "worker_j0k1l2".into(),
+            title: "Загрузка веб-страницы с аудио".into(),
+            status: "failed".into(),
+            kind: TASK_KIND_BACKGROUND.into(),
+            summary: "Browser Audio Bridge недоступен".into(),
+            progress: "Ошибка подключения".into(),
+            created_at: iso_utc(Some(now - ChronoDuration::minutes(12))),
+            updated_at: iso_utc(Some(now - ChronoDuration::minutes(11))),
+            error: Some("Connection refused".into()),
+            current_step: None,
+            reasoning_preview: None,
+            steps: vec![ThinkingStep {
+                id: "demo-task-s3".into(),
+                kind: ThinkingStepKind::Command,
+                label: "shell".into(),
+                detail: Some("curl -sf http://127.0.0.1:18098/healthz".into()),
+                args_json: Some("{\"command\":\"curl -sf http://127.0.0.1:18098/healthz\"}".into()),
+                result_preview: None,
+                command: Some("curl -sf http://127.0.0.1:18098/healthz".into()),
+                exit_code: Some(7),
+                error: Some("curl: (7) Failed to connect to 127.0.0.1 port 18098: Connection refused".into()),
+                status: ThinkingStepStatus::Failed,
+                started_at: now_ms.saturating_sub(700_000),
+                finished_at: Some(now_ms.saturating_sub(699_910)),
+                duration_ms: Some(90),
+            }],
+            output_tail: None,
+            approval_id: None,
+            elapsed_sec: Some(60),
+        },
+        BackgroundTaskRecord {
+            task_id: "worker_m3n4o5".into(),
+            title: "Поиск подкаста".into(),
+            status: "cancelled".into(),
+            kind: TASK_KIND_BACKGROUND.into(),
+            summary: "Отменено голосовой командой".into(),
+            progress: "Отменено".into(),
+            created_at: iso_utc(Some(now - ChronoDuration::minutes(15))),
+            updated_at: iso_utc(Some(now - ChronoDuration::minutes(14))),
+            error: None,
+            current_step: None,
+            reasoning_preview: None,
+            steps: Vec::new(),
+            output_tail: None,
+            approval_id: None,
+            elapsed_sec: Some(60),
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2993,6 +3173,9 @@ mod tests {
                 detail: None,
                 args_json: None,
                 result_preview: None,
+                command: None,
+                exit_code: None,
+                error: None,
                 status: ThinkingStepStatus::Completed,
                 started_at: 1000 + i,
                 finished_at: Some(1010 + i),
@@ -3264,6 +3447,9 @@ mod tests {
             detail: Some("agent-browser open https://nytimes.com".to_string()),
             args_json: Some("{\"code\":\"agent-browser open https://nytimes.com\"}".to_string()),
             result_preview: Some("Page loaded".to_string()),
+            command: None,
+            exit_code: None,
+            error: None,
             status: ThinkingStepStatus::Running,
             started_at: 1000,
             finished_at: None,
@@ -3282,5 +3468,105 @@ mod tests {
             "{\"code\":\"agent-browser open https://nytimes.com\"}"
         );
         assert_eq!(json["result_preview"], "Page loaded");
+    }
+
+    #[test]
+    fn sanitize_bounds_omits_command_args_json_and_redacts_double_quoted_secrets() {
+        // Command step with populated `command` drops redundant `args_json` and redacts secrets.
+        let mut cmd_step = ThinkingStep {
+            id: "cmd-1".into(),
+            kind: ThinkingStepKind::Command,
+            label: "bash".into(),
+            detail: Some(r#"export OPENAI_API_KEY="my_super_secret_value""#.into()),
+            args_json: Some(
+                serde_json::json!({
+                    "command": r#"export OPENAI_API_KEY="my_super_secret_value""#
+                })
+                .to_string(),
+            ),
+            result_preview: Some(r#"{"password":"my_secret_password"}"#.into()),
+            command: Some(
+                r#"export OPENAI_API_KEY="my_super_secret_value" && curl -d '{"password":"my_secret_password"}' https://example.com"#
+                    .into(),
+            ),
+            exit_code: Some(0),
+            error: None,
+            status: ThinkingStepStatus::Completed,
+            started_at: 1000,
+            finished_at: Some(1050),
+            duration_ms: Some(50),
+        };
+        cmd_step.sanitize_bounds();
+        assert_eq!(cmd_step.args_json, None);
+        let serialized_cmd = serde_json::to_string(&cmd_step).unwrap();
+        assert!(!serialized_cmd.contains("my_super_secret_value"));
+        assert!(!serialized_cmd.contains("my_secret_password"));
+
+        // Non-command step (or command step without `command`) redacts JSON-escaped double-quoted secrets in `args_json`.
+        let mut tool_step = ThinkingStep {
+            id: "tool-1".into(),
+            kind: ThinkingStepKind::Tool,
+            label: "http_request".into(),
+            detail: None,
+            args_json: Some(
+                serde_json::json!({
+                    "cmd": r#"export OPENAI_API_KEY="my_super_secret_value""#,
+                    "body": r#"curl -d '{"password":"my_secret_password"}' https://example.com"#,
+                    "password": "direct_secret_password"
+                })
+                .to_string(),
+            ),
+            result_preview: None,
+            command: None,
+            exit_code: None,
+            error: None,
+            status: ThinkingStepStatus::Completed,
+            started_at: 1000,
+            finished_at: Some(1050),
+            duration_ms: Some(50),
+        };
+        tool_step.sanitize_bounds();
+        let args = tool_step.args_json.as_deref().unwrap();
+        assert!(!args.contains("my_super_secret_value"), "leaked in {args}");
+        assert!(!args.contains("my_secret_password"), "leaked in {args}");
+        assert!(!args.contains("direct_secret_password"), "leaked in {args}");
+        assert!(args.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn list_tasks_breaks_updated_at_ties_by_task_id_desc() {
+        let store = StateStore::new(false);
+        let ts = "2026-04-01T12:00:00Z".to_string();
+        {
+            let mut g = store.inner.write().unwrap();
+            for id in ["task_a", "task_c", "task_b"] {
+                g.tasks.insert(
+                    id.to_string(),
+                    BackgroundTaskRecord {
+                        task_id: id.to_string(),
+                        title: id.to_string(),
+                        status: "completed".to_string(),
+                        kind: TASK_KIND_BACKGROUND.to_string(),
+                        summary: String::new(),
+                        progress: String::new(),
+                        created_at: ts.clone(),
+                        updated_at: ts.clone(),
+                        error: None,
+                        current_step: None,
+                        reasoning_preview: None,
+                        steps: Vec::new(),
+                        output_tail: None,
+                        approval_id: None,
+                        elapsed_sec: None,
+                    },
+                );
+            }
+        }
+        let ids: Vec<String> = store
+            .list_tasks(true)
+            .into_iter()
+            .map(|t| t.task_id)
+            .collect();
+        assert_eq!(ids, vec!["task_c", "task_b", "task_a"]);
     }
 }

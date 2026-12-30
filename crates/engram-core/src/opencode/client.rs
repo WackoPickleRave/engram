@@ -118,6 +118,7 @@ pub struct StartedItemInfo {
     pub kind: ThinkingStepKind,
     pub label: String,
     pub detail: Option<String>,
+    pub command: Option<String>,
 }
 
 /// Structured tool-call telemetry emitted on start and completion for durable persistence.
@@ -128,6 +129,9 @@ pub struct ToolCallEvent {
     pub kind: String, // "tool" | "command" | "web_search"
     pub args_json: Option<String>,
     pub result_preview: Option<String>,
+    pub command: Option<String>,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
     pub status: String, // "running" | "completed" | "failed"
     pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
@@ -2980,6 +2984,8 @@ impl OpenCodeClient {
                 normalize_tool_part_to_item(call_id, tool_name, status, effective_input.as_ref());
             let (tool_kind, is_shell, event_name) =
                 classify_normalized_tool(tool_name, &normalized_item);
+            let shell_command =
+                extract_shell_command(tool_name, &normalized_item, effective_input.as_ref());
             if is_new || args_upgraded {
                 if is_new {
                     let cbs = self.item_started_callbacks.lock().await.clone();
@@ -2998,6 +3004,9 @@ impl OpenCodeClient {
                     kind: tool_kind.to_string(),
                     args_json: stored_args,
                     result_preview: None,
+                    command: shell_command,
+                    exit_code: None,
+                    error: None,
                     status: "running".to_string(),
                     started_at_ms,
                     finished_at_ms: None,
@@ -3110,14 +3119,20 @@ impl OpenCodeClient {
                 } else {
                     "completed"
                 };
-                let result_preview =
-                    extract_tool_output_preview(state_obj, part, norm_status == "failed");
+                let shell_command =
+                    extract_shell_command(tool_name, &normalized_item, effective_input.as_ref());
+                let exit_code = extract_exit_code(state_obj, part);
+                let tool_error = extract_tool_error(state_obj, part);
+                let result_preview = extract_tool_output_preview(state_obj, part);
                 let tc_ev = ToolCallEvent {
                     call_id: call_id.to_string(),
                     name,
                     kind: tool_kind.to_string(),
                     args_json: stored_args,
                     result_preview,
+                    command: shell_command,
+                    exit_code,
+                    error: tool_error,
                     status: norm_status.to_string(),
                     started_at_ms,
                     finished_at_ms: Some(finished_at_ms),
@@ -3582,44 +3597,102 @@ fn value_to_preview_string(v: &Value) -> Option<String> {
     }
 }
 
-fn extract_tool_output_preview(
-    state_obj: &Value,
-    part: &Value,
-    is_failed: bool,
-) -> Option<String> {
-    let candidates: Vec<Option<&Value>> = if is_failed {
-        vec![
-            state_obj.get("error"),
-            part.get("error"),
-            state_obj.get("output"),
-            part.get("output"),
-            state_obj.get("result"),
-            part.get("result"),
-            state_obj.get("content"),
-            part.get("content"),
-            state_obj.pointer("/metadata/output"),
-            part.pointer("/metadata/output"),
-        ]
-    } else {
-        vec![
-            state_obj.get("output"),
-            part.get("output"),
-            state_obj.get("result"),
-            part.get("result"),
-            state_obj.get("content"),
-            part.get("content"),
-            state_obj.pointer("/metadata/output"),
-            part.pointer("/metadata/output"),
-            state_obj.get("error"),
-            part.get("error"),
-        ]
-    };
-    for cand in candidates.into_iter().flatten() {
+fn extract_tool_output_preview(state_obj: &Value, part: &Value) -> Option<String> {
+    let output_candidates: [Option<&Value>; 8] = [
+        state_obj.get("output"),
+        part.get("output"),
+        state_obj.get("result"),
+        part.get("result"),
+        state_obj.get("content"),
+        part.get("content"),
+        state_obj.pointer("/metadata/output"),
+        part.pointer("/metadata/output"),
+    ];
+    for cand in output_candidates.into_iter().flatten() {
+        if let Some(text) = value_to_preview_string(cand) {
+            return Some(text);
+        }
+    }
+    extract_tool_error(state_obj, part)
+}
+
+fn extract_tool_error(state_obj: &Value, part: &Value) -> Option<String> {
+    for cand in [state_obj.get("error"), part.get("error")].into_iter().flatten() {
         if let Some(text) = value_to_preview_string(cand) {
             return Some(text);
         }
     }
     None
+}
+
+fn extract_exit_code(state_obj: &Value, part: &Value) -> Option<i32> {
+    let candidates = [
+        state_obj.pointer("/metadata/exitCode"),
+        state_obj.pointer("/metadata/exit_code"),
+        state_obj.pointer("/metadata/exit"),
+        state_obj.get("exitCode"),
+        state_obj.get("exit_code"),
+        part.pointer("/metadata/exitCode"),
+        part.pointer("/metadata/exit_code"),
+        part.get("exitCode"),
+        part.get("exit_code"),
+    ];
+    for cand in candidates.into_iter().flatten() {
+        if let Some(code) = cand.as_i64().and_then(|v| i32::try_from(v).ok()) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn extract_command_from_value(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Value::Array(arr) => {
+            let joined = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (!joined.is_empty()).then_some(joined)
+        }
+        Value::Object(map) => {
+            for key in ["command", "cmd", "script"] {
+                if let Some(inner) = map.get(key) {
+                    if let Some(cmd) = extract_command_from_value(inner) {
+                        return Some(cmd);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn extract_shell_command(
+    raw_tool_name: &str,
+    normalized_item: &Value,
+    input: Option<&Value>,
+) -> Option<String> {
+    let is_command = normalized_item.get("type").and_then(|v| v.as_str())
+        == Some("commandExecution")
+        || matches!(
+            raw_tool_name.to_ascii_lowercase().as_str(),
+            "bash" | "shell" | "command" | "commandexecution"
+        );
+    if !is_command {
+        return None;
+    }
+    normalized_item
+        .get("command")
+        .and_then(extract_command_from_value)
+        .or_else(|| input.and_then(extract_command_from_value))
 }
 
 fn has_nonempty_input(v: &Value) -> bool {
@@ -3756,7 +3829,7 @@ fn extract_agent_browser_summary(text: &str) -> Option<(String, String)> {
     } else {
         format!("agent-browser: {}", truncate_chars(&collapsed, 72))
     };
-    Some((label, truncate_chars(&full_cmd, 120)))
+    Some((label, truncate_chars(&full_cmd, 2048)))
 }
 
 fn extract_shell_command_from_code(code: &str, after_call: &str) -> Option<String> {
@@ -3777,7 +3850,7 @@ fn extract_shell_command_from_code(code: &str, after_call: &str) -> Option<Strin
         }
     }
     let compact = code.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!compact.is_empty()).then(|| truncate_chars(&compact, 100))
+    (!compact.is_empty()).then(|| truncate_chars(&compact, 512))
 }
 
 fn extract_first_codemode_tool_call(code: &str) -> Option<(String, &str)> {
@@ -3901,13 +3974,7 @@ fn normalize_tool_part_to_item(
         }
     }
     if matches!(lower.as_str(), "bash" | "shell" | "command" | "commandexecution") {
-        let cmd = input
-            .and_then(|v| {
-                v.get("command")
-                    .or_else(|| v.get("cmd"))
-                    .and_then(|c| c.as_str())
-            })
-            .unwrap_or("");
+        let cmd = input.and_then(extract_command_from_value).unwrap_or_default();
         return json!({
             "id": call_id,
             "type": "commandExecution",
@@ -4238,6 +4305,7 @@ pub fn describe_started_item(item: &Value) -> Option<StartedItemInfo> {
             kind: ThinkingStepKind::Reasoning,
             label: "Обдумывание".to_string(),
             detail: None,
+            command: None,
         }),
         "mcpToolCall" | "mcp_tool_call" | "tool" => {
             let tool = item
@@ -4277,6 +4345,7 @@ pub fn describe_started_item(item: &Value) -> Option<StartedItemInfo> {
                 kind: ThinkingStepKind::Tool,
                 label,
                 detail,
+                command: None,
             })
         }
         "commandExecution" | "command_execution" => {
@@ -4286,23 +4355,14 @@ pub fn describe_started_item(item: &Value) -> Option<StartedItemInfo> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("shell")
                 .to_string();
-            let cmd = match item.get("command") {
-                Some(Value::String(s)) => truncate_chars(s, 100),
-                Some(Value::Array(arr)) => {
-                    let joined = arr
-                        .iter()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    truncate_chars(&joined, 100)
-                }
-                _ => String::new(),
-            };
+            let raw_cmd = item.get("command").and_then(extract_command_from_value);
+            let detail = raw_cmd.as_deref().map(|s| truncate_chars(s, 100));
             Some(StartedItemInfo {
                 item_id,
                 kind: ThinkingStepKind::Command,
                 label,
-                detail: if cmd.is_empty() { None } else { Some(cmd) },
+                detail,
+                command: raw_cmd,
             })
         }
         "fileChange" | "file_change" => Some(StartedItemInfo {
@@ -4310,6 +4370,7 @@ pub fn describe_started_item(item: &Value) -> Option<StartedItemInfo> {
             kind: ThinkingStepKind::Tool,
             label: "file_change".to_string(),
             detail: None,
+            command: None,
         }),
         "webSearch" | "web_search" | "web_search_call" => {
             let (label, detail) = extract_web_search_label_and_detail(item);
@@ -4318,6 +4379,7 @@ pub fn describe_started_item(item: &Value) -> Option<StartedItemInfo> {
                 kind: ThinkingStepKind::Tool,
                 label,
                 detail,
+                command: None,
             })
         }
         _ => None,
@@ -5789,5 +5851,127 @@ mod tests {
             collected, "Final answer.",
             "run_prompt_and_collect must return only the final assistant message"
         );
+    }
+
+    #[tokio::test]
+    async fn handle_tool_part_extracts_shell_command_exit_code_output_and_error() {
+        let client = OpenCodeClient::new(OpenCodeConfig::default(), None, None);
+        let events: Arc<Mutex<Vec<ToolCallEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_ref = Arc::clone(&events);
+        client
+            .on_tool_call_event(Arc::new(move |_sid, _tid, ev| {
+                let ev_ref = Arc::clone(&ev_ref);
+                Box::pin(async move {
+                    ev_ref.lock().await.push(ev);
+                })
+            }))
+            .await;
+
+        // 1. Direct bash tool with multiline command, exit code, stdout and error on failure
+        client
+            .handle_tool_part(
+                "ses_shell",
+                Some("t1".to_string()),
+                "p1",
+                &json!({
+                    "id": "p1",
+                    "callID": "call_bash_1",
+                    "tool": "bash",
+                    "state": {
+                        "status": "running",
+                        "input": { "command": "echo hello\nfalse" }
+                    }
+                }),
+            )
+            .await;
+        client
+            .handle_tool_part(
+                "ses_shell",
+                Some("t1".to_string()),
+                "p1",
+                &json!({
+                    "id": "p1",
+                    "callID": "call_bash_1",
+                    "tool": "bash",
+                    "state": {
+                        "status": "error",
+                        "input": {},
+                        "output": "hello\n",
+                        "error": "Command exited with status 1",
+                        "metadata": { "exitCode": 1 }
+                    }
+                }),
+            )
+            .await;
+
+        // 2. Shell tool with array command arguments
+        client
+            .handle_tool_part(
+                "ses_shell",
+                Some("t1".to_string()),
+                "p2",
+                &json!({
+                    "id": "p2",
+                    "callID": "call_arr_1",
+                    "tool": "shell",
+                    "state": {
+                        "status": "completed",
+                        "input": { "command": ["git", "status", "--short"] },
+                        "output": "M Cargo.toml",
+                        "metadata": { "exit_code": 0 }
+                    }
+                }),
+            )
+            .await;
+
+        // 3. Codemode execute wrapping tools.shell(...)
+        client
+            .handle_tool_part(
+                "ses_shell",
+                Some("t1".to_string()),
+                "p3",
+                &json!({
+                    "id": "p3",
+                    "callID": "call_code_1",
+                    "tool": "execute",
+                    "state": {
+                        "status": "completed",
+                        "input": { "code": "await tools.shell({ command: \"df -h /\" })" },
+                        "output": "Filesystem Size Used"
+                    }
+                }),
+            )
+            .await;
+
+        let captured = events.lock().await;
+        assert_eq!(captured.len(), 4);
+
+        // Start event
+        assert_eq!(captured[0].call_id, "call_bash_1");
+        assert_eq!(captured[0].kind, "command");
+        assert_eq!(captured[0].command.as_deref(), Some("echo hello\nfalse"));
+        assert_eq!(captured[0].status, "running");
+
+        // Failure event preserves start-time command, stdout, error and exit code
+        assert_eq!(captured[1].call_id, "call_bash_1");
+        assert_eq!(captured[1].status, "failed");
+        assert_eq!(captured[1].command.as_deref(), Some("echo hello\nfalse"));
+        assert_eq!(captured[1].result_preview.as_deref(), Some("hello"));
+        assert_eq!(
+            captured[1].error.as_deref(),
+            Some("Command exited with status 1")
+        );
+        assert_eq!(captured[1].exit_code, Some(1));
+
+        // Array command joined cleanly
+        assert_eq!(captured[2].call_id, "call_arr_1");
+        assert_eq!(captured[2].command.as_deref(), Some("git status --short"));
+        assert_eq!(captured[2].exit_code, Some(0));
+        assert_eq!(captured[2].result_preview.as_deref(), Some("M Cargo.toml"));
+
+        // Codemode execute unwrapped command
+        assert_eq!(captured[3].call_id, "call_code_1");
+        assert_eq!(captured[3].kind, "command");
+        assert_eq!(captured[3].command.as_deref(), Some("df -h /"));
     }
 }
