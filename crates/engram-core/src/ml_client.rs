@@ -85,7 +85,7 @@ pub struct MlTtsHealth {
 }
 
 fn default_tts_sr() -> u32 {
-    24000
+    44100
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -143,6 +143,14 @@ pub trait MlBackend: Send + Sync + 'static {
     }
 }
 
+fn default_engine_sample_rate(engine: &str) -> u32 {
+    match engine.trim().to_ascii_lowercase().as_str() {
+        "silero" => 24000,
+        "piper" => 22050,
+        _ => 44100,
+    }
+}
+
 pub struct HttpMlClient {
     base_url: String,
     client: Client,
@@ -164,7 +172,7 @@ impl HttpMlClient {
             client,
             vad_timeout: Duration::from_secs_f64(ml_cfg.vad_timeout_sec.max(0.5)),
             ml_timeout: Duration::from_secs_f64(ml_cfg.timeout_sec.max(1.0)),
-            tts_sample_rate: AtomicU32::new(voice_cfg.tts_sample_rate),
+            tts_sample_rate: AtomicU32::new(default_engine_sample_rate(&voice_cfg.tts_engine)),
         })
     }
 
@@ -378,7 +386,7 @@ impl MockMlClient {
             silence_end_ms: cfg.vad_silence_end_ms as f64,
             no_speech_timeout_ms: cfg.vad_no_speech_timeout_sec * 1000.0,
             max_utterance_ms: cfg.vad_max_utterance_sec * 1000.0,
-            sample_rate: AtomicU32::new(cfg.tts_sample_rate),
+            sample_rate: AtomicU32::new(default_engine_sample_rate(&cfg.tts_engine)),
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -613,8 +621,8 @@ impl MlBackend for MockMlClient {
                 "mock".to_string(),
             )
         };
-        self.sample_rate
-            .store(settings.tts.sample_rate, Ordering::Relaxed);
+        let sample_rate = default_engine_sample_rate(&settings.tts.engine);
+        self.sample_rate.store(sample_rate, Ordering::Relaxed);
         Ok(MlConfigReloadResponse {
             ok: true,
             stt: MlSttHealth {
@@ -626,7 +634,7 @@ impl MlBackend for MockMlClient {
             tts: MlTtsHealth {
                 engine: tts_engine,
                 speaker,
-                sample_rate: settings.tts.sample_rate,
+                sample_rate,
                 available: true,
                 detail,
             },

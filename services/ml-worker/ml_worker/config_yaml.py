@@ -65,7 +65,6 @@ def apply_yaml_config(env: MutableMapping[str, str] | None = None) -> Path | Non
         ("TTS_ENGINE", ("voice", "tts", "engine")),
         ("TTS_VOICE", ("voice", "tts", "voice")),
         ("TTS_SPEAKER", ("voice", "tts", "speaker")),
-        ("TTS_SAMPLE_RATE", ("voice", "tts", "sample_rate")),
         ("TTS_SPEED", ("voice", "tts", "speed")),
         ("TTS_SUPERTONIC_STEPS", ("voice", "tts", "steps")),
         ("TTS_NUM_THREADS", ("voice", "tts", "num_threads")),

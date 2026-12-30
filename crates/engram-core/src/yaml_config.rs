@@ -232,8 +232,6 @@ pub struct TtsYaml {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speaker: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub sample_rate: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<u32>,
@@ -752,7 +750,6 @@ impl YamlConfig {
                 put_str(&mut map, "TTS_ENGINE", &tts.engine);
                 put_str(&mut map, "TTS_VOICE", &tts.voice);
                 put_str(&mut map, "TTS_SPEAKER", &tts.speaker);
-                put_display(&mut map, "TTS_SAMPLE_RATE", &tts.sample_rate);
                 put_display(&mut map, "TTS_SPEED", &tts.speed);
                 put_display(&mut map, "TTS_SUPERTONIC_STEPS", &tts.steps);
                 put_display(&mut map, "TTS_NUM_THREADS", &tts.num_threads);
@@ -1211,7 +1208,6 @@ pub struct YamlVoiceLocalPatch {
     pub tts_speaker: Option<String>,
     pub tts_speed: Option<f64>,
     pub tts_steps: Option<u32>,
-    pub tts_sample_rate: Option<u32>,
     pub tts_normalization: Option<String>,
     pub tts_chunker_min_first_chars: Option<usize>,
     pub tts_chunker_min_first_words: Option<usize>,
@@ -1434,9 +1430,6 @@ pub fn update_yaml_voice_local_settings(
         if let Some(v) = patch.tts_steps {
             upsert_yaml_raw(lines, &["voice", "tts", "steps"], &v.to_string());
         }
-        if let Some(v) = patch.tts_sample_rate {
-            upsert_yaml_raw(lines, &["voice", "tts", "sample_rate"], &v.to_string());
-        }
         if let Some(ref v) = patch.tts_normalization {
             upsert_yaml_scalar(lines, &["voice", "tts", "normalization"], v);
         }
@@ -1519,18 +1512,19 @@ mod tests {
         assert_eq!(env_map.get("ENGRAM_ADMIN_PUBLIC_PORT").map(String::as_str), Some("18099"));
         assert_eq!(env_map.get("STT_ENGINE").map(String::as_str), Some("gigaam_onnx"));
         assert_eq!(env_map.get("TTS_ENGINE").map(String::as_str), Some("supertonic"));
-        assert_eq!(env_map.get("TTS_VOICE").map(String::as_str), Some("F1"));
+        assert_eq!(env_map.get("TTS_VOICE").map(String::as_str), Some("F4"));
+        assert_eq!(env_map.get("TTS_SPEAKER").map(String::as_str), Some("baya"));
         assert_eq!(env_map.get("TTS_SPEED").map(String::as_str), Some("1.05"));
-        assert_eq!(env_map.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("5"));
+        assert_eq!(env_map.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("7"));
         assert_eq!(env_map.get("TTS_NORMALIZATION").map(String::as_str), Some("tts"));
         assert_eq!(env_map.get("VAD_SILENCE_END_MS").map(String::as_str), Some("900"));
-        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_CHARS").map(String::as_str), Some("36"));
-        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str), Some("5"));
+        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_CHARS").map(String::as_str), Some("18"));
+        assert_eq!(env_map.get("TTS_CHUNKER_MIN_FIRST_WORDS").map(String::as_str), Some("3"));
         assert_eq!(env_map.get("TTS_CHUNKER_MIN_NEXT_CHARS").map(String::as_str), Some("12"));
         assert_eq!(env_map.get("TTS_CHUNKER_CLAUSE_SPLIT_CHARS").map(String::as_str), Some("80"));
         assert_eq!(
             env_map.get("TTS_CHUNKER_SHORT_MESSAGE_MAX_CHARS").map(String::as_str),
-            Some("60")
+            Some("75")
         );
         assert_eq!(env_map.get("VOICE_PIPELINE_MODE").map(String::as_str), Some("realtime"));
         assert_eq!(env_map.get("REALTIME_VOICE").map(String::as_str), Some("Tina"));
@@ -1886,7 +1880,6 @@ opencode:
                 tts_speaker: Some("kseniya".to_string()),
                 tts_speed: Some(1.2),
                 tts_steps: Some(10),
-                tts_sample_rate: Some(44100),
                 tts_normalization: Some("chat_and_tts".to_string()),
                 tts_chunker_min_first_chars: Some(42),
                 tts_chunker_min_first_words: Some(6),
@@ -1922,7 +1915,6 @@ opencode:
         assert_eq!(env.get("TTS_SPEAKER").map(String::as_str), Some("kseniya"));
         assert_eq!(env.get("TTS_SPEED").map(String::as_str), Some("1.2"));
         assert_eq!(env.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("10"));
-        assert_eq!(env.get("TTS_SAMPLE_RATE").map(String::as_str), Some("44100"));
         assert_eq!(
             env.get("TTS_NORMALIZATION").map(String::as_str),
             Some("chat_and_tts")

@@ -127,7 +127,6 @@ const INITIAL_SETTINGS: VoiceLocalSettings = {
     speaker: "baya",
     speed: 1.05,
     steps: 5,
-    sample_rate: 24000,
     normalization: "tts",
     chunker: {
       min_first_chars: 28,
@@ -337,7 +336,6 @@ describe("SystemView local voice settings (VAD, STT, TTS)", () => {
           speaker: "baya",
           speed: 1.35,
           steps: 10,
-          sample_rate: 24000,
           normalization: "chat_and_tts",
           chunker: {
             min_first_chars: 20,

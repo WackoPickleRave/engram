@@ -51,7 +51,7 @@ def run_benchmark(iterations: int, llm_budget_ms: float) -> dict[str, object]:
     models_dir = Path(os.environ.get("ENGRAM_MODELS_DIR", "/var/lib/engram/models"))
     vad = SileroVADEngine(
         models_dir=models_dir,
-        threshold=float(os.environ.get("VAD_THRESHOLD", "0.5")),
+        threshold=float(os.environ.get("VAD_THRESHOLD", "0.45")),
     )
     stt = create_stt_engine(
         stt_engine=os.environ.get("STT_ENGINE", "gigaam_onnx"),
@@ -62,16 +62,15 @@ def run_benchmark(iterations: int, llm_budget_ms: float) -> dict[str, object]:
     env_voice = os.environ.get("TTS_VOICE", "").strip()
     env_speaker = os.environ.get("TTS_SPEAKER", "").strip()
     tts_speaker = (
-        (env_voice or env_speaker or "F1")
+        (env_voice or env_speaker or "F4")
         if tts_engine.lower() == "supertonic"
         else (env_speaker or env_voice or "baya")
     )
     tts = create_tts_engine(
         tts_engine=tts_engine,
         tts_speaker=tts_speaker,
-        tts_sample_rate=int(os.environ.get("TTS_SAMPLE_RATE", "24000")),
         tts_speed=float(os.environ.get("TTS_SPEED", "1.05")),
-        tts_total_steps=int(os.environ.get("TTS_SUPERTONIC_STEPS", "5")),
+        tts_total_steps=int(os.environ.get("TTS_SUPERTONIC_STEPS", "7")),
         models_dir=models_dir,
     )
 

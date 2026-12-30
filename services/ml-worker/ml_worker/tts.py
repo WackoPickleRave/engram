@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import logging
 import math
 import os
@@ -22,18 +23,22 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 SILERO_TTS_RU_V4_URL = "https://models.silero.ai/models/tts/ru/v4_ru.pt"
+MAX_DEFAULT_TTS_SAMPLE_RATE = 44100
+SILERO_SUPPORTED_SAMPLE_RATES = (8000, 24000, 48000)
+PIPER_DEFAULT_SAMPLE_RATE = 22050
 
 SUPERTONIC_DEFAULT_MODEL = "supertonic-3"
 SUPERTONIC_VOICES = ("M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5")
-SUPERTONIC_DEFAULT_VOICE = "F1"
+SUPERTONIC_DEFAULT_VOICE = "F4"
 SUPERTONIC_DEFAULT_LANG = "ru"
 SUPERTONIC_MIN_SPEED = 0.7
 SUPERTONIC_MAX_SPEED = 2.0
 SUPERTONIC_DEFAULT_SPEED = 1.05
 SUPERTONIC_MIN_STEPS = 1
 SUPERTONIC_MAX_STEPS = 100
-SUPERTONIC_DEFAULT_STEPS = 5
+SUPERTONIC_DEFAULT_STEPS = 7
 SUPERTONIC_NATIVE_SAMPLE_RATE = 44100
+SUPERTONIC_SUPPORTED_SAMPLE_RATES = (16000, 22050, 24000, 44100)
 SILENCE_TRIM_THRESHOLD_MIN = 0.001
 SILENCE_TRIM_THRESHOLD_MAX = 0.1
 SILENCE_TRIM_THRESHOLD_DEFAULT = 0.008
@@ -60,6 +65,19 @@ def _download_file_atomic(url: str, dest: Path, *, timeout_sec: float = 60.0) ->
         logger.warning("Failed to download %s -> %s: %s", url, dest, exc)
         tmp.unlink(missing_ok=True)
         return False
+
+
+def best_tts_sample_rate(
+    supported_rates: tuple[int, ...] | list[int],
+    *,
+    max_rate: int = MAX_DEFAULT_TTS_SAMPLE_RATE,
+) -> int:
+    """Pick the highest engine-supported sample rate up to `max_rate` Hz (default 44100 Hz)."""
+    rates = sorted({int(r) for r in supported_rates if int(r) > 0})
+    if not rates:
+        raise ValueError("supported_rates must contain at least one positive sample rate")
+    eligible = [r for r in rates if r <= max_rate]
+    return eligible[-1] if eligible else rates[0]
 
 
 def resolve_tts_num_threads() -> int:
@@ -99,12 +117,11 @@ class SileroTTS:
         self,
         *,
         speaker: str = "baya",
-        sample_rate: int = 24000,
         models_dir: Path | None = None,
         num_threads: int | None = None,
     ) -> None:
         self._speaker = speaker
-        self._sample_rate = sample_rate
+        self._sample_rate = best_tts_sample_rate(SILERO_SUPPORTED_SAMPLE_RATES)
         self._models_dir = models_dir
         self._num_threads = (
             num_threads if (num_threads is not None and num_threads > 0) else resolve_tts_num_threads()
@@ -221,12 +238,11 @@ class PiperOnnxTTS:
         self,
         *,
         voice_name: str = "ru_RU-dmitri-medium",
-        sample_rate: int = 22050,
         models_dir: Path | None = None,
     ) -> None:
         self._voice_name = voice_name
-        self._sample_rate = sample_rate
         self._models_dir = models_dir
+        self._sample_rate = best_tts_sample_rate((self._detect_model_sample_rate(),))
         self._voice: Any | None = None
         self._load_lock = threading.Lock()
 
@@ -246,6 +262,22 @@ class PiperOnnxTTS:
         if self._models_dir is None:
             return None
         return self._models_dir / f"{self._voice_name}.onnx"
+
+    def _detect_model_sample_rate(self) -> int:
+        model_path = self._model_path()
+        if model_path is None:
+            return PIPER_DEFAULT_SAMPLE_RATE
+        cfg_path = model_path.with_suffix(model_path.suffix + ".json")
+        if not cfg_path.is_file():
+            return PIPER_DEFAULT_SAMPLE_RATE
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            sr = int(data.get("audio", {}).get("sample_rate", 0))
+            if sr > 0:
+                return sr
+        except Exception:
+            pass
+        return PIPER_DEFAULT_SAMPLE_RATE
 
     def is_available(self) -> tuple[bool, str]:
         if importlib.util.find_spec("piper") is None:
@@ -269,6 +301,9 @@ class PiperOnnxTTS:
             model_path = self._model_path()
             assert model_path is not None
             self._voice = PiperVoice.load(str(model_path))
+            cfg_sr = getattr(getattr(self._voice, "config", None), "sample_rate", None)
+            if isinstance(cfg_sr, int) and cfg_sr > 0:
+                self._sample_rate = cfg_sr
             return self._voice
 
     def warmup(self) -> bool:
@@ -318,6 +353,8 @@ class PiperOnnxTTS:
         else:
             raise RuntimeError("Loaded PiperVoice does not expose synthesize_wav/synthesize/synthesize_stream_raw")
 
+        if sample_rate > 0:
+            self._sample_rate = sample_rate
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return TTSAudio(
             pcm16=pcm, sample_rate=sample_rate, engine=self.name, latency_ms=elapsed_ms
@@ -325,7 +362,7 @@ class PiperOnnxTTS:
 
 
 def normalize_supertonic_voice(voice: str | None) -> str:
-    """Validate Supertonic 3 preset voice (`M1`..`M5`, `F1`..`F5`), defaulting to `F1`."""
+    """Validate Supertonic 3 preset voice (`M1`..`M5`, `F1`..`F5`), defaulting to `F4`."""
     raw = (voice or "").strip()
     if not raw:
         return SUPERTONIC_DEFAULT_VOICE
@@ -451,7 +488,6 @@ class SupertonicTtsEngine:
         self,
         *,
         voice: str = SUPERTONIC_DEFAULT_VOICE,
-        sample_rate: int = 24000,
         lang: str = SUPERTONIC_DEFAULT_LANG,
         speed: float = SUPERTONIC_DEFAULT_SPEED,
         total_steps: int = SUPERTONIC_DEFAULT_STEPS,
@@ -464,7 +500,7 @@ class SupertonicTtsEngine:
         backend_loader: Callable[[], Any] | None = None,
     ) -> None:
         self._voice = normalize_supertonic_voice(voice)
-        self._sample_rate = sample_rate if sample_rate > 0 else 24000
+        self._sample_rate = best_tts_sample_rate(SUPERTONIC_SUPPORTED_SAMPLE_RATES)
         self._lang = (lang or SUPERTONIC_DEFAULT_LANG).strip().lower() or SUPERTONIC_DEFAULT_LANG
         self._speed = clamp_supertonic_speed(speed)
         self._total_steps = clamp_supertonic_steps(total_steps)
@@ -706,7 +742,6 @@ def create_tts_engine(
     *,
     tts_engine: str = "supertonic",
     tts_speaker: str = SUPERTONIC_DEFAULT_VOICE,
-    tts_sample_rate: int = 24000,
     tts_speed: float = SUPERTONIC_DEFAULT_SPEED,
     tts_total_steps: int = SUPERTONIC_DEFAULT_STEPS,
     tts_lang: str = SUPERTONIC_DEFAULT_LANG,
@@ -720,13 +755,11 @@ def create_tts_engine(
     if engine == "piper":
         return PiperOnnxTTS(
             voice_name=tts_speaker if "ru_" in tts_speaker else "ru_RU-dmitri-medium",
-            sample_rate=tts_sample_rate,
             models_dir=models_dir,
         )
     if engine == "silero":
         primary = SileroTTS(
             speaker=tts_speaker.strip() or "baya",
-            sample_rate=tts_sample_rate,
             models_dir=models_dir,
         )
         ok, _ = primary.is_available()
@@ -741,7 +774,6 @@ def create_tts_engine(
         logger.warning("Unknown TTS_ENGINE %r; defaulting to 'supertonic'.", tts_engine)
     return SupertonicTtsEngine(
         voice=tts_speaker,
-        sample_rate=tts_sample_rate,
         lang=tts_lang,
         speed=tts_speed,
         total_steps=tts_total_steps,

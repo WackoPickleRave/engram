@@ -5,7 +5,7 @@ export const DEFAULT_TTS_CHUNKER_SETTINGS: TtsChunkerSettings = {
   min_first_words: 3,
   min_next_chars: 12,
   clause_split_chars: 80,
-  short_message_max_chars: 60,
+  short_message_max_chars: 75,
 };
 
 const MIN_TAIL_CHARS = 15;

@@ -599,11 +599,11 @@ pub struct TtsChunkerSettings {
 impl Default for TtsChunkerSettings {
     fn default() -> Self {
         Self {
-            min_first_chars: 36,
-            min_first_words: 5,
+            min_first_chars: 18,
+            min_first_words: 3,
             min_next_chars: 12,
             clause_split_chars: 80,
-            short_message_max_chars: 60,
+            short_message_max_chars: 75,
         }
     }
 }
@@ -707,7 +707,6 @@ pub struct VoiceConfig {
     pub tts_speaker: String,
     pub tts_speed: f64,
     pub tts_steps: u32,
-    pub tts_sample_rate: u32,
     pub tts_streaming_single_http: bool,
     pub tts_normalization: TtsNormalizationMode,
     pub tts_chunker: TtsChunkerSettings,
@@ -741,11 +740,10 @@ impl Default for VoiceConfig {
             stt_model: "v4_e2e_ctc".to_string(),
             stt_quantization: "int8".to_string(),
             tts_engine: "supertonic".to_string(),
-            tts_voice: "F1".to_string(),
+            tts_voice: "F4".to_string(),
             tts_speaker: "baya".to_string(),
             tts_speed: 1.05,
-            tts_steps: 5,
-            tts_sample_rate: 24000,
+            tts_steps: 7,
             tts_streaming_single_http: true,
             tts_normalization: TtsNormalizationMode::Tts,
             tts_chunker: TtsChunkerSettings::default(),
@@ -774,7 +772,6 @@ pub const VALID_TTS_ENGINES: &[&str] = &["supertonic", "silero", "piper"];
 pub const VALID_SUPERTONIC_VOICES: &[&str] = &[
     "M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5",
 ];
-pub const VALID_TTS_SAMPLE_RATES: &[u32] = &[16000, 22050, 24000, 44100];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceLocalVadSettings {
@@ -799,7 +796,6 @@ pub struct VoiceLocalTtsSettings {
     pub speaker: String,
     pub speed: f64,
     pub steps: u32,
-    pub sample_rate: u32,
     #[serde(default)]
     pub normalization: TtsNormalizationMode,
     #[serde(default)]
@@ -836,7 +832,6 @@ impl VoiceLocalSettings {
                 speaker: cfg.tts_speaker.clone(),
                 speed: cfg.tts_speed,
                 steps: cfg.tts_steps,
-                sample_rate: cfg.tts_sample_rate,
                 normalization: cfg.tts_normalization,
                 chunker: cfg.tts_chunker,
                 silence_trim: cfg.tts_silence_trim,
@@ -858,7 +853,6 @@ impl VoiceLocalSettings {
         cfg.tts_speaker = self.tts.speaker.clone();
         cfg.tts_speed = self.tts.speed;
         cfg.tts_steps = self.tts.steps;
-        cfg.tts_sample_rate = self.tts.sample_rate;
         cfg.tts_normalization = self.tts.normalization;
         cfg.tts_chunker = self.tts.chunker;
         cfg.tts_silence_trim = self.tts.silence_trim;
@@ -871,7 +865,6 @@ impl VoiceLocalSettings {
             || self.tts.speaker != other.tts.speaker
             || (self.tts.speed - other.tts.speed).abs() > 1e-6
             || self.tts.steps != other.tts.steps
-            || self.tts.sample_rate != other.tts.sample_rate
             || (self.tts.silence_trim.threshold - other.tts.silence_trim.threshold).abs() > 1e-6
             || self.tts.silence_trim.lead_pad_ms != other.tts.silence_trim.lead_pad_ms
             || self.tts.silence_trim.trail_pad_ms != other.tts.silence_trim.trail_pad_ms
@@ -930,9 +923,6 @@ impl VoiceLocalSettings {
         }
         if !(1..=100).contains(&self.tts.steps) {
             return Err("tts_steps_out_of_range".to_string());
-        }
-        if !VALID_TTS_SAMPLE_RATES.contains(&self.tts.sample_rate) {
-            return Err("invalid_tts_sample_rate".to_string());
         }
         self.tts.chunker.validate()?;
         self.tts.silence_trim.validate()?;
@@ -1963,12 +1953,11 @@ impl AppConfig {
                     .or_else(|| {
                         get("TTS_SPEAKER").filter(|v| VALID_SUPERTONIC_VOICES.contains(v))
                     })
-                    .unwrap_or("F1")
+                    .unwrap_or("F4")
                     .to_string(),
                 tts_speaker: get("TTS_SPEAKER").unwrap_or("baya").to_string(),
                 tts_speed: get_f64("TTS_SPEED", 1.05),
-                tts_steps: get_u32("TTS_SUPERTONIC_STEPS", 5),
-                tts_sample_rate: get_u32("TTS_SAMPLE_RATE", 24000),
+                tts_steps: get_u32("TTS_SUPERTONIC_STEPS", 7),
                 tts_streaming_single_http: get_bool("TTS_STREAMING_SINGLE_HTTP", true),
                 tts_normalization: {
                     let raw = get_str("TTS_NORMALIZATION", "tts");

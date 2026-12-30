@@ -47,7 +47,6 @@ logger = logging.getLogger(__name__)
 _VALID_STT_ENGINES = {"gigaam_onnx", "faster_whisper"}
 _VALID_STT_QUANTIZATIONS = {"int8", "none", "", "fp32"}
 _VALID_TTS_ENGINES = {"supertonic", "silero", "piper"}
-_VALID_TTS_SAMPLE_RATES = {16000, 22050, 24000, 44100}
 
 
 def _normalize_quant(raw: str | None) -> str | None:
@@ -151,7 +150,6 @@ class MLWorkerService:
         tts = create_tts_engine(
             tts_engine=tts_engine,
             tts_speaker=tts_speaker,
-            tts_sample_rate=_env_int("TTS_SAMPLE_RATE", 24000),
             tts_speed=_env_float("TTS_SPEED", SUPERTONIC_DEFAULT_SPEED),
             tts_total_steps=_env_int("TTS_SUPERTONIC_STEPS", SUPERTONIC_DEFAULT_STEPS),
             tts_silence_threshold=_env_float(
@@ -426,7 +424,7 @@ class MLWorkerService:
                 str | None,
                 float | None,
                 int | None,
-                int,
+                int | None,
                 float | None,
                 float | None,
                 float | None,
@@ -483,20 +481,6 @@ class MLWorkerService:
                     return web.json_response({"ok": False, "error": "invalid_tts_steps"}, status=400)
                 tts_steps = clamp_supertonic_steps(raw_steps)
 
-            if "sample_rate" in tts_raw and tts_raw["sample_rate"] is not None:
-                raw_sr = tts_raw["sample_rate"]
-                if (
-                    isinstance(raw_sr, bool)
-                    or not isinstance(raw_sr, int)
-                    or raw_sr not in _VALID_TTS_SAMPLE_RATES
-                ):
-                    return web.json_response(
-                        {"ok": False, "error": "invalid_tts_sample_rate"}, status=400
-                    )
-                tts_sample_rate = raw_sr
-            else:
-                tts_sample_rate = int(self.tts.sample_rate)
-
             silence_threshold: float | None = None
             silence_lead_pad_ms: float | None = None
             silence_trail_pad_ms: float | None = None
@@ -534,7 +518,6 @@ class MLWorkerService:
                 tts_speaker,
                 tts_speed,
                 tts_steps,
-                tts_sample_rate,
                 silence_threshold,
                 silence_lead_pad_ms,
                 silence_trail_pad_ms,
@@ -574,18 +557,13 @@ class MLWorkerService:
                 tts_speaker,
                 tts_speed,
                 tts_steps,
-                tts_sample_rate,
                 silence_threshold,
                 silence_lead_pad_ms,
                 silence_trail_pad_ms,
                 silence_fade_ms,
             ) = tts_update
             async with self._tts_lock:
-                if (
-                    isinstance(self.tts, SupertonicTtsEngine)
-                    and tts_engine == "supertonic"
-                    and tts_sample_rate == self.tts.sample_rate
-                ):
+                if isinstance(self.tts, SupertonicTtsEngine) and tts_engine == "supertonic":
                     await asyncio.to_thread(
                         self.tts.update_params,
                         voice=tts_voice,
@@ -606,19 +584,11 @@ class MLWorkerService:
                         self.tts.silence_fade_ms,
                         self.tts.silence_threshold,
                     )
-                elif (
-                    isinstance(self.tts, SileroTTS)
-                    and tts_engine == "silero"
-                    and tts_sample_rate == self.tts.sample_rate
-                ):
+                elif isinstance(self.tts, SileroTTS) and tts_engine == "silero":
                     if tts_speaker is not None and tts_speaker != self.tts.speaker:
                         self.tts.set_speaker(tts_speaker)
                         logger.info("Hot-reloaded Silero TTS speaker in place -> %s", self.tts.name)
-                elif (
-                    isinstance(self.tts, PiperOnnxTTS)
-                    and tts_engine == "piper"
-                    and tts_sample_rate == self.tts.sample_rate
-                ):
+                elif isinstance(self.tts, PiperOnnxTTS) and tts_engine == "piper":
                     desired_voice = (
                         tts_speaker
                         if (tts_speaker is not None and "ru_" in tts_speaker)
@@ -629,7 +599,6 @@ class MLWorkerService:
                         self.tts = create_tts_engine(
                             tts_engine="piper",
                             tts_speaker=desired_voice,
-                            tts_sample_rate=tts_sample_rate,
                             models_dir=models_dir,
                         )
                         self._tts_warmed_up = False
@@ -645,7 +614,6 @@ class MLWorkerService:
                     self.tts = create_tts_engine(
                         tts_engine=tts_engine,
                         tts_speaker=chosen_speaker,
-                        tts_sample_rate=tts_sample_rate,
                         tts_speed=(
                             tts_speed
                             if tts_speed is not None

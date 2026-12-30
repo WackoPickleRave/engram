@@ -13574,13 +13574,15 @@ async fn test_phase4_local_voice_defaults_and_hold_cue_pcm_precache() {
     let vc = VoiceConfig::default();
     assert!((vc.vad_threshold - 0.45).abs() < f64::EPSILON);
     assert_eq!(vc.vad_silence_end_ms, 900);
-    assert_eq!(vc.tts_steps, 5);
-    assert_eq!(vc.tts_sample_rate, 24000);
+    assert_eq!(vc.tts_voice, "F4");
+    assert_eq!(vc.tts_speaker, "baya");
+    assert_eq!(vc.tts_steps, 7);
     assert_eq!(vc.tts_normalization, TtsNormalizationMode::Tts);
 
     let chunker = TtsChunkerSettings::default();
-    assert_eq!(chunker.min_first_chars, 36);
-    assert_eq!(chunker.min_first_words, 5);
+    assert_eq!(chunker.min_first_chars, 18);
+    assert_eq!(chunker.min_first_words, 3);
+    assert_eq!(chunker.short_message_max_chars, 75);
 
     let store = StateStore::new(false);
     let opencode = OpenCodeClient::new(OpenCodeConfig::default(), Some(store.clone()), None);

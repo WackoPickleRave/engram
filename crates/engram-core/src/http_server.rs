@@ -1964,7 +1964,6 @@ struct VoiceLocalTtsPatchRequest {
     speaker: Option<String>,
     speed: Option<f64>,
     steps: Option<u32>,
-    sample_rate: Option<u32>,
     normalization: Option<String>,
     chunker: Option<VoiceLocalTtsChunkerPatchRequest>,
     silence_trim: Option<VoiceLocalTtsSilenceTrimPatchRequest>,
@@ -2094,11 +2093,6 @@ async fn handle_voice_local_settings_post(
         if let Some(v) = tts.steps {
             next.tts.steps = v;
             yaml_patch.tts_steps = Some(v);
-            any_field = true;
-        }
-        if let Some(v) = tts.sample_rate {
-            next.tts.sample_rate = v;
-            yaml_patch.tts_sample_rate = Some(v);
             any_field = true;
         }
         if let Some(v) = tts.normalization {
@@ -8948,7 +8942,7 @@ mod tests {
         let yaml_path = dir.path().join("engram.yaml");
         std::fs::write(
             &yaml_path,
-            "# keep header\nstation:\n  ip: \"192.0.2.10\"\nvoice:\n  pipeline_mode: \"local\"\n  vad:\n    threshold: 0.5\n    min_speech_ms: 150\n    silence_end_ms: 700\n    no_speech_timeout_sec: 6.0\n    max_utterance_sec: 45.0\n  stt:\n    engine: \"gigaam_onnx\"\n    model: \"v4_e2e_ctc\"\n    quantization: \"int8\"\n  tts:\n    engine: \"supertonic\"\n    voice: \"F1\"\n    speed: 1.05\n    steps: 5\n    sample_rate: 24000\nopencode:\n  api_key: \"sk-never-leak-this\"\n",
+            "# keep header\nstation:\n  ip: \"192.0.2.10\"\nvoice:\n  pipeline_mode: \"local\"\n  vad:\n    threshold: 0.5\n    min_speech_ms: 150\n    silence_end_ms: 700\n    no_speech_timeout_sec: 6.0\n    max_utterance_sec: 45.0\n  stt:\n    engine: \"gigaam_onnx\"\n    model: \"v4_e2e_ctc\"\n    quantization: \"int8\"\n  tts:\n    engine: \"supertonic\"\n    voice: \"F1\"\n    speed: 1.05\n    steps: 5\nopencode:\n  api_key: \"sk-never-leak-this\"\n",
         )
         .unwrap();
 
@@ -9000,13 +8994,16 @@ mod tests {
         let get_json: Value = serde_json::from_slice(&get_bytes).unwrap();
         assert_eq!(get_json["ok"], true);
         assert_eq!(get_json["settings"]["vad"]["threshold"], 0.45);
-        assert_eq!(get_json["settings"]["tts"]["voice"], "F1");
+        assert_eq!(get_json["settings"]["tts"]["voice"], "F4");
+        assert_eq!(get_json["settings"]["tts"]["speaker"], "baya");
+        assert_eq!(get_json["settings"]["tts"]["steps"], 7);
+        assert!(get_json["settings"]["tts"].get("sample_rate").is_none());
         assert_eq!(get_json["settings"]["tts"]["normalization"], "tts");
-        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_chars"], 36);
-        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_words"], 5);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_chars"], 18);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["min_first_words"], 3);
         assert_eq!(get_json["settings"]["tts"]["chunker"]["min_next_chars"], 12);
         assert_eq!(get_json["settings"]["tts"]["chunker"]["clause_split_chars"], 80);
-        assert_eq!(get_json["settings"]["tts"]["chunker"]["short_message_max_chars"], 60);
+        assert_eq!(get_json["settings"]["tts"]["chunker"]["short_message_max_chars"], 75);
 
         // 2. Unauthenticated POST is rejected with 401
         let unauth_resp = router
@@ -9033,7 +9030,6 @@ mod tests {
             r#"{"tts":{"voice":"Z9"}}"#,
             r#"{"tts":{"speed":3.0}}"#,
             r#"{"tts":{"steps":0}}"#,
-            r#"{"tts":{"sample_rate":8000}}"#,
             r#"{"tts":{"normalization":"bogus"}}"#,
             r#"{"tts":{"chunker":{"min_first_chars":9}}}"#,
             r#"{"tts":{"chunker":{"min_first_chars":151}}}"#,
@@ -9097,7 +9093,7 @@ mod tests {
                     .header(header::AUTHORIZATION, "Bearer adm-secret")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"stt":{"engine":"faster_whisper","model":"small","quantization":"none"},"tts":{"engine":"supertonic","voice":"M2","speaker":"kseniya","speed":1.25,"steps":12,"sample_rate":44100}}"#,
+                        r#"{"stt":{"engine":"faster_whisper","model":"small","quantization":"none"},"tts":{"engine":"supertonic","voice":"M2","speaker":"kseniya","speed":1.25,"steps":12}}"#,
                     ))
                     .unwrap(),
             )
@@ -9136,7 +9132,6 @@ mod tests {
         assert_eq!(disk_env.get("TTS_VOICE").map(String::as_str), Some("M2"));
         assert_eq!(disk_env.get("TTS_SPEED").map(String::as_str), Some("1.25"));
         assert_eq!(disk_env.get("TTS_SUPERTONIC_STEPS").map(String::as_str), Some("12"));
-        assert_eq!(disk_env.get("TTS_SAMPLE_RATE").map(String::as_str), Some("44100"));
 
         // 6. When ml-worker reload fails, YAML is still saved and response sets restart_required=true + reload_error
         struct OfflineReloadMl(crate::ml_client::MockMlClient);
@@ -9205,7 +9200,7 @@ mod tests {
                     .uri("/api/voice/local-settings")
                     .header(header::AUTHORIZATION, "Bearer adm-secret")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"tts":{"voice":"F4"}}"#))
+                    .body(Body::from(r#"{"tts":{"voice":"F5"}}"#))
                     .unwrap(),
             )
             .await
@@ -9219,7 +9214,7 @@ mod tests {
         let disk_env_after = crate::yaml_config::YamlConfig::load_file(&yaml_path)
             .unwrap()
             .to_env_map();
-        assert_eq!(disk_env_after.get("TTS_VOICE").map(String::as_str), Some("F4"));
+        assert_eq!(disk_env_after.get("TTS_VOICE").map(String::as_str), Some("F5"));
 
         // 7. Changing ONLY tts.normalization applies live without calling ml-worker reload (restart_required=false even when ml-worker is offline)
         let norm_resp = router

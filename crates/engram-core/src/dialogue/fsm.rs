@@ -883,13 +883,13 @@ struct CachedHoldCue {
     audio: crate::ml_client::TtsAudio,
 }
 
-fn hold_cue_voice_signature(cfg: &VoiceConfig) -> String {
+fn hold_cue_voice_signature(cfg: &VoiceConfig, sample_rate: u32) -> String {
     format!(
         "{}:{}:{}:{}:{:.3}:{}",
         cfg.tts_engine,
         cfg.tts_voice,
         cfg.tts_speaker,
-        cfg.tts_sample_rate,
+        sample_rate,
         cfg.tts_speed,
         cfg.tts_steps
     )
@@ -10193,7 +10193,7 @@ impl DialogueFsm {
     pub async fn prewarm_hold_cue(&self) -> bool {
         let sig = {
             let vc = self.voice_config.lock().await;
-            hold_cue_voice_signature(&vc)
+            hold_cue_voice_signature(&vc, self.ml.tts_sample_rate())
         };
         if let Some(cached) = self.hold_cue_cache.lock().await.as_ref() {
             if cached.voice_signature == sig {
@@ -10224,7 +10224,7 @@ impl DialogueFsm {
     async fn load_or_synthesize_hold_cue(&self) -> Option<crate::ml_client::TtsAudio> {
         let sig = {
             let vc = self.voice_config.lock().await;
-            hold_cue_voice_signature(&vc)
+            hold_cue_voice_signature(&vc, self.ml.tts_sample_rate())
         };
         if let Some(cached) = self.hold_cue_cache.lock().await.as_ref() {
             if cached.voice_signature == sig {

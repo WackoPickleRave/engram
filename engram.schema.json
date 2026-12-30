@@ -105,9 +105,9 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "threshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.5 },
+            "threshold": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.45 },
             "min_speech_ms": { "type": "integer", "minimum": 1, "default": 150 },
-            "silence_end_ms": { "type": "integer", "minimum": 1, "default": 520 },
+            "silence_end_ms": { "type": "integer", "minimum": 1, "default": 900 },
             "no_speech_timeout_sec": { "type": "number", "minimum": 0.5, "default": 6.0 },
             "max_utterance_sec": { "type": "number", "minimum": 1, "default": 45.0 },
             "max_sessions": { "type": "integer", "minimum": 1, "default": 4 }
@@ -127,11 +127,10 @@
           "additionalProperties": false,
           "properties": {
             "engine": { "type": "string", "enum": ["supertonic", "silero", "piper"], "default": "supertonic" },
-            "voice": { "type": "string", "default": "F1", "description": "Supertonic 3 preset voice (M1-M5, F1-F5)." },
+            "voice": { "type": "string", "default": "F4", "description": "Supertonic 3 preset voice (M1-M5, F1-F5)." },
             "speaker": { "type": "string", "default": "baya", "description": "Legacy speaker/voice name (for Silero/Piper or fallback when voice is unset)." },
-            "sample_rate": { "type": "integer", "minimum": 8000, "default": 24000 },
             "speed": { "type": "number", "minimum": 0.7, "maximum": 2.0, "default": 1.05, "description": "Supertonic speech speed multiplier." },
-            "steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 5, "description": "Supertonic diffusion step count." },
+            "steps": { "type": "integer", "minimum": 1, "maximum": 100, "default": 7, "description": "Supertonic diffusion step count." },
             "num_threads": { "type": ["integer", "null"], "minimum": 1 },
             "streaming_single_http": { "type": "boolean", "default": true },
             "normalization": {
@@ -145,11 +144,11 @@
               "additionalProperties": false,
               "description": "TTS buffering and sentence/clause splitting thresholds (live-applied in engram-core and web TTS).",
               "properties": {
-                "min_first_chars": { "type": "integer", "minimum": 10, "maximum": 150, "default": 36 },
-                "min_first_words": { "type": "integer", "minimum": 1, "maximum": 12, "default": 5 },
+                "min_first_chars": { "type": "integer", "minimum": 10, "maximum": 150, "default": 18 },
+                "min_first_words": { "type": "integer", "minimum": 1, "maximum": 12, "default": 3 },
                 "min_next_chars": { "type": "integer", "minimum": 10, "maximum": 250, "default": 12 },
                 "clause_split_chars": { "type": "integer", "minimum": 30, "maximum": 350, "default": 80 },
-                "short_message_max_chars": { "type": "integer", "minimum": 20, "maximum": 300, "default": 60 }
+                "short_message_max_chars": { "type": "integer", "minimum": 20, "maximum": 300, "default": 75 }
               }
             },
             "silence_trim": {

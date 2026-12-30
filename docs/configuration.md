@@ -92,9 +92,9 @@ make check-config
 
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
-| `voice.vad.threshold` | `VAD_THRESHOLD` | `0.5` | float `0–1` | Порог вероятности речи. Выше — меньше ложных срабатываний на шум, но тихая речь может обрезаться. |
+| `voice.vad.threshold` | `VAD_THRESHOLD` | `0.45` | float `0–1` | Порог вероятности речи. Выше — меньше ложных срабатываний на шум, но тихая речь может обрезаться. |
 | `voice.vad.min_speech_ms` | `VAD_MIN_SPEECH_MS` | `150` | int `>= 1` | Минимальная длительность речи (мс), чтобы считать её началом высказывания. |
-| `voice.vad.silence_end_ms` | `VAD_SILENCE_END_MS` | `520` | int `>= 1` | Пауза тишины (мс), после которой фраза считается завершённой. |
+| `voice.vad.silence_end_ms` | `VAD_SILENCE_END_MS` | `900` | int `>= 1` | Пауза тишины (мс), после которой фраза считается завершённой. |
 | `voice.vad.no_speech_timeout_sec` | `VAD_NO_SPEECH_TIMEOUT_SEC` | `6.0` | float `>= 0.5` | Сколько ждать начала речи после активации, прежде чем закрыть окно. |
 | `voice.vad.max_utterance_sec` | `VAD_MAX_UTTERANCE_SEC` | `45.0` | float `>= 1` | Максимальная длительность одной непрерывной реплики пользователя. |
 | `voice.vad.max_sessions` | `VAD_MAX_SESSIONS` | `4` | int `>= 1` | Лимит одновременных VAD-сессий в `ml-worker`. |
@@ -109,14 +109,15 @@ make check-config
 
 ### `voice.tts` — Синтез речи (режим `local`)
 
+Частота дискретизации выбирается автоматически: каждый локальный движок всегда синтезирует в лучшем поддерживаемом качестве до 44100 Гц включительно (`supertonic` — 44100 Гц, `silero` — 24000 Гц, `piper` — нативная частота модели, по умолчанию 22050 Гц).
+
 | Ключ YAML | Env-переменная | По умолчанию | Диапазон / тип | Описание и логика |
 | --- | --- | --- | --- | --- |
 | `voice.tts.engine` | `TTS_ENGINE` | `"supertonic"` | `supertonic`, `silero`, `piper` | Движок локального синтеза речи (по умолчанию `supertonic` — Supertonic 3 ONNX CPU, без PyTorch). |
-| `voice.tts.voice` | `TTS_VOICE` | `"F1"` | `M1–M5`, `F1–F5` | Пресет голоса для Supertonic 3 (приоритетнее `speaker` при `engine: "supertonic"`). |
+| `voice.tts.voice` | `TTS_VOICE` | `"F4"` | `M1–M5`, `F1–F5` | Пресет голоса для Supertonic 3 (приоритетнее `speaker` при `engine: "supertonic"`). |
 | `voice.tts.speaker` | `TTS_SPEAKER` | `"baya"` | string | Имя голоса/спикера (для `silero`/`piper` или fallback, если `voice` не задан). |
-| `voice.tts.sample_rate` | `TTS_SAMPLE_RATE` | `24000` | int `>= 8000` | Частота дискретизации синтезированного WAV (Гц; Supertonic 3 ресэмплируется с 44.1 кГц). |
 | `voice.tts.speed` | `TTS_SPEED` | `1.05` | float `0.7–2.0` | Скорость речи для Supertonic 3. |
-| `voice.tts.steps` | `TTS_SUPERTONIC_STEPS` | `5` | int `1–100` | Число шагов диффузии Supertonic 3 (`5` — быстрый CPU-баланс, `8–12` — выше качество). |
+| `voice.tts.steps` | `TTS_SUPERTONIC_STEPS` | `7` | int `1–100` | Число шагов диффузии Supertonic 3 (`5` — быстрее на CPU, `7` — баланс по умолчанию, `8–12` — выше качество). |
 | `voice.tts.num_threads` | `TTS_NUM_THREADS` | `null` | int `>= 1` или `null` | Число CPU-потоков для TTS (`null` = авто, `min(4, cpu_count)`). |
 | `voice.tts.streaming_single_http` | `TTS_STREAMING_SINGLE_HTTP` | `true` | bool | Стримить ответ по предложениям в рамках одного HTTP-соединения для снижения задержки первого слова. |
 | `voice.tts.normalization` | `TTS_NORMALIZATION` | `"tts"` | `none`, `tts`, `chat_and_tts` | Нормализация текста для озвучки (числа, символы, единицы измерения). |

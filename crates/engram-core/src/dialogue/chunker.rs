@@ -729,11 +729,11 @@ mod tests {
     fn first_chunk_splits_early_on_clause_breaks_above_floor() {
         let cases = [
             (
-                "Сегодня в центре Москвы отличная погода, и можно пойти погулять в парк.",
+                "Сегодня в центре Москвы отличная погода, и можно спокойно пойти погулять в парк.",
                 "Сегодня в центре Москвы отличная погода,",
             ),
             (
-                "Смотри, вот что удалось найти в логах: сервер работает стабильно и быстро.",
+                "Смотри, вот что удалось найти в логах: сервер работает стабильно, ровно и быстро.",
                 "Смотри, вот что удалось найти в логах:",
             ),
             (
@@ -775,9 +775,9 @@ mod tests {
 
     #[test]
     fn raised_first_chunk_floor_avoids_short_clause_fragments() {
-        // Clause before comma is 33 chars (5 words): below 36-char floor, so it must NOT split
-        // at the first comma even though total message exceeds 60 chars.
-        let text = "Сегодня отличная погода в Москве, и можно пойти погулять в парке с друзьями вечером.";
+        // Clause before comma is 14 chars (2 words): below 18-char / 3-word floor, so it must NOT
+        // split at the first comma even though total message exceeds 75 chars.
+        let text = "Сегодня тепло, и можно пойти погулять в парке с друзьями вечером после работы в центре.";
         let mut c = SentenceChunker::default();
         c.set_normalize(false);
         let chunks = chunk_stream(&mut c, text, 3);
@@ -936,16 +936,16 @@ mod tests {
     }
 
     #[test]
-    fn skips_short_intros_with_fewer_than_five_words() {
+    fn skips_short_intros_below_min_first_words() {
         let mut c = SentenceChunker::new(10, 12, 80);
         c.set_normalize(false);
-        let text = "Да, хорошо, сейчас я проверю статус сервера, а потом расскажу подробнее.";
+        let text = "Да, хорошо, сейчас я проверю статус сервера, а потом расскажу тебе подробнее.";
         let chunks = chunk_stream(&mut c, text, 2);
         assert_eq!(
             chunks,
             vec![
                 "Да, хорошо, сейчас я проверю статус сервера,",
-                "а потом расскажу подробнее."
+                "а потом расскажу тебе подробнее."
             ]
         );
     }
