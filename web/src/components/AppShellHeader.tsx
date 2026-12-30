@@ -11,7 +11,6 @@ const NAV_ITEMS: Array<{
   { id: "tasks", label: "Задачи", icon: "list" },
   { id: "calendar", label: "Календарь", icon: "calendar" },
   { id: "memory", label: "Память", icon: "grid" },
-  { id: "skills", label: "Скиллы", icon: "file" },
   { id: "system", label: "Система", icon: "sliders" },
 ];
 
@@ -23,7 +22,6 @@ export function AppShellHeader({
   demoMode,
   onExitDemo,
   activeTasksCount,
-  skillsReloadRecommended,
   systemNeedsAttention,
   authRequiredBanner,
 }: {
@@ -34,7 +32,6 @@ export function AppShellHeader({
   demoMode: boolean;
   onExitDemo: () => void;
   activeTasksCount: number;
-  skillsReloadRecommended: boolean;
   systemNeedsAttention: boolean;
   authRequiredBanner: boolean;
 }) {
@@ -86,16 +83,14 @@ export function AppShellHeader({
             </Badge>
           </div>
 
-          {/* Center: Desktop 6-section Hardware Segmented Nav */}
+          {/* Center: Desktop 5-section Hardware Segmented Nav */}
           <nav aria-label="Разделы пульта" className="hidden justify-self-center md:block">
             <Segmented
               value={activeTab}
               onChange={(val) => onSelectTab(val as NavTabId)}
               options={NAV_ITEMS.map((item) => {
                 const showTasksBadge = item.id === "tasks" && activeTasksCount > 0;
-                const showWarnDot =
-                  (item.id === "skills" && skillsReloadRecommended) ||
-                  (item.id === "system" && systemNeedsAttention);
+                const showWarnDot = item.id === "system" && systemNeedsAttention;
 
                 return {
                   value: item.id,
@@ -155,13 +150,11 @@ export function AppShellHeader({
           boxShadow: "0 -2px 10px rgba(27,26,24,0.10)",
         }}
       >
-        <div className="grid grid-cols-6 px-1 pt-1">
+        <div className="grid grid-cols-5 px-1 pt-1">
           {NAV_ITEMS.map((item) => {
             const active = activeTab === item.id;
             const showTasksBadge = item.id === "tasks" && activeTasksCount > 0;
-            const showWarnDot =
-              (item.id === "skills" && skillsReloadRecommended) ||
-              (item.id === "system" && systemNeedsAttention);
+            const showWarnDot = item.id === "system" && systemNeedsAttention;
 
             return (
               <button

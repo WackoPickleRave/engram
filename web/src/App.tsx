@@ -7,7 +7,6 @@ import { ConsoleView } from "@/components/ConsoleView";
 import { TasksView } from "@/components/TasksView";
 import { CalendarView } from "@/components/CalendarView";
 import { MemoryView } from "@/components/MemoryView";
-import { SkillsView } from "@/components/SkillsView";
 import {
   SystemView,
   type SystemMobileView,
@@ -37,7 +36,7 @@ export function App() {
   const prevIsMobileRef = useRef(isMobile);
   const [activeTab, setActiveTab] = useState<NavTabId>("console");
   const [consoleMobileTab, setConsoleMobileTab] = useState<"chat" | "media">("chat");
-  const [systemSubTab, setSystemSubTab] = useState<SystemSubTab>("voice_audio");
+  const [systemSubTab, setSystemSubTab] = useState<SystemSubTab>("browser_cast");
   const [systemMobileView, setSystemMobileView] = useState<SystemMobileView>("menu");
   const [skillsReloadRecommended, setSkillsReloadRecommended] = useState(false);
   const [skillsDirty, setSkillsDirty] = useState(false);
@@ -165,23 +164,35 @@ export function App() {
     setChoiceAlert(null);
   }, []);
 
-  const handleSelectTab = (next: NavTabId) => {
-    if (next === activeTab) {
-      if (next === "system") {
-        setSystemMobileView("menu");
-        window.scrollTo?.(0, 0);
-      }
-      return;
-    }
-    if (activeTab === "skills" && skillsDirty) {
+  const confirmLeaveSkills = () => {
+    if (
+      activeTab === "system" &&
+      systemSubTab === "skills" &&
+      (!isMobile || systemMobileView === "detail") &&
+      skillsDirty
+    ) {
       if (
         !window.confirm(
           "В редакторе скиллов есть несохранённые изменения. Покинуть раздел?"
         )
       ) {
-        return;
+        return false;
       }
+      setSkillsDirty(false);
     }
+    return true;
+  };
+
+  const handleSelectTab = (next: NavTabId) => {
+    if (next === activeTab) {
+      if (next === "system") {
+        if (systemMobileView === "detail" && !confirmLeaveSkills()) return;
+        setSystemMobileView("menu");
+        window.scrollTo?.(0, 0);
+      }
+      return;
+    }
+    if (!confirmLeaveSkills()) return;
     if (next === "system") {
       setSystemMobileView("menu");
     }
@@ -200,6 +211,7 @@ export function App() {
   const activeTasksCount = core.tasks.filter(isBackgroundPanelTask).length;
 
   const systemNeedsAttention =
+    skillsReloadRecommended ||
     core.authRequiredBanner ||
     (Boolean(core.statusSnap?.opencode) &&
       (core.statusSnap?.opencode?.authenticated === false ||
@@ -242,7 +254,6 @@ export function App() {
           demoMode={core.demoMode}
           onExitDemo={core.toggleDemoMode}
           activeTasksCount={activeTasksCount}
-          skillsReloadRecommended={skillsReloadRecommended}
           systemNeedsAttention={systemNeedsAttention}
           authRequiredBanner={core.authRequiredBanner}
         />
@@ -449,15 +460,6 @@ export function App() {
             />
           )}
 
-          {activeTab === "skills" && (
-            <SkillsView
-              demoMode={core.demoMode}
-              onUnauthorized={core.handleUnauthorized}
-              onReloadRecommendedChange={setSkillsReloadRecommended}
-              onDirtyChange={setSkillsDirty}
-            />
-          )}
-
           {activeTab === "system" && (
             <SystemView
               initialSubTab={systemSubTab}
@@ -475,6 +477,10 @@ export function App() {
               onToggleDemo={core.toggleDemoMode}
               onUnauthorized={core.handleUnauthorized}
               onRefreshStatus={() => void core.fetchStatus({ forceActivity: true })}
+              skillsReloadRecommended={skillsReloadRecommended}
+              onSkillsReloadRecommendedChange={setSkillsReloadRecommended}
+              skillsDirty={skillsDirty}
+              onSkillsDirtyChange={setSkillsDirty}
             />
           )}
         </main>

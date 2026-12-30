@@ -13,7 +13,6 @@ export type NavTabId =
   | "tasks"
   | "calendar"
   | "memory"
-  | "skills"
   | "system";
 
 export interface LedPanel {
@@ -483,7 +482,6 @@ export interface VoiceLocalTtsSettings {
   speaker: string;
   speed: number;
   steps: number;
-  sample_rate: 16000 | 22050 | 24000 | 44100;
   normalization: TtsNormalizationMode;
   chunker: TtsChunkerSettings;
   silence_trim: TtsSilenceTrimSettings;

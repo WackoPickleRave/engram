@@ -162,7 +162,7 @@ function makeSystemProps(overrides?: {
   authRequiredBanner?: boolean;
 }) {
   return {
-    initialSubTab: overrides?.initialSubTab ?? "voice_audio",
+    initialSubTab: overrides?.initialSubTab,
     onSubTabChange: overrides?.onSubTabChange,
     mobileView: overrides?.mobileView,
     onMobileViewChange: overrides?.onMobileViewChange,
@@ -234,9 +234,13 @@ describe("SystemView desktop vs mobile drill-down navigation", () => {
     try {
       const tablist = container.querySelector('.andeus-tabs[role="tablist"]');
       expect(tablist).toBeTruthy();
-      expect(tablist!.querySelectorAll('[role="tab"]')).toHaveLength(5);
+      const tabs = Array.from(tablist!.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      expect(tabs).toHaveLength(6);
+      expect(tabs[0].textContent).toContain("Браузер & Cast");
+      expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+      expect(tabs[1].textContent).toContain("Голос и Аудио");
+      expect(tabs[2].textContent).toContain("Скиллы");
       expect(container.querySelector('nav[aria-label="Разделы системы"]')).toBeNull();
-      expect(container.textContent).toContain("Режим и диалог");
     } finally {
       cleanup();
     }
@@ -258,7 +262,10 @@ describe("SystemView desktop vs mobile drill-down navigation", () => {
       const menu = container.querySelector('nav[aria-label="Разделы системы"]');
       expect(menu).toBeTruthy();
       const rows = Array.from(menu!.querySelectorAll("button"));
-      expect(rows).toHaveLength(5);
+      expect(rows).toHaveLength(6);
+      expect(rows[0].textContent).toContain("Браузер & Cast");
+      expect(rows[1].textContent).toContain("Голос и Аудио");
+      expect(rows[2].textContent).toContain("Скиллы");
       expect(container.textContent).not.toContain("Режим и диалог");
       expect(menu!.querySelector('[aria-label="Требуется внимание"]')).toBeTruthy();
 
@@ -327,6 +334,42 @@ describe("SystemView desktop vs mobile drill-down navigation", () => {
       cleanup();
     }
   });
+
+  it("guards leaving dirty skills sub-tab on desktop and mobile", () => {
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const onSubTabChange = vi.fn();
+    const onSkillsDirtyChange = vi.fn();
+    mockMatchMedia(false);
+    const { container, cleanup } = renderNode(
+      <SystemView
+        {...makeSystemProps({
+          initialSubTab: "skills",
+          onSubTabChange,
+        })}
+        skillsDirty={true}
+        onSkillsDirtyChange={onSkillsDirtyChange}
+      />
+    );
+    try {
+      const tabs = Array.from(container.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      const logsTab = tabs.find((b) => b.textContent?.includes("Логи"))!;
+      act(() => {
+        logsTab.click();
+      });
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      expect(onSubTabChange).not.toHaveBeenCalled();
+
+      act(() => {
+        logsTab.click();
+      });
+      expect(confirmSpy).toHaveBeenCalledTimes(2);
+      expect(onSkillsDirtyChange).toHaveBeenCalledWith(false);
+      expect(onSubTabChange).toHaveBeenCalledWith("logs");
+    } finally {
+      confirmSpy.mockRestore();
+      cleanup();
+    }
+  });
 });
 
 describe("isViewportFillLayout", () => {
@@ -350,7 +393,7 @@ describe("isViewportFillLayout", () => {
   });
 
   it("returns false for other system sub-tabs", () => {
-    for (const subTab of ["docs", "voice_audio", "browser_cast", "services_account"] as const) {
+    for (const subTab of ["docs", "voice_audio", "skills", "browser_cast", "services_account"] as const) {
       expect(isViewportFillLayout("system", subTab, false, "menu")).toBe(false);
       expect(isViewportFillLayout("system", subTab, true, "menu")).toBe(false);
       expect(isViewportFillLayout("system", subTab, true, "detail")).toBe(false);

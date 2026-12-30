@@ -4,6 +4,7 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  FileText,
   MonitorPlay,
   ServerCog,
   Terminal,
@@ -26,6 +27,7 @@ import { CredentialsView } from "@/components/CredentialsView";
 import { DocsView } from "@/components/DocsView";
 import { LogsView } from "@/components/LogsView";
 import { MessengersView } from "@/components/MessengersView";
+import { SkillsView } from "@/components/SkillsView";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { apiFetch } from "@/lib/api";
 import { fmtDuration, formatClock } from "@/lib/format";
@@ -75,11 +77,10 @@ const DEFAULT_VOICE_LOCAL: VoiceLocalSettings = {
   },
   tts: {
     engine: "supertonic",
-    voice: "F1",
+    voice: "F4",
     speaker: "baya",
     speed: 1.05,
-    steps: 5,
-    sample_rate: 24000,
+    steps: 7,
     normalization: "tts",
     chunker: { ...DEFAULT_TTS_CHUNKER_SETTINGS },
     silence_trim: {
@@ -105,8 +106,6 @@ const SUPERTONIC_VOICE_OPTIONS = [
 ] as const;
 
 const SILERO_SPEAKER_OPTIONS = ["baya", "kseniya", "xenia", "aidar", "eugene"] as const;
-
-const TTS_SAMPLE_RATE_OPTIONS = [16000, 22050, 24000, 44100] as const;
 
 type NumericKind = "int" | "float";
 
@@ -258,8 +257,9 @@ function NumericField({
 }
 
 export type SystemSubTab =
-  | "voice_audio"
   | "browser_cast"
+  | "voice_audio"
+  | "skills"
   | "services_account"
   | "logs"
   | "docs";
@@ -267,15 +267,16 @@ export type SystemSubTab =
 export type SystemMobileView = "menu" | "detail";
 
 const SYSTEM_TABS: Array<{ value: SystemSubTab; label: string }> = [
-  { value: "voice_audio", label: "Голос и Аудио" },
   { value: "browser_cast", label: "Браузер & Cast" },
+  { value: "voice_audio", label: "Голос и Аудио" },
+  { value: "skills", label: "Скиллы" },
   { value: "services_account", label: "Сервисы и Аккаунт" },
   { value: "logs", label: "Логи" },
   { value: "docs", label: "Документация" },
 ];
 
 export function SystemView({
-  initialSubTab = "voice_audio",
+  initialSubTab = "browser_cast",
   onSubTabChange,
   mobileView,
   onMobileViewChange,
@@ -290,6 +291,10 @@ export function SystemView({
   onToggleDemo,
   onUnauthorized,
   onRefreshStatus,
+  skillsReloadRecommended = false,
+  onSkillsReloadRecommendedChange,
+  skillsDirty = false,
+  onSkillsDirtyChange,
 }: {
   initialSubTab?: SystemSubTab;
   onSubTabChange?: (next: SystemSubTab) => void;
@@ -306,6 +311,10 @@ export function SystemView({
   onToggleDemo: () => void;
   onUnauthorized: () => void;
   onRefreshStatus: () => void;
+  skillsReloadRecommended?: boolean;
+  onSkillsReloadRecommendedChange?: (next: boolean) => void;
+  skillsDirty?: boolean;
+  onSkillsDirtyChange?: (dirty: boolean) => void;
 }) {
   const isMobile = useIsMobile();
   const [subTab, setSubTab] = useState<SystemSubTab>(initialSubTab);
@@ -323,7 +332,17 @@ export function SystemView({
     onMobileViewChange?.(next);
   };
 
+  const confirmLeaveSkills = () => {
+    if (subTab !== "skills" || !skillsDirty) return true;
+    const ok = window.confirm(
+      "В редакторе скиллов есть несохранённые изменения. Покинуть раздел?"
+    );
+    if (ok) onSkillsDirtyChange?.(false);
+    return ok;
+  };
+
   const handleSubTabChange = (next: SystemSubTab) => {
+    if (next !== subTab && !confirmLeaveSkills()) return;
     setSubTab(next);
     onSubTabChange?.(next);
   };
@@ -335,6 +354,7 @@ export function SystemView({
   };
 
   const handleBackToMobileMenu = () => {
+    if (!confirmLeaveSkills()) return;
     setMobileView("menu");
     window.scrollTo?.(0, 0);
   };
@@ -1162,16 +1182,25 @@ export function SystemView({
     attention?: boolean;
   }> = [
     {
+      value: "browser_cast",
+      label: "Браузер & Cast",
+      subtitle: "Chromium, noVNC и Google Cast",
+      IconComp: MonitorPlay,
+    },
+    {
       value: "voice_audio",
       label: "Голос и Аудио",
       subtitle: voiceSubtitle,
       IconComp: AudioLines,
     },
     {
-      value: "browser_cast",
-      label: "Браузер & Cast",
-      subtitle: "Chromium, noVNC и Google Cast",
-      IconComp: MonitorPlay,
+      value: "skills",
+      label: "Скиллы",
+      subtitle: skillsReloadRecommended
+        ? "Требуется перезагрузка OpenCode"
+        : "Библиотека и редактор скиллов",
+      IconComp: FileText,
+      attention: skillsReloadRecommended,
     },
     {
       value: "services_account",
@@ -1338,6 +1367,15 @@ export function SystemView({
       )}
 
       {!showMobileMenu && subTab === "docs" && <DocsView />}
+
+      {!showMobileMenu && subTab === "skills" && (
+        <SkillsView
+          demoMode={demoMode}
+          onUnauthorized={onUnauthorized}
+          onReloadRecommendedChange={onSkillsReloadRecommendedChange}
+          onDirtyChange={onSkillsDirtyChange}
+        />
+      )}
 
       {!showMobileMenu && subTab === "browser_cast" && (
         <BrowserView
@@ -2032,27 +2070,6 @@ export function SystemView({
                           />
                         </div>
                       )}
-
-                      <div className="min-w-[140px] flex-[1_1_140px]">
-                        <Select
-                          label="Частота дискретизации"
-                          disabled={isDemoActive || localVoiceBusy}
-                          value={String(localVoice.tts.sample_rate)}
-                          options={TTS_SAMPLE_RATE_OPTIONS.map((sr) => ({
-                            value: String(sr),
-                            label: `${sr} Гц`,
-                          }))}
-                          onChange={(e) => {
-                            const sr = parseInt(e.target.value, 10) as VoiceLocalSettings["tts"]["sample_rate"];
-                            if (Number.isFinite(sr)) {
-                              setLocalVoice((prev) => ({
-                                ...prev,
-                                tts: { ...prev.tts, sample_rate: sr },
-                              }));
-                            }
-                          }}
-                        />
-                      </div>
 
                       <div className="min-w-[200px] flex-[1.4_1_200px]">
                         <Select

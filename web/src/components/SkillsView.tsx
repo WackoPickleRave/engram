@@ -13,7 +13,7 @@ export function SkillsView({
 }: {
   demoMode: boolean;
   onUnauthorized: () => void;
-  onReloadRecommendedChange: (v: boolean) => void;
+  onReloadRecommendedChange?: (v: boolean) => void;
   onDirtyChange?: (dirty: boolean) => void;
 }) {
   const [skills, setSkills] = useState<SkillSummary[]>([]);
@@ -70,7 +70,7 @@ export function SkillsView({
   }, [isDirty, onDirtyChange]);
 
   useEffect(() => {
-    onReloadRecommendedChange(reloadRecommended);
+    onReloadRecommendedChange?.(reloadRecommended);
   }, [reloadRecommended, onReloadRecommendedChange]);
 
   const loadSkillsList = useCallback(async () => {

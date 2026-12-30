@@ -61,76 +61,267 @@ const PRESET_RRULE_VALUES = new Set<string>(
 
 function buildDemoEvents(): CalendarEvent[] {
   const today = new Date();
+  const year = today.getFullYear();
+  const month = today.getMonth();
+  const todayDay = today.getDate();
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const clampDay = (d: number) => Math.min(Math.max(1, d), daysInMonth);
+  const toIso = (d: Date) => d.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const localIso = (day: number, hour: number, minute = 0) =>
+    toIso(new Date(year, month, clampDay(day), hour, minute));
+  const dateKey = (day: number) => formatLocalDateKey(new Date(year, month, clampDay(day)));
+
   const todayKey = formatLocalDateKey(today);
-  const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+  const tomorrow = new Date(year, month, todayDay + 1);
   const tomorrowStart = new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 11, 0);
   const tomorrowEnd = new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 12, 0);
-  const morningRun = new Date(today.getFullYear(), today.getMonth(), today.getDate(), 9, 0);
+  const morningRun = new Date(year, month, todayDay, 9, 0);
   const nextMorningRun = new Date(tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), 9, 0);
-  const nowIso = today.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const nowIso = toIso(today);
+
+  const base = {
+    task_prompt: null,
+    enabled: true,
+    rrule: null,
+    location: null,
+    created_by: "user" as const,
+    created_at: nowIso,
+    updated_at: nowIso,
+    last_run_at: null,
+    last_task_id: null,
+    last_run_status: null,
+    next_run_at: null,
+  };
+
   return [
     {
+      ...base,
       id: "demo-1",
       kind: "ai_task",
       title: "Утренняя сводка сообщений",
       task_prompt: "Проверь непрочитанные важные сообщения и кратко перечисли главное за ночь.",
-      enabled: true,
       description: "Ежедневный дайджест по будням",
-      start_at: morningRun.toISOString().replace(/\.\d{3}Z$/, "Z"),
+      start_at: localIso(1, 9, 0),
       end_at: null,
       all_day: false,
       rrule: "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR",
-      location: null,
       color: "purple",
-      created_by: "user",
-      created_at: nowIso,
-      updated_at: nowIso,
-      last_run_at: morningRun.toISOString().replace(/\.\d{3}Z$/, "Z"),
+      last_run_at: toIso(morningRun),
       last_task_id: "worker_demo0001",
       last_run_status: "triggered",
-      next_run_at: nextMorningRun.toISOString().replace(/\.\d{3}Z$/, "Z"),
+      next_run_at: toIso(nextMorningRun),
     },
     {
+      ...base,
       id: "demo-2",
       kind: "event",
       title: "День без встреч",
-      task_prompt: null,
-      enabled: true,
       description: "Фокусная работа над проектом",
       start_at: todayKey,
       end_at: null,
       all_day: true,
-      rrule: null,
-      location: null,
       color: "teal",
-      created_by: "user",
-      created_at: nowIso,
-      updated_at: nowIso,
-      last_run_at: null,
-      last_task_id: null,
-      last_run_status: null,
-      next_run_at: null,
     },
     {
+      ...base,
       id: "demo-3",
       kind: "event",
-      title: "Созвон по релизу",
-      task_prompt: null,
-      enabled: true,
-      description: "Сверить готовность обновлений и список проверок",
-      start_at: tomorrowStart.toISOString().replace(/\.\d{3}Z$/, "Z"),
-      end_at: tomorrowEnd.toISOString().replace(/\.\d{3}Z$/, "Z"),
+      title: "Ревью архитектуры",
+      description: "Обсудить ключевые модули и план доработок",
+      start_at: localIso(todayDay, 15, 0),
+      end_at: localIso(todayDay, 16, 0),
       all_day: false,
-      rrule: null,
+      location: "Видеозвонок",
+      color: "blue",
+    },
+    {
+      ...base,
+      id: "demo-4",
+      kind: "event",
+      title: "Созвон по релизу",
+      description: "Сверить готовность обновлений и список проверок",
+      start_at: toIso(tomorrowStart),
+      end_at: toIso(tomorrowEnd),
+      all_day: false,
       location: "Видеозвонок",
       color: "blue",
       created_by: "ai",
-      created_at: nowIso,
-      updated_at: nowIso,
-      last_run_at: null,
-      last_task_id: null,
-      last_run_status: null,
-      next_run_at: null,
+    },
+    {
+      ...base,
+      id: "demo-5",
+      kind: "event",
+      title: "Планирование спринта",
+      description: "Приоритеты и цели на ближайшие две недели",
+      start_at: dateKey(2),
+      end_at: null,
+      all_day: true,
+      color: "green",
+    },
+    {
+      ...base,
+      id: "demo-6",
+      kind: "event",
+      title: "Тренировка в зале",
+      description: "Силовая и кардио",
+      start_at: localIso(3, 18, 30),
+      end_at: localIso(3, 19, 30),
+      all_day: false,
+      location: "Спортклуб",
+      color: "orange",
+    },
+    {
+      ...base,
+      id: "demo-7",
+      kind: "ai_task",
+      title: "Еженедельный отчёт",
+      task_prompt: "Собери итоги недели по выполненным задачам и подготовь короткое резюме.",
+      description: "Автоматическая сводка по итогам недели",
+      start_at: localIso(5, 17, 0),
+      end_at: null,
+      all_day: false,
+      rrule: "FREQ=WEEKLY",
+      color: "purple",
+      last_run_at: localIso(5, 17, 0),
+      last_task_id: "worker_demo0002",
+      last_run_status: "triggered",
+      next_run_at: localIso(12, 17, 0),
+    },
+    {
+      ...base,
+      id: "demo-8",
+      kind: "event",
+      title: "Демо новых функций",
+      description: "Показ промежуточных результатов и сбор обратной связи",
+      start_at: localIso(6, 11, 0),
+      end_at: localIso(6, 12, 30),
+      all_day: false,
+      location: "Переговорная",
+      color: "blue",
+    },
+    {
+      ...base,
+      id: "demo-9",
+      kind: "event",
+      title: "Синхронизация по дизайну",
+      description: "Проверить макеты и состояния интерфейса",
+      start_at: localIso(8, 10, 0),
+      end_at: localIso(8, 10, 45),
+      all_day: false,
+      location: "Видеозвонок",
+      color: "teal",
+    },
+    {
+      ...base,
+      id: "demo-10",
+      kind: "event",
+      title: "Оплата счетов и подписок",
+      description: "Проверить регулярные платежи за месяц",
+      start_at: dateKey(10),
+      end_at: null,
+      all_day: true,
+      color: "yellow",
+      created_by: "ai",
+    },
+    {
+      ...base,
+      id: "demo-11",
+      kind: "event",
+      title: "Визит к стоматологу",
+      description: "Плановый осмотр",
+      start_at: localIso(12, 14, 0),
+      end_at: localIso(12, 15, 0),
+      all_day: false,
+      location: "Клиника",
+      color: "orange",
+    },
+    {
+      ...base,
+      id: "demo-12",
+      kind: "ai_task",
+      title: "Проверка резервных копий",
+      task_prompt: "Проверь статус локальных бэкапов и свободное место на диске.",
+      description: "Ежемесячная проверка хранилища (на паузе)",
+      start_at: localIso(14, 8, 30),
+      end_at: null,
+      all_day: false,
+      rrule: "FREQ=MONTHLY",
+      enabled: false,
+      color: "red",
+    },
+    {
+      ...base,
+      id: "demo-13",
+      kind: "event",
+      title: "Ужин с друзьями",
+      description: "Вечерняя встреча в центре",
+      start_at: localIso(16, 19, 0),
+      end_at: localIso(16, 21, 0),
+      all_day: false,
+      location: "Кафе в центре",
+      color: "green",
+    },
+    {
+      ...base,
+      id: "demo-14",
+      kind: "event",
+      title: "Обсуждение дорожной карты",
+      description: "Сверить планы на следующий квартал",
+      start_at: localIso(18, 13, 0),
+      end_at: localIso(18, 14, 0),
+      all_day: false,
+      location: "Видеозвонок",
+      color: "blue",
+    },
+    {
+      ...base,
+      id: "demo-15",
+      kind: "event",
+      title: "Выезд на природу",
+      description: "Выходной за городом",
+      start_at: dateKey(20),
+      end_at: null,
+      all_day: true,
+      color: "teal",
+    },
+    {
+      ...base,
+      id: "demo-16",
+      kind: "event",
+      title: "Техобслуживание авто",
+      description: "Плановая диагностика и замена расходников",
+      start_at: localIso(22, 16, 0),
+      end_at: localIso(22, 17, 0),
+      all_day: false,
+      location: "Сервисный центр",
+      color: "orange",
+    },
+    {
+      ...base,
+      id: "demo-17",
+      kind: "ai_task",
+      title: "Дайджест новостей и релизов",
+      task_prompt: "Найди ключевые обновления по интересующим темам и составь короткий список.",
+      description: "Тематическая подборка обновлений",
+      start_at: localIso(24, 10, 30),
+      end_at: null,
+      all_day: false,
+      color: "purple",
+      last_run_at: localIso(24, 10, 30),
+      last_task_id: "worker_demo0003",
+      last_run_status: "triggered",
+    },
+    {
+      ...base,
+      id: "demo-18",
+      kind: "event",
+      title: "Разбор бэклога задач",
+      description: "Очистить неактуальные задачи и расставить приоритеты",
+      start_at: localIso(27, 15, 0),
+      end_at: localIso(27, 16, 0),
+      all_day: false,
+      location: "Видеозвонок",
+      color: "yellow",
     },
   ];
 }
@@ -513,7 +704,7 @@ export function CalendarView({
       const res = await rotateCalendarSubscription({ onUnauthorized });
       if (res.ok && res.data?.ok) {
         setSubData(res.data);
-        setSubFeedback("Ссылка обновлена. Подключите новую ссылку на телефоне.");
+        setSubFeedback("Ссылка обновлена. Подключите новую ссылку в вашем календаре.");
       } else if (!res.unauthorized) {
         setSubFeedback(res.error || "Не удалось сбросить ссылку");
       }
@@ -698,7 +889,7 @@ export function CalendarView({
               icon="link"
               onClick={() => void openSubscriptionDialog()}
             >
-              Подписка на телефон
+              Подключить календарь
             </Button>
             <Button
               variant="primary"
@@ -1351,10 +1542,10 @@ export function CalendarView({
         </form>
       </Dialog>
 
-      {/* Phone Integration & Subscription Dialog */}
+      {/* Calendar Integration & Subscription Dialog */}
       <Dialog
         open={subOpen}
-        title="Подписка на телефон (iCalendar)"
+        title="Подключение календаря (iCal)"
         width={560}
         onClose={() => setSubOpen(false)}
         actions={
@@ -1365,7 +1556,8 @@ export function CalendarView({
       >
         <div className="space-y-4 text-xs">
           <p className="text-[var(--text-2)]">
-            Подключите календарь ENGRAM на телефоне по защищённой ссылке подписки (.ics). События и
+            Подключите календарь ENGRAM в любом iCal-приложении (Apple Calendar, Google Calendar,
+            Outlook, Nextcloud или на телефоне) по защищённой ссылке подписки (.ics). События и
             активные задачи ИИ (с префиксом [AI]) будут автоматически обновляться на устройствах;
             приостановленные задачи ИИ в ленту подписки не попадают.
           </p>
